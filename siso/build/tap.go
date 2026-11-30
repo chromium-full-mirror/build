@@ -270,6 +270,7 @@ func (b *Builder) tapCanonicalizeCmd(ctx context.Context, cmd *execute.Cmd) erro
 	}
 	// now tap results are applied to cmd, so we can consider
 	// this cmd is pure, thus cacheable.
+	cmd.TreeInputs = nil
 	cmd.Pure = true
 
 	return nil

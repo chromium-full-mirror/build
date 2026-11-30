@@ -12,16 +12,23 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/golang/glog"
+	"github.com/google/go-cmp/cmp"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
+	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
+	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/execute"
 	pb "go.chromium.org/build/siso/execute/proto"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi/merkletree"
+	"go.chromium.org/build/siso/reapi/reapitest"
 )
 
 func init() {
@@ -1018,5 +1025,152 @@ func TestTapCanonicalizeCmd_RestatReadsOnly(t *testing.T) {
 	wantOutputs := []path.Path{declaredOutRel}
 	if !slices.Equal(cmd.Outputs, wantOutputs) {
 		t.Errorf("cmd.Outputs = %v; want %v", cmd.Outputs, wantOutputs)
+	}
+}
+
+func TestTapCanonicalizeCmd_ClearsTreeInputs(t *testing.T) {
+	ctx := t.Context()
+	dir, _ := setupDirForTapTest(t)
+	wsDir := filepath.Join(dir, "workspace")
+
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hfs.Close(ctx)
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile := func(rel, content string) string {
+		t.Helper()
+		abs := filepath.Join(wsDir, rel)
+		if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return abs
+	}
+
+	srcAbs := writeFile("src/foo.cc", "int main() { return 0; }\n")
+	includedAbs := writeFile("sysroot/include/included.h", "// included\n")
+	writeFile("sysroot/include/unread.h", "// unread v1\n")
+	extraAbs := writeFile("sysroot/include/extra.inc", "// extra v1\n")
+	outAbs := writeFile("out/siso/foo.o", "obj")
+
+	// Precomputed :headers subtree for sysroot/include, omitting extra.inc.
+	subDS := blob.NewStore()
+	subTree := merkletree.New(digest.SHA256, subDS)
+	for name, content := range map[string]string{
+		"included.h": "// included\n",
+		"unread.h":   "// unread v1\n",
+	} {
+		if err := subTree.Set(merkletree.Entry{
+			Name: path.Path(name),
+			Data: blob.FromBytes(digest.SHA256, name, []byte(content)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subDigest, err := subTree.Build(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reclient := reapitest.New(ctx, t, &reapitest.Fake{})
+	if _, err := reclient.UploadAll(ctx, subDS); err != nil {
+		t.Fatal(err)
+	}
+
+	b := &Builder{
+		hashFS:      hfs,
+		path:        NewPath(wsDir, "out/siso"),
+		reapiclient: reclient,
+	}
+
+	cmd := &execute.Cmd{
+		ID:            "test",
+		Args:          []string{"clang++", "-c", "../../src/foo.cc", "-o", "foo.o"},
+		WorkspaceRoot: wsDir,
+		WorkDir:       "out/siso",
+		Outputs:       []path.Path{"out/siso/foo.o"},
+		TreeInputs: []merkletree.TreeEntry{
+			{
+				Name:   "sysroot/include",
+				Digest: subDigest,
+			},
+		},
+		HashFS: hfs,
+	}
+	cmd.InitOutputs()
+
+	if err := setTapResult(cmd, []string{srcAbs, includedAbs, extraAbs}, []string{outAbs}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.tapCanonicalizeCmd(ctx, cmd); err != nil {
+		t.Fatalf("tapCanonicalizeCmd: %v", err)
+	}
+	if len(cmd.TreeInputs) != 0 {
+		t.Errorf("len(cmd.TreeInputs) = %d; want 0", len(cmd.TreeInputs))
+	}
+
+	ds := blob.NewStore()
+	actionDigest, err := cmd.Digest(ctx, ds)
+	if err != nil {
+		t.Fatalf("cmd.Digest: %v", err)
+	}
+	actionData, ok := ds.Get(actionDigest)
+	if !ok {
+		t.Fatalf("action %s not in store", actionDigest)
+	}
+	buf, err := blob.DataToBytes(ctx, actionData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	action := &rpb.Action{}
+	if err := proto.Unmarshal(buf, action); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reclient.UploadAll(ctx, ds); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := reapiTwoPhaseCaching{b: b}
+	inputRootDigest := digest.FromProto(action.GetInputRootDigest())
+
+	inputs, err := rt.matchInputRoot(ctx, inputRootDigest)
+	if err != nil {
+		t.Fatalf("matchInputRoot(initial) = %v; want nil", err)
+	}
+	slices.Sort(inputs)
+	wantInputs := []string{
+		"out/siso",
+		"src/foo.cc",
+		"sysroot/include/extra.inc",
+		"sysroot/include/included.h",
+	}
+	if diff := cmp.Diff(wantInputs, inputs); diff != "" {
+		t.Errorf("matchInputRoot inputs -want +got:\n%s", diff)
+	}
+
+	// Modifying the tapped file that was omitted from TreeInputs must miss.
+	if err := hfs.WriteFile(ctx, wsDir, "sysroot/include/extra.inc", []byte("// extra v2\n"), false, time.Now(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.matchInputRoot(ctx, inputRootDigest); err == nil {
+		t.Errorf("matchInputRoot after editing tapped file extra.inc = nil; want mismatch error")
+	}
+
+	// Restoring extra.inc and modifying an unread file from TreeInputs must still hit.
+	if err := hfs.WriteFile(ctx, wsDir, "sysroot/include/extra.inc", []byte("// extra v1\n"), false, time.Now(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.WriteFile(ctx, wsDir, "sysroot/include/unread.h", []byte("// unread v2\n"), false, time.Now(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.matchInputRoot(ctx, inputRootDigest); err != nil {
+		t.Errorf("matchInputRoot after editing unread file unread.h = %v; want nil", err)
 	}
 }
