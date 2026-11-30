@@ -19,7 +19,12 @@ func OSVersion() (string, error) {
 	return osVersion()
 }
 
-// CPUCores returns the number of physical and logical CPU cores on the machine.
+// CPUCores returns the number of physical and logical CPU cores on the machine,
+// independent of any cgroup, processor-group, or CPU affinity restrictions on the
+// current process.
+//
+// On Linux, this reports online CPUs. On platforms using CPUID, offline cores
+// may be included.
 func CPUCores() (int, int, error) {
 	return cpuCores()
 }
