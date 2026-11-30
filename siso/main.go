@@ -62,7 +62,7 @@ var (
 	traceFile          string
 )
 
-const versionID = "v1.6.11"
+const versionID = "v1.6.12"
 const versionStr = "siso " + versionID
 
 func main() {
