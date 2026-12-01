@@ -206,17 +206,11 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 		}
 		// use the same inputs, outputs as action.
 		step.cmd.Inputs = path.Paths(inputs)
-		// if outputs returned matchAction is empty, it means
-		// it matches by digest, so no need to modify step.cmd.Outputs
-		if len(outputs) > 0 {
-			step.cmd.Outputs = path.Paths(outputs)
-			if step.cmd.Depfile != "" {
-				// but need to delete depfile from outputs.
-				// depfile is added in AllOutputs.
-				step.cmd.Outputs = slices.DeleteFunc(step.cmd.Outputs, func(s path.Path) bool {
-					return s == step.cmd.Depfile
-				})
-			}
+		// if outputs returned matchAction is nil, it means
+		// it matches by digest, so no need to modify step.cmd outputs
+		if outputs != nil {
+			step.cmd.Outputs = outputs.files
+			step.cmd.OutputDirs = outputs.dirs
 			step.cmd.InitOutputs()
 		}
 		if log.V(2) {
@@ -245,7 +239,7 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 }
 
 // matchAction checks whether action matches step.
-func (rt reapiTwoPhaseCaching) matchAction(ctx context.Context, step *Step, action *rpb.Action, localDigest digest.Digest) (inputs, outputs []string, retErr error) {
+func (rt reapiTwoPhaseCaching) matchAction(ctx context.Context, step *Step, action *rpb.Action, localDigest digest.Digest) (inputs []string, outputs *matchedOutputs, retErr error) {
 	ctx, span := trace.NewSpan(ctx, "twophasecaching-match-action")
 	defer span.Close(nil)
 	cmdDigest := digest.FromProto(action.GetCommandDigest())
@@ -273,14 +267,20 @@ func (rt reapiTwoPhaseCaching) matchAction(ctx context.Context, step *Step, acti
 			return nil, nil, fmt.Errorf("environment_variables mismatch with %s", cmdDigest)
 		}
 
+		var cmdFiles, cmdDirs []string
 		for _, output := range cmd.GetOutputFiles() { //nolint:staticcheck // existing deprecation
-			outputs = append(outputs, rt.b.path.MaybeFromRelative(ctx, output))
+			cmdFiles = append(cmdFiles, rt.b.path.MaybeFromRelative(ctx, output))
 		}
 		for _, output := range cmd.GetOutputDirectories() { //nolint:staticcheck // existing deprecation
-			outputs = append(outputs, rt.b.path.MaybeFromRelative(ctx, output))
+			cmdDirs = append(cmdDirs, rt.b.path.MaybeFromRelative(ctx, output))
 		}
+		// output_paths doesn't tell files from directories.
 		for _, output := range cmd.GetOutputPaths() {
-			outputs = append(outputs, rt.b.path.MaybeFromRelative(ctx, output))
+			cmdFiles = append(cmdFiles, rt.b.path.MaybeFromRelative(ctx, output))
+		}
+		outputs, err = matchOutputs(step.cmd, cmdFiles, cmdDirs)
+		if err != nil {
+			return nil, nil, fmt.Errorf("outputs mismatch with %s: %w", cmdDigest, err)
 		}
 	}
 
@@ -291,6 +291,54 @@ func (rt reapiTwoPhaseCaching) matchAction(ctx context.Context, step *Step, acti
 		return nil, nil, fmt.Errorf("input_root mismatch with %s: %w", inputRootDigest, err)
 	}
 	return inputs, outputs, nil
+}
+
+// matchedOutputs are the outputs of a step after a two phase cache hit.
+type matchedOutputs struct {
+	files, dirs []path.Path
+}
+
+// matchOutputs returns the files and directories of cmd, in their order,
+// each followed by the cached Command's other outputs of that kind. An
+// output in cmdFiles that cmd declares as a directory stays a directory.
+// It compares cleaned paths, and fails if the cached Command lacks an
+// output or the depfile of cmd.
+func matchOutputs(cmd *execute.Cmd, cmdFiles, cmdDirs []string) (*matchedOutputs, error) {
+	inCmd := make(map[path.Path]bool, len(cmdFiles)+len(cmdDirs))
+	for _, out := range slices.Concat(cmdFiles, cmdDirs) {
+		inCmd[path.New(out)] = true
+	}
+	seen := make(map[path.Path]bool, len(inCmd))
+	for _, out := range slices.Concat(cmd.Outputs, cmd.OutputDirs, []path.Path{cmd.Depfile}) {
+		if out == "" {
+			continue
+		}
+		p := path.New(string(out))
+		if !inCmd[p] {
+			return nil, fmt.Errorf("missing output %q", out)
+		}
+		seen[p] = true
+	}
+	appendNew := func(outputs []path.Path, cmdOutputs []string) []path.Path {
+		for _, out := range cmdOutputs {
+			p := path.New(out)
+			if !seen[p] {
+				seen[p] = true
+				outputs = append(outputs, p)
+			}
+		}
+		return outputs
+	}
+	m := &matchedOutputs{}
+	for _, out := range cmd.Outputs {
+		m.files = append(m.files, path.New(string(out)))
+	}
+	for _, out := range cmd.OutputDirs {
+		m.dirs = append(m.dirs, path.New(string(out)))
+	}
+	m.files = appendNew(m.files, cmdFiles)
+	m.dirs = appendNew(m.dirs, cmdDirs)
+	return m, nil
 }
 
 func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDigest digest.Digest) ([]string, error) {

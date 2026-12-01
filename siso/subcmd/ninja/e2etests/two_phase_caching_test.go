@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -714,6 +715,119 @@ func TestBuild_TwoPhaseCaching_EmptyDir(t *testing.T) {
 			t.Errorf("foo.out not found in metrics")
 		}
 	}()
+}
+
+// TestBuild_TwoPhaseCaching_OutputOrder checks that a two phase cache hit
+// keeps the step's first output first, although the cached Command lists the
+// outputs sorted.
+func TestBuild_TwoPhaseCaching_OutputOrder(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("two phase caching is available on linux only")
+	}
+	if !runInSubProcess(t) {
+		return
+	}
+	requirePython3(t)
+	ctx := t.Context()
+	dir := tempDir(t)
+	t.Setenv("TMPDIR", tempDir(t))
+	t.Setenv("TMP", tempDir(t))
+
+	build.SetExperimentForTest("two-phase-caching")
+
+	fakere := &reapitest.Fake{}
+	var ds build.DataSource
+	defer func() {
+		err := ds.Close(ctx)
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+	localCache, err := reapi.NewLocalCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds.Client = reapitest.NewWithOption(ctx, t, fakere, reapi.Option{
+		LocalCache:                    localCache,
+		DisableTwoPhaseCachingMethods: true,
+	})
+	err = ds.Client.Init(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds.Cache = ds.Client.CacheStore()
+
+	// runNinja builds all and returns the stats and the metric of z.out's step.
+	runNinja := func(t *testing.T) (build.Stats, build.StepMetric) {
+		t.Helper()
+		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
+			StateFile:   ".siso_fs_state",
+			OutputLocal: func(context.Context, string) bool { return true },
+			DataSource:  ds,
+		})
+		defer cleanup()
+		bcache, err := build.NewCache(ctx, build.CacheOptions{
+			Store:      ds.Cache,
+			EnableRead: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var metrics syncBuffer
+		opt.Cache = bcache
+		opt.RECacheEnableRead = true
+		opt.RECacheEnableWrite = true
+		opt.REAPIClient = ds.Client
+		opt.REExecEnable = true
+		opt.MetricsJSONWriter = &metrics
+		stats, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
+		if err != nil {
+			t.Fatalf("ninja err: %v", err)
+		}
+		var gen build.StepMetric
+		dec := json.NewDecoder(bytes.NewReader(metrics.Bytes()))
+		for dec.More() {
+			var m build.StepMetric
+			if err := dec.Decode(&m); err != nil {
+				t.Fatalf("decode metrics: %v", err)
+			}
+			if slices.Contains(m.Outputs, "z.out") {
+				gen = m
+			}
+		}
+		return stats, gen
+	}
+
+	setupFiles(t, dir, t.Name(), nil)
+	origHelper := localexec.SetSpawnHelper(mockTapHelper{})
+	defer localexec.SetSpawnHelper(origHelper)
+
+	t.Logf("--- first build: run gen locally and write the 2PC cache")
+	if stats, _ := runNinja(t); stats.Local != 1 {
+		t.Fatalf("Local=%d; want 1", stats.Local)
+	}
+
+	t.Logf("--- second build: clean outputs and state, expect a 2PC hit")
+	for _, p := range []string{"z.out", "a.out", "m.out", ".siso_fs_state"} {
+		if err := os.Remove(filepath.Join(dir, "out/siso", p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stats, gen := runNinja(t)
+	if stats.TwoPhaseCacheHit != 1 {
+		t.Fatalf("TwoPhaseCacheHit=%d; want 1", stats.TwoPhaseCacheHit)
+	}
+	if got := gen.Output(); got != "z.out" {
+		t.Errorf("Output()=%q; want %q", got, "z.out")
+	}
+
+	t.Logf("--- third build: add an input to gen, expect it to run again")
+	modifyFile(t, dir, "out/siso/build.ninja", func(b []byte) []byte {
+		return bytes.Replace(b, []byte("gen ../../base/foo.in"), []byte("gen ../../base/foo.in | ../../base/extra.in"), 1)
+	})
+	if _, gen := runNinja(t); gen.StepID == "" {
+		t.Errorf("gen was skipped; want it to run")
+	}
 }
 
 func TestBuild_TwoPhaseCaching_PhonyAndOrderOnly(t *testing.T) {

@@ -374,8 +374,8 @@ func TestMatchActionLocalCommand(t *testing.T) {
 	if err != nil {
 		t.Fatalf("matchAction=%v; want nil", err)
 	}
-	if len(outputs) != 0 {
-		t.Errorf("matchAction outputs=%q want empty", outputs)
+	if outputs != nil {
+		t.Errorf("matchAction outputs=%v want nil", outputs)
 	}
 
 	// Without the local digest, the Command is fetched, and it is not in CAS.
@@ -691,8 +691,8 @@ func TestMatchAction_RemoteCommand(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if want := []string{"out/siso/extra.h", "out/siso/gen.h"}; !slices.Equal(outputs, want) {
-				t.Errorf("matchAction() outputs = %q; want %q", outputs, want)
+			if want := []path.Path{"out/siso/gen.h", "out/siso/extra.h"}; !slices.Equal(outputs.files, want) {
+				t.Errorf("matchAction() outputs = %q; want %q", outputs.files, want)
 			}
 		})
 	}
@@ -885,5 +885,162 @@ func TestComputeLookupKeyIgnoresTreeInputs(t *testing.T) {
 	}
 	if len(step.cmd.TreeInputs) != 1 {
 		t.Errorf("len(step.cmd.TreeInputs) = %d after ComputeLookupKey, want 1", len(step.cmd.TreeInputs))
+	}
+}
+
+func TestMatchAction_Outputs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// The step's outputs.
+		files, dirs []path.Path
+		depfile     path.Path
+		// The cached Command's outputs.
+		outputPaths, outputFiles, outputDirs []string
+		wantFiles, wantDirs                  []path.Path
+		wantErr                              bool
+	}{
+		{
+			name:        "step_order",
+			files:       []path.Path{"out/siso/b.o", "out/siso/a.o"},
+			outputPaths: []string{"a.o", "b.o"},
+			wantFiles:   []path.Path{"out/siso/b.o", "out/siso/a.o"},
+		},
+		{
+			name:        "cmd_only_outputs_last",
+			files:       []path.Path{"out/siso/b.o"},
+			outputPaths: []string{"a.o", "b.o", "c.o"},
+			wantFiles:   []path.Path{"out/siso/b.o", "out/siso/a.o", "out/siso/c.o"},
+		},
+		{
+			name:        "missing_step_output",
+			files:       []path.Path{"out/siso/a.o", "out/siso/c.o"},
+			outputPaths: []string{"a.o", "b.o"},
+			wantErr:     true,
+		},
+		{
+			name:        "step_dir_not_a_file",
+			files:       []path.Path{"out/siso/z.o"},
+			dirs:        []path.Path{"out/siso/a"},
+			outputPaths: []string{"a", "m.o", "z.o"},
+			wantFiles:   []path.Path{"out/siso/z.o", "out/siso/m.o"},
+			wantDirs:    []path.Path{"out/siso/a"},
+		},
+		{
+			name:        "missing_step_dir",
+			files:       []path.Path{"out/siso/z.o"},
+			dirs:        []path.Path{"out/siso/a"},
+			outputPaths: []string{"m.o", "z.o"},
+			wantErr:     true,
+		},
+		{
+			name:        "deprecated_fields",
+			files:       []path.Path{"out/siso/z.o"},
+			dirs:        []path.Path{"out/siso/b"},
+			outputFiles: []string{"m.o", "z.o"},
+			outputDirs:  []string{"a", "b"},
+			wantFiles:   []path.Path{"out/siso/z.o", "out/siso/m.o"},
+			wantDirs:    []path.Path{"out/siso/b", "out/siso/a"},
+		},
+		{
+			name:        "depfile_not_an_output",
+			files:       []path.Path{"out/siso/a.o"},
+			depfile:     "out/siso/a.d",
+			outputPaths: []string{"a.d", "a.o"},
+			wantFiles:   []path.Path{"out/siso/a.o"},
+		},
+		{
+			name:        "missing_depfile",
+			files:       []path.Path{"out/siso/a.o"},
+			depfile:     "out/siso/a.d",
+			outputPaths: []string{"a.o"},
+			wantErr:     true,
+		},
+		{
+			name:        "unclean_step_output",
+			files:       []path.Path{"out/siso/./gen.h"},
+			outputPaths: []string{"gen.h"},
+			wantFiles:   []path.Path{"out/siso/gen.h"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			dir, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ds := blob.NewStore()
+			tree := merkletree.New(digest.SHA256, ds)
+			inputRootDigest, err := tree.Build(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cmdProto := &rpb.Command{
+				Arguments:         []string{"clang", "-c", "foo.c"},
+				WorkingDirectory:  "out/siso",
+				OutputPaths:       tc.outputPaths,
+				OutputFiles:       tc.outputFiles, //nolint:staticcheck // deprecated field
+				OutputDirectories: tc.outputDirs,  //nolint:staticcheck // deprecated field
+			}
+			cmdData, err := blob.FromProtoMessage(digest.SHA256, cmdProto)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ds.Set(cmdData)
+
+			actionProto := &rpb.Action{
+				CommandDigest:   cmdData.Digest().Proto(),
+				InputRootDigest: inputRootDigest.Proto(),
+			}
+
+			fakere := &reapitest.Fake{}
+			reclient := reapitest.New(ctx, t, fakere)
+			_, err = reclient.UploadAll(ctx, ds)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			hashFS, err := hashfs.New(ctx, hashfs.Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hashFS.Close(context.WithoutCancel(ctx))
+			if err := hashFS.WaitReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			b := &Builder{
+				path:        NewPath(dir, "out/siso"),
+				hashFS:      hashFS,
+				reapiclient: reclient,
+			}
+			rt := reapiTwoPhaseCaching{b: b}
+			step := &Step{
+				cmd: &execute.Cmd{
+					Args:       []string{"clang", "-c", "foo.c"},
+					WorkDir:    "out/siso",
+					Outputs:    tc.files,
+					OutputDirs: tc.dirs,
+					Depfile:    tc.depfile,
+				},
+			}
+
+			_, got, err := rt.matchAction(ctx, step, actionProto, digest.Digest{})
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Fatalf("matchAction() err = %v; wantErr %t", err, tc.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			// Not cmp.Diff, because path.Path.Equal cleans paths.
+			if !slices.Equal(got.files, tc.wantFiles) {
+				t.Errorf("matchAction() files = %q; want %q", got.files, tc.wantFiles)
+			}
+			if !slices.Equal(got.dirs, tc.wantDirs) {
+				t.Errorf("matchAction() dirs = %q; want %q", got.dirs, tc.wantDirs)
+			}
+		})
 	}
 }
