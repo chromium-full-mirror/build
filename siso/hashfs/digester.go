@@ -329,16 +329,8 @@ func (d *digester) lazyCompute(ctx context.Context, fname string, e *entry) {
 	eErr := e.err
 	src := e.src
 	ed := e.d
-	lcompute := e.lcompute
-	if eErr == nil && src != nil {
-		e.lcompute = true
-	}
 	e.mu.Unlock()
-	if eErr != nil || src == nil || !ed.IsZero() || lcompute {
-		return
-	}
-	if noLazyForTests != nil && noLazyForTests[fname] {
-		clog.Warningf(ctx, "no lazy for test: %s", fname)
+	if eErr != nil || src == nil || !ed.IsZero() {
 		return
 	}
 	select {
@@ -346,6 +338,11 @@ func (d *digester) lazyCompute(ctx context.Context, fname string, e *entry) {
 		clog.Warningf(ctx, "ignore lazyCompute %s: %v", fname, context.Cause(ctx))
 		return
 	default:
+	}
+	e.unreferenced.Store(false)
+	if noLazyForTests != nil && noLazyForTests[fname] {
+		clog.Warningf(ctx, "no lazy for test: %s", fname)
+		return
 	}
 	req := digestReq{
 		id:    trace.ID(ctx),

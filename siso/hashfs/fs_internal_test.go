@@ -527,8 +527,8 @@ func TestStatHit_DirLockFreeDuringUpdateDir(t *testing.T) {
 	}
 	defer hfs.Close(ctx)
 
-	if _, err := hfs.Stat(ctx, dir, "sub"); err != nil {
-		t.Fatalf("Stat(sub): %v", err)
+	if _, err := hfs.ReadDir(ctx, dir, "."); err != nil {
+		t.Fatalf("ReadDir(.): %v", err)
 	}
 	e, _, _, ok := hfs.directory.lookup(ctx, makeFullpath(dir, "sub"))
 	if !ok {

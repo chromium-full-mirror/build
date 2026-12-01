@@ -1387,7 +1387,7 @@ func TestState_ReadDirSiblingsNotRecorded(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"sub/used.h", "sub/used_deferred.h", "sub/used_mtime.h", "sub/unused.angledata.gz"} {
+	for _, name := range []string{"sub/used.h", "sub/used_deferred.h", "sub/used_mtime.h", "sub/used_info.h", "sub/used_flush.h", "sub/used_read.h", "sub/unused.angledata.gz"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -1395,7 +1395,8 @@ func TestState_ReadDirSiblingsNotRecorded(t *testing.T) {
 
 	deferredFull := filepath.ToSlash(filepath.Join(dir, "sub/used_deferred.h"))
 	mtimeFull := filepath.ToSlash(filepath.Join(dir, "sub/used_mtime.h"))
-	hashfs.SetNoLazyForTest(deferredFull)
+	readFull := filepath.ToSlash(filepath.Join(dir, "sub/used_read.h"))
+	hashfs.SetNoLazyForTest(deferredFull, readFull)
 	defer hashfs.SetNoLazyForTest()
 
 	opts := hashfs.Option{
@@ -1410,8 +1411,25 @@ func TestState_ReadDirSiblingsNotRecorded(t *testing.T) {
 	}
 
 	// ReadDir populates directory entries via updateDir (inReaddir=true, needCompute=false).
-	if _, err := hashFS.ReadDir(ctx, dir, "sub"); err != nil {
+	dents, err := hashFS.ReadDir(ctx, dir, "sub")
+	if err != nil {
 		t.Fatalf("ReadDir=%v", err)
+	}
+	// DirEntry.Info marks used_info.h as referenced, Flush used_flush.h, and
+	// ReadFile's lazyCompute used_read.h.
+	for _, de := range dents {
+		if de.Name() != "used_info.h" {
+			continue
+		}
+		if _, err := de.Info(); err != nil {
+			t.Fatalf("Info(sub/used_info.h)=%v", err)
+		}
+	}
+	if err := hashFS.Flush(ctx, dir, []path.Path{"sub/used_flush.h"}); err != nil {
+		t.Fatalf("Flush(sub/used_flush.h)=%v", err)
+	}
+	if _, err := hashFS.ReadFile(ctx, dir, "sub/used_read.h"); err != nil {
+		t.Fatalf("ReadFile(sub/used_read.h)=%v", err)
 	}
 	// Stat promotes used.h and used_deferred.h on statHit (needCompute=true),
 	// and StatMtime marks used_mtime.h as referenced without computing digest,
@@ -1447,6 +1465,12 @@ func TestState_ReadDirSiblingsNotRecorded(t *testing.T) {
 	}
 	if ent, ok := m[mtimeFull]; !ok || ent.Kind != pb.Entry_KIND_FILE || ent.Digest != nil {
 		t.Errorf("StateMap[%q]=%v, %t; want KIND_FILE entry without digest", mtimeFull, ent, ok)
+	}
+	for _, name := range []string{"sub/used_info.h", "sub/used_flush.h", "sub/used_read.h"} {
+		full := filepath.ToSlash(filepath.Join(dir, name))
+		if ent, ok := m[full]; !ok || ent.Kind != pb.Entry_KIND_FILE {
+			t.Errorf("StateMap[%q]=%v, %t; want KIND_FILE entry", full, ent, ok)
+		}
 	}
 }
 

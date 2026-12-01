@@ -668,19 +668,18 @@ func (hfs *HashFS) stat(ctx context.Context, root string, fname path.Path, opts 
 
 // markReferenced records a non-ReadDir access on a file entry and queues
 // lazyCompute when an unreferenced entry is promoted via Stat.
-// Safe without locking when e.src == nil because src never changes once stored,
-// and unreferenced only affects entries with a src.
+// It reads e.src without e.mu, like getErr, because src doesn't change after
+// e is stored.
 func (hfs *HashFS) markReferenced(ctx context.Context, root string, fname path.Path, e *entry, opts statOpts, tracer *statTracer) {
-	if opts.inReaddir || e.src == nil || !e.unreferenced.Load() {
+	if opts.inReaddir || e.src == nil || !e.unreferenced.Load() || ctx.Err() != nil {
 		return
 	}
-	e.mu.Lock()
-	unreferenced := e.unreferenced.Swap(false)
-	needCompute := unreferenced && opts.needCompute && e.err == nil && e.d.IsZero() && !e.lcompute
-	e.mu.Unlock()
-	if needCompute {
-		fullname := makeFullpath(root, fname)
-		hfs.digester.lazyCompute(ctx, string(fullname), e)
+	if !e.unreferenced.Swap(false) {
+		return
+	}
+	if opts.needCompute {
+		// unreferenced is already cleared; don't let cancellation drop the digest.
+		hfs.digester.lazyCompute(context.WithoutCancel(ctx), string(makeFullpath(root, fname)), e)
 		tracer.record("lazyCompute")
 	}
 }

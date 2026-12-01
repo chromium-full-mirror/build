@@ -583,3 +583,100 @@ func TestDigester_NoABFSKeepsFileDigestFromFS(t *testing.T) {
 		t.Errorf("compute with ABFS fsCalls = %d; want 0", got)
 	}
 }
+
+// TestLazyCompute_RequeueAfterCanceledContext verifies that a canceled context
+// dropping lazyCompute or hitting an unreferenced ReadDir entry doesn't stop a
+// later live call from queuing the digest.
+func TestLazyCompute_RequeueAfterCanceledContext(t *testing.T) {
+	t.Run("lazyCompute_direct", func(t *testing.T) {
+		ctx := t.Context()
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := writePastFile(t, filepath.Join(dir, "f"), "content")
+		hfs, err := New(ctx, Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, err := hfs.StatMtime(ctx, dir, "f")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fullname := string(makeFullpath(dir, "f"))
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		hfs.digester.lazyCompute(canceledCtx, fullname, fi.e)
+		hfs.digester.lazyCompute(ctx, fullname, fi.e)
+		if err := hfs.Close(ctx); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if got := fi.e.digest(); got != want {
+			t.Errorf("digest = %v; want %v", got, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		canceled func(t *testing.T, ctx context.Context, hfs *HashFS, dir string, fullname string, e *entry)
+	}{
+		{
+			name: "readdir_lazyCompute_then_stat",
+			canceled: func(t *testing.T, ctx context.Context, hfs *HashFS, _ string, fullname string, e *entry) {
+				hfs.digester.lazyCompute(ctx, fullname, e)
+			},
+		},
+		{
+			name: "readdir_stat_then_stat",
+			canceled: func(t *testing.T, ctx context.Context, hfs *HashFS, dir string, _ string, _ *entry) {
+				if _, err := hfs.Stat(ctx, dir, "f"); err != nil {
+					t.Fatalf("Stat(canceled): %v", err)
+				}
+			},
+		},
+		{
+			name: "readdir_statMtime_then_stat",
+			canceled: func(t *testing.T, ctx context.Context, hfs *HashFS, dir string, _ string, _ *entry) {
+				if _, err := hfs.StatMtime(ctx, dir, "f"); err != nil {
+					t.Fatalf("StatMtime(canceled): %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := writePastFile(t, filepath.Join(dir, "f"), "content")
+			hfs, err := New(ctx, Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := hfs.ReadDir(ctx, dir, "."); err != nil {
+				t.Fatalf("ReadDir: %v", err)
+			}
+			fullname := makeFullpath(dir, "f")
+			e, _, _, ok := hfs.directory.lookup(ctx, fullname)
+			if !ok {
+				t.Fatalf("entry %s not found after ReadDir", fullname)
+			}
+			canceledCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			tc.canceled(t, canceledCtx, hfs, dir, string(fullname), e)
+			if !e.isUnreferenced() {
+				t.Errorf("isUnreferenced() = false after canceled call; want true")
+			}
+			if _, err := hfs.Stat(ctx, dir, "f"); err != nil {
+				t.Fatalf("Stat(live): %v", err)
+			}
+			if err := hfs.Close(ctx); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if got := e.digest(); got != want {
+				t.Errorf("digest = %v; want %v", got, want)
+			}
+		})
+	}
+}

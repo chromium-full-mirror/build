@@ -1434,7 +1434,7 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 							state.MissingDigests = append(state.MissingDigests, name)
 						}
 					}
-				} else if !e.isUnreferenced() || e.needCompute() {
+				} else if !e.isUnreferenced() {
 					// statted, but not read. record it without
 					// digest. it is checked by mtime, type and size
 					// on load.

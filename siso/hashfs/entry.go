@@ -90,7 +90,6 @@ type entry struct {
 
 	d            digest.Digest
 	dch          chan struct{} // wait for digest computation
-	lcompute     bool          // lazyCompute or compute has been requested
 	unreferenced atomic.Bool   // created by updateDir and not yet referenced
 	directory    *directory
 }
@@ -185,7 +184,7 @@ func (e *entry) computeWith(ctx context.Context, fn digest.Function, fname strin
 		e.mu.Unlock()
 		return nil
 	}
-	e.lcompute = true
+	e.unreferenced.Store(false)
 	dch := e.dch
 	if dch == nil {
 		// We're the first caller: claim the computation.
@@ -246,12 +245,6 @@ func (e *entry) getErr() error {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.err
-}
-
-func (e *entry) needCompute() bool {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.lcompute
 }
 
 func (e *entry) isUnreferenced() bool {
