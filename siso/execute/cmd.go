@@ -676,9 +676,8 @@ func (c *Cmd) inputTree(ctx context.Context) (*[]merkletree.Entry, error) {
 	}
 
 	inputs = c.dropSubtreeInputs(inputs)
-	// Leave room for the working directory entry, rootEnts and the
-	// remote entries.
-	buf := getEntriesBuf(1 + len(inputs) + len(rootEnts) + len(c.RemoteInputs))
+	// Leave room for the working directory entry and rootEnts.
+	buf := getEntriesBuf(1 + len(inputs) + len(rootEnts))
 	ents := append(*buf, merkletree.Entry{Name: c.WorkDir})
 	ents, err := c.HashFS.AppendEntries(ctx, ents, c.WorkspaceRoot, inputs)
 	if err != nil {
@@ -686,60 +685,14 @@ func (c *Cmd) inputTree(ctx context.Context) (*[]merkletree.Entry, error) {
 	}
 	ents = append(ents, rootEnts...)
 
-	if len(c.RemoteInputs) == 0 {
-		sortEntriesByName(ents)
-		*buf = ents
-		return buf, nil
-	}
-	if log.V(1) {
-		clog.Infof(ctx, "remote tree @%s %s", c.WorkspaceRoot, c.RemoteInputs)
-	}
-
-	// Construct a reverse map from local path to remote paths.
-	// Note that multiple remote inputs may use the same local input.
-	// Also, make a list of local filepaths to retrieve entries from the HashFS.
-	revm := map[path.Path][]path.Path{}
-	reins := make([]path.Path, 0, len(c.RemoteInputs))
-	for r, l := range c.RemoteInputs {
-		if strings.HasSuffix(string(l), "/") {
-			// A trailing-slash directory value is expanded into its files by
-			// HashFS.Entries below, after which this directory-keyed reverse
-			// map no longer matches and the remap is silently dropped. Reject
-			// directory values explicitly instead.
-			return nil, fmt.Errorf("remote_inputs value %q for %q is a directory; directory values are not supported", l, r)
+	if len(c.RemoteInputs) > 0 {
+		if log.V(1) {
+			clog.Infof(ctx, "remote tree @%s %s", c.WorkspaceRoot, c.RemoteInputs)
 		}
-		reins = append(reins, l)
-		revm[l] = append(revm[l], r)
-	}
-
-	// Retrieve Merkle tree entries from HashFS.
-	slices.Sort(reins)
-	reents, err := c.HashFS.Entries(ctx, c.WorkspaceRoot, reins)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get entries for remote inputs in %s: %w", c.WorkspaceRoot, err)
-	}
-
-	// Convert local paths to remote paths.
-	remap := map[path.Path]merkletree.Entry{}
-	for _, e := range reents {
-		for _, rname := range revm[e.Name] {
-			e.Name = rname
-			remap[e.Name] = e
+		err = SubstituteRemoteInputs(ctx, c.HashFS, c.WorkspaceRoot, "", ents, c.RemoteInputs)
+		if err != nil {
+			return nil, err
 		}
-	}
-
-	// Replace local entries with the remote entries.
-	for i, e := range ents {
-		re, ok := remap[e.Name]
-		if ok {
-			ents[i] = re
-			delete(remap, e.Name)
-		}
-	}
-
-	// Append the remaining remote entries.
-	for _, re := range remap {
-		ents = append(ents, re)
 	}
 
 	sortEntriesByName(ents)

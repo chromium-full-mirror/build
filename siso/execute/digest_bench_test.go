@@ -98,7 +98,7 @@ func TestCmdDigestGolden(t *testing.T) {
 					"src/dir2/f2.h": "src/dir3/f19.h",
 				}
 			},
-			want: "2ed62a65d60f8bb90527b601ea21413d8eba6989a8798553a00b814f319a46fb/141",
+			want: "316dffbee3dff3c4aaa30890c4fd1f9662d90c4a2716128238cdfa893ab664f1/141",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

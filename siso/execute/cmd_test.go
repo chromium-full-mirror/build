@@ -6,10 +6,10 @@ package execute
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -904,10 +904,16 @@ func TestRecordOutputs_DirTreeReplacesStaleMembers(t *testing.T) {
 }
 
 // TestInputTree_RejectsDirectoryRemoteInput verifies a directory (trailing-slash) RemoteInputs value is rejected.
-// HashFS.Entries would expand it into files, so the reverse map keyed on the directory path no longer matches and the remap is silently dropped.
+// HashFS.Entries would expand it into files, so no entry would match it and the remap would be silently dropped.
 func TestInputTree_RejectsDirectoryRemoteInput(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "remote"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "remote/extracted"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
 	hashFS, err := hashfs.New(ctx, hashfs.Option{})
 	if err != nil {
 		t.Fatal(err)
@@ -921,16 +927,74 @@ func TestInputTree_RejectsDirectoryRemoteInput(t *testing.T) {
 		WorkspaceRoot: root,
 		WorkDir:       "out/siso",
 		HashFS:        hashFS,
+		Inputs:        []path.Path{"remote/extracted"},
 		RemoteInputs: map[path.Path]path.Path{
-			"remote/extracted/": "obj/extracted/",
+			"remote/extracted": "obj/extracted/",
 		},
 	}
 	_, err = c.inputTree(ctx)
-	if err == nil {
-		t.Fatal("inputTree with a directory remote_inputs value = nil error; want rejection")
+	if !errors.Is(err, errDirRemoteInput) {
+		t.Errorf("inputTree error = %v; want %v", err, errDirRemoteInput)
 	}
-	if !strings.Contains(err.Error(), "directory") {
-		t.Errorf("inputTree error = %q; want it to mention directory", err)
+}
+
+// TestInputTree_RemoteInputsReplaceOnlyStepInputs checks that a remote
+// input replaces an input the step has and stays out of the tree of a
+// step that doesn't have it.
+func TestInputTree_RemoteInputsReplaceOnlyStepInputs(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	for _, f := range []string{"src/a.cc", "tools/host/tool", "tools/x64/tool", "gperf/host/gperf", "gperf/x64/gperf"} {
+		if err := os.MkdirAll(filepath.Join(root, filepath.Dir(f)), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, f), []byte(f), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	if err := hashFS.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want, err := hashFS.Entries(ctx, root, []path.Path{"tools/x64/tool"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := &Cmd{
+		WorkspaceRoot: root,
+		WorkDir:       "out/siso",
+		HashFS:        hashFS,
+		Inputs:        []path.Path{"src/a.cc", "tools/host/tool"},
+		RemoteInputs: map[path.Path]path.Path{
+			"tools/host/tool":  "tools/x64/tool",
+			"gperf/host/gperf": "gperf/x64/gperf",
+		},
+	}
+	buf, err := c.inputTree(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[path.Path]merkletree.Entry{}
+	for _, e := range *buf {
+		got[e.Name] = e
+	}
+	if _, ok := got["gperf/host/gperf"]; ok {
+		t.Errorf("inputTree has gperf/host/gperf, which the step doesn't have")
+	}
+	tool, ok := got["tools/host/tool"]
+	if !ok {
+		t.Fatalf("inputTree lacks tools/host/tool")
+	}
+	if tool.Data.Digest() != want[0].Data.Digest() {
+		t.Errorf("tools/host/tool digest=%v; want %v of tools/x64/tool", tool.Data.Digest(), want[0].Data.Digest())
+	}
+	if _, ok := got["src/a.cc"]; !ok {
+		t.Errorf("inputTree lacks src/a.cc")
 	}
 }
 

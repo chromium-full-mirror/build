@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-package build
+package execute
 
 import (
 	"errors"
@@ -20,9 +20,9 @@ import (
 )
 
 // setupToolchainSubtree writes a local and a remote toolchain to a new
-// workspace and returns a Builder for it and the entries of the local
+// workspace and returns its dir, a HashFS and the entries of the local
 // toolchain's subtree.
-func setupToolchainSubtree(t *testing.T) (*Builder, []merkletree.Entry) {
+func setupToolchainSubtree(t *testing.T) (string, *hashfs.HashFS, []merkletree.Entry) {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -50,18 +50,18 @@ func setupToolchainSubtree(t *testing.T) (*Builder, []merkletree.Entry) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Builder{path: NewPath(dir, "out/siso"), hashFS: hfs}, ents
+	return dir, hfs, ents
 }
 
 func TestSubstituteRemoteInputs(t *testing.T) {
-	b, ents := setupToolchainSubtree(t)
-	ents, err := b.substituteRemoteInputs(t.Context(), "toolchain", ents, map[path.Path]path.Path{
+	dir, hfs, ents := setupToolchainSubtree(t)
+	err := SubstituteRemoteInputs(t.Context(), hfs, dir, "toolchain", ents, map[path.Path]path.Path{
 		"bin/clang":   "remote-toolchain/bin/clang++",
 		"bin/clang++": "remote-toolchain/bin/clang++",
 		"bin/tool":    "remote-toolchain/bin/tool",
 	})
 	if err != nil {
-		t.Fatalf("substituteRemoteInputs(...)=_, %v; want nil err", err)
+		t.Fatalf("SubstituteRemoteInputs(...)=%v; want nil err", err)
 	}
 	want := map[path.Path]string{
 		"bin/clang":        "remote clang++",
@@ -73,10 +73,10 @@ func TestSubstituteRemoteInputs(t *testing.T) {
 		got[e.Name] = e.Data.Digest().String()
 	}
 	for name, content := range want {
-		want[name] = blob.FromBytes(b.hashFS.DigestFunction(), string(name), []byte(content)).Digest().String()
+		want[name] = blob.FromBytes(hfs.DigestFunction(), string(name), []byte(content)).Digest().String()
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("substituteRemoteInputs(...) digests: diff -want +got:\n%s", diff)
+		t.Errorf("SubstituteRemoteInputs(...) digests: diff -want +got:\n%s", diff)
 	}
 }
 
@@ -103,10 +103,10 @@ func TestSubstituteRemoteInputs_Errors(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b, ents := setupToolchainSubtree(t)
-			_, err := b.substituteRemoteInputs(t.Context(), "toolchain", ents, tc.remote)
+			dir, hfs, ents := setupToolchainSubtree(t)
+			err := SubstituteRemoteInputs(t.Context(), hfs, dir, "toolchain", ents, tc.remote)
 			if !errors.Is(err, tc.wantErr) {
-				t.Errorf("substituteRemoteInputs(...)=_, %v; want %v", err, tc.wantErr)
+				t.Errorf("SubstituteRemoteInputs(...)=%v; want %v", err, tc.wantErr)
 			}
 		})
 	}
