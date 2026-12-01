@@ -1863,6 +1863,7 @@ type UpdateEntry struct {
 	// If Entry is not nil, use digest in Entry, rather than calculating digest from file.
 	Entry *merkletree.Entry
 
+	Size        int64
 	Mode        fs.FileMode
 	ModTime     time.Time
 	CmdHash     []byte
@@ -1904,16 +1905,10 @@ func (e UpdateEntry) String() string {
 }
 
 // newEntryFromUpdate creates an entry from an UpdateEntry that has
-// a non-nil Entry (i.e. from remote execution, not local disk).
+// a non-nil Entry (from remote execution, or a local entry with a
+// precomputed digest for restat_content).
 func newEntryFromUpdate(ent UpdateEntry) *entry {
-	lready := make(chan bool, 1)
-	if ent.IsLocal {
-		close(lready)
-	} else {
-		lready <- true
-	}
 	e := &entry{
-		lready:      lready,
 		mtime:       ent.ModTime,
 		mode:        ent.Mode,
 		cmdhash:     ent.CmdHash,
@@ -1922,6 +1917,7 @@ func newEntryFromUpdate(ent UpdateEntry) *entry {
 		updatedTime: ent.UpdatedTime,
 		isChanged:   ent.IsChanged,
 	}
+	e.initLocalReady(ent.IsLocal)
 	switch {
 	case !ent.Entry.Data.IsZero():
 		if ent.Entry.IsExecutable {
@@ -1962,6 +1958,13 @@ func (hfs *HashFS) Update(ctx context.Context, workspaceRoot string, entries []U
 		return entries[i].Name < entries[j].Name
 	})
 
+	// Track which entries already exist on local disk before CartFS/ABFS
+	// registration marks remote entries as local too.
+	fromLocal := make([]bool, len(entries))
+	for i, ent := range entries {
+		fromLocal[i] = ent.IsLocal
+	}
+
 	if hfs.opt.CartFS != nil {
 		hfs.cartfsRegister(ctx, workspaceRoot, entries, cartfsutil.UrgencyOnAccess)
 	}
@@ -1970,10 +1973,10 @@ func (hfs *HashFS) Update(ctx context.Context, workspaceRoot string, entries []U
 	}
 
 	committed := make([]string, 0, len(entries))
-	for _, ent := range entries {
+	for i, ent := range entries {
 		clog.Infof(ctx, "update %v", ent)
 		fname := path.JoinRoot(workspaceRoot, ent.Name)
-		e, err := hfs.resolveUpdateEntry(ctx, workspaceRoot, fname, ent)
+		e, restoreMtime, err := hfs.resolveUpdateEntry(ctx, workspaceRoot, fname, ent, fromLocal[i])
 		if e == nil {
 			if err != nil {
 				return err
@@ -1983,7 +1986,7 @@ func (hfs *HashFS) Update(ctx context.Context, workspaceRoot string, entries []U
 		if err = hfs.commitEntry(ctx, fname, e); err != nil {
 			return err
 		}
-		if err := hfs.updateMtimeIfNeeded(ctx, string(fname), e, ent); err != nil {
+		if err := hfs.updateMtimeIfNeeded(ctx, string(fname), e, ent, restoreMtime); err != nil {
 			return err
 		}
 		committed = append(committed, string(fname))
@@ -2010,9 +2013,9 @@ func (hfs *HashFS) cartfsRegister(ctx context.Context, workspaceRoot string, ent
 	var updateIdx []int
 	var nFromLocals, nNonFiles int
 	for i, ent := range entries {
-		if ent.Entry == nil {
-			// UpdateEntry was captured by RetrieveUpdateEntriesFromLocal
-			// so file already exist on local disk
+		if ent.Entry == nil || ent.IsLocal {
+			// UpdateEntry was captured from local disk
+			// so file already exists on local disk.
 			nFromLocals++
 			continue
 		}
@@ -2063,9 +2066,9 @@ func (hfs *HashFS) abfsRegister(ctx context.Context, workspaceRoot string, entri
 	var updateIdx []int
 	var nFromLocals, nNonFiles int
 	for i, ent := range entries {
-		if ent.Entry == nil {
-			// UpdateEntry was captured by RetrieveUpdateEntriesFromLocal
-			// so file already exist on local disk
+		if ent.Entry == nil || ent.IsLocal {
+			// UpdateEntry was captured from local disk
+			// so file already exists on local disk.
 			nFromLocals++
 			continue
 		}
@@ -2101,20 +2104,38 @@ func (hfs *HashFS) abfsRegister(ctx context.Context, workspaceRoot string, entri
 	}
 }
 
-// resolveUpdateEntry returns the entry to store for an UpdateEntry.
-// Returns (nil, nil) if the entry was not found (warning already logged).
-// Returns (nil, err) on fatal errors like context cancellation.
-func (hfs *HashFS) resolveUpdateEntry(ctx context.Context, workspaceRoot string, fname path.Path, ent UpdateEntry) (*entry, error) {
+// resolveUpdateEntry returns the entry to store for an UpdateEntry, and
+// whether disk mtime must be restored via Chtimes (when a local !IsChanged
+// update rolls ModTime back to an earlier timestamp).
+// Returns (nil, false, nil) if the entry was not found (warning already logged).
+// Returns (nil, false, err) on fatal errors like context cancellation.
+func (hfs *HashFS) resolveUpdateEntry(ctx context.Context, workspaceRoot string, fname path.Path, ent UpdateEntry, fromLocal bool) (*entry, bool, error) {
 	if ent.Entry != nil {
-		return newEntryFromUpdate(ent), nil
+		e := newEntryFromUpdate(ent)
+		restoreMtime := fromLocal && !ent.IsChanged
+		if fromLocal && !ent.Entry.Data.IsZero() {
+			// Preserve osfs.FileSource from the existing local entry (from
+			// RetrieveUpdateEntriesFromLocal, digested for restat_content)
+			// instead of wrapping it in blob.Data, without mutating prev in place.
+			if prev, _, _, ok := hfs.dirLookup(ctx, workspaceRoot, ent.Name); ok &&
+				prev.isLocalReady() &&
+				prev.isSourceFile(hfs.OS, string(fname)) &&
+				prev.getErr() == nil &&
+				prev.digest() == ent.Entry.Data.Digest() {
+				e.src = prev.src
+				restoreMtime = !ent.IsChanged && !prev.getMtime().Equal(ent.ModTime)
+			}
+		}
+		return e, restoreMtime, nil
 	}
 	// Entry was captured by RetrieveUpdateEntriesFromLocal,
 	// so look up the existing entry.
 	e, _, _, ok := hfs.dirLookup(ctx, workspaceRoot, ent.Name)
 	if !ok {
 		clog.Warningf(ctx, "failed to update: no entry %s", ent.Name)
-		return nil, nil
+		return nil, false, nil
 	}
+	var restoreMtime bool
 	if e.getMtime().Equal(ent.ModTime) || e.getDir() != nil {
 		// Mtime unchanged or directory. Reuse existing entry,
 		// including mode from the update.
@@ -2126,21 +2147,23 @@ func (hfs *HashFS) resolveUpdateEntry(ctx context.Context, workspaceRoot string,
 		// Mtime changed on a non-directory, re-init from disk.
 		// Mode comes from init(), not the update.
 		// No lock needed: entry is freshly created, not yet visible.
+		restoreMtime = fromLocal && !ent.IsChanged
 		e = newLocalEntry()
 		e.init(ctx, string(fname), hfs.executables, hfs.OS)
 		e.applyUpdateMetadata(ent)
 	}
 	if err := e.getErr(); errors.Is(err, context.Canceled) {
-		return nil, err
+		return nil, false, err
 	}
-	return e, nil
+	return e, restoreMtime, nil
 }
 
 // updateMtimeIfNeeded updates the mtime on disk after storing an entry.
-// Directories always get mtime updated. Regular local changed files
-// get mtime updated. Symlinks are skipped since os.Chtimes would update
-// the target's mtime, invalidating it in .siso_fs_state.
-func (hfs *HashFS) updateMtimeIfNeeded(ctx context.Context, fname string, e *entry, ent UpdateEntry) error {
+// Directories always get mtime updated. Regular local files get mtime updated
+// when changed or when restoreMtime is true (e.g. local restat_content
+// restored an older mtime on a rewritten file). Symlinks are skipped since
+// os.Chtimes would update the target's mtime, invalidating it in .siso_fs_state.
+func (hfs *HashFS) updateMtimeIfNeeded(ctx context.Context, fname string, e *entry, ent UpdateEntry, restoreMtime bool) error {
 	if e.isDirectory() {
 		err := hfs.OS.Chtimes(ctx, fname, time.Time{}, ent.ModTime)
 		if err != nil {
@@ -2148,7 +2171,7 @@ func (hfs *HashFS) updateMtimeIfNeeded(ctx context.Context, fname string, e *ent
 		}
 		return nil
 	}
-	if !ent.IsLocal || !e.isChanged || e.isSymlink() {
+	if !ent.IsLocal || (!e.isChanged && !restoreMtime) || e.isSymlink() {
 		return nil
 	}
 	err := hfs.OS.Chtimes(ctx, fname, time.Time{}, e.getMtime())
@@ -2204,6 +2227,7 @@ func (hfs *HashFS) RetrieveUpdateEntries(ctx context.Context, root string, fname
 		entries = append(entries, UpdateEntry{
 			Name:        ent.Name,
 			Entry:       &ent,
+			Size:        fi.Size(),
 			Mode:        fi.Mode(),
 			ModTime:     fi.ModTime(),
 			CmdHash:     fi.CmdHash(),
@@ -2211,6 +2235,7 @@ func (hfs *HashFS) RetrieveUpdateEntries(ctx context.Context, root string, fname
 			Action:      fi.Action(),
 			UpdatedTime: fi.UpdatedTime(),
 			IsChanged:   fi.IsChanged(),
+			IsLocal:     fi.e.isLocalReady(),
 		})
 	}
 	return entries
@@ -2302,6 +2327,7 @@ func (hfs *HashFS) RetrieveUpdateEntriesFromLocal(ctx context.Context, root stri
 		}
 		ent := UpdateEntry{
 			Name:    fname,
+			Size:    lfi.Size(),
 			Mode:    lfi.Mode(),
 			ModTime: lfi.ModTime(),
 			IsLocal: true,

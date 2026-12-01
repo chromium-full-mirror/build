@@ -81,12 +81,11 @@ func (d *directory) lookup(ctx context.Context, fname path.Path) (*entry, path.P
 }
 
 var missingEntry = func() *entry {
-	lready := make(chan bool, 1)
-	close(lready)
-	return &entry{
-		lready: lready,
-		err:    fs.ErrNotExist,
+	e := &entry{
+		err: fs.ErrNotExist,
 	}
+	e.initLocalReady(true)
+	return e
 }()
 
 func (d *directory) lookupEntry(ctx context.Context, fname path.Path) (*entry, *directory, path.Path, bool) {
@@ -230,7 +229,7 @@ func shouldKeep(ctx context.Context, origFname path.Path, ee, e *entry, isProbe 
 			}{origFname, cmdchanged, edgechanged, actionchanged}
 			clog.Infof(ctx, "store %s: cmdchange:%t edgechanged:%t actionchange:%t", lv.origFname, lv.cmdchanged, lv.edgechanged, lv.actionchanged)
 		}
-	} else if ee.target == e.target && ee.size == e.size && ee.mode == e.mode && (e.d.IsZero() || eed == e.d) && (ee.getErr() == nil || !ee.isDiskProbe()) {
+	} else if ee.target == e.target && ee.size == e.size && ee.mode == e.mode && (e.d.IsZero() || eed == e.d) && (ee.getErr() == nil || !ee.isDiskProbe()) && (ee.isLocalReady() || !e.isLocalReady()) {
 		// no change? (do not reuse a negative disk probe so explicit
 		// mutations like Remove replace its closed lready and err)
 

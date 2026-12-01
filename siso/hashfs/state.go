@@ -634,22 +634,20 @@ func (ies *initialEntryStates) initErr(ctx context.Context, es *entryState, err 
 // initStateEntry initializes es.{et,ftype,e} with ftime.
 // if ftime is zero, it doesn't exist on local disk.
 func (ies *initialEntryStates) initStateEntry(ctx context.Context, es *entryState, ftime time.Time) {
-	lready := make(chan bool, 1)
+	var localReady bool
 	entTime := time.Unix(0, es.ent.Id.ModTime)
 	switch {
 	case ftime.IsZero():
 		// local doesn't exist
 		es.et = entryNoLocal
-		lready <- true
 	case entTime.Before(ftime):
 		es.et = entryBeforeLocal
-		close(lready)
+		localReady = true
 	case entTime.Equal(ftime):
 		es.et = entryEqLocal
-		close(lready)
+		localReady = true
 	case entTime.After(ftime):
 		es.et = entryAfterLocal
-		lready <- true
 	}
 	mode := fs.FileMode(0644)
 	if es.ent.IsExecutable {
@@ -688,7 +686,7 @@ func (ies *initialEntryStates) initStateEntry(ctx context.Context, es *entryStat
 	if updatedTime.Before(entTime) {
 		updatedTime = entTime
 	}
-	es.e.lready = lready
+	es.e.initLocalReady(localReady)
 	es.e.size = EntrySize(es.ent)
 	es.e.mtime = entTime
 	es.e.mode = mode
@@ -787,9 +785,7 @@ func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi 
 				// local file is not ready and needs flush). Since the local file
 				// digest matches state, drain and close lready to mark it ready on
 				// disk like entryEqLocal.
-				lready := make(chan bool, 1)
-				close(lready)
-				es.e.lready = lready
+				es.e.initLocalReady(true)
 			}
 			es.et = entryEqLocal
 			es.e.src = src

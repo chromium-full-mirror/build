@@ -5,12 +5,17 @@
 package hashfs
 
 import (
+	"bytes"
+	"context"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +24,7 @@ import (
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs/osfs"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi/merkletree"
 )
 
 // TestStatMtimeDeferDigestGate: StatMtime skips the digest queue only in
@@ -552,5 +558,310 @@ func TestStatHit_DirLockFreeDuringUpdateDir(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		e.mu.Unlock()
 		t.Fatal("StatIfExists(sub) blocked on directory e.mu")
+	}
+}
+
+type blockingSource struct {
+	data    []byte
+	entered chan struct{}
+	release chan struct{}
+	opens   atomic.Int32
+}
+
+func (s *blockingSource) Open(ctx context.Context) (io.ReadCloser, error) {
+	s.opens.Add(1)
+	if s.entered != nil {
+		select {
+		case <-s.entered:
+		default:
+			close(s.entered)
+		}
+	}
+	if s.release != nil {
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return io.NopCloser(bytes.NewReader(s.data)), nil
+}
+
+func (s *blockingSource) String() string { return "blockingSource" }
+
+// TestResolveUpdateEntry_LocalDoesNotReuseRemoteAndUpdatesMode verifies that
+// Update(IsLocal=true, Entry!=nil) over an unflushed remote entry with the same
+// digest replaces it with a local-ready entry instead of leaving lready unclosed,
+// and updates e.mode when reusing a local osfs.FileSource entry.
+func TestResolveUpdateEntry_LocalDoesNotReuseRemoteAndUpdatesMode(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := New(ctx, Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hfs.Close(ctx)
+
+	content := []byte("same content")
+	d := blob.FromBytes(digest.SHA256, "out/a.txt", content).Digest()
+	remoteSrc := &blockingSource{data: content}
+	now := time.Now().Truncate(time.Second)
+
+	// Record an unflushed remote entry.
+	err = hfs.Update(ctx, dir, []UpdateEntry{{
+		Name: "out/a.txt",
+		Entry: &merkletree.Entry{
+			Name: "out/a.txt",
+			Data: blob.NewData(remoteSrc, d),
+		},
+		Mode:        0644,
+		ModTime:     now,
+		UpdatedTime: now,
+		CmdHash:     []byte("cmd1"),
+		IsChanged:   true,
+		IsLocal:     false,
+	}})
+	if err != nil {
+		t.Fatalf("remote Update: %v", err)
+	}
+
+	// Overwrite with IsLocal=true and identical metadata (same cmdhash, mode,
+	// digest) to ensure shouldKeep replaces the unflushed remote entry rather
+	// than keeping it.
+	err = hfs.Update(ctx, dir, []UpdateEntry{{
+		Name: "out/a.txt",
+		Entry: &merkletree.Entry{
+			Name: "out/a.txt",
+			Data: blob.FromBytes(digest.SHA256, "out/a.txt", content),
+		},
+		Mode:        0644,
+		ModTime:     now,
+		UpdatedTime: now,
+		CmdHash:     []byte("cmd1"),
+		IsChanged:   false,
+		IsLocal:     true,
+	}})
+	if err != nil {
+		t.Fatalf("local Update over remote (same metadata): %v", err)
+	}
+
+	e, _, _, ok := hfs.dirLookup(ctx, dir, "out/a.txt")
+	if !ok {
+		t.Fatal("entry missing for out/a.txt")
+	}
+	if !e.isLocalReady() {
+		t.Error("e.isLocalReady()=false; want true")
+	}
+	if err := hfs.Flush(ctx, dir, []path.Path{"out/a.txt"}); err != nil {
+		t.Fatalf("Flush after local Update: %v", err)
+	}
+	if opens := remoteSrc.opens.Load(); opens != 0 {
+		t.Errorf("remoteSrc.opens=%d; want 0 (unflushed remote entry was wrongly reused)", opens)
+	}
+
+	// Also verify updating an existing local osfs.FileSource entry preserves
+	// osfs.FileSource and updates mode on a new entry without mutating prev.
+	localRel := path.Path("out/b.txt")
+	localAbs := filepath.Join(dir, "out", "b.txt")
+	if err := os.MkdirAll(filepath.Dir(localAbs), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localAbs, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	ments, err := hfs.Entries(ctx, dir, []path.Path{localRel})
+	if err != nil || len(ments) != 1 {
+		t.Fatalf("Entries(%s)=%v, %v", localRel, ments, err)
+	}
+	prevB, _, _, ok := hfs.dirLookup(ctx, dir, localRel)
+	if !ok {
+		t.Fatal("pre-update entry missing for out/b.txt")
+	}
+	ments[0].IsExecutable = true
+	err = hfs.Update(ctx, dir, []UpdateEntry{{
+		Name:        localRel,
+		Entry:       &ments[0],
+		Mode:        0755,
+		ModTime:     now,
+		UpdatedTime: now,
+		CmdHash:     []byte("cmd3"),
+		IsChanged:   false,
+		IsLocal:     true,
+	}})
+	if err != nil {
+		t.Fatalf("local Update over local: %v", err)
+	}
+	eb, _, _, ok := hfs.dirLookup(ctx, dir, localRel)
+	if !ok {
+		t.Fatal("entry missing for out/b.txt")
+	}
+	if eb == prevB {
+		t.Error("eb == prevB; want new entry instead of mutating prev in place")
+	}
+	if prevB.mode&0111 != 0 {
+		t.Errorf("prevB.mode=%s was mutated in place", prevB.mode)
+	}
+	if !eb.isSourceFile(hfs.OS, filepath.ToSlash(localAbs)) {
+		t.Errorf("eb.src=%T; want osfs.FileSource for %s", eb.src, localAbs)
+	}
+	if eb.mode&0111 == 0 {
+		t.Errorf("eb.mode=%s; want executable bit set", eb.mode)
+	}
+}
+
+// TestRetrieveUpdateEntries_InFlightFlushNotLocal verifies that an in-flight
+// Flush (which drained the cap-1 lready token) is not reported as IsLocal=true
+// by RetrieveUpdateEntries until Flush completes.
+func TestRetrieveUpdateEntries_InFlightFlushNotLocal(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := New(ctx, Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hfs.Close(ctx)
+
+	content := []byte("remote bytes")
+	d := blob.FromBytes(digest.SHA256, "out/r.txt", content).Digest()
+	src := &blockingSource{
+		data:    content,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	now := time.Now().Truncate(time.Second)
+
+	err = hfs.Update(ctx, dir, []UpdateEntry{{
+		Name: "out/r.txt",
+		Entry: &merkletree.Entry{
+			Name: "out/r.txt",
+			Data: blob.NewData(src, d),
+		},
+		Mode:        0644,
+		ModTime:     now,
+		UpdatedTime: now,
+		CmdHash:     []byte("cmd"),
+		IsChanged:   true,
+		IsLocal:     false,
+	}})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	flushErr := make(chan error, 1)
+	go func() {
+		flushErr <- hfs.Flush(ctx, dir, []path.Path{"out/r.txt"})
+	}()
+
+	select {
+	case <-src.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Flush to start")
+	}
+
+	// Flush has drained e.lready, so len(e.lready)==0 while still in flight.
+	ents := hfs.RetrieveUpdateEntries(ctx, dir, []path.Path{"out/r.txt"})
+	close(src.release)
+	if err := <-flushErr; err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if len(ents) != 1 {
+		t.Fatalf("RetrieveUpdateEntries=%d; want 1", len(ents))
+	}
+	if ents[0].IsLocal {
+		t.Error("RetrieveUpdateEntries during in-flight Flush: IsLocal=true; want false")
+	}
+
+	ents = hfs.RetrieveUpdateEntries(ctx, dir, []path.Path{"out/r.txt"})
+	if len(ents) != 1 || !ents[0].IsLocal {
+		t.Errorf("RetrieveUpdateEntries after Flush: got %+v; want IsLocal=true", ents)
+	}
+}
+
+// TestIsLocalReady_ConcurrentWithFlush verifies that concurrent isLocalReady
+// checks against e.lready do not lose the flush token or race with Flush.
+func TestIsLocalReady_ConcurrentWithFlush(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := New(ctx, Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hfs.Close(ctx)
+
+	content := []byte("concurrent bytes")
+	d := blob.FromBytes(digest.SHA256, "out/c.txt", content).Digest()
+	src := &blockingSource{data: content}
+	now := time.Now().Truncate(time.Second)
+
+	err = hfs.Update(ctx, dir, []UpdateEntry{{
+		Name: "out/c.txt",
+		Entry: &merkletree.Entry{
+			Name: "out/c.txt",
+			Data: blob.NewData(src, d),
+		},
+		Mode:        0644,
+		ModTime:     now,
+		UpdatedTime: now,
+		CmdHash:     []byte("cmd"),
+		IsChanged:   true,
+		IsLocal:     false,
+	}})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	e, _, _, ok := hfs.dirLookup(ctx, dir, "out/c.txt")
+	if !ok {
+		t.Fatal("entry missing for out/c.txt")
+	}
+	if e.isLocalReady() {
+		t.Fatal("isLocalReady before Flush = true; want false")
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			seenReady := false
+			for {
+				ready := e.isLocalReady()
+				if seenReady && !ready {
+					t.Error("isLocalReady reverted from true to false")
+					return
+				}
+				if ready {
+					seenReady = true
+				}
+				select {
+				case <-stop:
+					return
+				default:
+				}
+			}
+		})
+	}
+
+	if err := hfs.Flush(ctx, dir, []path.Path{"out/c.txt"}); err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("Flush: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+
+	if !e.isLocalReady() {
+		t.Error("isLocalReady after Flush = false; want true")
+	}
+	if opens := src.opens.Load(); opens != 1 {
+		t.Errorf("src.opens=%d; want 1", opens)
 	}
 }

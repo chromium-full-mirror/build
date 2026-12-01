@@ -3310,3 +3310,110 @@ func TestRetrieveUpdateEntriesFromLocal_SharedParent(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdate_LocalRestoreMtime(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stateFile := filepath.Join(dir, ".siso_fs_state")
+	hfs, err := hashfs.New(ctx, hashfs.Option{StateFile: stateFile})
+	if err != nil {
+		t.Fatalf("New=%v", err)
+	}
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady=%v", err)
+	}
+
+	setupFiles(t, dir, map[string]string{
+		"out/foo.out": "same content",
+		"out/bar.out": "direct content",
+	})
+	fullpath := filepath.Join(dir, "out/foo.out")
+	barPath := filepath.Join(dir, "out/bar.out")
+	oldTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	updatedTime := time.Now().Truncate(time.Second)
+
+	ents := hfs.RetrieveUpdateEntriesFromLocal(ctx, dir, []path.Path{"out/foo.out"})
+	if len(ents) != 1 {
+		t.Fatalf("len(ents)=%d; want 1", len(ents))
+	}
+	ments, err := hfs.Entries(ctx, dir, []path.Path{"out/foo.out"})
+	if err != nil || len(ments) != 1 {
+		t.Fatalf("Entries=(%v, %v); want 1 entry", ments, err)
+	}
+	ents[0].Entry = &ments[0]
+	ents[0].ModTime = oldTime
+	ents[0].UpdatedTime = updatedTime
+	ents[0].CmdHash = []byte("cmdhash")
+	ents[0].IsChanged = false
+
+	// Also verify direct local Update with Entry!=nil and no prior hashfs entry.
+	ents = append(ents, hashfs.UpdateEntry{
+		Name: "out/bar.out",
+		Entry: &merkletree.Entry{
+			Name: "out/bar.out",
+			Data: blob.FromBytes(digest.SHA256, "out/bar.out", []byte("direct content")),
+		},
+		Mode:        0644,
+		ModTime:     oldTime,
+		UpdatedTime: updatedTime,
+		CmdHash:     []byte("cmdhash"),
+		IsChanged:   false,
+		IsLocal:     true,
+	})
+
+	if err := hfs.Update(ctx, dir, ents); err != nil {
+		t.Fatalf("Update=%v", err)
+	}
+	for _, p := range []string{fullpath, barPath} {
+		lfi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !lfi.ModTime().Equal(oldTime) {
+			t.Errorf("disk mtime(%s)=%v; want %v", p, lfi.ModTime(), oldTime)
+		}
+	}
+	fi, err := hfs.Stat(ctx, dir, "out/foo.out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fi.ModTime().Equal(oldTime) {
+		t.Errorf("hashfs mtime=%v; want %v", fi.ModTime(), oldTime)
+	}
+	if fi.IsChanged() {
+		t.Errorf("hashfs IsChanged=true; want false")
+	}
+
+	// Reloading .siso_fs_state must see disk mtime == state mtime (clean).
+	hfs.SetBuildTargets(ctx, []string{"all"}, true)
+	if err := hfs.Close(ctx); err != nil {
+		t.Fatalf("Close=%v", err)
+	}
+	hfs2, err := hashfs.New(ctx, hashfs.Option{StateFile: stateFile})
+	if err != nil {
+		t.Fatalf("New(reload)=%v", err)
+	}
+	defer func() {
+		if err := hfs2.Close(ctx); err != nil {
+			t.Errorf("Close(reload)=%v", err)
+		}
+	}()
+	if err := hfs2.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady(reload)=%v", err)
+	}
+	if !hfs2.IsClean([]string{"all"}) {
+		t.Errorf("reloaded HashFS is dirty; want clean after mtime restore")
+	}
+	fi2, err := hfs2.Stat(ctx, dir, "out/foo.out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fi2.ModTime().Equal(oldTime) {
+		t.Errorf("reloaded mtime=%v; want %v", fi2.ModTime(), oldTime)
+	}
+}

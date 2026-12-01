@@ -95,10 +95,39 @@ type entry struct {
 }
 
 func newLocalEntry() *entry {
-	lready := make(chan bool)
-	close(lready)
-	return &entry{
-		lready: lready,
+	e := &entry{}
+	e.initLocalReady(true)
+	return e
+}
+
+func (e *entry) initLocalReady(ready bool) {
+	if ready {
+		lready := make(chan bool)
+		close(lready)
+		e.lready = lready
+		return
+	}
+	lready := make(chan bool, 1)
+	lready <- true
+	e.lready = lready
+}
+
+func (e *entry) isLocalReady() bool {
+	if e.lready == nil {
+		return false
+	}
+	select {
+	case need, ok := <-e.lready:
+		if !ok {
+			return true
+		}
+		// Put the cap-1 flush token back. Only the holder of this token can
+		// enter flush and close e.lready, so this send cannot block or hit a
+		// closed channel.
+		e.lready <- need
+		return false
+	default:
+		return false
 	}
 }
 
@@ -413,7 +442,6 @@ func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, timeou
 			return
 		}
 		// flush successfully completed.
-		// no need to flush again.
 		close(e.lready)
 	}()
 
