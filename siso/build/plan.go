@@ -790,8 +790,8 @@ func (s *scheduler) mark(ctx context.Context, graph Graph, target Target, next S
 	}
 	if err != nil {
 		var neededBy string
-		if next != nil && len(next.Outputs(ctx)) > 0 {
-			neededBy = s.path.MaybeToRelative(ctx, string(next.Outputs(ctx)[0]))
+		if next != nil {
+			neededBy = s.path.MaybeToRelative(ctx, string(next.PrimaryOutput(ctx)))
 		}
 		return MissingSourceError{
 			Target:   s.path.MaybeToRelative(ctx, fname),
@@ -1005,7 +1005,8 @@ func (p *plan) completeStep(ctx context.Context, step *Step) {
 			if s.ReadyToRun(prevProcessed, out) {
 				nready++
 				if log.V(1) {
-					clog.Infof(ctx, "step state: %s ready to run %q", s.String(), s.def.Outputs(ctx)[0])
+					out0 := s.def.PrimaryOutput(ctx)
+					clog.Infof(ctx, "step state: %s ready to run %q", s.String(), out0)
 				}
 				p.addReady(s)
 				continue

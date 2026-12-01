@@ -119,10 +119,7 @@ func (f *fileTraceExecutor) checkTrace(ctx context.Context, step *Step, dur time
 	// TODO: collect files in precomputed trees too.
 	allInputs := b.hashFS.FileSystem(ctx, b.path.WorkspaceRoot).ExpandInputs(path.Strings(step.cmd.AllInputs()))
 	allOutputs := path.Strings(step.cmd.AllOutputs())
-	var output string
-	if len(allOutputs) > 0 {
-		output = allOutputs[0]
-	}
+	output := string(step.cmd.PrimaryOutput)
 	var inouts []string
 	if step.cmd.Restat {
 		inouts = allOutputs

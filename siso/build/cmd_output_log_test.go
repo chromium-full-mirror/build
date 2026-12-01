@@ -23,11 +23,12 @@ func TestCmdOutput(t *testing.T) {
 	}
 	defer hfs.Close(t.Context())
 	execcmd := &execute.Cmd{
-		Desc:       "CXX foo.o",
-		ActionName: "cxx",
-		WorkDir:    "out/siso",
-		Outputs:    []path.Path{"out/siso/foo.o"},
-		HashFS:     hfs,
+		Desc:          "CXX foo.o",
+		ActionName:    "cxx",
+		WorkDir:       "out/siso",
+		Outputs:       []path.Path{"out/siso/foo.o"},
+		PrimaryOutput: "out/siso/foo.o",
+		HashFS:        hfs,
 	}
 	const command = "../../third_party/llvm-build/Release+Asserts/bin/clang++ -c ../../base/base.cc"
 
@@ -215,10 +216,11 @@ func TestFormatAuxiliaryOutput(t *testing.T) {
 
 func TestCmdOutputMsg(t *testing.T) {
 	execcmd := &execute.Cmd{
-		Desc:       "CXX foo.o",
-		ActionName: "cxx",
-		WorkDir:    "out/siso",
-		Outputs:    []path.Path{"out/siso/foo.o"},
+		Desc:          "CXX foo.o",
+		ActionName:    "cxx",
+		WorkDir:       "out/siso",
+		Outputs:       []path.Path{"out/siso/foo.o"},
+		PrimaryOutput: "out/siso/foo.o",
 	}
 	const shortCommand = "python3 ../../build/gen.py gen/base.txt"
 	const longCommand = "../../third_party/llvm-build/Release+Asserts/bin/clang++ -c ../../base/base.cc -o obj/base/base.o"

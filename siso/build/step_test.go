@@ -91,6 +91,13 @@ func (f fakeStepDef) Outputs(context.Context) []path.Path {
 	return f.outputs
 }
 
+func (f fakeStepDef) PrimaryOutput(context.Context) path.Path {
+	if len(f.outputs) == 0 {
+		return "<output>"
+	}
+	return f.outputs[0]
+}
+
 func (fakeStepDef) AuxiliaryLogOutputFiles(context.Context) []path.Path { return nil }
 func (fakeStepDef) AuxiliaryLogOutputDirs(context.Context) []path.Path  { return nil }
 

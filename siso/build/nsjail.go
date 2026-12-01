@@ -22,9 +22,10 @@ import (
 )
 
 type nsjailExecutor struct {
-	b        *Builder
-	executor execute.Executor
-	req      nsjailutil.Request
+	b           *Builder
+	executor    execute.Executor
+	req         nsjailutil.Request
+	phonyOutput bool
 
 	jail *nsjailutil.NSJail
 }
@@ -112,8 +113,8 @@ func (n *nsjailExecutor) Run(ctx context.Context, cmd *execute.Cmd) (err error) 
 	if err != nil {
 		return fmt.Errorf("failed to setup nsjail: %w", err)
 	}
-	// phony_output would have no cmd.Outputs, so no need to capture outputs in jail.
-	if len(cmd.Outputs) > 0 || len(cmd.OutputDirs) > 0 {
+	// phony_output has no outputs to capture in jail.
+	if !n.phonyOutput {
 		newCmd.PostProc = jail.PostProc
 	}
 	clog.Infof(ctx, "run %q", newCmd.Args)
@@ -132,11 +133,7 @@ func (n *nsjailExecutor) logLocalExec(ctx context.Context, step *Step, dur time.
 	if len(command) > 256 {
 		command = command[:256] + " ..."
 	}
-	allOutputs := step.cmd.AllOutputs()
-	var output string
-	if len(allOutputs) > 0 {
-		output = string(allOutputs[0])
-	}
+	output := string(step.cmd.PrimaryOutput)
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, `cmd: %s pure:%t/nsjail restat:%t %s
 action: %s %s

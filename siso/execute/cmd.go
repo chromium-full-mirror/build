@@ -135,6 +135,10 @@ type Cmd struct {
 	// OutputDirs are output directories of the cmd, relative to WorkspaceRoot.
 	OutputDirs []path.Path
 
+	// PrimaryOutput is the primary (first) output of the cmd, relative to
+	// WorkspaceRoot (with any trailing directory slash stripped).
+	PrimaryOutput path.Path
+
 	// ReconcileOutputdirs are output directories where the cmd would
 	// modify files/dirs, invisible to build graph.
 	// They are relative to ExecRoot.

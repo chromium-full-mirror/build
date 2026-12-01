@@ -62,6 +62,7 @@ func (fakeStepDef) RemoteInputs() map[path.Path]path.Path                       
 func (fakeStepDef) CheckMissingDeps(context.Context, []path.Path) (bool, error)            { return false, nil }
 func (fakeStepDef) Handle(context.Context, *execute.Cmd) error                             { return nil }
 func (fakeStepDef) Outputs(context.Context) []path.Path                                    { return nil }
+func (fakeStepDef) PrimaryOutput(context.Context) path.Path                                { return "fake" }
 func (fakeStepDef) AuxiliaryLogOutputFiles(context.Context) []path.Path                    { return nil }
 func (fakeStepDef) AuxiliaryLogOutputDirs(context.Context) []path.Path                     { return nil }
 func (fakeStepDef) LocalOutputs(context.Context) []path.Path                               { return nil }

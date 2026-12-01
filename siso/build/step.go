@@ -111,6 +111,9 @@ type StepDef interface {
 	// Outputs returns outputs of the step.
 	Outputs(context.Context) []sisopath.Path
 
+	// PrimaryOutput returns the primary (first) output of the step.
+	PrimaryOutput(context.Context) sisopath.Path
+
 	// LocalOutputs returns outputs of the step that should be written to the local disk.
 	LocalOutputs(context.Context) []sisopath.Path
 
@@ -571,15 +574,12 @@ func stepBacktraces(ctx context.Context, step *Step) []string {
 		if gnTarget := s.Binding("gn_target"); gnTarget != "" {
 			loc = gnTarget
 		} else {
-			outs := s.Outputs(ctx)
 			loc = stepSpanName(s)
-			if len(outs) > 0 {
-				out := string(outs[0])
-				if odir := filepath.Dir(out); odir != "." {
-					out = odir
-				}
-				loc = fmt.Sprintf("%s %s", loc, out)
+			out := string(s.PrimaryOutput(ctx))
+			if odir := filepath.Dir(out); odir != "." {
+				out = odir
 			}
+			loc = fmt.Sprintf("%s %s", loc, out)
 		}
 		if loc != prev {
 			locs = append(locs, loc)
@@ -637,7 +637,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 	// so add it as output to make timestamp of build.ninja
 	// correctly managed by Siso.
 	// This workaround is needed to make second build as null build.
-	if stepDef.ActionName() == "gn" && len(outputs) == 1 && filepath.Base(string(outputs[0])) == "build.ninja.stamp" {
+	if stepDef.ActionName() == "gn" && len(outputs) == 1 && filepath.Base(string(stepDef.PrimaryOutput(ctx))) == "build.ninja.stamp" {
 		outputs = append(outputs, sisopath.New(b.path.MaybeFromRelative(ctx, "build.ninja")))
 	}
 
@@ -655,6 +655,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		ToolInputs:              stepDef.ToolInputs(ctx),
 		Outputs:                 stepFileOutputs(outputs),
 		OutputDirs:              stepDirOutputs(outputs),
+		PrimaryOutput:           sisopath.Path(DirTargetPath(string(stepDef.PrimaryOutput(ctx)))),
 		EdgeHash:                stepManifest.edgeHash,
 		EdgeHashOutput:          stepManifest.edgeHashOutput,
 		UseSystemInput:          stepDef.Binding("use_system_input") != "",

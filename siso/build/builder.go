@@ -966,8 +966,8 @@ loop:
 					buf := make([]byte, size)
 					buf = buf[:runtime.Stack(buf, false)]
 					var out string
-					if outs := step.def.Outputs(ctx); len(outs) > 0 {
-						out = string(outs[0])
+					if out0 := step.def.PrimaryOutput(ctx); out0 != "" {
+						out = string(out0)
 					} else {
 						out = fmt.Sprintf("%p", step)
 					}
@@ -1176,11 +1176,12 @@ func stepLogEntry(ctx context.Context, logger *clog.Logger, step *Step, duration
 		logEntry.Severity = logging.Warning
 		httpStatus = http.StatusBadRequest
 	}
+	out0 := step.def.PrimaryOutput(ctx)
 	logEntry.HTTPRequest = &logging.HTTPRequest{
 		Request: &http.Request{
 			Method: http.MethodPost,
 			URL: &url.URL{
-				Path: path.Join("/step", step.def.ActionName(), string(step.def.Outputs(ctx)[0])),
+				Path: path.Join("/step", step.def.ActionName(), string(out0)),
 			},
 		},
 		Status: httpStatus,

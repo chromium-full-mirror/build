@@ -1664,6 +1664,11 @@ func (s *StepDef) Outputs(ctx context.Context) []path.Path {
 	return uniqueFiles(targets)
 }
 
+// PrimaryOutput returns the primary (first) output of the step.
+func (s *StepDef) PrimaryOutput(ctx context.Context) path.Path {
+	return s.globals.targetPath(s.edge.Outputs()[0])
+}
+
 // LocalOutputs returns outputs of the step that should be written to local disk.
 func (s *StepDef) LocalOutputs(ctx context.Context) []path.Path {
 	if s.rule.OutputLocal {
@@ -1725,10 +1730,7 @@ func (s *StepDef) RecordDeps(ctx context.Context, output string, mtime time.Time
 func (s *StepDef) RuleFix(ctx context.Context, inadds, outadds []string) []byte {
 	rule := s.rule
 	rule.ActionName = s.ActionName()
-	var actionOut string
-	if outs := s.Outputs(ctx); len(outs) > 0 {
-		actionOut = toConfigPath(s.globals.path, outs[0])
-	}
+	actionOut := toConfigPath(s.globals.path, s.PrimaryOutput(ctx))
 	rule.ActionOuts = nil
 	rule.CommandPrefix = strings.Join(s.Args(ctx), " ")
 	if rule.OutputsMap == nil {

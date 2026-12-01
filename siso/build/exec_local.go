@@ -80,6 +80,7 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		if err != nil {
 			return fmt.Errorf("unable to perform nsjail: %w", err)
 		}
+		nsjailExecutor.phonyOutput = step.def.Binding("phony_output") != ""
 		executor = nsjailExecutor
 		defer func() {
 			if retErr != nil {
@@ -551,11 +552,7 @@ func (b *Builder) logLocalExec(ctx context.Context, step *Step, dur time.Duratio
 	if len(command) > 256 {
 		command = command[:256] + " ..."
 	}
-	allOutputs := step.cmd.AllOutputs()
-	var output string
-	if len(allOutputs) > 0 {
-		output = string(allOutputs[0])
-	}
+	output := string(step.cmd.PrimaryOutput)
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, `cmd: %s pure:%t/unknown restat:%t %s
 action: %s %s

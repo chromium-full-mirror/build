@@ -299,7 +299,7 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 			if relocatableReq {
 				clog.Warningf(ctx, "check deps: abs path in deps %s: platform=%v", dep, platform)
 				if platform != nil {
-					return fmt.Errorf("absolute path in deps %q of %q: use input_root_absolute_path=true for %q (siso config: %s): %w", dep, step, step.cmd.Outputs[0], step.def.RuleName(), errNotRelocatable)
+					return fmt.Errorf("absolute path in deps %q of %q: use input_root_absolute_path=true for %q (siso config: %s): %w", dep, step, step.cmd.PrimaryOutput, step.def.RuleName(), errNotRelocatable)
 				}
 			}
 			rel, err := filepath.Rel(b.path.WorkspaceRoot, dep)
