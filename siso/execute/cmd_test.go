@@ -5,11 +5,13 @@
 package execute
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs"
+	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
 )
@@ -826,6 +829,157 @@ func TestComputeOutputEntries_RestatContentEmptyFile(t *testing.T) {
 	}
 	if !got[0].UpdatedTime.Equal(postTime) {
 		t.Errorf("got[0].UpdatedTime=%v; want %v", got[0].UpdatedTime, postTime)
+	}
+}
+
+func TestRecordOutputsFromLocal_RestatMismatchWarning(t *testing.T) {
+	preTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	now := time.Now().Truncate(time.Second)
+
+	tests := []struct {
+		name                  string
+		content               string
+		restatContent         bool
+		restatContentDisabled bool
+		skipWrite             bool
+		wantChanged           bool
+		wantWarning           string
+	}{
+		{
+			name:        "empty_file_warns_when_unset",
+			content:     "",
+			wantChanged: true,
+			wantWarning: "restat: empty file",
+		},
+		{
+			name:                  "empty_file_suppressed_when_explicitly_disabled",
+			content:               "",
+			restatContentDisabled: true,
+			wantChanged:           true,
+		},
+		{
+			name:        "same_content_warns_when_unset",
+			content:     "hello world",
+			wantChanged: true,
+			wantWarning: "restat: changed but not modified",
+		},
+		{
+			// TODO(b/575621006): local outputs currently fall back to mtime
+			// restat even when restatContent is true; update to wantChanged: false
+			// once local restat_content is implemented.
+			name:          "same_content_warns_when_restat_content_enabled",
+			content:       "hello world",
+			restatContent: true,
+			wantChanged:   true,
+			wantWarning:   "restat_content: local output mtime updated but content unchanged",
+		},
+		{
+			name:                  "same_content_suppressed_when_explicitly_disabled",
+			content:               "hello world",
+			restatContentDisabled: true,
+			wantChanged:           true,
+		},
+		{
+			// RestatContentDisabled only suppresses mismatch warnings and must
+			// still preserve normal mtime-based restat for untouched files.
+			name:                  "untouched_file_stays_unchanged_when_explicitly_disabled",
+			content:               "hello world",
+			restatContentDisabled: true,
+			skipWrite:             true,
+			wantChanged:           false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			hfs, err := hashfs.New(ctx, hashfs.Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hfs.Close(ctx)
+			if err := hfs.WaitReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			outRel := path.Path("out/Default/foo.stamp")
+			outAbs := filepath.Join(dir, filepath.FromSlash(string(outRel)))
+			if err := os.MkdirAll(filepath.Dir(outAbs), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(outAbs, []byte(tc.content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(outAbs, time.Time{}, preTime); err != nil {
+				t.Fatal(err)
+			}
+			preData := blob.FromBytes(digest.SHA256, string(outRel), []byte(tc.content))
+			err = hfs.Update(ctx, dir, []hashfs.UpdateEntry{{
+				Name: outRel,
+				Entry: &merkletree.Entry{
+					Name: outRel,
+					Data: preData,
+				},
+				Mode:        0644,
+				ModTime:     preTime,
+				UpdatedTime: preTime,
+				CmdHash:     []byte("prev-cmd"),
+				IsLocal:     true,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			c := &Cmd{
+				WorkspaceRoot:         dir,
+				WorkDir:               "out/Default",
+				Outputs:               []path.Path{outRel},
+				Restat:                true,
+				RestatContent:         tc.restatContent,
+				RestatContentDisabled: tc.restatContentDisabled,
+				HashFS:                hfs,
+				CmdHash:               []byte("new-cmd"),
+				EdgeHash:              []byte("edge"),
+			}
+			c.InitOutputs()
+			c.RecordPreOutputs(ctx)
+
+			if !tc.skipWrite {
+				if err := os.WriteFile(outAbs, []byte(tc.content), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var logBuf bytes.Buffer
+			recordCtx := clog.NewContext(ctx, clog.FromContext(ctx).WithWriter(&logBuf))
+			if err := c.RecordOutputsFromLocal(recordCtx, now); err != nil {
+				t.Fatalf("RecordOutputsFromLocal: %v", err)
+			}
+
+			fi, err := hfs.Stat(ctx, dir, outRel)
+			if err != nil {
+				t.Fatalf("Stat: %v", err)
+			}
+			if fi.IsChanged() != tc.wantChanged {
+				t.Errorf("IsChanged=%t; want %t", fi.IsChanged(), tc.wantChanged)
+			}
+
+			logs := logBuf.String()
+			if tc.wantWarning == "" {
+				for _, unexpected := range []string{
+					"restat: empty file",
+					"restat: changed but not modified",
+					"restat_content: local output mtime updated but content unchanged",
+				} {
+					if strings.Contains(logs, unexpected) {
+						t.Errorf("unexpected warning %q in logs:\n%s", unexpected, logs)
+					}
+				}
+			} else if !strings.Contains(logs, tc.wantWarning) {
+				t.Errorf("logs missing %q:\n%s", tc.wantWarning, logs)
+			}
+		})
 	}
 }
 

@@ -164,6 +164,7 @@ func TestStepRestatContent(t *testing.T) {
 		restat        bool
 		restatContent string
 		want          bool
+		wantDisabled  bool
 	}{
 		{
 			name:   "experiment_off_restat",
@@ -187,6 +188,14 @@ func TestStepRestatContent(t *testing.T) {
 			restat:        true,
 			restatContent: "false",
 			want:          false,
+			wantDisabled:  true,
+		},
+		{
+			name:          "experiment_off_explicit_restat_content_false",
+			restat:        true,
+			restatContent: "false",
+			want:          false,
+			wantDisabled:  true,
 		},
 		{
 			name:          "experiment_off_explicit_restat_content_true",
@@ -209,8 +218,9 @@ func TestStepRestatContent(t *testing.T) {
 				bindings["restat_content"] = tc.restatContent
 			}
 			stepDef := fakeStepDef{bindings: bindings}
-			if got := stepRestatContent(stepDef); got != tc.want {
-				t.Errorf("stepRestatContent()=%t; want %t", got, tc.want)
+			got, gotDisabled := stepRestatContent(stepDef)
+			if got != tc.want || gotDisabled != tc.wantDisabled {
+				t.Errorf("stepRestatContent()=(%t, %t); want (%t, %t)", got, gotDisabled, tc.want, tc.wantDisabled)
 			}
 		})
 	}

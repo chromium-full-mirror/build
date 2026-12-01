@@ -641,6 +641,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		outputs = append(outputs, sisopath.New(b.path.MaybeFromRelative(ctx, "build.ninja")))
 	}
 
+	restatContent, restatContentDisabled := stepRestatContent(stepDef)
 	cmd := &execute.Cmd{
 		ID:                      stepDef.String(),
 		Desc:                    stepDescription(stepDef),
@@ -664,8 +665,9 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		AuxiliaryLogOutputFiles: stepDef.AuxiliaryLogOutputFiles(ctx),
 		AuxiliaryLogOutputDirs:  stepDef.AuxiliaryLogOutputDirs(ctx),
 
-		Restat:        stepDef.Binding("restat") != "",
-		RestatContent: stepRestatContent(stepDef),
+		Restat:                stepDef.Binding("restat") != "",
+		RestatContent:         restatContent,
+		RestatContentDisabled: restatContentDisabled,
 
 		Pure: stepDef.Pure(),
 
@@ -724,21 +726,22 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 	return cmd
 }
 
-// stepRestatContent reports whether the step should use content-based restat.
+// stepRestatContent reports whether the step should use content-based restat,
+// and whether restat_content was explicitly disabled.
 // An explicit restat_content binding (in the Ninja rule/edge or the Starlark
 // step config) always wins. Otherwise, with the auto-restat-content
 // experiment, restat=true is treated as restat_content.
 // Outputs written locally still restat by mtime; see computeOutputEntries.
-func stepRestatContent(stepDef StepDef) bool {
+func stepRestatContent(stepDef StepDef) (enabled, disabled bool) {
 	switch stepDef.Binding("restat_content") {
 	case "true":
-		return true
+		return true, false
 	case "false":
-		return false
+		return false, true
 	}
 	// TODO(b/575621006): enable by default once validated on builders.
 	return stepDef.Binding("restat") != "" &&
-		experiments.Enabled("auto-restat-content", "restat=true is treated as restat_content")
+		experiments.Enabled("auto-restat-content", "restat=true is treated as restat_content"), false
 }
 
 func stepTimeout(ctx context.Context, d string) time.Duration {

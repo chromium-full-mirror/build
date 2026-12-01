@@ -179,6 +179,16 @@ type Cmd struct {
 	// but update UpdateTime and IsChagned to be false.
 	RestatContent bool
 
+	// RestatContentDisabled indicates restat_content was explicitly set to
+	// false, suppressing mtime-vs-content restat mismatch warnings.
+	// RestatContent and RestatContentDisabled are never both true; the valid
+	// (RestatContent, RestatContentDisabled) pairs are (false, false) for
+	// unset, (true, false) for enabled, and (false, true) for explicitly
+	// disabled.
+	// TODO(b/575621006): remove once restat_content is the default and the
+	// local mtime-vs-content mismatch warnings are removed.
+	RestatContentDisabled bool
+
 	// Pure indicates whether the cmd is pure.
 	// This is analogue to pure function.
 	// For example, a cmd is pure when the inputs/outputs of the cmd are fully specified,
@@ -1577,15 +1587,17 @@ func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
 			return fmt.Errorf("failed to update hashfs from local dir %q: %w", ent.Name, err)
 		}
 	}
-	if c.Restat || c.RestatContent {
+	// Log warnings when a local restat step updates mtime without changing
+	// content, which would differ in an mtime-less / restat_content build.
+	// Skip when restat_content is explicitly disabled, since those steps are
+	// already opted out of content-based restat.
+	// TODO: remove when mtime-based build is deprecated.
+	if (c.Restat || c.RestatContent) && !c.RestatContentDisabled {
 		pre := make(map[path.Path]hashfs.UpdateEntry)
 		for _, ent := range c.preOutputEntries {
 			pre[ent.Name] = ent
 		}
 		ents := c.HashFS.RetrieveUpdateEntries(ctx, c.WorkspaceRoot, outs)
-		// log restat mtime updated same content, which would
-		// differ in mtime-less build.
-		// TODO: remove when mtime-based build is deprecated.
 		for _, ent := range ents {
 			if !ent.IsChanged {
 				continue
