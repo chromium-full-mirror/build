@@ -82,12 +82,18 @@ type inputGroupsStepDef interface {
 // for the two-phase cache lookup key.
 var disableInputGroups = os.Getenv("SISO_DISABLE_INPUT_GROUPS") != ""
 
+func cloneForLookupKey(cmd *execute.Cmd) *execute.Cmd {
+	pcmd := cmd.Clone()
+	pcmd.TreeInputs = nil // preprocCmd populates TreeInputs in place
+	pcmd.Pure = true      // not pure, but to make calculate digest.
+	return pcmd
+}
+
 // lookupKeyWithGroups returns the lookup key of step computed with pcmd's
 // input groups. If gc.ShouldVerifyKey says so, it also computes the key
 // from ExpandedTriggerInputs; on a mismatch it reports it, which turns
 // input groups off, and returns that key.
 func lookupKeyWithGroups(ctx context.Context, gc *execute.InputGroupCache, step *Step, pcmd *execute.Cmd) (string, error) {
-	pcmd.Pure = true // not pure, but to make calculate digest.
 	d, err := pcmd.Digest(ctx, nil)
 	if err != nil {
 		return "", err
@@ -99,9 +105,8 @@ func lookupKeyWithGroups(ctx context.Context, gc *execute.InputGroupCache, step 
 	if !gc.ShouldVerifyKey(pcmd.SplicedInputGroups()) {
 		return d.String(), nil
 	}
-	fcmd := step.cmd.Clone()
+	fcmd := cloneForLookupKey(step.cmd)
 	fcmd.Inputs = step.def.ExpandedTriggerInputs(ctx)
-	fcmd.Pure = true
 	fd, err := fcmd.Digest(ctx, nil)
 	if err != nil {
 		return "", err
@@ -122,7 +127,7 @@ type reapiTwoPhaseCaching struct {
 }
 
 func (rt reapiTwoPhaseCaching) ComputeLookupKey(ctx context.Context, step *Step) (string, error) {
-	pcmd := step.cmd.Clone()
+	pcmd := cloneForLookupKey(step.cmd)
 	if experiments.Enabled("expand-phony-trigger-inputs", "") {
 		gd, ok := step.def.(inputGroupsStepDef)
 		var gc *execute.InputGroupCache
@@ -146,7 +151,6 @@ func (rt reapiTwoPhaseCaching) ComputeLookupKey(ctx context.Context, step *Step)
 	} else {
 		pcmd.Inputs = step.def.TriggerInputs(ctx)
 	}
-	pcmd.Pure = true // not pure, but to make calculate digest.
 	d, err := pcmd.Digest(ctx, nil)
 	if err != nil {
 		return "", err

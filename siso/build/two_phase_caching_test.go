@@ -810,3 +810,80 @@ func TestMatchAction_WorkDir(t *testing.T) {
 		})
 	}
 }
+
+func TestComputeLookupKeyIgnoresTreeInputs(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "out/siso"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "src"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src/foo.cc"), []byte("int main() { return 0; }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(context.WithoutCancel(ctx))
+	if err := hashFS.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	step := &Step{
+		def: fakeStepDef{
+			triggerInputs: []path.Path{"src/foo.cc"},
+		},
+		cmd: &execute.Cmd{
+			ID:            "test",
+			Args:          []string{"clang++", "-c", "../../src/foo.cc", "-o", "foo.o"},
+			WorkspaceRoot: dir,
+			WorkDir:       "out/siso",
+			Outputs:       []path.Path{"out/siso/foo.o"},
+			HashFS:        hashFS,
+		},
+	}
+
+	var rt reapiTwoPhaseCaching
+	wantKey, err := rt.ComputeLookupKey(ctx, step)
+	if err != nil {
+		t.Fatalf("ComputeLookupKey(before TreeInputs) err = %v, want nil", err)
+	}
+
+	ds := blob.NewStore()
+	subTree := merkletree.New(digest.SHA256, ds)
+	if err := subTree.Set(merkletree.Entry{
+		Name: "limits.h",
+		Data: blob.FromBytes(digest.SHA256, "limits.h", []byte("#define PATH_MAX 4096\n")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subDigest, err := subTree.Build(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.cmd.TreeInputs = []merkletree.TreeEntry{
+		{
+			Name:   "prebuilts/glibc/glibc/include",
+			Digest: subDigest,
+			Store:  ds,
+		},
+	}
+
+	gotKey, err := rt.ComputeLookupKey(ctx, step)
+	if err != nil {
+		t.Fatalf("ComputeLookupKey(after TreeInputs) err = %v, want nil", err)
+	}
+	if gotKey != wantKey {
+		t.Errorf("ComputeLookupKey(after TreeInputs) = %q, want %q", gotKey, wantKey)
+	}
+	if len(step.cmd.TreeInputs) != 1 {
+		t.Errorf("len(step.cmd.TreeInputs) = %d after ComputeLookupKey, want 1", len(step.cmd.TreeInputs))
+	}
+}

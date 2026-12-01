@@ -11,9 +11,13 @@ import (
 	"path/filepath"
 	"testing"
 
+	"go.chromium.org/build/hashigo/digest"
+
+	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi/merkletree"
 )
 
 // groupStepDef is a StepDef whose trigger inputs are own paths and input
@@ -215,4 +219,102 @@ func TestComputeLookupKeyVerifiesInputGroups(t *testing.T) {
 			t.Errorf("other builder: spliced %d, broken %t; want 1, false", st.Spliced, ogc.Broken())
 		}
 	})
+}
+
+func TestComputeLookupKeyWithGroupsIgnoresTreeInputs(t *testing.T) {
+	SetExperimentForTest("expand-phony-trigger-inputs")
+	t.Cleanup(func() { SetExperimentForTest("") })
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var toolchain []path.Path
+	for i := range 20 {
+		f := fmt.Sprintf("prebuilts/clang/lib/sub%d/h%d.h", i%3, i)
+		toolchain = append(toolchain, path.Path(f))
+	}
+	for _, f := range append(path.Strings(toolchain), "src/a.cc", "src/b.h") {
+		fname := filepath.Join(dir, f)
+		if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fname, []byte(f), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	if err := hashFS.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	gc := execute.NewInputGroupCache("")
+	rt := reapiTwoPhaseCaching{b: &Builder{inputGroups: gc}}
+	own := []path.Path{"src/a.cc", "src/b.h"}
+	group := execute.InputGroup{Key: "tc", Name: "tc", Paths: toolchain}
+	def := groupStepDef{
+		own:    own,
+		groups: []execute.InputGroup{group},
+		flat:   append(append([]path.Path{}, own...), toolchain...),
+	}
+	step := &Step{
+		def: def,
+		cmd: &execute.Cmd{
+			ID:            "step",
+			Args:          []string{"clang", "-c", "src/a.cc"},
+			WorkspaceRoot: dir,
+			WorkDir:       "out",
+			HashFS:        hashFS,
+		},
+	}
+
+	want, err := rt.ComputeLookupKey(ctx, step)
+	if err != nil {
+		t.Fatalf("ComputeLookupKey(before TreeInputs) = _, %v; want _, nil", err)
+	}
+
+	ds := blob.NewStore()
+	subTree := merkletree.New(digest.SHA256, ds)
+	if err := subTree.Set(merkletree.Entry{
+		Name: "limits.h",
+		Data: blob.FromBytes(digest.SHA256, "limits.h", []byte("#define PATH_MAX 4096\n")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subDigest, err := subTree.Build(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.cmd.TreeInputs = []merkletree.TreeEntry{
+		{
+			Name:   "prebuilts/glibc/include",
+			Digest: subDigest,
+			Store:  ds,
+		},
+	}
+
+	got, err := rt.ComputeLookupKey(ctx, step)
+	if err != nil {
+		t.Fatalf("ComputeLookupKey(after TreeInputs) = _, %v; want _, nil", err)
+	}
+	if got != want {
+		t.Errorf("ComputeLookupKey(after TreeInputs) = %q; want %q", got, want)
+	}
+	if len(step.cmd.TreeInputs) != 1 {
+		t.Errorf("len(step.cmd.TreeInputs) = %d; want 1", len(step.cmd.TreeInputs))
+	}
+	st := gc.Stats()
+	if st.Spliced != 2 || st.Fallbacks != 0 {
+		t.Errorf("spliced %d, fallbacks %d; want 2, 0", st.Spliced, st.Fallbacks)
+	}
+	if st.Verified != 2 || st.Mismatches != 0 {
+		t.Errorf("verified %d, mismatches %d; want 2, 0", st.Verified, st.Mismatches)
+	}
+	if gc.Broken() {
+		t.Errorf("Broken() = true; want false")
+	}
 }
