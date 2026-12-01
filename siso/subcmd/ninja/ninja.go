@@ -38,6 +38,7 @@ import (
 	"go.chromium.org/build/siso/o11y/resultstore"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/procwatch"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/resource"
 	"go.chromium.org/build/siso/signals"
@@ -76,6 +77,9 @@ type Command struct {
 
 	sisoInfoLog string // abs or relative to logDir
 	startDir    string
+
+	// exitObserverStart overrides procwatch.StartExitObserver in tests.
+	exitObserverStart func(context.Context, procwatch.ExitObserverOptions) error
 }
 
 func (*Command) Name() string {
@@ -134,7 +138,9 @@ func (c *Command) Execute(ctx context.Context, flagSet *flag.FlagSet, _ ...any) 
 	}
 
 	stats, err := c.Run(ctx)
-	return c.postRun(ctx, stats, err)
+	ret := c.postRun(ctx, stats, err)
+	c.startExitObserver(ctx)
+	return ret
 }
 
 // parse flags without stopping at non flags.
@@ -198,6 +204,9 @@ func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock fu
 		c.buildPprof = filepath.Join(c.logDir, c.buildPprof)
 	}
 	c.rotateSisoResult(ctx)
+	if slices.Contains(build.EnabledExperiments(), "exit-observer") {
+		procwatch.ClearExitHangArtifacts(c.logDir)
+	}
 	c.cleanupReclientMetrics(ctx)
 
 	resetCrashOutput, err = c.setupCrashOutput(ctx)
@@ -882,6 +891,32 @@ func (c *Command) postRun(ctx context.Context, stats build.Stats, runErr error) 
 	ui.Default.Infof("\n%6s %s: %d steps - %.02f/s\n", dur, msgPrefix, stats.Done-stats.Skipped, sps)
 	return subcommands.ExitSuccess
 
+}
+
+const exitObserverDelay = 60 * time.Second
+
+func (c *Command) startExitObserver(ctx context.Context) {
+	if !slices.Contains(build.EnabledExperiments(), "exit-observer") {
+		return
+	}
+	// Do not kill Siso when -pprof_addr intentionally keeps the process alive
+	// waiting for Ctrl-C after postRun.
+	if f := flag.Lookup("pprof_addr"); f != nil && f.Value.String() != "" {
+		return
+	}
+	startFn := c.exitObserverStart
+	if startFn == nil {
+		startFn = procwatch.StartExitObserver
+	}
+	err := startFn(ctx, procwatch.ExitObserverOptions{
+		Delay:    exitObserverDelay,
+		LogDir:   c.logDir,
+		ExitCode: procwatch.DefaultExitCode,
+		Stderr:   os.Stderr,
+	})
+	if err != nil {
+		clog.Warningf(ctx, "failed to start exit observer: %v", err)
+	}
 }
 
 func (c *Command) saveFailedTargetsAndCommand(ctx context.Context, err error, targets []string) {

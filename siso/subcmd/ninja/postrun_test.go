@@ -5,8 +5,10 @@
 package ninja
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,6 +23,7 @@ import (
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/execute"
+	"go.chromium.org/build/siso/procwatch"
 	"go.chromium.org/build/siso/reapi"
 )
 
@@ -124,5 +127,68 @@ func TestPostRun_ResultInfraFailure(t *testing.T) {
 				t.Errorf("res.InfraFailure = %t, want %t (res: %+v)", res.InfraFailure, tc.wantInfraFailure, res)
 			}
 		})
+	}
+}
+
+func TestExecute_ExitObserverDisabledByDefault(t *testing.T) {
+	build.SetExperimentForTest("")
+	t.Cleanup(func() { build.SetExperimentForTest("") })
+
+	logDir := t.TempDir()
+	called := false
+	c := &Command{
+		exitObserverStart: func(context.Context, procwatch.ExitObserverOptions) error {
+			called = true
+			return nil
+		},
+	}
+	fs := flag.NewFlagSet("ninja", flag.ContinueOnError)
+	c.SetFlags(fs)
+	if err := fs.Parse([]string{"-C", filepath.Join(logDir, "nonexistent"), "-log_dir", logDir}); err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	c.Execute(t.Context(), fs)
+	if called {
+		t.Errorf("exitObserverStart called when exit-observer experiment is disabled")
+	}
+}
+
+func TestExecute_ExitObserverRunsAfterSisoResultWritten(t *testing.T) {
+	build.SetExperimentForTest("exit-observer")
+	t.Cleanup(func() { build.SetExperimentForTest("") })
+
+	logDir := t.TempDir()
+	var gotOpts procwatch.ExitObserverOptions
+	var resultExisted bool
+	called := false
+	c := &Command{
+		exitObserverStart: func(_ context.Context, opts procwatch.ExitObserverOptions) error {
+			called = true
+			gotOpts = opts
+			_, err := os.Stat(filepath.Join(logDir, sisoResultFilename))
+			resultExisted = err == nil
+			return nil
+		},
+	}
+	fs := flag.NewFlagSet("ninja", flag.ContinueOnError)
+	c.SetFlags(fs)
+	if err := fs.Parse([]string{"-C", filepath.Join(logDir, "nonexistent"), "-log_dir", logDir}); err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	c.Execute(t.Context(), fs)
+	if !called {
+		t.Fatalf("exitObserverStart was not called when exit-observer experiment is enabled")
+	}
+	if !resultExisted {
+		t.Errorf("siso_result.json did not exist yet when exitObserverStart was called")
+	}
+	if gotOpts.LogDir != logDir {
+		t.Errorf("opts.LogDir = %q, want %q", gotOpts.LogDir, logDir)
+	}
+	if gotOpts.Delay != exitObserverDelay {
+		t.Errorf("opts.Delay = %s, want %s", gotOpts.Delay, exitObserverDelay)
+	}
+	if gotOpts.ExitCode != procwatch.DefaultExitCode {
+		t.Errorf("opts.ExitCode = %d, want %d", gotOpts.ExitCode, procwatch.DefaultExitCode)
 	}
 }

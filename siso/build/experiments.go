@@ -31,6 +31,7 @@ var knownExperiments = map[string]string{
 	// for restat=true remote rules.
 	"auto-restat-content":         "(set restat_content=false on a rule to opt out)",
 	"disable-ensure-output-dirs":  "",
+	"exit-observer":               "spawn out-of-process check-stuck observer before exit",
 	"expand-phony-trigger-inputs": "",
 	"fail-on-stdouterr":           "",
 	"fallback-on-exec-error":      "",

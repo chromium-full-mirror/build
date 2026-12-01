@@ -28,6 +28,7 @@ import (
 	"go.chromium.org/build/siso/auth/cred"
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/subcmd/auth"
+	"go.chromium.org/build/siso/subcmd/checkstuck"
 	"go.chromium.org/build/siso/subcmd/collector"
 	"go.chromium.org/build/siso/subcmd/fetch"
 	"go.chromium.org/build/siso/subcmd/fscmd"
@@ -277,8 +278,12 @@ Use "siso flags" to display all flags.
 	}
 
 	// Initialize the UI and ensure we restore the state of the terminal upon exit.
-	ui.Init()
-	defer ui.Restore()
+	// Skip for check-stuck so an out-of-process exit observer does not race with
+	// its parent on Windows console mode.
+	if flag.Arg(0) != "check-stuck" {
+		ui.Init()
+		defer ui.Restore()
+	}
 
 	for _, entry := range subcommandsList(authOpts) {
 		subcommands.Register(entry.cmd, entry.group)
@@ -315,6 +320,7 @@ func subcommandsList(authOpts func() cred.Options) []subcommandEntry {
 		{cmd: sandbox.Cmd(), group: "debugging"},
 		{cmd: scandeps.Cmd(), group: "debugging"},
 
+		{cmd: checkstuck.Cmd(), group: "internal-helper"},
 		{cmd: collector.Cmd(authOpts, versionID), group: "internal-helper"},
 		{cmd: spawnhelper.Cmd(), group: "internal-helper"},
 		{cmd: build.LandlockCmd(), group: "internal-helper"},
