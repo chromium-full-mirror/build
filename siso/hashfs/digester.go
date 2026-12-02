@@ -107,6 +107,17 @@ func (d *digester) useABFS(fname string, local bool) bool {
 	return d.abfs != nil && !local && d.abfs.InDir(fname)
 }
 
+// setEmptyDigest records fn.Empty() directly on e when e is a zero-byte regular
+// file with no error, avoiding semaphore waits, disk reads, and ABFS RPCs.
+// Caller must hold e.mu.
+func (d *digester) setEmptyDigest(e *entry) {
+	if e.err != nil || e.src == nil || !e.d.IsZero() || e.size != 0 {
+		return
+	}
+	e.d = d.fn.Empty()
+	e.unreferenced.Store(false)
+}
+
 func (d *digester) computeReq(ctx context.Context, req digestReq) {
 	if req.id != "" {
 		ctx = trace.NewContext(ctx, trace.New(ctx, req.id))
@@ -120,6 +131,7 @@ func (d *digester) batchDigestForABFS(ctx context.Context, reqs []digestReq) {
 		req.e.mu.Lock()
 		eErr := req.e.err
 		src := req.e.src
+		d.setEmptyDigest(req.e)
 		ed := req.e.d
 		local := req.e.local
 		req.e.mu.Unlock()
@@ -325,9 +337,14 @@ func (d *digester) stop(ctx context.Context) {
 }
 
 func (d *digester) lazyCompute(ctx context.Context, fname string, e *entry) {
+	noLazy := noLazyForTests != nil && noLazyForTests[fname]
+	ctxCanceled := ctx.Err() != nil
 	e.mu.Lock()
 	eErr := e.err
 	src := e.src
+	if !noLazy && !ctxCanceled {
+		d.setEmptyDigest(e)
+	}
 	ed := e.d
 	e.mu.Unlock()
 	if eErr != nil || src == nil || !ed.IsZero() {
@@ -340,7 +357,7 @@ func (d *digester) lazyCompute(ctx context.Context, fname string, e *entry) {
 	default:
 	}
 	e.unreferenced.Store(false)
-	if noLazyForTests != nil && noLazyForTests[fname] {
+	if noLazy {
 		clog.Warningf(ctx, "no lazy for test: %s", fname)
 		return
 	}
@@ -374,6 +391,7 @@ func (d *digester) compute(ctx context.Context, fname string, e *entry) {
 	e.mu.Lock()
 	eErr := e.err
 	src := e.src
+	d.setEmptyDigest(e)
 	ed := e.d
 	local := e.local
 	e.mu.Unlock()
@@ -405,9 +423,19 @@ func (d *digester) compute(ctx context.Context, fname string, e *entry) {
 // computeEntry computes e's digest directly without taking a semaphore slot.
 // Used by State().
 func (d *digester) computeEntry(ctx context.Context, fname string, e *entry) error {
+	e.mu.Lock()
+	d.setEmptyDigest(e)
+	eErr := e.err
+	src := e.src
+	ed := e.d
+	local := e.local
+	e.mu.Unlock()
+	if eErr != nil || src == nil || !ed.IsZero() {
+		return eErr
+	}
 	// Only skip FileDigestFromFS on ABFS; when d.abfs == nil, !useABFS is true
 	// and skipping would disable Cog xattr and CartFS digests.
-	skipFSDigest := d.abfs != nil && !d.useABFS(fname, e.isLocal())
+	skipFSDigest := d.abfs != nil && !d.useABFS(fname, local)
 	return e.computeWith(ctx, d.fn, fname, skipFSDigest)
 }
 
@@ -428,6 +456,7 @@ func (b *batchDigester) start(ctx context.Context, fname string, e *entry) {
 	e.mu.Lock()
 	eErr := e.err
 	src := e.src
+	b.hfs.digester.setEmptyDigest(e)
 	ed := e.d
 	local := e.local
 	e.mu.Unlock()

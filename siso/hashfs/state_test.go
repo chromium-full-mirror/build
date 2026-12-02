@@ -1392,6 +1392,11 @@ func TestState_ReadDirSiblingsNotRecorded(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, name := range []string{"sub/used_empty.stamp", "sub/unused_empty.stamp"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	deferredFull := filepath.ToSlash(filepath.Join(dir, "sub/used_deferred.h"))
 	mtimeFull := filepath.ToSlash(filepath.Join(dir, "sub/used_mtime.h"))
@@ -1443,6 +1448,9 @@ func TestState_ReadDirSiblingsNotRecorded(t *testing.T) {
 	if _, err := hashFS.StatMtime(ctx, dir, "sub/used_mtime.h"); err != nil {
 		t.Fatalf("StatMtime(sub/used_mtime.h)=%v", err)
 	}
+	if _, err := hashFS.Entries(ctx, dir, []path.Path{"sub/used_empty.stamp"}); err != nil {
+		t.Fatalf("Entries(sub/used_empty.stamp)=%v", err)
+	}
 	if err := hashFS.Close(ctx); err != nil {
 		t.Fatalf("Close=%v", err)
 	}
@@ -1459,6 +1467,14 @@ func TestState_ReadDirSiblingsNotRecorded(t *testing.T) {
 	unusedFull := filepath.ToSlash(filepath.Join(dir, "sub/unused.angledata.gz"))
 	if ent, ok := m[unusedFull]; ok {
 		t.Errorf("StateMap[%q]=%v; want not recorded in Entries", unusedFull, ent)
+	}
+	usedEmptyFull := filepath.ToSlash(filepath.Join(dir, "sub/used_empty.stamp"))
+	if ent, ok := m[usedEmptyFull]; !ok || ent.Digest == nil || ent.Digest.Hash != digest.SHA256.Empty().Hash || ent.Digest.SizeBytes != 0 {
+		t.Errorf("StateMap[%q]=%v, %t; want entry with empty digest", usedEmptyFull, ent, ok)
+	}
+	unusedEmptyFull := filepath.ToSlash(filepath.Join(dir, "sub/unused_empty.stamp"))
+	if ent, ok := m[unusedEmptyFull]; ok {
+		t.Errorf("StateMap[%q]=%v; want not recorded in Entries", unusedEmptyFull, ent)
 	}
 	if ent, ok := m[deferredFull]; !ok || ent.Kind != pb.Entry_KIND_FILE || ent.Digest != nil {
 		t.Errorf("StateMap[%q]=%v, %t; want KIND_FILE entry without digest", deferredFull, ent, ok)

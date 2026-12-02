@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"go.chromium.org/build/hashigo/digest"
+	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/path"
@@ -189,6 +190,205 @@ func TestDigester_ABFSBatchAndFallback(t *testing.T) {
 		}
 		if batchCalls.Load() < 2 {
 			t.Errorf("batchCalls = %d; want >= 2", batchCalls.Load())
+		}
+	})
+}
+
+// TestDigester_ZeroByteFileSkipsABFS verifies that empty regular files receive
+// DigestFunction.Empty() directly in the digester without acquiring the digest
+// semaphore or issuing ABFS digest RPCs.
+func TestDigester_ZeroByteFileSkipsABFS(t *testing.T) {
+	t.Run("abfs_sha256", func(t *testing.T) {
+		ctx := t.Context()
+		abfsDir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sock := testSockPath(t)
+		fake := &abfsutil.Fake{Dir: abfsDir}
+		abfs := fake.Start(ctx, t, sock)
+
+		emptyFile := filepath.Join(abfsDir, "empty.stamp")
+		writePastFile(t, emptyFile, "")
+		nonEmptyFile := filepath.Join(abfsDir, "nonempty.txt")
+		wantNonEmpty := writePastFile(t, nonEmptyFile, "hello")
+
+		hfs, err := New(ctx, Option{ABFS: abfs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hfs.Close(ctx)
+
+		ents, err := hfs.Entries(ctx, abfsDir, []path.Path{"empty.stamp", "nonempty.txt"})
+		if err != nil {
+			t.Fatalf("Entries: %v", err)
+		}
+		if len(ents) != 2 {
+			t.Fatalf("len(ents) = %d; want 2", len(ents))
+		}
+		if got, want := ents[0].Data.Digest(), digest.SHA256.Empty(); got != want {
+			t.Errorf("ents[0] digest = %v; want %v", got, want)
+		}
+		if got := ents[1].Data.Digest(); got != wantNonEmpty {
+			t.Errorf("ents[1] digest = %v; want %v", got, wantNonEmpty)
+		}
+		if got := fake.GetRBEDigests()["empty.stamp"]; got != 0 {
+			t.Errorf("fake.GetRBEDigests()[empty.stamp] = %d; want 0", got)
+		}
+		if got := fake.GetRBEDigests()["nonempty.txt"]; got != 1 {
+			t.Errorf("fake.GetRBEDigests()[nonempty.txt] = %d; want 1", got)
+		}
+	})
+
+	t.Run("abfs_saturated_semaphore", func(t *testing.T) {
+		ctx := t.Context()
+		abfsDir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sock := testSockPath(t)
+		fake := &abfsutil.Fake{Dir: abfsDir}
+		abfs := fake.Start(ctx, t, sock)
+
+		stateDir := t.TempDir()
+		hfs, err := New(ctx, Option{
+			ABFS:      abfs,
+			StateFile: filepath.Join(stateDir, ".siso_fs_state"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hfs.Close(ctx)
+
+		for _, rel := range []string{"out/input_stamp", "empty_entry.stamp", "empty_stat.stamp"} {
+			writePastFile(t, filepath.Join(abfsDir, rel), "")
+		}
+
+		// Saturate every abfsDigestSemaphore slot to prove zero-byte files do
+		// not block behind cold ABFS fetches.
+		capN := abfsDigestSemaphore.Capacity()
+		releases := make([]func(error), 0, capN)
+		defer func() {
+			for _, release := range releases {
+				release(nil)
+			}
+		}()
+		for range capN {
+			_, release, err := abfsDigestSemaphore.WaitAcquire(ctx)
+			if err != nil {
+				t.Fatalf("WaitAcquire abfsDigestSemaphore: %v", err)
+			}
+			releases = append(releases, release)
+		}
+
+		opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		// Update -> commitEntry -> lazyCompute + journalEntry (digester.compute).
+		updateEnts := hfs.RetrieveUpdateEntriesFromLocal(opCtx, abfsDir, []path.Path{"out/input_stamp"})
+		if len(updateEnts) != 1 {
+			t.Fatalf("len(RetrieveUpdateEntriesFromLocal) = %d; want 1", len(updateEnts))
+		}
+		updateEnts[0].CmdHash = []byte("cmdhash")
+		updateEnts[0].UpdatedTime = time.Now()
+		updateEnts[0].IsChanged = true
+		if err := hfs.Update(opCtx, abfsDir, updateEnts); err != nil {
+			t.Fatalf("Update while abfsDigestSemaphore saturated: %v", err)
+		}
+
+		// Stat -> lazyCompute sets Empty() synchronously.
+		if _, err := hfs.Stat(opCtx, abfsDir, "empty_stat.stamp"); err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		eStat, _, _, ok := hfs.directory.lookup(opCtx, path.Path(filepath.ToSlash(filepath.Join(abfsDir, "empty_stat.stamp"))))
+		if !ok {
+			t.Fatal("entry missing after Stat")
+		}
+		if got, want := eStat.digest(), digest.SHA256.Empty(); got != want {
+			t.Errorf("empty_stat.stamp digest = %v; want %v", got, want)
+		}
+
+		// Entries -> batchDigester.start sets Empty() without ABFS RPCs.
+		ents, err := hfs.Entries(opCtx, abfsDir, []path.Path{"out/input_stamp", "empty_entry.stamp"})
+		if err != nil {
+			t.Fatalf("Entries while abfsDigestSemaphore saturated: %v", err)
+		}
+		if len(ents) != 2 {
+			t.Fatalf("len(ents) = %d; want 2", len(ents))
+		}
+		for i, ent := range ents {
+			if got, want := ent.Data.Digest(), digest.SHA256.Empty(); got != want {
+				t.Errorf("ents[%d] digest = %v; want %v", i, got, want)
+			}
+		}
+		for _, rel := range []string{"out/input_stamp", "empty_entry.stamp", "empty_stat.stamp"} {
+			if got := fake.GetRBEDigests()[rel]; got != 0 {
+				t.Errorf("fake.GetRBEDigests()[%q] = %d; want 0", rel, got)
+			}
+		}
+	})
+
+	blake3, err := digest.Lookup(rpb.DigestFunction_BLAKE3)
+	if err != nil {
+		t.Fatalf("digest.Lookup(BLAKE3): %v", err)
+	}
+	for _, fn := range []digest.Function{digest.SHA256, blake3} {
+		t.Run("digest_fn_"+fn.String(), func(t *testing.T) {
+			ctx := t.Context()
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			emptyFile := filepath.Join(dir, "empty.stamp")
+			writePastFile(t, emptyFile, "")
+
+			hfs, err := New(ctx, Option{DigestFunction: fn})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hfs.Close(ctx)
+
+			if _, err := hfs.Stat(ctx, dir, "empty.stamp"); err != nil {
+				t.Fatalf("Stat: %v", err)
+			}
+			e, _, _, ok := hfs.directory.lookup(ctx, path.Path(filepath.ToSlash(emptyFile)))
+			if !ok {
+				t.Fatal("entry missing after Stat")
+			}
+			if got, want := e.digest(), fn.Empty(); got != want {
+				t.Errorf("e.digest() = %v; want %v", got, want)
+			}
+		})
+	}
+
+	t.Run("canceled_lazyCompute_keeps_unreferenced", func(t *testing.T) {
+		ctx := t.Context()
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		writePastFile(t, filepath.Join(dir, "empty.stamp"), "")
+		hfs, err := New(ctx, Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hfs.Close(ctx)
+		if _, err := hfs.ReadDir(ctx, dir, "."); err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		fullname := makeFullpath(dir, "empty.stamp")
+		e, _, _, ok := hfs.directory.lookup(ctx, fullname)
+		if !ok {
+			t.Fatalf("entry %s not found after ReadDir", fullname)
+		}
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		hfs.digester.lazyCompute(canceledCtx, string(fullname), e)
+		if !e.isUnreferenced() {
+			t.Errorf("isUnreferenced() = false after canceled lazyCompute; want true")
+		}
+		if got := e.digest(); !got.IsZero() {
+			t.Errorf("digest = %v after canceled lazyCompute; want zero", got)
 		}
 	})
 }
