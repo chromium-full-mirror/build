@@ -100,8 +100,11 @@ func (b *Builder) tapCanonicalizeCmd(ctx context.Context, cmd *execute.Cmd) erro
 	// so both unlink-before-write (output recreated), and
 	// write-before-unlink (temp file deleted before exit) appear in
 	// both writes and deletes.
-	// Forget undeclared deletes from HashFS first. the write pass
-	// below will re-check local disk to distinguish the two cases.
+	// Only forget undeclared deletes that are actually absent on local disk:
+	// if a path still exists locally (e.g. unlink-before-write, failed
+	// unlink/rmdir, concurrent recreation, or a symlinked out/ dir), keeping
+	// it avoids an eviction window in HashFS, and the write pass below will
+	// refresh it from local disk if it was also written by this step.
 	for _, del := range tapData.Deletes {
 		rel, err := filepath.Rel(b.path.WorkspaceRoot, del)
 		if err != nil {
@@ -119,6 +122,9 @@ func (b *Builder) tapCanonicalizeCmd(ctx context.Context, cmd *execute.Cmd) erro
 		}
 		_, err = b.hashFS.Stat(ctx, b.path.WorkspaceRoot, relPath)
 		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if _, lerr := b.hashFS.OS.Lstat(ctx, filepath.Join(b.path.WorkspaceRoot, string(relPath))); !errors.Is(lerr, fs.ErrNotExist) {
 			continue
 		}
 		b.hashFS.Forget(ctx, b.path.WorkspaceRoot, []path.Path{relPath})

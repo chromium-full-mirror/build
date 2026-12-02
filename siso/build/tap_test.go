@@ -1174,3 +1174,208 @@ func TestTapCanonicalizeCmd_ClearsTreeInputs(t *testing.T) {
 		t.Errorf("matchInputRoot after editing unread file unread.h = %v; want nil", err)
 	}
 }
+
+func TestTapCanonicalizeCmd_PreservesExistingFileOnDelete(t *testing.T) {
+	ctx := t.Context()
+	dir, _ := setupDirForTapTest(t)
+	wsDir := filepath.Join(dir, "workspace")
+
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hfs.Close(ctx)
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	inputAbs := filepath.Join(wsDir, "input.h")
+	if err := os.WriteFile(inputAbs, []byte("input"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outputAbs := filepath.Join(wsDir, "out/siso/output.o")
+	if err := os.MkdirAll(filepath.Dir(outputAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outputAbs, []byte("output"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cache an existing file with a cmdhash and materialize it on disk.
+	existingRel := path.New("existing.txt")
+	existingAbs := filepath.Join(wsDir, string(existingRel))
+	existingCmdHash := []byte("existing-cmdhash")
+	if err := hfs.WriteFile(ctx, wsDir, existingRel, []byte("existing"), false, time.Now(), existingCmdHash, nil); err != nil {
+		t.Fatalf("hfs.WriteFile(%q) = %v; want nil", existingRel, err)
+	}
+	if err := hfs.Flush(ctx, wsDir, []path.Path{existingRel}); err != nil {
+		t.Fatalf("hfs.Flush(%q) = %v; want nil", existingRel, err)
+	}
+
+	// Cache a second file and actually remove it from local disk.
+	removedRel := path.New("removed.txt")
+	removedAbs := filepath.Join(wsDir, string(removedRel))
+	if err := os.WriteFile(removedAbs, []byte("removed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hfs.Stat(ctx, wsDir, removedRel); err != nil {
+		t.Fatalf("hfs.Stat(%q) = %v; want nil", removedRel, err)
+	}
+	if err := os.Remove(removedAbs); err != nil {
+		t.Fatal(err)
+	}
+
+	b := &Builder{
+		hashFS: hfs,
+		path:   NewPath(wsDir, "out/siso"),
+	}
+	cmd := &execute.Cmd{
+		WorkspaceRoot: wsDir,
+		WorkDir:       "out/siso",
+		Inputs:        []path.Path{path.New("input.h")},
+		Outputs:       []path.Path{path.New("out/siso/output.o")},
+		HashFS:        hfs,
+	}
+	cmd.InitOutputs()
+
+	if err := setTapResult(cmd,
+		[]string{inputAbs},
+		[]string{outputAbs},
+		[]string{existingAbs, removedAbs},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.tapCanonicalizeCmd(ctx, cmd); err != nil {
+		t.Fatalf("b.tapCanonicalizeCmd(ctx, cmd) = %v; want nil", err)
+	}
+
+	// File that still exists on disk must not be forgotten from HashFS.
+	fi, err := hfs.Stat(ctx, wsDir, existingRel)
+	if err != nil {
+		t.Fatalf("hfs.Stat(%q) = %v; want nil", existingRel, err)
+	}
+	if !slices.Equal(fi.CmdHash(), existingCmdHash) {
+		t.Errorf("hfs.Stat(%q).CmdHash() = %q; want %q (existing file was forgotten)", existingRel, fi.CmdHash(), existingCmdHash)
+	}
+
+	// File that was removed on disk must be forgotten from HashFS.
+	if _, err := hfs.Stat(ctx, wsDir, removedRel); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("hfs.Stat(%q) = %v; want %v", removedRel, err, fs.ErrNotExist)
+	}
+}
+
+func TestTapCanonicalizeCmd_PreservesExistingSymlinkOnDelete(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no symlink test on windows")
+	}
+
+	ctx := t.Context()
+	tmpdir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tmpdir)
+	t.Setenv("TMP", tmpdir)
+	wsDir := filepath.Join(dir, "workspace")
+	cartOut := filepath.Join(dir, "cart_out")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cartOut, "siso"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outLink := filepath.Join(wsDir, "out")
+	if err := os.Symlink(cartOut, outLink); err != nil {
+		t.Fatal(err)
+	}
+
+	inputAbs := filepath.Join(wsDir, "input.h")
+	if err := os.WriteFile(inputAbs, []byte("input"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outputAbs := filepath.Join(wsDir, "out/siso/output.o")
+	if err := os.WriteFile(outputAbs, []byte("output"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	removedLinkAbs := filepath.Join(wsDir, "removed_link.h")
+	if err := os.Symlink("input.h", removedLinkAbs); err != nil {
+		t.Fatal(err)
+	}
+
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hfs.Close(ctx)
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cache both symlinks (stamp out with a cmdhash so eviction is observable)
+	// and write an in-memory file under the symlinked out/.
+	outCmdHash := []byte("out-symlink-cmdhash")
+	if err := hfs.Symlink(ctx, wsDir, cartOut, "out", time.Now(), outCmdHash, nil); err != nil {
+		t.Fatalf("hfs.Symlink(out) = %v; want nil", err)
+	}
+	if fi, err := hfs.Stat(ctx, wsDir, "removed_link.h"); err != nil || fi.Target() != "input.h" {
+		t.Fatalf("hfs.Stat(removed_link.h) = %v, %v; want symlink to input.h", fi, err)
+	}
+	rspRel := path.New("out/siso/rsp.args")
+	rspContent := []byte("--args\n")
+	if err := hfs.WriteFile(ctx, wsDir, rspRel, rspContent, false, time.Now(), nil, nil); err != nil {
+		t.Fatalf("hfs.WriteFile(%q) = %v; want nil", rspRel, err)
+	}
+
+	// Remove removed_link.h from disk while out stays present on disk.
+	if err := os.Remove(removedLinkAbs); err != nil {
+		t.Fatal(err)
+	}
+
+	b := &Builder{
+		hashFS: hfs,
+		path:   NewPath(wsDir, "out/siso"),
+	}
+	cmd := &execute.Cmd{
+		WorkspaceRoot: wsDir,
+		WorkDir:       "out/siso",
+		Inputs:        []path.Path{path.New("input.h")},
+		Outputs:       []path.Path{path.New("out/siso/output.o")},
+		HashFS:        hfs,
+	}
+	cmd.InitOutputs()
+
+	if err := setTapResult(cmd,
+		[]string{inputAbs},
+		[]string{outputAbs},
+		[]string{outLink, removedLinkAbs},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.tapCanonicalizeCmd(ctx, cmd); err != nil {
+		t.Fatalf("b.tapCanonicalizeCmd(ctx, cmd) = %v; want nil", err)
+	}
+
+	// Symlink still present on disk must remain cached and keep children reachable.
+	fi, err := hfs.Stat(ctx, wsDir, "out")
+	if err != nil {
+		t.Fatalf("hfs.Stat(out) after tapCanonicalizeCmd = %v; want nil", err)
+	}
+	if fi.Target() != cartOut {
+		t.Errorf("hfs.Stat(out).Target() = %q; want %q", fi.Target(), cartOut)
+	}
+	if !slices.Equal(fi.CmdHash(), outCmdHash) {
+		t.Errorf("hfs.Stat(out).CmdHash() = %q; want %q (existing symlink was forgotten)", fi.CmdHash(), outCmdHash)
+	}
+	gotRsp, err := hfs.ReadFile(ctx, wsDir, rspRel)
+	if err != nil || string(gotRsp) != string(rspContent) {
+		t.Errorf("hfs.ReadFile(%q) = %q, %v; want %q, nil", rspRel, gotRsp, err, rspContent)
+	}
+
+	// Genuinely deleted symlink must be forgotten.
+	if _, err := hfs.Stat(ctx, wsDir, "removed_link.h"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("hfs.Stat(removed_link.h) = %v; want %v", err, fs.ErrNotExist)
+	}
+}
