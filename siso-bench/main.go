@@ -7,14 +7,15 @@
 //
 // Usage:
 //
-//	siso-bench --siso_binaries=/path/to/siso.old,/path/to/siso.new \
+//	siso-bench --siso_source=/path/to/build --siso_commits=A,B \
 //	  --project_source=/path/to/chromium/src --runs=6 --warmup_runs=1 \
 //	  -- -C out/Default base
 //
-// `siso ninja <args after -->` is run in --project_source for each binary
-// in --siso_binaries. Runs of different units are interleaved to reduce
-// the effect of drift (thermal throttling, caches, background load, ...)
-// on the comparison. The first binary is used as the baseline.
+// Every commit in --siso_commits is built from --siso_source, then
+// `siso ninja <args after -->` is run in --project_source for each of
+// them. Runs of different units are interleaved to reduce the effect of
+// drift (thermal throttling, caches, background load, ...) on the
+// comparison. The first commit is used as the baseline.
 package main
 
 import (
@@ -29,10 +30,13 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"go.chromium.org/build/siso-bench/internal/git"
 )
 
 var (
-	sisoBinaries  = flag.String("siso_binaries", "", "Comma-separated list of Siso binaries to compare. The first one is the baseline.")
+	sisoSource    = flag.String("siso_source", "", "Path to the Siso source checkout. Either the root of the build repository or its siso/ subdirectory.")
+	sisoCommits   = flag.String("siso_commits", "", "Comma-separated list of Siso git revisions to compare. The first one is the baseline.")
 	projectSource = flag.String("project_source", "", "Path to the project source tree to build, e.g. /path/to/chromium/src.")
 	runs          = flag.Int("runs", 6, "Number of measured runs per unit.")
 	warmupRuns    = flag.Int("warmup_runs", 1, "Number of unmeasured warmup runs per unit.")
@@ -50,7 +54,9 @@ type sample struct {
 
 // unit is a configuration to benchmark.
 type unit struct {
+	sisoCommit    string
 	sisoBinary    string
+	projectCommit string
 	projectSource string
 	samples       []sample
 }
@@ -72,9 +78,9 @@ func main() {
 }
 
 func run(ctx context.Context, sisoArgs []string) error {
-	if *sisoBinaries == "" || *projectSource == "" {
+	if *sisoSource == "" || *sisoCommits == "" || *projectSource == "" {
 		flag.Usage()
-		return errors.New("--siso_binaries and --project_source are required")
+		return errors.New("--siso_source, --siso_commits and --project_source are required")
 	}
 	if *runs < 1 {
 		return errors.New("--runs must be >= 1")
@@ -87,27 +93,76 @@ func run(ctx context.Context, sisoArgs []string) error {
 	if err != nil {
 		return err
 	}
+	// Check this before spending time on building Siso.
+	fi, err := os.Stat(project)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("--project_source %s is not a directory", project)
+	}
+	binDir, err := os.MkdirTemp("", "siso-bench-bin-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(binDir)
+	builder, err := newSisoBuilder(ctx, *sisoSource, binDir)
+	if err != nil {
+		return err
+	}
 
-	var units []*unit
-	for bin := range strings.SplitSeq(*sisoBinaries, ",") {
-		bin = strings.TrimSpace(bin)
-		if bin == "" {
+	// Resolve the Siso commits.
+	var commits []git.Commit
+	for rev := range strings.SplitSeq(*sisoCommits, ",") {
+		rev = strings.TrimSpace(rev)
+		if rev == "" {
 			continue
 		}
-		abs, err := filepath.Abs(bin)
+		c, err := builder.repo.ResolveCommit(ctx, rev)
 		if err != nil {
 			return err
 		}
-		if _, err := os.Stat(abs); err != nil {
+		commits = append(commits, c)
+	}
+	if len(commits) == 0 {
+		return errors.New("no commits in --siso_commits")
+	}
+	for _, c := range commits[1:] {
+		ok, err := builder.repo.IsAncestor(ctx, commits[0], c)
+		if err != nil {
 			return err
 		}
+		if !ok {
+			fmt.Fprintf(os.Stderr, "warning: baseline %.12s is not an ancestor of %.12s; is --siso_commits in the intended order?\n", commits[0], c)
+		}
+	}
+
+	// The project doesn't have to be a git checkout.
+	projectCommit, err := headCommit(ctx, project)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: failed to get project commit: %v\n", err)
+		projectCommit = "unknown"
+	}
+
+	// Build Siso binaries.
+	built := make(map[git.Commit]string)
+	var units []*unit
+	for _, c := range commits {
+		bin, ok := built[c]
+		if !ok {
+			var err error
+			bin, err = builder.build(ctx, c)
+			if err != nil {
+				return err
+			}
+			built[c] = bin
+		}
 		units = append(units, &unit{
-			sisoBinary:    abs,
+			sisoCommit:    c.String(),
+			sisoBinary:    bin,
+			projectCommit: projectCommit,
 			projectSource: project,
 		})
-	}
-	if len(units) == 0 {
-		return errors.New("no binaries in --siso_binaries")
 	}
 
 	var logDir string
@@ -133,7 +188,7 @@ func run(ctx context.Context, sisoArgs []string) error {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(os.Stderr, "[Unit #%d] warmup %d/%d: %s\n", ui, i+1, *warmupRuns, s)
+			fmt.Fprintf(os.Stderr, "[Unit #%d %.12s] warmup %d/%d: %s\n", ui, u.sisoCommit, i+1, *warmupRuns, s)
 		}
 	}
 	for i := range *runs {
@@ -143,7 +198,7 @@ func run(ctx context.Context, sisoArgs []string) error {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(os.Stderr, "[Unit #%d] run %d/%d: %s\n", ui, i+1, *runs, s)
+			fmt.Fprintf(os.Stderr, "[Unit #%d %.12s] run %d/%d: %s\n", ui, u.sisoCommit, i+1, *runs, s)
 			u.samples = append(u.samples, s)
 		}
 	}
@@ -151,6 +206,18 @@ func run(ctx context.Context, sisoArgs []string) error {
 	fmt.Println()
 	printSamples(os.Stdout, units)
 	return nil
+}
+
+func headCommit(ctx context.Context, dir string) (string, error) {
+	repo, err := git.Open(ctx, dir)
+	if err != nil {
+		return "", err
+	}
+	c, err := repo.ResolveCommit(ctx, "HEAD")
+	if err != nil {
+		return "", err
+	}
+	return c.String(), nil
 }
 
 // printSamples prints all measured samples. units[0] is the baseline.
@@ -161,7 +228,8 @@ func printSamples(w io.Writer, units []*unit) {
 		if i == 0 {
 			baseline = " (baseline)"
 		}
-		fmt.Fprintf(w, "[Unit #%d] Siso binary: %s, Project source: %s%s\n", i, u.sisoBinary, u.projectSource, baseline)
+		fmt.Fprintf(w, "[Unit #%d] Siso commit: %s, Project commit: %s, Project source: %s%s\n",
+			i, u.sisoCommit, u.projectCommit, u.projectSource, baseline)
 		for j, s := range u.samples {
 			fmt.Fprintf(w, "  run %d: %s\n", j+1, s)
 		}

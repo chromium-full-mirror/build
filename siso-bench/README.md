@@ -3,10 +3,10 @@
 siso-bench is a **prototype** tool for comparing the performance of different
 Siso binaries building the same project.
 
-It runs `siso ninja` with each given Siso binary on the same project source,
-interleaving the runs to reduce the effect of drift (thermal throttling,
-caches, background load, ...), and reports wall/user/system time and peak
-memory of each run.
+It builds Siso at each given commit, then runs `siso ninja` with each of them
+on the same project source, interleaving the runs to reduce the effect of drift
+(thermal throttling, caches, background load, ...), and reports
+wall/user/system time and peak memory of each run.
 
 Unlike [bench](../bench), which benchmarks Chromium builds across Chromium
 commits, siso-bench keeps the project fixed and compares Siso versions.
@@ -14,12 +14,12 @@ commits, siso-bench keeps the project fixed and compares Siso versions.
 ## Usage
 
 ```
-go run . --siso_binaries=/path/to/siso.old,/path/to/siso.new \
+go run . --siso_source=/path/to/build --siso_commits=A,B \
   --project_source=/path/to/chromium/src --runs=6 --warmup_runs=1 \
   -- -C out/Default base
 ```
 
-The first binary is used as the baseline. Run `go run . --help` for all flags.
+The first commit is used as the baseline. Run `go run . --help` for all flags.
 
 Note: By default, Siso output is redirected to log files instead of a TTY.
 Siso enables `-fast_nop`, `-fast_local`, `-fast_last_failure`, and `-fast_exit`
