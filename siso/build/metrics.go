@@ -307,10 +307,17 @@ func (m *StepMetric) copyExecResult(src *StepMetric) {
 	m.Outputs = src.Outputs
 	m.CmdHash = src.CmdHash
 	m.Digest = src.Digest
+	m.QueueTime = src.QueueTime
+	m.ExecStartTime = src.ExecStartTime
+	m.InputFetchTime = src.InputFetchTime
+	m.OutputUploadTime = src.OutputUploadTime
+	m.WorkerTime = src.WorkerTime
+	m.WorkerPool = src.WorkerPool
 
 	// Fields set during command execution.
 	m.ExecTime = src.ExecTime
 	m.ActionStartTime = src.ActionStartTime
+	m.Sandbox = src.Sandbox
 	m.Cached = src.Cached
 	m.CacheWrite = src.CacheWrite
 	m.CacheWriteErr = src.CacheWriteErr

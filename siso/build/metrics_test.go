@@ -332,3 +332,74 @@ func TestUpdateStepMetricsFromTrace_Filtering(t *testing.T) {
 		t.Errorf("updateFromTrace metrics diff -want +got:\n%s", diff)
 	}
 }
+
+func TestStepMetricCopyExecResult(t *testing.T) {
+	dst := StepMetric{
+		StepID:           "step-1",
+		Racing:           true,
+		RacingWinner:     "local",
+		IsLocal:          true,
+		WeightedDuration: IntervalMetric(9 * time.Second),
+		WorkerPool:       "stale-remote-pool",
+	}
+	src := StepMetric{
+		Inputs:           42,
+		Outputs:          []string{"out/foo.o"},
+		CmdHash:          "cmdhash",
+		Digest:           "digest/123",
+		QueueTime:        IntervalMetric(120 * time.Millisecond),
+		ExecStartTime:    IntervalMetric(15 * time.Second),
+		InputFetchTime:   IntervalMetric(50 * time.Millisecond),
+		OutputUploadTime: IntervalMetric(30 * time.Millisecond),
+		WorkerTime:       IntervalMetric(4 * time.Second),
+		WorkerPool:       "",
+		ExecTime:         IntervalMetric(3 * time.Second),
+		ActionStartTime:  IntervalMetric(14 * time.Second),
+		Sandbox:          true,
+		Cached:           false,
+		CacheWrite:       true,
+		CacheWriteErr:    false,
+		MaxRSS:           123456,
+		Majflt:           7,
+		Inblock:          8,
+		Oublock:          9,
+		Utime:            IntervalMetric(2 * time.Second),
+		Stime:            IntervalMetric(500 * time.Millisecond),
+		WeightedDuration: 0, // Must NOT overwrite dst.WeightedDuration.
+	}
+
+	dst.copyExecResult(&src)
+
+	want := StepMetric{
+		StepID:           "step-1",
+		Racing:           true,
+		RacingWinner:     "local",
+		IsLocal:          true,
+		WeightedDuration: IntervalMetric(9 * time.Second),
+		Inputs:           42,
+		Outputs:          []string{"out/foo.o"},
+		CmdHash:          "cmdhash",
+		Digest:           "digest/123",
+		QueueTime:        IntervalMetric(120 * time.Millisecond),
+		ExecStartTime:    IntervalMetric(15 * time.Second),
+		InputFetchTime:   IntervalMetric(50 * time.Millisecond),
+		OutputUploadTime: IntervalMetric(30 * time.Millisecond),
+		WorkerTime:       IntervalMetric(4 * time.Second),
+		WorkerPool:       "",
+		ExecTime:         IntervalMetric(3 * time.Second),
+		ActionStartTime:  IntervalMetric(14 * time.Second),
+		Sandbox:          true,
+		Cached:           false,
+		CacheWrite:       true,
+		CacheWriteErr:    false,
+		MaxRSS:           123456,
+		Majflt:           7,
+		Inblock:          8,
+		Oublock:          9,
+		Utime:            IntervalMetric(2 * time.Second),
+		Stime:            IntervalMetric(500 * time.Millisecond),
+	}
+	if diff := cmp.Diff(want, dst, cmp.AllowUnexported(StepMetric{})); diff != "" {
+		t.Errorf("copyExecResult diff -want +got:\n%s", diff)
+	}
+}

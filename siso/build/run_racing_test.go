@@ -1254,3 +1254,58 @@ func TestExecLocal_NonRacingFlushesInputsBeforeSemaphore(t *testing.T) {
 		})
 	}
 }
+
+// TestRunRacing_LocalWinsCopiesExecStartAndQueueTime verifies that when the
+// local racer wins, ExecStartTime and QueueTime recorded by the local clone's
+// done() are copied onto the original step's metrics.
+func TestRunRacing_LocalWinsCopiesExecStartAndQueueTime(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test runs /bin/sh")
+	}
+	ctx := t.Context()
+	neverReady := make(chan struct{})
+	fakere := &reapitest.Fake{
+		ExecuteFunc: remoteSucceedsAfter(ctx, neverReady, []byte("remote")),
+	}
+	env := newRacingTestEnv(t, fakere)
+	b := env.newBuilder(t, nil)
+
+	// Hold the local slot briefly so QueueTime is deterministically > 0.
+	_, releaseLocal, err := b.localSema.WaitAcquire(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer releaseLocal(nil)
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for b.localSema.NumWaits() == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(15 * time.Millisecond):
+		}
+	}()
+
+	step := newRacingTestStep(newShRacingCmd(env, "printf local > stubs.jar"), []string{"stubs.jar"})
+	if err := b.runRacing(ctx, step); err != nil {
+		t.Fatalf("runRacing=%v; want nil", err)
+	}
+	if got, want := step.metrics.RacingWinner, "local"; got != want {
+		t.Errorf("RacingWinner=%q; want %q", got, want)
+	}
+	if step.metrics.QueueTime <= 0 {
+		t.Errorf("QueueTime=%v; want > 0", time.Duration(step.metrics.QueueTime))
+	}
+	if step.metrics.ExecStartTime <= 0 {
+		t.Errorf("ExecStartTime=%v; want > 0", time.Duration(step.metrics.ExecStartTime))
+	}
+	if step.metrics.ExecTime <= 0 {
+		t.Errorf("ExecTime=%v; want > 0", time.Duration(step.metrics.ExecTime))
+	}
+}
