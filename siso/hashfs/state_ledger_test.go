@@ -21,7 +21,14 @@ import (
 
 func TestBuildLabelLedger_PersistenceAndValidation(t *testing.T) {
 	ctx := t.Context()
-	dir := t.TempDir()
+	// HashFS stores entries under their symlink-resolved path (production
+	// resolves the exec root, see ninjabuild.InitDir), while the ledger
+	// is keyed by the given path. Resolve the temp dir, which is a symlink
+	// on macOS (/var -> /private/var), so both agree.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. Create physical files so they are valid active entries when HashFS loads.
 	// HashFS SetState uses Lstat on the local disk.
