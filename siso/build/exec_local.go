@@ -43,22 +43,33 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 	ensureExpanded(ctx, b, step)
 	sandbox, sandboxOption := b.selectSandbox(ctx, step)
 	clog.Infof(ctx, "exec local %s sandbox:%s", step.cmd.Desc, sandbox)
-	step.setPhase(stepInput)
-	err := b.prepareLocalInputs(ctx, step)
-	if err != nil && !experiments.Enabled("ignore-missing-local-inputs", "step %s missing inputs: %v", step, err) {
-		return err
-	}
-	if experiments.Enabled("disable-ensure-output-dirs", "") {
-		// disable-ensure-output-dirs doesn't create out dirs during
-		// scheduling, so that it needs to make sure output dirs
-		// before each local exec.
-		err := b.prepareLocalOutdirs(ctx, step)
-		if err != nil {
+	prepareLocal := func(ctx context.Context) error {
+		step.setPhase(stepInput)
+		if err := b.prepareLocalInputs(ctx, step); err != nil && !experiments.Enabled("ignore-missing-local-inputs", "step %s missing inputs: %v", step, err) {
 			return err
 		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if experiments.Enabled("disable-ensure-output-dirs", "") {
+			// disable-ensure-output-dirs doesn't create out dirs during
+			// scheduling, so that it needs to make sure output dirs
+			// before each local exec.
+			if err := b.prepareLocalOutdirs(ctx, step); err != nil {
+				return err
+			}
+		}
+		return b.resetDirOutputs(ctx, step)
 	}
-	if err := b.resetDirOutputs(ctx, step); err != nil {
-		return err
+	// Defer input materialization until after acquiring the local semaphore
+	// only when racing so remote winners cancel queued local racers without
+	// flushing inputs to disk, while non-racing and fallback steps still overlap
+	// CAS downloads with narrow local pools (e.g. pool=link).
+	deferPrepare := step.metrics.Racing && !step.metrics.Fallback
+	if !deferPrepare {
+		if err := prepareLocal(ctx); err != nil {
+			return err
+		}
 	}
 
 	stateMessage := "local exec"
@@ -137,7 +148,13 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 	var started time.Time
 	var dur time.Duration
 	step.setPhase(phase.wait())
-	err = sema.Do(ctx, step.weight, func(ctx context.Context) error {
+	err := sema.Do(ctx, step.weight, func(ctx context.Context) error {
+		acquiredTime := time.Now()
+		if deferPrepare {
+			if err := prepareLocal(ctx); err != nil {
+				return err
+			}
+		}
 		clog.Infof(ctx, "step state: %s", stateMessagePrefix+stateMessage)
 		step.setPhase(phase)
 		if step.cmd.Console {
@@ -163,10 +180,13 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 				result.ExecutionMetadata = &rpb.ExecutedActionMetadata{}
 			}
 			result.ExecutionMetadata.QueuedTimestamp = timestamppb.New(queueTime)
+			if result.ExecutionMetadata.WorkerStartTimestamp == nil {
+				result.ExecutionMetadata.WorkerStartTimestamp = timestamppb.New(acquiredTime)
+			}
 		}
 		return err
 	})
-	if !errors.Is(err, context.Canceled) {
+	if !started.IsZero() && !errors.Is(err, context.Canceled) {
 		logLocalExec := b.logLocalExec
 		if le, ok := executor.(interface {
 			logLocalExec(context.Context, *Step, time.Duration) error

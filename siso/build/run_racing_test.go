@@ -1111,3 +1111,146 @@ func TestRunRacing_LocalFailure_DoesNotWaitForRemote(t *testing.T) {
 		t.Errorf("metrics.Fallback=true; want false")
 	}
 }
+
+// TestRunRacing_RemoteWinsWhileLocalQueuedSkipsLocalInputFlush verifies that a
+// racing local goroutine waits for b.localSema before flushing inputs to local
+// disk, so when the remote racer wins while local is still queued, no local
+// input flush occurs.
+func TestRunRacing_RemoteWinsWhileLocalQueuedSkipsLocalInputFlush(t *testing.T) {
+	ctx := t.Context()
+	content := []byte("remote result")
+	inContent := []byte("in-memory-only input")
+	fakere := &reapitest.Fake{
+		ExecuteFunc: func(fakere *reapitest.Fake, action *rpb.Action) (*rpb.ActionResult, error) {
+			dg, err := fakere.Put(ctx, content)
+			if err != nil {
+				return nil, err
+			}
+			return &rpb.ActionResult{
+				ExitCode: 0,
+				OutputFiles: []*rpb.OutputFile{
+					{
+						Path:   "stubs.jar",
+						Digest: dg,
+					},
+				},
+			}, nil
+		},
+	}
+	env := newRacingTestEnv(t, fakere)
+	now := time.Now()
+	if err := env.hashFS.Update(ctx, env.dir, []hashfs.UpdateEntry{{
+		Name: "in.txt",
+		Entry: &merkletree.Entry{
+			Name: "in.txt",
+			Data: blob.FromBytes(digest.SHA256, "in.txt", inContent),
+		},
+		Mode:        0644,
+		ModTime:     now,
+		UpdatedTime: now,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// Sanity check: in.txt is only in HashFS, not on disk.
+	if _, err := os.Stat(filepath.Join(env.dir, "in.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("precondition failed: in.txt stat err = %v; want ErrNotExist", err)
+	}
+
+	b := env.newBuilder(t, nil)
+	// Hold the single local slot so the racing local goroutine stays queued
+	// until remote wins and cancels it.
+	_, releaseLocal, err := b.localSema.WaitAcquire(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseLocal(nil)
+
+	cmd := newShRacingCmd(env, "cat in.txt > stubs.jar")
+	cmd.Inputs = []path.Path{"in.txt"}
+	step := newRacingTestStep(cmd, []string{"stubs.jar"})
+
+	if err := b.runRacing(ctx, step); err != nil {
+		t.Fatalf("runRacing=%v; want nil", err)
+	}
+	if got, want := step.metrics.RacingWinner, "remote"; got != want {
+		t.Errorf("RacingWinner=%q; want %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(env.dir, "in.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("in.txt was flushed to disk while local racer was queued (stat err=%v; want ErrNotExist)", err)
+	}
+}
+
+// TestExecLocal_NonRacingFlushesInputsBeforeSemaphore verifies that non-racing
+// and fallback local steps continue preparing inputs before acquiring the local
+// semaphore so CAS downloads overlap with narrow local pools.
+func TestExecLocal_NonRacingFlushesInputsBeforeSemaphore(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		racing   bool
+		fallback bool
+	}{
+		{name: "non_racing", racing: false, fallback: false},
+		{name: "racing_fallback", racing: true, fallback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			env := newRacingTestEnv(t, &reapitest.Fake{})
+			now := time.Now()
+			if err := env.hashFS.Update(ctx, env.dir, []hashfs.UpdateEntry{{
+				Name: "in.txt",
+				Entry: &merkletree.Entry{
+					Name: "in.txt",
+					Data: blob.FromBytes(digest.SHA256, "in.txt", []byte("in-memory-only input")),
+				},
+				Mode:        0644,
+				ModTime:     now,
+				UpdatedTime: now,
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(env.dir, "in.txt")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("precondition failed: in.txt stat err = %v; want ErrNotExist", err)
+			}
+
+			b := env.newBuilder(t, nil)
+			_, releaseLocal, err := b.localSema.WaitAcquire(ctx, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer releaseLocal(nil)
+
+			cmd := newShRacingCmd(env, "cat in.txt > stubs.jar")
+			cmd.Inputs = []path.Path{"in.txt"}
+			step := newRacingTestStep(cmd, []string{"stubs.jar"})
+			step.metrics.Racing = tc.racing
+			step.metrics.Fallback = tc.fallback
+
+			execCtx, execCancel := context.WithCancel(ctx)
+			defer execCancel()
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- b.execLocal(execCtx, step)
+			}()
+
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			for b.localSema.NumWaits() == 0 {
+				select {
+				case err := <-errCh:
+					t.Fatalf("execLocal returned before queuing on localSema: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-ticker.C:
+				}
+			}
+
+			if _, err := os.Stat(filepath.Join(env.dir, "in.txt")); err != nil {
+				t.Errorf("in.txt was not flushed to disk before acquiring localSema: %v", err)
+			}
+			execCancel()
+			if err := <-errCh; !errors.Is(err, context.Canceled) {
+				t.Errorf("execLocal err = %v; want context.Canceled", err)
+			}
+		})
+	}
+}
