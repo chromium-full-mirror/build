@@ -1215,6 +1215,33 @@ func NewContext(ctx context.Context, rmd *rpb.RequestMetadata) context.Context {
 	return metadata.NewOutgoingContext(ctx, md)
 }
 
+// PropagateMetadata returns a context derived from dst carrying outgoing gRPC
+// metadata (such as REAPI RequestMetadata) and OpenTelemetry span context from
+// src, replacing shared metadata keys rather than appending so servers never
+// receive duplicate RequestMetadata entries.
+func PropagateMetadata(dst, src context.Context) context.Context {
+	srcMD, _ := metadata.FromOutgoingContext(src)
+	return setMetadata(dst, srcMD, oteltrace.SpanContextFromContext(src))
+}
+
+func setMetadata(dst context.Context, srcMD metadata.MD, sc oteltrace.SpanContext) context.Context {
+	if len(srcMD) > 0 {
+		if dstMD, ok := metadata.FromOutgoingContext(dst); ok && len(dstMD) > 0 {
+			md := dstMD.Copy()
+			for k, v := range srcMD {
+				md.Set(k, v...)
+			}
+			dst = metadata.NewOutgoingContext(dst, md)
+		} else {
+			dst = metadata.NewOutgoingContext(dst, srcMD.Copy())
+		}
+	}
+	if sc.IsValid() {
+		dst = oteltrace.ContextWithSpanContext(dst, sc)
+	}
+	return dst
+}
+
 // MaxRetries returns the configured maximum number of retries.
 func (c *Client) MaxRetries() int {
 	return c.opt.MaxRetries

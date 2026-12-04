@@ -16,13 +16,16 @@ import (
 	"time"
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"go.chromium.org/build/hashigo/digest"
@@ -455,5 +458,114 @@ func TestByteStreamRead_NoCanceledOnSuccess(t *testing.T) {
 
 	if got := cc.canceled.Load(); got != 0 {
 		t.Errorf("ByteStream.Read completed with %d Canceled errors, want 0", got)
+	}
+}
+
+func TestPropagateMetadata_ReplacesSharedKeysAndPreservesOthers(t *testing.T) {
+	dst := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("dst-only", "keep"))
+	dst = reapi.NewContext(dst, &rpb.RequestMetadata{
+		ToolInvocationId: "base-inv",
+	})
+
+	wantRMD := &rpb.RequestMetadata{
+		ActionId:         "action-1",
+		ToolInvocationId: "step-inv",
+		ActionMnemonic:   "cxx",
+	}
+	src := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("src-only", "added"))
+	src = reapi.NewContext(src, wantRMD)
+
+	wantSC := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
+		TraceID:    oteltrace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:     oteltrace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+		TraceFlags: oteltrace.FlagsSampled,
+	})
+	src = oteltrace.ContextWithSpanContext(src, wantSC)
+
+	got := reapi.PropagateMetadata(dst, src)
+
+	md, ok := metadata.FromOutgoingContext(got)
+	if !ok {
+		t.Fatal("FromOutgoingContext(got) = false; want true")
+	}
+	vals := md.Get(reapi.RequestMetadataKey)
+	if len(vals) != 1 {
+		t.Fatalf("%s entries = %d; want 1", reapi.RequestMetadataKey, len(vals))
+	}
+	gotRMD := &rpb.RequestMetadata{}
+	if err := proto.Unmarshal([]byte(vals[0]), gotRMD); err != nil {
+		t.Fatalf("proto.Unmarshal RequestMetadata: %v", err)
+	}
+	if gotRMD.GetActionId() != wantRMD.ActionId ||
+		gotRMD.GetToolInvocationId() != wantRMD.ToolInvocationId ||
+		gotRMD.GetActionMnemonic() != wantRMD.ActionMnemonic {
+		t.Errorf("RequestMetadata = %v; want fields from %v", gotRMD, wantRMD)
+	}
+	if gotDstOnly := md.Get("dst-only"); len(gotDstOnly) != 1 || gotDstOnly[0] != "keep" {
+		t.Errorf("dst-only = %q; want [keep]", gotDstOnly)
+	}
+	if gotSrcOnly := md.Get("src-only"); len(gotSrcOnly) != 1 || gotSrcOnly[0] != "added" {
+		t.Errorf("src-only = %q; want [added]", gotSrcOnly)
+	}
+	if gotSC := oteltrace.SpanContextFromContext(got); !gotSC.Equal(wantSC) {
+		t.Errorf("SpanContext = %v; want %v", gotSC, wantSC)
+	}
+}
+
+func TestPropagateMetadata_EmptyDst(t *testing.T) {
+	dst := t.Context()
+	src := reapi.NewContext(t.Context(), &rpb.RequestMetadata{
+		ActionId: "action-empty-dst",
+	})
+
+	got := reapi.PropagateMetadata(dst, src)
+
+	md, ok := metadata.FromOutgoingContext(got)
+	if !ok {
+		t.Fatal("FromOutgoingContext(got) = false; want true")
+	}
+	vals := md.Get(reapi.RequestMetadataKey)
+	if len(vals) != 1 {
+		t.Fatalf("%s entries = %d; want 1", reapi.RequestMetadataKey, len(vals))
+	}
+	gotRMD := &rpb.RequestMetadata{}
+	if err := proto.Unmarshal([]byte(vals[0]), gotRMD); err != nil {
+		t.Fatalf("proto.Unmarshal RequestMetadata: %v", err)
+	}
+	if gotRMD.GetActionId() != "action-empty-dst" {
+		t.Errorf("ActionId = %q; want %q", gotRMD.GetActionId(), "action-empty-dst")
+	}
+}
+
+func TestPropagateMetadata_EmptySrcPreservesDst(t *testing.T) {
+	dst := reapi.NewContext(t.Context(), &rpb.RequestMetadata{
+		ToolInvocationId: "keep-inv",
+	})
+	wantSC := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
+		TraceID:    oteltrace.TraceID{9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6},
+		SpanID:     oteltrace.SpanID{8, 7, 6, 5, 4, 3, 2, 1},
+		TraceFlags: oteltrace.FlagsSampled,
+	})
+	dst = oteltrace.ContextWithSpanContext(dst, wantSC)
+
+	got := reapi.PropagateMetadata(dst, t.Context())
+
+	md, ok := metadata.FromOutgoingContext(got)
+	if !ok {
+		t.Fatal("FromOutgoingContext(got) = false; want true")
+	}
+	vals := md.Get(reapi.RequestMetadataKey)
+	if len(vals) != 1 {
+		t.Fatalf("%s entries = %d; want 1", reapi.RequestMetadataKey, len(vals))
+	}
+	gotRMD := &rpb.RequestMetadata{}
+	if err := proto.Unmarshal([]byte(vals[0]), gotRMD); err != nil {
+		t.Fatalf("proto.Unmarshal RequestMetadata: %v", err)
+	}
+	if gotRMD.GetToolInvocationId() != "keep-inv" {
+		t.Errorf("ToolInvocationId = %q; want %q", gotRMD.GetToolInvocationId(), "keep-inv")
+	}
+	if gotSC := oteltrace.SpanContextFromContext(got); !gotSC.Equal(wantSC) {
+		t.Errorf("SpanContext = %v; want %v", gotSC, wantSC)
 	}
 }

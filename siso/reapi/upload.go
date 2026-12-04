@@ -148,26 +148,10 @@ func (u *uploader) submit(ctx context.Context, ds *blob.Store, newBlobs map[dige
 
 // process runs one upload request.
 func (u *uploader) process(ctx context.Context, req *uploadRequest) {
-	if len(req.md) > 0 {
-		// Merge onto u.ctx's outgoing metadata, replacing shared keys
-		// (such as requestmetadata-bin) rather than appending so we
-		// never send duplicate RequestMetadata entries.
-		md, ok := metadata.FromOutgoingContext(ctx)
-		if !ok {
-			md = req.md
-		} else {
-			md = md.Copy()
-			for k, v := range req.md {
-				md.Set(k, v...)
-			}
-		}
-		ctx = metadata.NewOutgoingContext(ctx, md)
-	} else {
+	if len(req.md) == 0 {
 		clog.Errorf(ctx, "no metadata in uploadRequest")
 	}
-	if req.spanCtx.IsValid() {
-		ctx = oteltrace.ContextWithSpanContext(ctx, req.spanCtx)
-	}
+	ctx = setMetadata(ctx, req.md, req.spanCtx)
 	ctx, span := trace.NewSpan(ctx, "upload-op")
 	defer span.Close(nil)
 	span.SetAttr("upload", len(req.ops))
