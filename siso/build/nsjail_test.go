@@ -30,8 +30,8 @@ func TestNewNSJailExecutor_DefaultDirs(t *testing.T) {
 		{
 			name:             "default_when_unset",
 			extraConfig:      nil,
-			wantPublicDirs:   nil,
-			wantWritableDirs: nil,
+			wantPublicDirs:   []string{},
+			wantWritableDirs: []string{},
 		},
 		{
 			name: "only_default_readable_dirs_set_replaces_both_default_lists",

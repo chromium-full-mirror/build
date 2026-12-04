@@ -88,37 +88,37 @@ func TestLandlockExecutor_OutputDirs(t *testing.T) {
 			name:          "exact_duplicates",
 			outputs:       []string{"out/gen/foo.h", "out/gen/bar.h"},
 			workspaceRoot: "/workspace",
-			wantRWDirs:    []string{"/workspace/out/gen", "/tmp", "/dev", "/proc"},
+			wantRWDirs:    []string{"/workspace/out/gen", "/tmp"},
 		},
 		{
 			name:          "ancestor_first_descendant_later",
 			outputs:       []string{"out/gen/foo.h", "out/gen/sub/bar.h", "out/gen/sub/nested/baz.h"},
 			workspaceRoot: "/workspace",
-			wantRWDirs:    []string{"/workspace/out/gen", "/tmp", "/dev", "/proc"},
+			wantRWDirs:    []string{"/workspace/out/gen", "/tmp"},
 		},
 		{
 			name:          "descendant_first_ancestor_later",
 			outputs:       []string{"out/gen/sub/bar.h", "out/gen/sub2/baz.h", "out/gen/foo.h"},
 			workspaceRoot: "/workspace",
-			wantRWDirs:    []string{"/workspace/out/gen", "/tmp", "/dev", "/proc"},
+			wantRWDirs:    []string{"/workspace/out/gen", "/tmp"},
 		},
 		{
 			name:          "deep_hierarchy",
 			outputs:       []string{"a/b/c/d/e.o", "a/b/c/d.o", "a/b.o"},
 			workspaceRoot: "/workspace",
-			wantRWDirs:    []string{"/workspace/a", "/tmp", "/dev", "/proc"},
+			wantRWDirs:    []string{"/workspace/a", "/tmp"},
 		},
 		{
 			name:          "multiple_independent_trees",
 			outputs:       []string{"tree1/sub1/a.o", "tree2/sub2/sub3/b.o", "tree1/c.o", "tree2/sub2/d.o"},
 			workspaceRoot: "/workspace",
-			wantRWDirs:    []string{"/workspace/tree1", "/workspace/tree2/sub2", "/tmp", "/dev", "/proc"},
+			wantRWDirs:    []string{"/workspace/tree1", "/workspace/tree2/sub2", "/tmp"},
 		},
 		{
 			name:          "workspace_root_under_tmp_does_not_grant_tmp",
 			outputs:       []string{"out/gen/foo.h"},
 			workspaceRoot: "/tmp/my_test_workspace",
-			wantRWDirs:    []string{"/tmp/my_test_workspace/out/gen", "/dev", "/proc"},
+			wantRWDirs:    []string{"/tmp/my_test_workspace/out/gen"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -155,16 +155,8 @@ func TestLandlockExecutor_DefaultDirs(t *testing.T) {
 		{
 			name:          "default_when_unset",
 			sandboxConfig: nil,
-			wantRODirs: []string{
-				"/bin",
-				"/lib",
-				"/lib64",
-				"/usr/bin",
-				"/usr/lib",
-				"/usr/lib32",
-				"/usr/lib64",
-			},
-			wantRWDirs: []string{"/workspace/out/gen", "/tmp", "/dev", "/proc"},
+			wantRODirs:    []string{},
+			wantRWDirs:    []string{"/workspace/out/gen", "/tmp"},
 		},
 		{
 			name: "only_default_readable_dirs_set_replaces_both_default_lists",

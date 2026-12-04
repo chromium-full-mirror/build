@@ -11,6 +11,8 @@ def init(ctx):
         step_config = json.encode({
             "sandbox": {
                 "backend": "landlock",
+                "default_readable_dirs": "/bin:/lib:/lib64:/usr/bin:/usr/lib:/usr/lib32:/usr/lib64",
+                "default_writable_dirs": "/dev:/proc",
             },
         }),
         filegroups = {},

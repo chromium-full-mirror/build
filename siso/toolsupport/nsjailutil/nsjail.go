@@ -132,18 +132,6 @@ func New(ctx context.Context, fsys fs.FS, req Request) (_ *NSJail, err error) {
 	// TODO: Consider adding customizable env vars in the ninja file.
 	jail.config.Envar = append(jail.config.Envar, "TMPDIR=/tmp")
 
-	if req.PublicDirs == nil && req.WritableDirs == nil {
-		req.PublicDirs = []string{
-			"/bin",
-			"/lib",
-			"/lib64",
-			"/usr/bin",
-			"/usr/lib",
-			"/usr/lib32",
-			"/usr/lib64",
-			"/dev",
-		}
-	}
 	if paths := os.Getenv("SISO_NSJAIL_PUBLIC_DIRS"); paths != "" {
 		seen := make(map[string]bool)
 		for _, path := range filepath.SplitList(paths) {

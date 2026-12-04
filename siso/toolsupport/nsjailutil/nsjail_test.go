@@ -86,7 +86,7 @@ func TestNew_PublicAndWritableDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("default_mounts_when_unset", func(t *testing.T) {
+	t.Run("no_default_mounts_when_unset", func(t *testing.T) {
 		req := Request{
 			ExePath:       "/bin/true",
 			JailRootDir:   jailRoot,
@@ -106,8 +106,8 @@ func TestNew_PublicAndWritableDirs(t *testing.T) {
 				foundBin = true
 			}
 		}
-		if !foundBin {
-			t.Errorf("expected /bin read-only mount by default, got mounts: %v", jail.config.Mount)
+		if foundBin {
+			t.Errorf("expected no /bin read-only mount by default, got mounts: %v", jail.config.Mount)
 		}
 	})
 

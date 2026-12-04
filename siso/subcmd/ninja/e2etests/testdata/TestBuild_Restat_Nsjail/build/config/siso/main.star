@@ -14,6 +14,7 @@ def init(ctx):
                 "nsjail_path": "nsjail",
                 "nsjail_workdir": ".nsjail_workdir",
                 "nsjail_outdir": "out/siso",
+                "default_readable_dirs": "/bin:/lib:/lib64:/usr/bin:/usr/lib:/usr/lib32:/usr/lib64:/dev",
             },
         }),
         filegroups = {},

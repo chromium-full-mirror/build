@@ -35,29 +35,8 @@ type landlockExecutor struct {
 var _ execute.Executor = (*landlockExecutor)(nil)
 
 func newLandlockExecutor(executor execute.Executor, sandboxConfig map[string]string) *landlockExecutor {
-	var defaultReadableDirs []string
-	var defaultWritableDirs []string
-	_, hasReadable := sandboxConfig["default_readable_dirs"]
-	_, hasWritable := sandboxConfig["default_writable_dirs"]
-	if hasReadable || hasWritable {
-		defaultReadableDirs = splitDirs(sandboxConfig["default_readable_dirs"])
-		defaultWritableDirs = splitDirs(sandboxConfig["default_writable_dirs"])
-	} else {
-		// /dev/null and some /proc files need to be writable
-		defaultWritableDirs = []string{
-			"/dev",
-			"/proc",
-		}
-		defaultReadableDirs = []string{
-			"/bin",
-			"/lib",
-			"/lib64",
-			"/usr/bin",
-			"/usr/lib",
-			"/usr/lib32",
-			"/usr/lib64",
-		}
-	}
+	defaultReadableDirs := splitDirs(sandboxConfig["default_readable_dirs"])
+	defaultWritableDirs := splitDirs(sandboxConfig["default_writable_dirs"])
 	return &landlockExecutor{
 		innerExecutor: executor,
 		// Users can provide a custom tool to do the landlocking.
