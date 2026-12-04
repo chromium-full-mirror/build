@@ -52,17 +52,17 @@ func newNSJailExecutor(ctx context.Context, b *Builder, executor execute.Executo
 	if log.V(1) {
 		clog.Infof(ctx, "use nsjail=%q", exePath)
 	}
-	publicDirs := splitDirs(sandboxConfig["default_readable_dirs"])
+	publicDirs := splitPaths(sandboxConfig["default_readable_dirs"])
 	for i, d := range publicDirs {
-		if !filepath.IsAbs(d) && b.path.WorkspaceRoot != "" {
-			publicDirs[i] = filepath.Join(b.path.WorkspaceRoot, d)
-		}
+		publicDirs[i] = resolvePath(d, b.path.WorkspaceRoot)
 	}
-	writableDirs := splitDirs(sandboxConfig["default_writable_dirs"])
+	publicFiles := splitPaths(sandboxConfig["default_readable_files"])
+	for i, f := range publicFiles {
+		publicFiles[i] = resolvePath(f, b.path.WorkspaceRoot)
+	}
+	writableDirs := splitPaths(sandboxConfig["default_writable_dirs"])
 	for i, d := range writableDirs {
-		if !filepath.IsAbs(d) && b.path.WorkspaceRoot != "" {
-			writableDirs[i] = filepath.Join(b.path.WorkspaceRoot, d)
-		}
+		writableDirs[i] = resolvePath(d, b.path.WorkspaceRoot)
 	}
 	return &nsjailExecutor{
 		b:        b,
@@ -71,6 +71,7 @@ func newNSJailExecutor(ctx context.Context, b *Builder, executor execute.Executo
 			ExePath:       exePath,
 			JailRootDir:   workDir,
 			PublicDirs:    publicDirs,
+			PublicFiles:   publicFiles,
 			WritableDirs:  writableDirs,
 			WorkspaceRoot: b.path.WorkspaceRoot,
 			WorkDir:       b.path.BaseDir,

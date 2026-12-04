@@ -26,36 +26,46 @@ import (
 )
 
 type landlockExecutor struct {
-	innerExecutor       execute.Executor
-	tool                string
-	defaultReadableDirs []string
-	defaultWritableDirs []string
+	innerExecutor        execute.Executor
+	tool                 string
+	defaultReadableDirs  []string
+	defaultReadableFiles []string
+	defaultWritableDirs  []string
 }
 
 var _ execute.Executor = (*landlockExecutor)(nil)
 
 func newLandlockExecutor(executor execute.Executor, sandboxConfig map[string]string) *landlockExecutor {
-	defaultReadableDirs := splitDirs(sandboxConfig["default_readable_dirs"])
-	defaultWritableDirs := splitDirs(sandboxConfig["default_writable_dirs"])
+	defaultReadableDirs := splitPaths(sandboxConfig["default_readable_dirs"])
+	defaultReadableFiles := splitPaths(sandboxConfig["default_readable_files"])
+	defaultWritableDirs := splitPaths(sandboxConfig["default_writable_dirs"])
 	return &landlockExecutor{
 		innerExecutor: executor,
 		// Users can provide a custom tool to do the landlocking.
 		// If not provided, siso will re-exec itself as the tool.
 		// Using a custom tool can be faster due to siso's large size.
-		tool:                sandboxConfig["landlock_tool_path"],
-		defaultReadableDirs: defaultReadableDirs,
-		defaultWritableDirs: defaultWritableDirs,
+		tool:                 sandboxConfig["landlock_tool_path"],
+		defaultReadableDirs:  defaultReadableDirs,
+		defaultReadableFiles: defaultReadableFiles,
+		defaultWritableDirs:  defaultWritableDirs,
 	}
 }
 
-func splitDirs(s string) []string {
-	dirs := []string{}
-	for _, d := range filepath.SplitList(s) {
-		if d != "" {
-			dirs = append(dirs, d)
+func splitPaths(s string) []string {
+	paths := []string{}
+	for _, p := range filepath.SplitList(s) {
+		if p != "" {
+			paths = append(paths, p)
 		}
 	}
-	return dirs
+	return paths
+}
+
+func resolvePath(p, workspaceRoot string) string {
+	if !filepath.IsAbs(p) && workspaceRoot != "" {
+		return filepath.Join(workspaceRoot, p)
+	}
+	return p
 }
 
 func (l *landlockExecutor) Run(ctx context.Context, cmd *execute.Cmd) error {
@@ -117,26 +127,20 @@ func (l *landlockExecutor) Run(ctx context.Context, cmd *execute.Cmd) error {
 	}
 
 	for _, d := range l.defaultWritableDirs {
-		if !filepath.IsAbs(d) && workspaceRoot != "" {
-			d = filepath.Join(workspaceRoot, d)
-		}
-		outputDirs = append(outputDirs, d)
+		outputDirs = append(outputDirs, resolvePath(d, workspaceRoot))
 	}
 
 	allInputs := cmd.AllInputs()
 	roDirs := make([]string, 0, len(l.defaultReadableDirs)+len(allInputs))
 	for _, d := range l.defaultReadableDirs {
-		if !filepath.IsAbs(d) && workspaceRoot != "" {
-			d = filepath.Join(workspaceRoot, d)
-		}
-		roDirs = append(roDirs, d)
+		roDirs = append(roDirs, resolvePath(d, workspaceRoot))
 	}
-	roFiles := make([]string, 0, len(allInputs))
+	roFiles := make([]string, 0, len(l.defaultReadableFiles)+len(allInputs))
+	for _, f := range l.defaultReadableFiles {
+		roFiles = append(roFiles, resolvePath(f, workspaceRoot))
+	}
 	for _, in := range allInputs {
-		p := in.String()
-		if !filepath.IsAbs(p) && workspaceRoot != "" {
-			p = filepath.Join(workspaceRoot, p)
-		}
+		p := resolvePath(in.String(), workspaceRoot)
 		info, err := os.Lstat(p)
 		if errors.Is(err, os.ErrNotExist) {
 			// This shouldn't happen, but if it does, just

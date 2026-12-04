@@ -119,6 +119,7 @@ func TestNew_PublicAndWritableDirs(t *testing.T) {
 			WorkDir:       "out",
 			OutDir:        "out",
 			PublicDirs:    []string{"/custom/ro"},
+			PublicFiles:   []string{"/custom/ro_file"},
 			WritableDirs:  []string{"/custom/rw"},
 		}
 		jail, err := New(t.Context(), os.DirFS("/"), req)
@@ -127,19 +128,24 @@ func TestNew_PublicAndWritableDirs(t *testing.T) {
 		}
 		defer jail.Close()
 
-		var foundRO, foundRW, foundDefaultBin bool
+		var foundRO, foundROFile, foundRW, foundDefaultBin bool
 		for _, m := range jail.config.Mount {
 			switch m.GetDst() {
 			case "/custom/ro":
-				foundRO = !m.GetRw()
+				foundRO = m.GetIsBind() && m.GetIsDir() && !m.GetRw()
+			case "/custom/ro_file":
+				foundROFile = m.GetIsBind() && !m.GetIsDir() && !m.GetRw()
 			case "/custom/rw":
-				foundRW = m.GetRw()
+				foundRW = m.GetIsBind() && m.GetIsDir() && m.GetRw()
 			case "/bin":
 				foundDefaultBin = true
 			}
 		}
 		if !foundRO {
 			t.Errorf("expected /custom/ro mount with rw=false, got mounts: %v", jail.config.Mount)
+		}
+		if !foundROFile {
+			t.Errorf("expected /custom/ro_file mount with is_dir=false, rw=false, got mounts: %v", jail.config.Mount)
 		}
 		if !foundRW {
 			t.Errorf("expected /custom/rw mount with rw=true, got mounts: %v", jail.config.Mount)

@@ -25,12 +25,14 @@ func TestNewNSJailExecutor_DefaultDirs(t *testing.T) {
 		name             string
 		extraConfig      map[string]string
 		wantPublicDirs   []string
+		wantPublicFiles  []string
 		wantWritableDirs []string
 	}{
 		{
 			name:             "default_when_unset",
 			extraConfig:      nil,
 			wantPublicDirs:   []string{},
+			wantPublicFiles:  []string{},
 			wantWritableDirs: []string{},
 		},
 		{
@@ -39,6 +41,16 @@ func TestNewNSJailExecutor_DefaultDirs(t *testing.T) {
 				"default_readable_dirs": "/custom/bin:/custom/lib",
 			},
 			wantPublicDirs:   []string{"/custom/bin", "/custom/lib"},
+			wantPublicFiles:  []string{},
+			wantWritableDirs: []string{},
+		},
+		{
+			name: "only_default_readable_files_set",
+			extraConfig: map[string]string{
+				"default_readable_files": "/etc/passwd:rel/file",
+			},
+			wantPublicDirs:   []string{},
+			wantPublicFiles:  []string{"/etc/passwd", filepath.Join(wsRoot, "rel/file")},
 			wantWritableDirs: []string{},
 		},
 		{
@@ -47,23 +59,28 @@ func TestNewNSJailExecutor_DefaultDirs(t *testing.T) {
 				"default_writable_dirs": "/custom/rw1:/custom/rw2",
 			},
 			wantPublicDirs:   []string{},
+			wantPublicFiles:  []string{},
 			wantWritableDirs: []string{"/custom/rw1", "/custom/rw2"},
 		},
 		{
-			name: "both_default_readable_dirs_and_default_writable_dirs_set",
+			name: "all_default_readable_and_writable_set",
 			extraConfig: map[string]string{
-				"default_readable_dirs": "/custom/bin:rel/read",
-				"default_writable_dirs": "/custom/rw:rel/write",
+				"default_readable_dirs":  "/custom/bin:rel/read",
+				"default_readable_files": "/etc/passwd:rel/file",
+				"default_writable_dirs":  "/custom/rw:rel/write",
 			},
 			wantPublicDirs:   []string{"/custom/bin", filepath.Join(wsRoot, "rel/read")},
+			wantPublicFiles:  []string{"/etc/passwd", filepath.Join(wsRoot, "rel/file")},
 			wantWritableDirs: []string{"/custom/rw", filepath.Join(wsRoot, "rel/write")},
 		},
 		{
 			name: "explicit_empty_default_readable_dirs_clears_defaults",
 			extraConfig: map[string]string{
-				"default_readable_dirs": "",
+				"default_readable_dirs":  "",
+				"default_readable_files": "",
 			},
 			wantPublicDirs:   []string{},
+			wantPublicFiles:  []string{},
 			wantWritableDirs: []string{},
 		},
 	} {
@@ -80,6 +97,9 @@ func TestNewNSJailExecutor_DefaultDirs(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantPublicDirs, exec.req.PublicDirs); diff != "" {
 				t.Errorf("PublicDirs mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantPublicFiles, exec.req.PublicFiles); diff != "" {
+				t.Errorf("PublicFiles mismatch (-want +got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.wantWritableDirs, exec.req.WritableDirs); diff != "" {
 				t.Errorf("WritableDirs mismatch (-want +got):\n%s", diff)

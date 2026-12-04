@@ -150,12 +150,14 @@ func TestLandlockExecutor_DefaultDirs(t *testing.T) {
 		name          string
 		sandboxConfig map[string]string
 		wantRODirs    []string
+		wantROFiles   []string
 		wantRWDirs    []string
 	}{
 		{
 			name:          "default_when_unset",
 			sandboxConfig: nil,
 			wantRODirs:    []string{},
+			wantROFiles:   []string{},
 			wantRWDirs:    []string{"/workspace/out/gen", "/tmp"},
 		},
 		{
@@ -163,33 +165,48 @@ func TestLandlockExecutor_DefaultDirs(t *testing.T) {
 			sandboxConfig: map[string]string{
 				"default_readable_dirs": "/custom/bin:/custom/lib",
 			},
-			wantRODirs: []string{"/custom/bin", "/custom/lib"},
-			wantRWDirs: []string{"/workspace/out/gen", "/tmp"},
+			wantRODirs:  []string{"/custom/bin", "/custom/lib"},
+			wantROFiles: []string{},
+			wantRWDirs:  []string{"/workspace/out/gen", "/tmp"},
+		},
+		{
+			name: "only_default_readable_files_set",
+			sandboxConfig: map[string]string{
+				"default_readable_files": "/etc/passwd:rel/file",
+			},
+			wantRODirs:  []string{},
+			wantROFiles: []string{"/etc/passwd", "/workspace/rel/file"},
+			wantRWDirs:  []string{"/workspace/out/gen", "/tmp"},
 		},
 		{
 			name: "only_default_writable_dirs_set_replaces_both_default_lists",
 			sandboxConfig: map[string]string{
 				"default_writable_dirs": "/custom/rw1:/custom/rw2",
 			},
-			wantRODirs: []string{},
-			wantRWDirs: []string{"/workspace/out/gen", "/tmp", "/custom/rw1", "/custom/rw2"},
+			wantRODirs:  []string{},
+			wantROFiles: []string{},
+			wantRWDirs:  []string{"/workspace/out/gen", "/tmp", "/custom/rw1", "/custom/rw2"},
 		},
 		{
-			name: "both_default_readable_dirs_and_default_writable_dirs_set",
+			name: "all_default_readable_and_writable_set",
 			sandboxConfig: map[string]string{
-				"default_readable_dirs": "/custom/bin",
-				"default_writable_dirs": "/custom/rw",
+				"default_readable_dirs":  "/custom/bin",
+				"default_readable_files": "/etc/passwd",
+				"default_writable_dirs":  "/custom/rw",
 			},
-			wantRODirs: []string{"/custom/bin"},
-			wantRWDirs: []string{"/workspace/out/gen", "/tmp", "/custom/rw"},
+			wantRODirs:  []string{"/custom/bin"},
+			wantROFiles: []string{"/etc/passwd"},
+			wantRWDirs:  []string{"/workspace/out/gen", "/tmp", "/custom/rw"},
 		},
 		{
 			name: "explicit_empty_default_readable_dirs_clears_defaults",
 			sandboxConfig: map[string]string{
-				"default_readable_dirs": "",
+				"default_readable_dirs":  "",
+				"default_readable_files": "",
 			},
-			wantRODirs: []string{},
-			wantRWDirs: []string{"/workspace/out/gen", "/tmp"},
+			wantRODirs:  []string{},
+			wantROFiles: []string{},
+			wantRWDirs:  []string{"/workspace/out/gen", "/tmp"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -206,6 +223,9 @@ func TestLandlockExecutor_DefaultDirs(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantRODirs, fake.req.RODirs); diff != "" {
 				t.Errorf("RODirs mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantROFiles, fake.req.ROFiles); diff != "" {
+				t.Errorf("ROFiles mismatch (-want +got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.wantRWDirs, fake.req.RWDirs); diff != "" {
 				t.Errorf("RWDirs mismatch (-want +got):\n%s", diff)

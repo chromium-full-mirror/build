@@ -44,6 +44,9 @@ type Request struct {
 	// absolute paths. e.g. /bin
 	PublicDirs []string `json:"public_dirs,omitempty"`
 
+	// absolute paths. e.g. /etc/passwd
+	PublicFiles []string `json:"public_files,omitempty"`
+
 	// absolute paths. e.g. /dev
 	WritableDirs []string `json:"writable_dirs,omitempty"`
 
@@ -151,6 +154,14 @@ func New(ctx context.Context, fsys fs.FS, req Request) (_ *NSJail, err error) {
 			Dst:    new(dir),
 			IsBind: new(true),
 			IsDir:  new(true),
+		})
+	}
+	for _, file := range req.PublicFiles {
+		jail.config.Mount = append(jail.config.Mount, &pb.MountPt{
+			Src:    new(file),
+			Dst:    new(file),
+			IsBind: new(true),
+			IsDir:  new(false),
 		})
 	}
 	for _, dir := range req.WritableDirs {
