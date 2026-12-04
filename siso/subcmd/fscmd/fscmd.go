@@ -58,6 +58,7 @@ func Subcommands(authOpts func() cred.Options) []subcommands.Command {
 		&flushCommand{authOpts: opts},
 		&gcCommand{},
 		&importCommand{},
+		&relocateCommand{},
 		&statusCommand{},
 	}
 }
