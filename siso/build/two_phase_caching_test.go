@@ -383,6 +383,14 @@ func TestMatchActionLocalCommand(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "failed to fetch command") {
 		t.Errorf("matchAction(other digest)=%v; want fetch error", err)
 	}
+
+	// Mismatched ActionSalt should fail before fetching anything.
+	cmdWithSalt := cmd.Clone()
+	cmdWithSalt.ActionSalt = enforceDepfileOnlyPromotesSalt
+	_, _, err = rt.matchAction(ctx, &Step{cmd: cmdWithSalt}, action, localDigest)
+	if err == nil || !strings.Contains(err.Error(), "salt mismatch") {
+		t.Errorf("matchAction(salt mismatch)=%v; want salt mismatch error", err)
+	}
 }
 
 // TestMatchInputRootAfterChange checks that a later walk sees a local change

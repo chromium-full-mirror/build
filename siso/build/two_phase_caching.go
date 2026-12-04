@@ -242,6 +242,9 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 func (rt reapiTwoPhaseCaching) matchAction(ctx context.Context, step *Step, action *rpb.Action, localDigest digest.Digest) (inputs []string, outputs *matchedOutputs, retErr error) {
 	ctx, span := trace.NewSpan(ctx, "twophasecaching-match-action")
 	defer span.Close(nil)
+	if !slices.Equal(action.GetSalt(), step.cmd.ActionSalt) {
+		return nil, nil, fmt.Errorf("salt mismatch")
+	}
 	cmdDigest := digest.FromProto(action.GetCommandDigest())
 	if cmdDigest != localDigest {
 		cmd := &rpb.Command{}

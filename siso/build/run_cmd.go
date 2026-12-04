@@ -71,7 +71,7 @@ func (b *Builder) runStrategy(step *Step) func(context.Context, *Step) error {
 
 func (b *Builder) runLocal(ctx context.Context, step *Step) error {
 	if len(b.localActionSalt) > 0 {
-		step.cmd.ActionSalt = b.localActionSalt
+		step.cmd.ActionSalt = withEnforceDepfileOnlyPromotesSalt(b.localActionSalt, step.cmd.Depfile != "" && b.enforceDepfileOnlyPromotes(ctx, step.def))
 	}
 	if len(b.env) > 0 {
 		step.cmd.Env = slices.Concat(b.env, step.cmd.Env)

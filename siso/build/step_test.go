@@ -5,6 +5,7 @@
 package build
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"iter"
@@ -26,6 +27,8 @@ type fakeStepDef struct {
 	localOutputs   []path.Path
 	pure           bool
 	platform       map[string]string
+	sandbox        map[string]string
+	depfile        path.Path
 	bindings       map[string]string
 	expandedInputs func(context.Context) []path.Path
 }
@@ -53,7 +56,7 @@ func (f fakeStepDef) Binding(b string) string {
 	return ""
 }
 
-func (f fakeStepDef) Depfile(context.Context) path.Path { return "" }
+func (f fakeStepDef) Depfile(context.Context) path.Path { return f.depfile }
 func (f fakeStepDef) Rspfile(context.Context) path.Path { return "" }
 
 func (fakeStepDef) Inputs(context.Context) []path.Path                { return nil }
@@ -105,7 +108,7 @@ func (f fakeStepDef) LocalOutputs(context.Context) []path.Path { return f.localO
 func (f fakeStepDef) Pure() bool                               { return f.pure }
 func (f fakeStepDef) Platform() map[string]string              { return f.platform }
 func (fakeStepDef) IsRemoteRule() bool                         { return false }
-func (fakeStepDef) Sandbox() map[string]string                 { return nil }
+func (f fakeStepDef) Sandbox() map[string]string               { return f.sandbox }
 func (fakeStepDef) RecordDeps(context.Context, string, time.Time, digest.Digest, []string) (bool, error) {
 	return false, nil
 }
@@ -303,6 +306,65 @@ func TestStepReadyToRunRecordsLastTwoInputs(t *testing.T) {
 			}
 			if s.prevStepIDs != [2]string{tc.wantPrev, tc.want2} {
 				t.Errorf("prevStepIDs=%q; want [%q %q]", s.prevStepIDs, tc.wantPrev, tc.want2)
+			}
+		})
+	}
+}
+
+func TestNewCmd_EnforceDepfileOnlyPromotesSalt(t *testing.T) {
+	ctx := t.Context()
+	baseSalt := []byte("base")
+	b := &Builder{
+		path:       NewPath(t.TempDir(), "out/siso"),
+		actionSalt: baseSalt,
+	}
+
+	tests := []struct {
+		name     string
+		sandbox  map[string]string
+		depfile  path.Path
+		wantSalt []byte
+	}{
+		{
+			name:     "no_sandbox_no_depfile",
+			wantSalt: baseSalt,
+		},
+		{
+			name:     "no_sandbox_with_depfile",
+			depfile:  "out/siso/foo.d",
+			wantSalt: baseSalt,
+		},
+		{
+			name:     "sandboxed_no_depfile",
+			sandbox:  map[string]string{"backend": "landlock"},
+			wantSalt: baseSalt,
+		},
+		{
+			name:     "sandboxed_with_depfile",
+			sandbox:  map[string]string{"backend": "landlock"},
+			depfile:  "out/siso/foo.d",
+			wantSalt: withEnforceDepfileOnlyPromotesSalt(baseSalt, true),
+		},
+		{
+			name: "sandboxed_disabled_with_depfile",
+			sandbox: map[string]string{
+				"backend":                       "landlock",
+				"enforce_depfile_only_promotes": "false",
+			},
+			depfile:  "out/siso/foo.d",
+			wantSalt: baseSalt,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stepDef := fakeStepDef{
+				sandbox: tc.sandbox,
+				depfile: tc.depfile,
+			}
+			cmd := newCmd(ctx, b, stepDef, &stepManifest{})
+			if !bytes.Equal(cmd.ActionSalt, tc.wantSalt) {
+				t.Errorf("cmd.ActionSalt = %q, want %q", cmd.ActionSalt, tc.wantSalt)
 			}
 		})
 	}

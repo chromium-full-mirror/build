@@ -642,6 +642,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 	}
 
 	restatContent, restatContentDisabled := stepRestatContent(stepDef)
+	depfile := stepDef.Depfile(ctx)
 	cmd := &execute.Cmd{
 		ID:                      stepDef.String(),
 		Desc:                    stepDescription(stepDef),
@@ -661,7 +662,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		EdgeHashOutput:          stepManifest.edgeHashOutput,
 		UseSystemInput:          stepDef.Binding("use_system_input") != "",
 		Deps:                    stepDef.Binding("deps"),
-		Depfile:                 stepDef.Depfile(ctx),
+		Depfile:                 depfile,
 		AuxiliaryLogOutputFiles: stepDef.AuxiliaryLogOutputFiles(ctx),
 		AuxiliaryLogOutputDirs:  stepDef.AuxiliaryLogOutputDirs(ctx),
 
@@ -685,7 +686,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		SkipCacheLookup: !b.reCacheEnableRead,
 		Timeout:         stepTimeout(ctx, stepDef.Binding("timeout")),
 		ExecTimeout:     execTimeout(ctx, stepDef.Binding("exec_timeout")),
-		ActionSalt:      b.actionSalt,
+		ActionSalt:      withEnforceDepfileOnlyPromotesSalt(b.actionSalt, depfile != "" && b.enforceDepfileOnlyPromotes(ctx, stepDef)),
 	}
 	if _, ok := cmd.Platform["InputRootAbsolutePath"]; ok {
 		// non relocatable request. disable canonicalize dir.

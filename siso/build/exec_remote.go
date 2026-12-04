@@ -87,6 +87,7 @@ func (b *Builder) execRemoteExecute(ctx context.Context, step *Step) error {
 			if cached {
 				step.metrics.Cached = true
 			}
+			step.enforceDepfileOnlyPromotes = b.enforceDepfileOnlyPromotes(ctx, step.def)
 			// Simulates cache miss by sleeping for the remote execution time.
 			// This is to match the total execution time with the actual remote execution
 			// even when it hits the cache in RBE.

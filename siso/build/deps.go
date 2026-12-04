@@ -86,7 +86,7 @@ func depsExpandInputs(ctx context.Context, b *Builder, step *Step) {
 	// deps=gcc,msvc with sources doesn't need to expand inputs,
 	// but need to use DepsBaseInputs to get expand phony in build graph inputs.
 	includeOrderOnly := false
-	sandbox, _ := b.selectSandbox(ctx, step)
+	sandbox, _ := b.selectSandbox(ctx, step.def)
 	if sandbox != "" {
 		// for sandbox, we need to include order-only files.
 		// action will use subset of inputs and record them in depfile.
@@ -268,6 +268,33 @@ func checkDepfile(ctx context.Context, b *Builder, step *Step) error {
 		return fmt.Errorf("error in depfile %q: %w", step.cmd.Depfile, err)
 	}
 	return nil
+}
+
+func enforceDepfileOnlyPromotes(sandbox string, sandboxOption map[string]string) bool {
+	switch sandbox {
+	case "nsjail", "landlock":
+		return sandboxOption["enforce_depfile_only_promotes"] != "false"
+	case "file-access-trace":
+		// Normally, file-access-trace doesn't do any enforcement. But it's the more
+		// convenient sandbox to use in tests, so we allow enabling depfile enforcement.
+		return sandboxOption["enforce_depfile_only_promotes"] == "true"
+	default:
+		return false
+	}
+}
+
+var enforceDepfileOnlyPromotesSalt = []byte("enforce_depfile_only_promotes")
+
+func withEnforceDepfileOnlyPromotesSalt(base []byte, enforce bool) []byte {
+	if !enforce {
+		return base
+	}
+	return slices.Concat(base, enforceDepfileOnlyPromotesSalt)
+}
+
+func (b *Builder) enforceDepfileOnlyPromotes(ctx context.Context, stepDef StepDef) bool {
+	sandbox, sandboxOption := b.selectSandbox(ctx, stepDef)
+	return enforceDepfileOnlyPromotes(sandbox, sandboxOption)
 }
 
 func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error {

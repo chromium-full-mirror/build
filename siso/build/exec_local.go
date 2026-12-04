@@ -41,7 +41,7 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		}
 	}
 	ensureExpanded(ctx, b, step)
-	sandbox, sandboxOption := b.selectSandbox(ctx, step)
+	sandbox, sandboxOption := b.selectSandbox(ctx, step.def)
 	clog.Infof(ctx, "exec local %s sandbox:%s", step.cmd.Desc, sandbox)
 	prepareLocal := func(ctx context.Context) error {
 		step.setPhase(stepInput)
@@ -104,34 +104,22 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 			}
 		}()
 		step.metrics.Sandbox = true
-		// enforceDepfileOnlyPromotes defaults to true for an nsjail-sandboxed action
-		if sandboxOption["enforce_depfile_only_promotes"] != "false" {
-			step.enforceDepfileOnlyPromotes = true
-		}
 	case "landlock":
 		landlockExecutor := newLandlockExecutor(executor, sandboxOption)
 		executor = landlockExecutor
 		step.metrics.Sandbox = true
-		// enforceDepfileOnlyPromotes defaults to true for an landlock-sandboxed action
-		if sandboxOption["enforce_depfile_only_promotes"] != "false" {
-			step.enforceDepfileOnlyPromotes = true
-		}
 	case "file-access-trace":
 		traceExecutor, err := newFileTraceExecutor(ctx, b, executor)
 		if err != nil {
 			return fmt.Errorf("unable to perform file-access-trace: %w", err)
 		}
 		executor = traceExecutor
-		// Normally, file-access-trace doesn't do any enforcement. But it's the more
-		// convenient sandbox to use in tests, so we allow enabling depfile enforcement.
-		if sandboxOption["enforce_depfile_only_promotes"] == "true" {
-			step.enforceDepfileOnlyPromotes = true
-		}
 	case "":
 		// no sandbox. ignore
 	default:
 		return fmt.Errorf("unsupported sandbox %q", sandbox)
 	}
+	step.enforceDepfileOnlyPromotes = enforceDepfileOnlyPromotes(sandbox, sandboxOption)
 
 	if step.def.Binding("use_remote_exec_wrapper") != "" {
 		// no sandbox and no need to file trace for gomacc/rewwapper.
@@ -268,8 +256,8 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 	// so no need to flush.
 }
 
-func (b *Builder) selectSandbox(ctx context.Context, step *Step) (string, map[string]string) {
-	sandbox := step.def.Sandbox()
+func (b *Builder) selectSandbox(ctx context.Context, stepDef StepDef) (string, map[string]string) {
+	sandbox := stepDef.Sandbox()
 	if sandbox["backend"] != "" {
 		return sandbox["backend"], sandbox
 	}
@@ -286,7 +274,7 @@ func (b *Builder) selectSandbox(ctx context.Context, step *Step) (string, map[st
 	// for the step too, but we want to disable
 	// file-access-trace only for the step with impure=true.
 	// http://b/261655377 errorprone_plugin_tests: too slow under file-access-trace?
-	impure := step.def.Binding("impure") == "true"
+	impure := stepDef.Binding("impure") == "true"
 	if impure {
 		clog.Warningf(ctx, "disable file-access-trace by impure")
 		return "", nil
