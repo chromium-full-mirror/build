@@ -1074,6 +1074,194 @@ func TestState_Symlink(t *testing.T) {
 	}()
 }
 
+func TestState_HardlinkedLocalOutputsReload(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no hardlink test on windows")
+	}
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "out/a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "out/b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	f1Abs := filepath.Join(dir, "out/a/f1")
+	f2Abs := filepath.Join(dir, "out/b/f2")
+	removedAbs := filepath.Join(dir, "out/a/removed_src")
+	if err := os.WriteFile(f1Abs, []byte("shared-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(removedAbs, []byte("gone"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	t2 := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer hfs.Close(ctx)
+
+	// Stat removed_src so it is recorded in state; removing it before reload
+	// marks ies.dirty during SetState.
+	if _, err := hfs.Stat(ctx, dir, "out/a/removed_src"); err != nil {
+		t.Fatalf("Stat(removed_src): %v", err)
+	}
+
+	ents1 := hfs.RetrieveUpdateEntriesFromLocal(ctx, dir, []path.Path{"out/a/f1"})
+	for i := range ents1 {
+		ents1[i].ModTime = t1
+		ents1[i].UpdatedTime = t1
+		ents1[i].CmdHash = []byte("cmd1")
+		ents1[i].IsChanged = true
+		ents1[i].IsLocal = true
+	}
+	if err := hfs.Update(ctx, dir, ents1); err != nil {
+		t.Fatalf("Update(f1): %v", err)
+	}
+
+	if err := os.Link(f1Abs, f2Abs); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+	ents2 := hfs.RetrieveUpdateEntriesFromLocal(ctx, dir, []path.Path{"out/b/f2"})
+	for i := range ents2 {
+		ents2[i].ModTime = t2
+		ents2[i].UpdatedTime = t2
+		ents2[i].CmdHash = []byte("cmd2")
+		ents2[i].IsChanged = true
+		ents2[i].IsLocal = true
+	}
+	if err := hfs.Update(ctx, dir, ents2); err != nil {
+		t.Fatalf("Update(f2): %v", err)
+	}
+	st := hfs.State(ctx)
+
+	if err := os.Remove(removedAbs); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := hashfs.New(ctx, hashfs.Option{
+		OutputLocal: func(context.Context, string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("New reloaded: %v", err)
+	}
+	defer reloaded.Close(ctx)
+	if err := reloaded.SetState(ctx, st); err != nil {
+		t.Fatalf("SetState: %v", err)
+	}
+	if err := reloaded.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	for _, tc := range []struct {
+		rel     path.Path
+		abs     string
+		cmdhash string
+	}{
+		{"out/a/f1", f1Abs, "cmd1"},
+		{"out/b/f2", f2Abs, "cmd2"},
+	} {
+		fi, err := reloaded.Stat(ctx, dir, tc.rel)
+		if err != nil {
+			t.Fatalf("Stat(%q) after reload = %v; want nil", tc.rel, err)
+		}
+		if got := string(fi.CmdHash()); got != tc.cmdhash {
+			t.Errorf("Stat(%q).CmdHash() = %q, want %q", tc.rel, got, tc.cmdhash)
+		}
+		lfi, err := os.Lstat(tc.abs)
+		if err != nil {
+			t.Fatalf("Lstat(%q) after reload = %v; want file preserved on disk", tc.rel, err)
+		}
+		if !lfi.ModTime().Equal(t2) {
+			t.Errorf("Lstat(%q).ModTime() = %v, want %v (shared hardlink mtime must not be rolled back)", tc.rel, lfi.ModTime(), t2)
+		}
+	}
+	if err := reloaded.Flush(ctx, dir, []path.Path{"out/a/f1", "out/b/f2"}); err != nil {
+		t.Fatalf("Flush after reload: %v", err)
+	}
+}
+
+func TestState_LocalOnlyEntryAfterLocalNotDeleted(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "out"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fAbs := filepath.Join(dir, "out/local_only")
+	if err := os.WriteFile(fAbs, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t2 := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer hfs.Close(ctx)
+	ents := hfs.RetrieveUpdateEntriesFromLocal(ctx, dir, []path.Path{"out/local_only"})
+	for i := range ents {
+		ents[i].ModTime = t2
+		ents[i].UpdatedTime = t2
+		ents[i].CmdHash = []byte("local-cmd")
+		ents[i].IsChanged = true
+		ents[i].IsLocal = true
+	}
+	if err := hfs.Update(ctx, dir, ents); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	st := hfs.State(ctx)
+
+	// Disk file has different content and an older mtime than saved state.
+	if err := os.WriteFile(fAbs, []byte("different-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t1 := t2.Add(-5 * time.Second)
+	if err := os.Chtimes(fAbs, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := hashfs.New(ctx, hashfs.Option{
+		OutputLocal: func(context.Context, string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("New reloaded: %v", err)
+	}
+	defer reloaded.Close(ctx)
+	if err := reloaded.SetState(ctx, st); err != nil {
+		t.Fatalf("SetState: %v", err)
+	}
+	if err := reloaded.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	// Reload must drop the stale local-only entry instead of removing the file
+	// from disk and leaving a broken CAS-backed pending entry.
+	gotBytes, err := os.ReadFile(fAbs)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) after reload = %v; want on-disk file preserved", fAbs, err)
+	}
+	if string(gotBytes) != "different-content" {
+		t.Errorf("disk content = %q, want %q", gotBytes, "different-content")
+	}
+	fi, err := reloaded.Stat(ctx, dir, "out/local_only")
+	if err != nil {
+		t.Fatalf("Stat(out/local_only): %v", err)
+	}
+	if len(fi.CmdHash()) != 0 {
+		t.Errorf("CmdHash() = %q, want empty (stale local-only entry should be invalidated)", fi.CmdHash())
+	}
+}
+
 // TestState_DirOutput_ReloadPreservesCmdHash verifies that after save/load of a
 // directory output's state, every entry (root dir, subdir, inner files) is
 // present and still carries the CmdHash marking it a generated output.

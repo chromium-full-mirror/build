@@ -772,7 +772,7 @@ func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi 
 			return false
 		}
 	}
-	if es.prevGenerated && es.et != entryEqLocal && !ies.dirty.Load() {
+	if es.prevGenerated && es.et != entryEqLocal && fi.Mode().IsRegular() && fi.Size() == es.e.size && !es.e.d.IsZero() {
 		// mtime differ for generated file?
 		// check digest is the same and fix mtime if it matches.
 		// don't reconcile for source (non-generated file),
@@ -789,8 +789,14 @@ func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi 
 			}
 			es.et = entryEqLocal
 			es.e.src = src
-			err = ies.osfs.Chtimes(ctx, es.ent.Name, time.Now(), es.e.mtime)
-			clog.Infof(ctx, "reconcile mtime %q %v -> %v: %v", es.ent.Name, fi.ModTime(), es.e.mtime, err)
+			if isHardlink(fi) {
+				// Don't roll back a hard-linked inode's shared mtime: another
+				// output linked to the same inode may rely on the newer mtime.
+				clog.Infof(ctx, "reconcile hardlink %q digest match (state:%v disk:%v)", es.ent.Name, es.e.mtime, fi.ModTime())
+			} else {
+				err = ies.osfs.Chtimes(ctx, es.ent.Name, time.Now(), es.e.mtime)
+				clog.Infof(ctx, "reconcile mtime %q %v -> %v: %v", es.ent.Name, fi.ModTime(), es.e.mtime, err)
+			}
 		} else {
 			clog.Warningf(ctx, "failed to reconcile mtime %q digest %s(stat) != %s(local) err: %v", es.ent.Name, es.e.d, data.Digest(), err)
 		}
@@ -875,9 +881,9 @@ func (ies *initialEntryStates) handleAfterLocal(ctx context.Context, es *entrySt
 		return nil
 	}
 	isOutputLocal := ies.outputLocal(ctx, es.ent.Name)
-	clog.Infof(ctx, "old local %s %q: state:%s disk:%s cmdhash:%s outputLocal:%t", es.ftype, es.ent.Name, es.e.mtime, fi.ModTime(), base64.StdEncoding.EncodeToString(es.e.cmdhash), isOutputLocal)
-	if isOutputLocal {
-		// output file that is needed on the disk is stale.
+	clog.Infof(ctx, "old local %s %q: state:%s disk:%s cmdhash:%s local:%t outputLocal:%t", es.ftype, es.ent.Name, es.e.mtime, fi.ModTime(), base64.StdEncoding.EncodeToString(es.e.cmdhash), es.ent.Local, isOutputLocal)
+	if es.ent.Local || isOutputLocal {
+		// output file that was produced locally or is needed on the disk is stale.
 		// need to forget to trigger steps for the output. b/418221857
 		es.ftype = ""
 		ies.ninvalidate.Add(1)
