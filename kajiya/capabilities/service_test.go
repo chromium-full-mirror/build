@@ -158,8 +158,7 @@ func TestGetCapabilities(t *testing.T) {
 					},
 				},
 			},
-			DigestFunctions:         advertised,
-			SupportedNodeProperties: []string{"mtime", "unix_mode"},
+			DigestFunctions: advertised,
 		},
 	}
 

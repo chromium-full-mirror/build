@@ -130,7 +130,7 @@ func (r *CASRoot) RegisterSandbox(sandboxID string, trie *model.DirectoryTrie, f
 		if tree.root == nil {
 			// The sandbox root is always per-sandbox (unique sandbox ID).
 			tree.root = r.EmbeddedInode().NewPersistentInode(ctx, &casDir{
-				attr: dirAttr(dir, now),
+				attr: dirAttr(now),
 			}, fs.StableAttr{Mode: syscall.S_IFDIR})
 			inodes[triePath] = tree.root
 		}
@@ -145,7 +145,7 @@ func (r *CASRoot) RegisterSandbox(sandboxID string, trie *model.DirectoryTrie, f
 		// Update attrs if the inode was pre-created by a parent's Dirs list
 		// with default attributes.
 		if dirOps, ok := dirInode.Operations().(*casDir); ok {
-			dirOps.attr = dirAttr(dir, now)
+			dirOps.attr = dirAttr(now)
 		}
 
 		// Add files. When tracing is disabled, reuse shared inodes so the
@@ -156,13 +156,11 @@ func (r *CASRoot) RegisterSandbox(sandboxID string, trie *model.DirectoryTrie, f
 			key := fileKey{
 				casPath: cas.Path(fn, f.Digest),
 				attr: fuse.Attr{
-					Mode: uint32(f.UnixMode),
+					Mode: uint32(f.Mode()),
 					Size: uint64(f.Digest.SizeBytes),
 					// With nlink > 1, overlayfs gives each path its own inode.
-					Nlink:     2,
-					Owner:     fuseOwner,
-					Mtime:     uint64(f.Mtime.Unix()),
-					Mtimensec: uint32(f.Mtime.Nanosecond()),
+					Nlink: 2,
+					Owner: fuseOwner,
 				},
 			}
 			// Look up the shared inode before creating one, which takes
@@ -272,25 +270,14 @@ func (r *CASRoot) UnregisterSandbox(sandboxID string) {
 func (r *CASRoot) Close() {
 }
 
-// dirAttr returns the attributes of a sandbox directory for dir. Without an
-// mtime, it reports registered, the time its sandbox was registered, as a
-// directory created for the sandbox would.
-func dirAttr(dir *model.KajiyaDirectory, registered time.Time) fuse.Attr {
-	// Always include write permission for all users. The FUSE filesystem
-	// serves as the lower layer of an overlayfs, so all writes are redirected
-	// to the upper layer. Without write permission on lower-layer directories,
-	// the kernel denies file creation before overlayfs can redirect the write.
-	attr := fuse.Attr{
-		Mode:  uint32(dir.UnixMode) | 0222,
-		Owner: fuseOwner,
+// dirAttr returns the attributes of a sandbox directory.
+func dirAttr(registered time.Time) fuse.Attr {
+	return fuse.Attr{
+		Mode:      0755,
+		Owner:     fuseOwner,
+		Mtime:     uint64(registered.Unix()),
+		Mtimensec: uint32(registered.Nanosecond()),
 	}
-	mtime := dir.Mtime
-	if mtime.IsZero() {
-		mtime = registered
-	}
-	attr.Mtime = uint64(mtime.Unix())
-	attr.Mtimensec = uint32(mtime.Nanosecond())
-	return attr
 }
 
 // casDir is a virtual directory node in the FUSE filesystem.
@@ -321,19 +308,16 @@ type casFile struct {
 var _ = (fs.NodeGetattrer)((*casFile)(nil))
 var _ = (fs.NodeOpener)((*casFile)(nil))
 
-// Getattr reports the file's attributes, with the CAS blob's mtime for an
-// input without one, as a hard link to the blob would show.
+// Getattr reports the file's attributes, with the CAS blob's mtime, as a hard
+// link to the blob would show.
 func (f *casFile) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	out.Attr = f.attr
-	// RegisterSandbox stores the zero time for an input without an mtime.
-	if int64(f.attr.Mtime) == (time.Time{}).Unix() {
-		var st syscall.Stat_t
-		if err := syscall.Stat(f.casPath, &st); err != nil {
-			return fs.ToErrno(err)
-		}
-		out.Mtime = uint64(st.Mtim.Sec)
-		out.Mtimensec = uint32(st.Mtim.Nsec)
+	var st syscall.Stat_t
+	if err := syscall.Stat(f.casPath, &st); err != nil {
+		return fs.ToErrno(err)
 	}
+	out.Mtime = uint64(st.Mtim.Sec)
+	out.Mtimensec = uint32(st.Mtim.Nsec)
 	return 0
 }
 

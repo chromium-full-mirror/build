@@ -49,20 +49,6 @@ func MaterializeDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Fu
 		}
 	}
 
-	// Finally, set the directory properties. We have to do this after the files have been
-	// materialized, because otherwise the mtime of the directory would be updated to the
-	// current time.
-	if d.UnixMode != 0755 {
-		if err := os.Chmod(path, d.UnixMode); err != nil {
-			return fmt.Errorf("failed to set mode: %w", err)
-		}
-	}
-	if !d.Mtime.IsZero() {
-		if err := os.Chtimes(path, d.Mtime, d.Mtime); err != nil {
-			return fmt.Errorf("failed to set mtime: %w", err)
-		}
-	}
-
 	return nil
 }
 
@@ -98,15 +84,9 @@ func MaterializeFile(cas *blobstore.ContentAddressableStorage, fn digest.Functio
 		return fmt.Errorf("failed to link to file in CAS: %w", err)
 	}
 
-	if f.UnixMode != 0644 {
-		if err := os.Chmod(filePath, f.UnixMode); err != nil {
+	if f.Executable {
+		if err := os.Chmod(filePath, f.Mode()); err != nil {
 			return fmt.Errorf("failed to set mode: %w", err)
-		}
-	}
-
-	if !f.Mtime.IsZero() {
-		if err := os.Chtimes(filePath, f.Mtime, f.Mtime); err != nil {
-			return fmt.Errorf("failed to set mtime: %w", err)
 		}
 	}
 

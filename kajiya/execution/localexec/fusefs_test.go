@@ -53,22 +53,19 @@ func buildTestTrie(t *testing.T, cas *blobstore.ContentAddressableStorage) *mode
 
 	// Root directory: lists subdirs "src" and "out", declares no outputs.
 	txn.Insert([]byte(""), &model.KajiyaDirectory{
-		Dirs:     []string{"src", "out"},
-		UnixMode: 0755,
+		Dirs: []string{"src", "out"},
 	})
 
 	// src/ directory: contains the source file.
 	txn.Insert([]byte("src/"), &model.KajiyaDirectory{
 		Files: []model.KajiyaFile{
-			{Name: "hello.cc", Digest: srcDigest, UnixMode: 0644},
+			{Name: "hello.cc", Digest: srcDigest},
 		},
-		UnixMode: 0755,
 	})
 
 	// out/ directory: contains the "obj" subdirectory.
 	txn.Insert([]byte("out/"), &model.KajiyaDirectory{
-		Dirs:     []string{"obj"},
-		UnixMode: 0755,
+		Dirs: []string{"obj"},
 	})
 
 	// out/obj/ directory: declares hello.o as an output.
@@ -76,7 +73,6 @@ func buildTestTrie(t *testing.T, cas *blobstore.ContentAddressableStorage) *mode
 		Outputs: []model.KajiyaOutput{
 			{Name: "hello.o", Type: model.File},
 		},
-		UnixMode: 0755,
 	})
 
 	trie := txn.Commit()
@@ -228,33 +224,6 @@ func inspectDir(t *testing.T, path, label string) {
 	t.Logf("  %s: mode=%04o uid=%d gid=%d", label, fi.Mode().Perm(), stat.Uid, stat.Gid)
 }
 
-// TestFuseAttrValues verifies that dirAttr produces the expected mode.
-func TestFuseAttrValues(t *testing.T) {
-	tests := []struct {
-		name     string
-		unixMode os.FileMode
-		wantPerm uint32 // expected permission bits (low 12) after go-fuse masking
-	}{
-		{"default_0755", 0755, 0777},
-		{"readonly_0555", 0555, 0777},
-		{"zero_mode", 0, 0222},
-		{"explicit_0700", 0700, 0722},
-		{"explicit_0644", 0644, 0666},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := &model.KajiyaDirectory{UnixMode: tc.unixMode}
-			attr := dirAttr(dir, time.Now())
-			// go-fuse applies: (attr.Mode & 07777) | stableAttr.Mode
-			gotPerm := attr.Mode & 07777
-			if gotPerm != tc.wantPerm {
-				t.Errorf("dirAttr(UnixMode=%04o).Mode & 07777 = %04o, want %04o",
-					tc.unixMode, gotPerm, tc.wantPerm)
-			}
-		})
-	}
-}
-
 // BenchmarkFuseE2E measures the end-to-end cost of registering a sandbox and
 // opening/fully reading CAS-backed files through the mounted FUSE filesystem.
 // It uses Go's parallel benchmark runner (GOMAXPROCS workers by default) to
@@ -332,9 +301,8 @@ func buildBenchmarkTrie(b *testing.B, cas *blobstore.ContentAddressableStorage, 
 	addFile := func(name string) {
 		d := benchmarkSparseBlob(b, cas, len(files), benchmarkBlobSize(len(files)))
 		files = append(files, model.KajiyaFile{
-			Name:     name,
-			Digest:   d,
-			UnixMode: 0644,
+			Name:   name,
+			Digest: d,
 		})
 	}
 	for i := range numFiles {
@@ -345,13 +313,11 @@ func buildBenchmarkTrie(b *testing.B, cas *blobstore.ContentAddressableStorage, 
 
 	txn := iradix.New[*model.KajiyaDirectory]().Txn()
 	txn.Insert([]byte(""), &model.KajiyaDirectory{
-		Dirs:     []string{"src"},
-		UnixMode: 0755,
+		Dirs: []string{"src"},
 	})
 	txn.Insert([]byte("src/"), &model.KajiyaDirectory{
-		Digest:   digest.Digest{Hash: "benchmark-shared-src-dir", SizeBytes: int64(len(files))},
-		Files:    files,
-		UnixMode: 0755,
+		Digest: digest.Digest{Hash: "benchmark-shared-src-dir", SizeBytes: int64(len(files))},
+		Files:  files,
 	})
 	return txn.Commit(), fileNames
 }
@@ -560,18 +526,16 @@ func TestFuseOutputInodeLeak(t *testing.T) {
 	buildTrie := func(outputSubdir string) *model.DirectoryTrie {
 		txn := iradix.New[*model.KajiyaDirectory]().Txn()
 		txn.Insert([]byte(""), &model.KajiyaDirectory{
-			Dirs:     []string{"shared"},
-			UnixMode: 0755,
+			Dirs: []string{"shared"},
 		})
 		txn.Insert([]byte("shared/"), &model.KajiyaDirectory{
 			Digest: sharedDigest,
 			Files: []model.KajiyaFile{
-				{Name: "input.cc", Digest: srcDigest, UnixMode: 0644},
+				{Name: "input.cc", Digest: srcDigest},
 			},
 			Outputs: []model.KajiyaOutput{
 				{Name: outputSubdir + "/result.o", Type: model.File},
 			},
-			UnixMode: 0755,
 		})
 		return txn.Commit()
 	}
@@ -667,15 +631,13 @@ func TestFuseDigestFunctionNamespacing(t *testing.T) {
 	sharedDigest := digest.Digest{Hash: "shared-dir-digest-for-fn-test", SizeBytes: 42}
 	txn := iradix.New[*model.KajiyaDirectory]().Txn()
 	txn.Insert([]byte(""), &model.KajiyaDirectory{
-		Dirs:     []string{"shared"},
-		UnixMode: 0755,
+		Dirs: []string{"shared"},
 	})
 	txn.Insert([]byte("shared/"), &model.KajiyaDirectory{
 		Digest: sharedDigest,
 		Files: []model.KajiyaFile{
-			{Name: "input", Digest: fileDigest, UnixMode: 0644},
+			{Name: "input", Digest: fileDigest},
 		},
-		UnixMode: 0755,
 	})
 	trie := txn.Commit()
 
@@ -866,12 +828,11 @@ func TestFuseDirectoryInodePerPath(t *testing.T) {
 	// digest nor its address tells the paths apart.
 	srcDigest := putTestBlob(t, cas, []byte("source"))
 	shared := &model.KajiyaDirectory{
-		Digest:   digest.Digest{Hash: "shared-dir-digest-for-path-test", SizeBytes: 42},
-		Files:    []model.KajiyaFile{{Name: "input.cc", Digest: srcDigest, UnixMode: 0644}},
-		UnixMode: 0755,
+		Digest: digest.Digest{Hash: "shared-dir-digest-for-path-test", SizeBytes: 42},
+		Files:  []model.KajiyaFile{{Name: "input.cc", Digest: srcDigest}},
 	}
 	txn := iradix.New[*model.KajiyaDirectory]().Txn()
-	txn.Insert([]byte(""), &model.KajiyaDirectory{Dirs: []string{"a", "b"}, UnixMode: 0755})
+	txn.Insert([]byte(""), &model.KajiyaDirectory{Dirs: []string{"a", "b"}})
 	txn.Insert([]byte("a/"), shared)
 	txn.Insert([]byte("b/"), shared)
 	trie := txn.Commit()
@@ -999,8 +960,8 @@ func TestFuseSandboxSameDirectoryAtTwoPaths(t *testing.T) {
 }
 
 // TestFuseIdenticalFilesKeepTheirAttributes checks that files with the same
-// content but different modes or mtimes each report their own, in one
-// sandbox and across sandboxes.
+// content but different modes each report their own, in one sandbox and
+// across sandboxes, and that all of them report the blob's mtime.
 func TestFuseIdenticalFilesKeepTheirAttributes(t *testing.T) {
 	skipUnlessFuseWorks(t)
 
@@ -1019,16 +980,14 @@ func TestFuseIdenticalFilesKeepTheirAttributes(t *testing.T) {
 		server.Unmount()
 	})
 
-	// Register two sandboxes, each with three files of the same content.
+	// Register two sandboxes, each with two files of the same content.
 	d := putTestBlob(t, cas, []byte("#!/bin/sh\n"))
-	mtime := time.Date(2020, 1, 2, 3, 4, 5, 6, time.UTC)
 	files := []model.KajiyaFile{
-		{Name: "data", Digest: d, UnixMode: 0644},
-		{Name: "stamped", Digest: d, UnixMode: 0644, Mtime: mtime},
-		{Name: "tool", Digest: d, UnixMode: 0755},
+		{Name: "data", Digest: d},
+		{Name: "tool", Digest: d, Executable: true},
 	}
 	txn := iradix.New[*model.KajiyaDirectory]().Txn()
-	txn.Insert([]byte(""), &model.KajiyaDirectory{Files: files, UnixMode: 0755})
+	txn.Insert([]byte(""), &model.KajiyaDirectory{Files: files})
 	trie := txn.Commit()
 	var lowerDirs []string
 	for _, sandboxID := range []string{"attr-test-1", "attr-test-2"} {
@@ -1040,8 +999,7 @@ func TestFuseIdenticalFilesKeepTheirAttributes(t *testing.T) {
 		lowerDirs = append(lowerDirs, lowerDir)
 	}
 
-	// Check every file's mode and mtime in both sandboxes. Files without an
-	// mtime report the blob's.
+	// Check every file's mode and mtime in both sandboxes.
 	blobInfo, err := os.Stat(cas.Path(digest.SHA256, d))
 	if err != nil {
 		t.Fatalf("Stat: %v", err)
@@ -1052,24 +1010,19 @@ func TestFuseIdenticalFilesKeepTheirAttributes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Stat: %v", err)
 			}
-			if got, want := fi.Mode().Perm(), f.UnixMode; got != want {
+			if got, want := fi.Mode().Perm(), f.Mode(); got != want {
 				t.Errorf("%s: mode = %v, want %v", f.Name, got, want)
 			}
-			want := f.Mtime
-			if want.IsZero() {
-				want = blobInfo.ModTime()
-			}
-			if got := fi.ModTime(); !got.Equal(want) {
+			if got, want := fi.ModTime(), blobInfo.ModTime(); !got.Equal(want) {
 				t.Errorf("%s: mtime = %v, want %v", f.Name, got, want)
 			}
 		}
 	}
 }
 
-// TestFuseInputsWithoutMtime checks that an input file without an mtime
-// reports its CAS blob's, as a hard link to the blob would, and that an input
-// directory without one reports the time of its sandbox's registration. A
-// file whose mtime is the Unix epoch keeps it.
+// TestFuseInputsWithoutMtime checks that an input file reports its CAS blob's
+// mtime, as a hard link to the blob would, and that an input directory reports
+// the time of its sandbox's registration.
 func TestFuseInputsWithoutMtime(t *testing.T) {
 	skipUnlessFuseWorks(t)
 
@@ -1088,20 +1041,16 @@ func TestFuseInputsWithoutMtime(t *testing.T) {
 		server.Unmount()
 	})
 
-	// Register a sandbox with a directory and two files of the same content,
-	// one without an mtime and one at the epoch.
+	// Register a sandbox with a directory and a file.
 	d := putTestBlob(t, cas, []byte("content\n"))
-	epoch := time.Unix(0, 0)
 	txn := iradix.New[*model.KajiyaDirectory]().Txn()
 	txn.Insert([]byte(""), &model.KajiyaDirectory{
 		Dirs: []string{"dir"},
 		Files: []model.KajiyaFile{
-			{Name: "epoch", Digest: d, UnixMode: 0644, Mtime: epoch},
-			{Name: "plain", Digest: d, UnixMode: 0644},
+			{Name: "plain", Digest: d},
 		},
-		UnixMode: 0755,
 	})
-	txn.Insert([]byte("dir/"), &model.KajiyaDirectory{UnixMode: 0755})
+	txn.Insert([]byte("dir/"), &model.KajiyaDirectory{})
 	before := time.Now()
 	lowerDir, err := root.RegisterSandbox("mtime-test", txn.Commit(), digest.SHA256, cas, fuseMountpoint, nil)
 	if err != nil {
@@ -1121,9 +1070,6 @@ func TestFuseInputsWithoutMtime(t *testing.T) {
 	}
 	if got, want := modTime(filepath.Join(lowerDir, "plain")), modTime(cas.Path(digest.SHA256, d)); !got.Equal(want) {
 		t.Errorf("plain: mtime = %v, want %v", got, want)
-	}
-	if got, want := modTime(filepath.Join(lowerDir, "epoch")), epoch; !got.Equal(want) {
-		t.Errorf("epoch: mtime = %v, want %v", got, want)
 	}
 	if got := modTime(filepath.Join(lowerDir, "dir")); got.Before(before) || got.After(after) {
 		t.Errorf("dir: mtime = %v, want between %v and %v", got, before, after)

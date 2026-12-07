@@ -30,10 +30,17 @@ type EnvVar struct {
 
 // KajiyaFile represents an input file used by an Action.
 type KajiyaFile struct {
-	Name     string
-	Digest   digest.Digest
-	Mtime    time.Time
-	UnixMode fs.FileMode
+	Name       string
+	Digest     digest.Digest
+	Executable bool
+}
+
+// Mode returns 0755 for an executable file and 0644 otherwise.
+func (f KajiyaFile) Mode() fs.FileMode {
+	if f.Executable {
+		return 0755
+	}
+	return 0644
 }
 
 // KajiyaSymlink represents an input symlink used by an Action.
@@ -78,9 +85,6 @@ type KajiyaDirectory struct {
 	Symlinks []KajiyaSymlink
 	Dirs     []string
 	Outputs  []KajiyaOutput
-
-	Mtime    time.Time
-	UnixMode fs.FileMode
 }
 
 // DirectoryTrie is an immutable Radix Trie that contains a KajiyaDirectory for each input present
@@ -289,20 +293,6 @@ func (ka *Action) addOutputsToTrie(outputs []string, ft FileType) error {
 	return nil
 }
 
-func convertUnixMode(explicitMode uint32, isExecutable bool) (fs.FileMode, error) {
-	if explicitMode != 0 {
-		if explicitMode&^0777 != 0 {
-			return 0, fmt.Errorf("invalid mode %o", explicitMode)
-		}
-		return fs.FileMode(explicitMode), nil
-	}
-
-	if isExecutable {
-		return 0755, nil
-	}
-	return 0644, nil
-}
-
 // isNodeName validates that name is a single local path component on the host OS.
 func isNodeName(name string) bool {
 	return isValidNodeName(name, filepath.Separator == '\\') && filepath.IsLocal(name)
@@ -346,19 +336,11 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 			}
 			return nil, err
 		}
-		unixMode, err := convertUnixMode(dir.GetNodeProperties().GetUnixMode().GetValue(), true)
-		if err != nil {
-			return nil, invalidActionErrorf("directory %q: %v", dirNode.Name, err)
-		}
 		kd := KajiyaDirectory{
 			Digest:   dirDigest,
 			Files:    make([]KajiyaFile, 0, len(dir.Files)),
 			Symlinks: make([]KajiyaSymlink, 0, len(dir.Symlinks)),
 			Dirs:     make([]string, 0, len(dir.Directories)),
-			UnixMode: unixMode,
-		}
-		if dir.GetNodeProperties().GetMtime() != nil {
-			kd.Mtime = dir.NodeProperties.Mtime.AsTime()
 		}
 
 		prevName := ""
@@ -383,19 +365,11 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 			}
 
 			// Construct a KajiyaFile for this file and add it to the directory.
-			unixMode, err := convertUnixMode(file.GetNodeProperties().GetUnixMode().GetValue(), file.IsExecutable)
-			if err != nil {
-				return nil, invalidActionErrorf("file %q: %v", file.Name, err)
-			}
-			kf := KajiyaFile{
-				Name:     file.Name,
-				Digest:   fileDigest,
-				UnixMode: unixMode,
-			}
-			if file.GetNodeProperties().GetMtime() != nil {
-				kf.Mtime = file.NodeProperties.Mtime.AsTime()
-			}
-			kd.Files = append(kd.Files, kf)
+			kd.Files = append(kd.Files, KajiyaFile{
+				Name:       file.Name,
+				Digest:     fileDigest,
+				Executable: file.IsExecutable,
+			})
 		}
 
 		prevName = ""
@@ -414,12 +388,6 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 			}
 			if strings.Contains(symlink.Target, "\x00") {
 				return nil, invalidActionErrorf("symlink %q target contains a NUL byte", symlink.Name)
-			}
-			if symlink.GetNodeProperties().GetMtime() != nil {
-				return nil, invalidActionErrorf("symlink %q specifies an mtime, which is unsupported", symlink.Name)
-			}
-			if symlink.GetNodeProperties().GetUnixMode() != nil {
-				return nil, invalidActionErrorf("symlink %q specifies a unix mode, which is unsupported", symlink.Name)
 			}
 			kd.Symlinks = append(kd.Symlinks, KajiyaSymlink{
 				Name:   symlink.Name,

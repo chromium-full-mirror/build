@@ -57,9 +57,8 @@ func TestTreeRepositoryDigestFunctionNamespacing(t *testing.T) {
 	txn.Insert([]byte(""), &model.KajiyaDirectory{
 		Digest: rootDigest,
 		Files: []model.KajiyaFile{
-			{Name: "f", Digest: fileDigest, UnixMode: 0644},
+			{Name: "f", Digest: fileDigest},
 		},
-		UnixMode: 0755,
 	})
 	trie := txn.Commit()
 
@@ -116,21 +115,18 @@ func TestTreeRepository_EnsureDirectoryReturnsFirstError(t *testing.T) {
 	rootMissing := digest.SHA256.FromBytes([]byte("root file, never uploaded"))
 	laterMissing := digest.SHA256.FromBytes([]byte("later file, never uploaded"))
 	good := &model.KajiyaDirectory{
-		Digest:   digest.SHA256.FromBytes([]byte("good")),
-		UnixMode: 0o755,
+		Digest: digest.SHA256.FromBytes([]byte("good")),
 	}
 	txn := iradix.New[*model.KajiyaDirectory]().Txn()
 	txn.Insert([]byte(""), &model.KajiyaDirectory{
-		Digest:   digest.SHA256.FromBytes([]byte("root")),
-		Files:    []model.KajiyaFile{{Name: "missing.txt", Digest: rootMissing, UnixMode: 0o644}},
-		Dirs:     []string{"good", "later"},
-		UnixMode: 0o755,
+		Digest: digest.SHA256.FromBytes([]byte("root")),
+		Files:  []model.KajiyaFile{{Name: "missing.txt", Digest: rootMissing}},
+		Dirs:   []string{"good", "later"},
 	})
 	txn.Insert([]byte("good/"), good)
 	txn.Insert([]byte("later/"), &model.KajiyaDirectory{
-		Digest:   digest.SHA256.FromBytes([]byte("later")),
-		Files:    []model.KajiyaFile{{Name: "missing.txt", Digest: laterMissing, UnixMode: 0o644}},
-		UnixMode: 0o755,
+		Digest: digest.SHA256.FromBytes([]byte("later")),
+		Files:  []model.KajiyaFile{{Name: "missing.txt", Digest: laterMissing}},
 	})
 	trie := txn.Commit()
 
