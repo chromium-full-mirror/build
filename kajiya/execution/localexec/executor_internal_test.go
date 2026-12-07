@@ -173,18 +173,21 @@ func TestBuildNsjailConfig_AllowNetwork(t *testing.T) {
 }
 
 // TestCommandResultWithoutProcessState checks that the result of a command
-// that never started keeps its output and has no resource usage or
-// telemetry.
+// that never started keeps its output and its virtual execution duration,
+// and has no resource usage or telemetry.
 func TestCommandResultWithoutProcessState(t *testing.T) {
-	result := commandResult(nil, bytes.NewBufferString("out"), bytes.NewBufferString("err"), nil)
+	result := commandResult(nil, bytes.NewBufferString("out"), bytes.NewBufferString("err"), time.Second, nil)
 	if got, want := result.GetExitCode(), int32(-1); got != want {
 		t.Errorf("ExitCode = %d, want %d", got, want)
 	}
 	if got, want := string(result.GetStdoutRaw()), "out"; got != want {
 		t.Errorf("StdoutRaw = %q, want %q", got, want)
 	}
-	if got := result.GetExecutionMetadata(); got != nil {
-		t.Errorf("ExecutionMetadata = %v, want nil", got)
+	if got, want := result.GetExecutionMetadata().GetVirtualExecutionDuration().AsDuration(), time.Second; got != want {
+		t.Errorf("VirtualExecutionDuration = %v, want %v", got, want)
+	}
+	if got := result.GetExecutionMetadata().GetAuxiliaryMetadata(); got != nil {
+		t.Errorf("AuxiliaryMetadata = %v, want nil", got)
 	}
 }
 

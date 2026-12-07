@@ -152,9 +152,11 @@ func TestExecuteRecordsTimingMetadata(t *testing.T) {
 		args     []string
 		timeout  *durationpb.Duration
 		timedOut bool
+		// minDuration is the least virtual execution duration.
+		minDuration time.Duration
 	}{
-		{name: "completed", args: []string{"/bin/true"}},
-		{name: "timed_out", args: []string{"/bin/sleep", "600"}, timeout: durationpb.New(200 * time.Millisecond), timedOut: true},
+		{name: "completed", args: []string{"/bin/sleep", "0.1"}, minDuration: 100 * time.Millisecond},
+		{name: "timed_out", args: []string{"/bin/sleep", "600"}, timeout: durationpb.New(200 * time.Millisecond), timedOut: true, minDuration: 200 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Run the action, and take the partial result if it timed out.
@@ -210,6 +212,18 @@ func TestExecuteRecordsTimingMetadata(t *testing.T) {
 				if prev := stamps[i-1]; s.ts.AsTime().Before(prev.ts.AsTime()) {
 					t.Errorf("%s = %v, before %s = %v", s.name, s.ts.AsTime(), prev.name, prev.ts.AsTime())
 				}
+			}
+
+			// Check that the virtual execution duration fits the command.
+			if md.GetVirtualExecutionDuration() == nil {
+				t.Fatal("VirtualExecutionDuration is unset")
+			}
+			got := md.GetVirtualExecutionDuration().AsDuration()
+			if got < tc.minDuration {
+				t.Errorf("VirtualExecutionDuration = %v, want at least %v", got, tc.minDuration)
+			}
+			if phase := md.GetExecutionCompletedTimestamp().AsTime().Sub(md.GetExecutionStartTimestamp().AsTime()); got > phase {
+				t.Errorf("VirtualExecutionDuration = %v, longer than the execution phase of %v", got, phase)
 			}
 		})
 	}

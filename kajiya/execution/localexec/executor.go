@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.chromium.org/build/hashigo/digest"
@@ -354,10 +355,11 @@ func (e *Executor) executeScheduledCommand(sb *Sandbox, action *model.Action) (*
 }
 
 // attachExecutionMetadata sets ar.ExecutionMetadata to md, and moves the
-// AuxiliaryMetadata that ar already carries, such as the observed inputs,
-// into md.
+// virtual execution duration and the AuxiliaryMetadata that ar already
+// carries, such as the observed inputs, into md.
 func attachExecutionMetadata(ar *repb.ActionResult, md *repb.ExecutedActionMetadata) {
 	if ar.ExecutionMetadata != nil {
+		md.VirtualExecutionDuration = ar.ExecutionMetadata.VirtualExecutionDuration
 		md.AuxiliaryMetadata = ar.ExecutionMetadata.AuxiliaryMetadata
 	}
 	ar.ExecutionMetadata = md
@@ -558,12 +560,14 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpu
 
 	args = append(args, action.Args...)
 
-	// Kill the command once it exceeds its timeout.
+	// Kill the command once it exceeds its timeout. The virtual execution
+	// duration counts from the same instant as the timeout.
 	effectiveTimeout := action.Timeout
 	if effectiveTimeout <= 0 {
 		effectiveTimeout = e.defaultTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout)
+	timeoutStart := time.Now()
+	ctx, cancel := context.WithDeadline(context.Background(), timeoutStart.Add(effectiveTimeout))
 	defer cancel()
 
 	// Build the command. A start without a cgroup builds it again, because
@@ -649,6 +653,7 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpu
 	if runErr == nil {
 		runErr = c.Wait()
 	}
+	duration := time.Since(timeoutStart)
 	timedOut := runErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
 
 	// Read the counters of the action's cgroup, if it ran in one. A failure
@@ -667,7 +672,7 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpu
 	// non-zero exit code as such.
 	if timedOut {
 		return nil, &model.TimeoutError{
-			Result:  commandResult(c.ProcessState, &stdout, &stderr, telemetry),
+			Result:  commandResult(c.ProcessState, &stdout, &stderr, duration, telemetry),
 			Timeout: effectiveTimeout,
 		}
 	}
@@ -681,21 +686,24 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpu
 		}
 	}
 
-	return commandResult(c.ProcessState, &stdout, &stderr, telemetry), nil
+	return commandResult(c.ProcessState, &stdout, &stderr, duration, telemetry), nil
 }
 
 // commandResult returns the ActionResult of a command that exited with state,
 // or that never started if state is nil, with the raw stdout and stderr it
-// wrote. The result carries the command's resource usage, if the platform
-// reports it, and telemetry unless it is nil, as AuxiliaryMetadata that
-// actionmetrics.FromAuxiliaryMetadata and
+// wrote, and the duration it ran. The result carries the command's resource
+// usage, if the platform reports it, and telemetry unless it is nil, as
+// AuxiliaryMetadata that actionmetrics.FromAuxiliaryMetadata and
 // actionmetrics.TelemetryFromAuxiliaryMetadata decode.
-func commandResult(state *os.ProcessState, stdout, stderr *bytes.Buffer, telemetry *actionmetrics.Telemetry) *repb.ActionResult {
+func commandResult(state *os.ProcessState, stdout, stderr *bytes.Buffer, duration time.Duration, telemetry *actionmetrics.Telemetry) *repb.ActionResult {
 	// Record the exit code and output.
 	result := &repb.ActionResult{
 		ExitCode:  exitCode(state),
 		StdoutRaw: stdout.Bytes(),
 		StderrRaw: stderr.Bytes(),
+		ExecutionMetadata: &repb.ExecutedActionMetadata{
+			VirtualExecutionDuration: durationpb.New(duration),
+		},
 	}
 
 	// Attach the resource usage of the command and the descendants it waited
@@ -721,9 +729,7 @@ func commandResult(state *os.ProcessState, stdout, stderr *bytes.Buffer, telemet
 			auxiliary = append(auxiliary, metadata)
 		}
 	}
-	if auxiliary != nil {
-		result.ExecutionMetadata = &repb.ExecutedActionMetadata{AuxiliaryMetadata: auxiliary}
-	}
+	result.ExecutionMetadata.AuxiliaryMetadata = auxiliary
 	return result
 }
 

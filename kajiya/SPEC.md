@@ -127,6 +127,12 @@ the tree.
 - An output whose type doesn't match its declaration, or that is a special
   file, fails the action with `FAILED_PRECONDITION`. Kajiya then drops the
   whole result, including stdout and stderr.
+- `virtual_execution_duration` is the wall time from the start of the action's
+  timeout to the exit of its command. Kajiya enforces the timeout with the same
+  clock. Unlike the span from `execution_start_timestamp` to
+  `execution_completed_timestamp`, it leaves out the wait for a free CPU
+  domain, container image fetch, mount setup, and program lookup. A result from
+  an upstream server keeps the upstream's value, which RBE never sets.
 - `-simulate_execution_time` answers an `Execute` cache hit only after the
   worker duration that the cached result records, and reports it with
   `cached_result` false. This is a benchmark mode.
