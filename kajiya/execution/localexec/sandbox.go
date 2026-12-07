@@ -327,21 +327,48 @@ func (sb *Sandbox) walkMerkleTree(path string, seen map[digest.Digest]bool) (*re
 	return dir, descendants, nil
 }
 
-// UploadOutputs moves all outputs declared in the Command into the CAS and updates the
-// OutputDirectories and OutputFiles attributes of the actionResult with metadata about them.
+// outputFullPath returns the on-disk location of the output name in the
+// directory k of the input root. Each sandbox strategy keeps writable files
+// in a different place: Files in the sandbox directory, OverlayFS and FuseFS
+// in the shared overlay upper directory, and NestedOverlayFS in the upper
+// directory of the overlay mounted for dir.
+func (sb *Sandbox) outputFullPath(k []byte, dir *model.KajiyaDirectory, name string) string {
+	switch sb.strategy {
+	case Files:
+		return filepath.Join(sb.sandboxDir, string(k), name)
+	case OverlayFS, FuseFS:
+		return filepath.Join(sb.overlayUpperDir, string(k), name)
+	case NestedOverlayFS:
+		return filepath.Join(sb.overlayUpperDir, mountID(dir), name)
+	}
+	return ""
+}
+
+// shapeViolation returns a PreconditionFailure violation for the output
+// subject, which the result can't carry: its type contradicts its
+// declaration, or it is a special file. The description is formatted from
+// format and args.
+func shapeViolation(subject, format string, args ...any) *errpb.PreconditionFailure_Violation {
+	return &errpb.PreconditionFailure_Violation{
+		Type:        "INVALID_ARGUMENT",
+		Subject:     subject,
+		Description: fmt.Sprintf(format, args...),
+	}
+}
+
+// UploadOutputs moves all outputs declared in the Command into the CAS and
+// adds them to the output file, directory, and symlink fields of
+// actionResult. It skips an output that doesn't exist. It leaves out of
+// actionResult an output whose type contradicts its declaration, and a
+// special file.
 func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.ActionResult) (err error) {
 	var violations []*errpb.PreconditionFailure_Violation
 	action.InputTrie.Root().Walk(func(k []byte, dir *model.KajiyaDirectory) bool {
 		for _, outputPath := range dir.Outputs {
-			var fullPath, pathFromWorkDir string
-			switch sb.strategy {
-			case Files:
-				fullPath = filepath.Join(sb.sandboxDir, string(k), outputPath.Name)
-			case OverlayFS, FuseFS:
-				fullPath = filepath.Join(sb.overlayUpperDir, string(k), outputPath.Name)
-			case NestedOverlayFS:
-				fullPath = filepath.Join(sb.overlayUpperDir, mountID(dir), outputPath.Name)
-			}
+			// Locate the output on disk and relative to the working
+			// directory.
+			fullPath := sb.outputFullPath(k, dir, outputPath.Name)
+			var pathFromWorkDir string
 			pathFromWorkDir, err = filepath.Rel(action.WorkingDir, filepath.Join(string(k), outputPath.Name))
 			if err != nil {
 				slog.Error("failed to get relative path", "error", err)
@@ -349,12 +376,13 @@ func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.Action
 			}
 			pathFromWorkDir = filepath.ToSlash(pathFromWorkDir)
 
+			// Skip outputs that the action didn't create.
 			var lfi os.FileInfo
 			lfi, err = os.Lstat(fullPath)
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
-					// Ignore non-existing output files. Suppress the log for
-					// clang-crashreports, which is almost never present.
+					// Suppress the log for clang-crashreports, which is
+					// almost never present.
 					if filepath.Base(outputPath.Name) != "clang-crashreports" {
 						slog.Warn("ignoring missing output", "path", fullPath)
 					}
@@ -364,83 +392,99 @@ func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.Action
 				return true
 			}
 
-			if lfi.Mode()&os.ModeSymlink != 0 {
-				// Read the target stored in the link, with the / separators
-				// that REAPI uses on every platform.
-				var target string
-				target, err = os.Readlink(fullPath)
-				if err != nil {
-					return true
-				}
-				target = filepath.ToSlash(target)
-
-				// Report the link with the type expected by the action, without
-				// resolving it, because a link to an input dangles in an
-				// overlay sandbox's upper layer. This deviates from REAPI 2.0,
-				// which uses the target's type.
-				link := &repb.OutputSymlink{Path: pathFromWorkDir, Target: target}
-				switch outputPath.Type {
-				case model.File:
-					actionResult.OutputFileSymlinks = append(actionResult.OutputFileSymlinks, link) //nolint:staticcheck
-				case model.Directory:
-					actionResult.OutputDirectorySymlinks = append(actionResult.OutputDirectorySymlinks, link) //nolint:staticcheck
-				case model.Unknown:
-					actionResult.OutputSymlinks = append(actionResult.OutputSymlinks, link)
-				}
-			} else if lfi.IsDir() {
-				if outputPath.Type == model.File {
-					violations = append(violations, &errpb.PreconditionFailure_Violation{
-						Type:        "INVALID_ARGUMENT",
-						Subject:     pathFromWorkDir,
-						Description: fmt.Sprintf("output %q is a directory, but was expected to be a file", pathFromWorkDir),
-					})
-					continue
-				}
-
-				// Upload the directory to the CAS in the requested format.
-				var od *repb.OutputDirectory
-				od, err = sb.uploadOutputDirectory(fullPath, pathFromWorkDir, action.OutputDirectoryFormat)
-				if err != nil {
-					return true
-				}
-				actionResult.OutputDirectories = append(actionResult.OutputDirectories, od)
-			} else if lfi.Mode().IsRegular() {
-				if outputPath.Type == model.Directory {
-					violations = append(violations, &errpb.PreconditionFailure_Violation{
-						Type:        "INVALID_ARGUMENT",
-						Subject:     pathFromWorkDir,
-						Description: fmt.Sprintf("output %q is a file, but was expected to be a directory", pathFromWorkDir),
-					})
-					continue
-				}
-
-				// Upload the file to the CAS.
-				var d digest.Digest
-				d, err = sb.digestFn.FromFile(fullPath)
-				if err != nil {
-					return true
-				}
-				if err = sb.cas.Adopt(sb.digestFn, d, fullPath); err != nil {
-					return true
-				}
-
-				actionResult.OutputFiles = append(actionResult.OutputFiles, &repb.OutputFile{
-					Path:         pathFromWorkDir,
-					Digest:       d.Proto(),
-					IsExecutable: lfi.Mode()&0111 != 0,
-				})
-			} else {
-				violations = append(violations, &errpb.PreconditionFailure_Violation{
-					Type:        "INVALID_ARGUMENT",
-					Subject:     pathFromWorkDir,
-					Description: fmt.Sprintf("output %q is a special file (mode: %q), which is not supported", pathFromWorkDir, lfi.Mode().String()),
-				})
-				continue
+			// Upload or record the output according to its type on disk.
+			var v *errpb.PreconditionFailure_Violation
+			switch {
+			case lfi.Mode()&os.ModeSymlink != 0:
+				err = sb.collectOutputSymlink(fullPath, pathFromWorkDir, outputPath.Type, actionResult)
+			case lfi.IsDir():
+				v, err = sb.collectOutputDirectory(fullPath, pathFromWorkDir, outputPath.Type, action.OutputDirectoryFormat, actionResult)
+			case lfi.Mode().IsRegular():
+				v, err = sb.collectOutputFile(fullPath, pathFromWorkDir, lfi, outputPath.Type, actionResult)
+			default:
+				v = shapeViolation(pathFromWorkDir, "output %q is a special file (mode: %q), which is not supported", pathFromWorkDir, lfi.Mode().String())
+			}
+			if err != nil {
+				return true
+			}
+			if v != nil {
+				violations = append(violations, v)
 			}
 		}
 		return false
 	})
 	return err
+}
+
+// collectOutputFile moves the regular file output at fullPath, whose
+// os.Lstat result is lfi, into the CAS and adds it to ar.OutputFiles. If the
+// output was declared as a directory, it returns a violation instead.
+func (sb *Sandbox) collectOutputFile(fullPath, pathFromWorkDir string, lfi os.FileInfo, decl model.FileType, ar *repb.ActionResult) (*errpb.PreconditionFailure_Violation, error) {
+	// Check the declared type.
+	if decl == model.Directory {
+		return shapeViolation(pathFromWorkDir, "output %q is a file, but was expected to be a directory", pathFromWorkDir), nil
+	}
+
+	// Move the file into the CAS.
+	d, err := sb.digestFn.FromFile(fullPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := sb.cas.Adopt(sb.digestFn, d, fullPath); err != nil {
+		return nil, err
+	}
+
+	// Record it in the result.
+	ar.OutputFiles = append(ar.OutputFiles, &repb.OutputFile{
+		Path:         pathFromWorkDir,
+		Digest:       d.Proto(),
+		IsExecutable: lfi.Mode()&0111 != 0,
+	})
+	return nil, nil
+}
+
+// collectOutputDirectory moves the directory output at fullPath into the CAS
+// in the given format and adds it to ar.OutputDirectories. If the output was
+// declared as a file, it returns a violation instead.
+func (sb *Sandbox) collectOutputDirectory(fullPath, pathFromWorkDir string, decl model.FileType, format repb.Command_OutputDirectoryFormat, ar *repb.ActionResult) (*errpb.PreconditionFailure_Violation, error) {
+	// Check the declared type.
+	if decl == model.File {
+		return shapeViolation(pathFromWorkDir, "output %q is a directory, but was expected to be a file", pathFromWorkDir), nil
+	}
+
+	// Upload the directory and record it in the result.
+	od, err := sb.uploadOutputDirectory(fullPath, pathFromWorkDir, format)
+	if err != nil {
+		return nil, err
+	}
+	ar.OutputDirectories = append(ar.OutputDirectories, od)
+	return nil, nil
+}
+
+// collectOutputSymlink adds the symlink output at fullPath to the symlink
+// field of ar that matches decl, the Command field that requested it,
+// whatever the link's target is.
+func (sb *Sandbox) collectOutputSymlink(fullPath, pathFromWorkDir string, decl model.FileType, ar *repb.ActionResult) error {
+	// Read the target stored in the link, with the / separators that REAPI
+	// uses on every platform.
+	target, err := os.Readlink(fullPath)
+	if err != nil {
+		return err
+	}
+	link := &repb.OutputSymlink{Path: pathFromWorkDir, Target: filepath.ToSlash(target)}
+
+	// Report the link with the type expected by the action, without resolving
+	// it, because a link to an input dangles in an overlay sandbox's upper
+	// layer. This deviates from REAPI 2.0, which uses the target's type.
+	switch decl {
+	case model.File:
+		ar.OutputFileSymlinks = append(ar.OutputFileSymlinks, link) //nolint:staticcheck // Pre-v2.1 clients read file symlinks here.
+	case model.Directory:
+		ar.OutputDirectorySymlinks = append(ar.OutputDirectorySymlinks, link) //nolint:staticcheck // Pre-v2.1 clients read directory symlinks here.
+	case model.Unknown:
+		ar.OutputSymlinks = append(ar.OutputSymlinks, link)
+	}
+	return nil
 }
 
 // uploadOutputDirectory moves the output directory at fullPath into the CAS
