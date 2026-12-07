@@ -148,6 +148,10 @@ func run(ctx context.Context) int {
 		Level: level,
 	})))
 
+	// Let child processes, such as nsjail and the actions, open as many files
+	// as the hard limit allows.
+	raiseOpenFileLimit()
+
 	// Parse the local-routing flags, which only proxy mode uses.
 	localMnemonicsList = splitList(*localMnemonics)
 	props, err := parsePlatformProperties(*localPlatformProperties)
