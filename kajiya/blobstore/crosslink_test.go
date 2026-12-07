@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -294,5 +295,145 @@ func TestCrossLink_SingleFunctionInert(t *testing.T) {
 	gitFn := mustFn(t, repb.DigestFunction_GITSHA1)
 	if _, err := os.Stat(filepath.Join(cas.dataDir, gitFn.String())); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("Stat(gitsha1 root): err = %v, want %v", err, fs.ErrNotExist)
+	}
+}
+
+// TestCrossLink_PutAll checks that PutAll returns the blob's digest under
+// every configured function, or a nil map if only one is configured.
+func TestCrossLink_PutAll(t *testing.T) {
+	// Store a blob in a CAS with two functions.
+	gitFn := mustFn(t, repb.DigestFunction_GITSHA1)
+	data := []byte("abc")
+	d, m, err := newMultiFnCAS(t, digest.SHA256, gitFn).PutAll(digest.SHA256, data)
+	if err != nil {
+		t.Fatalf("PutAll: %v", err)
+	}
+	if got, want := d, digest.SHA256.FromBytes(data); got != want {
+		t.Errorf("PutAll digest = %v, want %v", got, want)
+	}
+	want := map[digest.Function]digest.Digest{digest.SHA256: d, gitFn: gitFn.FromBytes(data)}
+	if !maps.Equal(m, want) {
+		t.Errorf("PutAll digests = %v, want %v", m, want)
+	}
+
+	// Store it in a CAS with one function.
+	_, m, err = newMultiFnCAS(t, digest.SHA256).PutAll(digest.SHA256, data)
+	if err != nil {
+		t.Fatalf("PutAll: %v", err)
+	}
+	if m != nil {
+		t.Errorf("PutAll digests = %v, want nil", m)
+	}
+}
+
+// TestCrossLink_AllDigests checks that AllDigests returns a stored blob's
+// digest under every configured function, also for a blob that is stored
+// under a non-canonical function only, which it then stores under all of
+// them.
+func TestCrossLink_AllDigests(t *testing.T) {
+	gitFn := mustFn(t, repb.DigestFunction_GITSHA1)
+	data := []byte("abc")
+	shaDigest := digest.SHA256.FromBytes(data)
+	gitDigest := gitFn.FromBytes(data)
+
+	for _, tc := range []struct {
+		name string
+		// store stores data in cas and returns the function it used.
+		store func(t *testing.T, cas *ContentAddressableStorage) digest.Function
+	}{
+		{
+			name: "stored_by_put",
+			store: func(t *testing.T, cas *ContentAddressableStorage) digest.Function {
+				if _, err := cas.Put(digest.SHA256, data); err != nil {
+					t.Fatalf("Put: %v", err)
+				}
+				return digest.SHA256
+			},
+		},
+		{
+			name: "stored_under_gitsha1_only",
+			store: func(t *testing.T, cas *ContentAddressableStorage) digest.Function {
+				if err := os.WriteFile(cas.Path(gitFn, gitDigest), data, 0o644); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				return gitFn
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store the blob and ask for its digests.
+			cas := newMultiFnCAS(t, digest.SHA256, gitFn)
+			fn := tc.store(t, cas)
+			m, err := cas.AllDigests(fn, fn.FromBytes(data))
+			if err != nil {
+				t.Fatalf("AllDigests: %v", err)
+			}
+
+			// Check the digests and that the blob is stored under both.
+			want := map[digest.Function]digest.Digest{digest.SHA256: shaDigest, gitFn: gitDigest}
+			if !maps.Equal(m, want) {
+				t.Errorf("AllDigests = %v, want %v", m, want)
+			}
+			if got, want := m[gitFn].Hash, gitSHA1AbcHash; got != want {
+				t.Errorf("AllDigests gitsha1 hash = %s, want %s", got, want)
+			}
+			assertCrossServed(t, cas, gitFn, data)
+		})
+	}
+}
+
+// TestCrossLink_AllDigests_SingleFunction checks that with one configured
+// function, AllDigests returns that function's digest alone.
+func TestCrossLink_AllDigests_SingleFunction(t *testing.T) {
+	cas := newMultiFnCAS(t, digest.SHA256)
+	d, err := cas.Put(digest.SHA256, []byte("abc"))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	m, err := cas.AllDigests(digest.SHA256, d)
+	if err != nil {
+		t.Fatalf("AllDigests: %v", err)
+	}
+	if want := map[digest.Function]digest.Digest{digest.SHA256: d}; !maps.Equal(m, want) {
+		t.Errorf("AllDigests = %v, want %v", m, want)
+	}
+}
+
+// TestTranslateDigest_Errors checks that TranslateDigest fails for an
+// unconfigured target function and for a blob that isn't stored, and that
+// it returns the digest unchanged when both functions are the same, even an
+// unconfigured one.
+func TestTranslateDigest_Errors(t *testing.T) {
+	// Store a blob under two of the three functions.
+	fns := []digest.Function{
+		digest.SHA256,
+		mustFn(t, repb.DigestFunction_GITSHA1),
+		mustFn(t, repb.DigestFunction_BLAKE3),
+	}
+	cas := newMultiFnCAS(t, fns[0], fns[1])
+	data := []byte("abc")
+	if _, err := cas.Put(digest.SHA256, data); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	// Translate to the third function.
+	if _, err := cas.TranslateDigest(digest.SHA256, digest.SHA256.FromBytes(data), fns[2]); err == nil {
+		t.Errorf("TranslateDigest to unconfigured function: no error")
+	}
+
+	// Translate from and to the third function.
+	d := fns[2].FromBytes(data)
+	got, err := cas.TranslateDigest(fns[2], d, fns[2])
+	if err != nil {
+		t.Fatalf("identity TranslateDigest: %v", err)
+	}
+	if want := d; got != want {
+		t.Errorf("identity TranslateDigest = %v, want %v", got, want)
+	}
+
+	// Translate a blob that isn't stored.
+	missing := digest.SHA256.FromBytes([]byte("never stored"))
+	if _, err := cas.TranslateDigest(digest.SHA256, missing, fns[1]); err == nil {
+		t.Errorf("TranslateDigest of missing blob: no error")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
 	"strconv"
 	"uuid"
 
@@ -23,28 +24,50 @@ import (
 	"go.chromium.org/build/kajiya/blobstore"
 )
 
+// digestMemo maps the digest of a blob under the function that the upstream
+// executed the action under to its digest under every configured function. If
+// the local CAS has several digest functions, downloadOutputs fills it while
+// it stores blobs downloaded in batches, so that translating the result
+// doesn't read and hash those blobs again. It needs no locking. With one
+// function, downloadOutputs records nothing, because AllDigests returns the
+// known digest without reading the blob.
+type digestMemo map[digest.Digest]map[digest.Function]digest.Digest
+
 // downloadOutputs walks the ActionResult and pulls every referenced blob
 // into the local CAS. It also normalizes inline stdout/stderr into digest
 // references and populates both output-directory digest forms (TreeDigest
 // and RootDirectoryDigest) on each OutputDirectory, whichever the upstream
 // sent.
 //
+// The digests in ar are under execFn, the function that the upstream
+// executed the action under. downloadOutputs then translates them to
+// clientFn, the function of the client's action (see finalizeOutputs).
+//
 // On return, every digest referenced by ar can be served by the local CAS.
-func (e *Executor) downloadOutputs(ctx context.Context, fn digest.Function, ar *repb.ActionResult) error {
+func (e *Executor) downloadOutputs(ctx context.Context, execFn, clientFn digest.Function, ar *repb.ActionResult) error {
+	// Collect the digests of the downloaded blobs for finalizeOutputs.
+	memo := make(digestMemo)
+
 	// Normalize inline stdout/stderr into digest references so the downstream
 	// code only has to consider digest fields.
 	if len(ar.StdoutRaw) > 0 {
-		d, err := e.cas.Put(fn, ar.StdoutRaw)
+		d, digests, err := e.cas.PutAll(execFn, ar.StdoutRaw)
 		if err != nil {
 			return fmt.Errorf("put inline stdout: %w", err)
+		}
+		if digests != nil {
+			memo[d] = digests
 		}
 		ar.StdoutDigest = d.Proto()
 		ar.StdoutRaw = nil
 	}
 	if len(ar.StderrRaw) > 0 {
-		d, err := e.cas.Put(fn, ar.StderrRaw)
+		d, digests, err := e.cas.PutAll(execFn, ar.StderrRaw)
 		if err != nil {
 			return fmt.Errorf("put inline stderr: %w", err)
+		}
+		if digests != nil {
+			memo[d] = digests
 		}
 		ar.StderrDigest = d.Proto()
 		ar.StderrRaw = nil
@@ -57,14 +80,14 @@ func (e *Executor) downloadOutputs(ctx context.Context, fn digest.Function, ar *
 		if pd == nil {
 			return nil
 		}
-		d, err := fn.FromProto(pd)
+		d, err := execFn.FromProto(pd)
 		if err != nil {
 			return err
 		}
-		if d == fn.Empty() {
+		if d == execFn.Empty() {
 			return nil
 		}
-		if e.cas.Has(fn, d) {
+		if e.cas.Has(execFn, d) {
 			return nil
 		}
 		toFetch = append(toFetch, d)
@@ -89,15 +112,15 @@ func (e *Executor) downloadOutputs(ctx context.Context, fn digest.Function, ar *
 		if od.TreeDigest == nil {
 			continue
 		}
-		td, err := fn.FromProto(od.TreeDigest)
+		td, err := execFn.FromProto(od.TreeDigest)
 		if err != nil {
 			return fmt.Errorf("output dir %q tree digest: %w", od.Path, err)
 		}
-		if !e.cas.Has(fn, td) {
+		if !e.cas.Has(execFn, td) {
 			toFetch = append(toFetch, td)
 		}
 	}
-	if err := e.downloadBlobs(ctx, fn, toFetch); err != nil {
+	if err := e.downloadBlobs(ctx, execFn, toFetch, memo); err != nil {
 		return err
 	}
 
@@ -108,16 +131,16 @@ func (e *Executor) downloadOutputs(ctx context.Context, fn digest.Function, ar *
 	for _, od := range ar.OutputDirectories {
 		switch {
 		case od.TreeDigest != nil:
-			td, err := fn.FromProto(od.TreeDigest)
+			td, err := execFn.FromProto(od.TreeDigest)
 			if err != nil {
 				return fmt.Errorf("output dir %q tree digest: %w", od.Path, err)
 			}
-			rootDigest, fileDigests, err := e.storeDirsFromTree(fn, td)
+			rootDigest, fileDigests, err := e.storeDirsFromTree(execFn, td)
 			if err != nil {
 				return fmt.Errorf("output dir %q: %w", od.Path, err)
 			}
 			od.RootDirectoryDigest = rootDigest.Proto()
-			if err := e.fetchMissingFiles(ctx, fn, fileDigests); err != nil {
+			if err := e.fetchMissingFiles(ctx, execFn, fileDigests, memo); err != nil {
 				return fmt.Errorf("output dir %q: download files: %w", od.Path, err)
 			}
 		case od.RootDirectoryDigest != nil:
@@ -125,32 +148,261 @@ func (e *Executor) downloadOutputs(ctx context.Context, fn digest.Function, ar *
 			// download every referenced file. Rebuild a Tree blob and populate
 			// TreeDigest so REAPI clients (e.g. Bazel) reading the cached
 			// result can still walk it the standard way.
-			rootDigest, err := fn.FromProto(od.RootDirectoryDigest)
+			rootDigest, err := execFn.FromProto(od.RootDirectoryDigest)
 			if err != nil {
 				return fmt.Errorf("output dir %q root digest: %w", od.Path, err)
 			}
-			dirs, fileDigests, err := e.fetchDirectoryRecursive(ctx, fn, rootDigest)
+			dirs, fileDigests, err := e.fetchDirectoryRecursive(ctx, execFn, rootDigest, memo)
 			if err != nil {
 				return fmt.Errorf("output dir %q: %w", od.Path, err)
 			}
-			treeDigest, err := e.storeTreeFromDirs(fn, dirs)
+			treeDigest, err := e.storeTreeFromDirs(execFn, dirs)
 			if err != nil {
 				return fmt.Errorf("output dir %q: build Tree blob: %w", od.Path, err)
 			}
 			od.TreeDigest = treeDigest.Proto()
-			if err := e.fetchMissingFiles(ctx, fn, fileDigests); err != nil {
+			if err := e.fetchMissingFiles(ctx, execFn, fileDigests, memo); err != nil {
 				return fmt.Errorf("output dir %q: download files: %w", od.Path, err)
 			}
 		default:
 			return fmt.Errorf("output dir %q has neither TreeDigest nor RootDirectoryDigest", od.Path)
 		}
 	}
+
+	// Translate the result to the client's function.
+	if err := e.finalizeOutputs(execFn, clientFn, ar, memo); err != nil {
+		return fmt.Errorf("finalize outputs: %w", err)
+	}
 	return nil
 }
 
-// fetchMissingFiles downloads any digests not already present in the local CAS.
-// digests is allowed to contain duplicates and fn.Empty() entries.
-func (e *Executor) fetchMissingFiles(ctx context.Context, fn digest.Function, digests []digest.Digest) error {
+// treeBuilder collects the rewritten directories of one output directory
+// while finalizeOutputDirectory walks it.
+type treeBuilder struct {
+	// fromFn is the function of the digests in the tree that the upstream
+	// returned, and toFn the function of the rewritten tree.
+	fromFn, toFn digest.Function
+
+	// memo has the digests of blobs that downloadOutputs stored, and
+	// collects those that rewriteDirectory computes. Its keys are under
+	// fromFn.
+	memo digestMemo
+
+	// rewritten maps the digest of each directory rewritten so far to the
+	// digest of its rewritten version, so that a directory that occurs
+	// several times in the tree is rewritten once.
+	rewritten map[digest.Digest]digest.Digest
+
+	// visiting tracks directories on the active recursion stack to reject cycles.
+	visiting map[digest.Digest]bool
+
+	// order lists the digests of the distinct rewritten directories, each
+	// after the directories below it, and byDigest maps them to the
+	// directories.
+	order    []digest.Digest
+	byDigest map[digest.Digest]*repb.Directory
+}
+
+// allDigestsMemoized returns the digest under every configured function of
+// the blob whose digest under fn is d. It takes them from memo if it has
+// them, and otherwise hashes the blob in the local CAS and adds the result to
+// memo.
+func (e *Executor) allDigestsMemoized(fn digest.Function, memo digestMemo, d digest.Digest) (map[digest.Function]digest.Digest, error) {
+	if m, ok := memo[d]; ok {
+		return m, nil
+	}
+	m, err := e.cas.AllDigests(fn, d)
+	if err != nil {
+		return nil, err
+	}
+	memo[d] = m
+	return m, nil
+}
+
+// finalizeOutputs translates every digest in ar from execFn to clientFn and
+// stores any rewritten output-directory blobs in the local CAS. It is a
+// no-op when execFn == clientFn.
+func (e *Executor) finalizeOutputs(execFn, clientFn digest.Function, ar *repb.ActionResult, memo digestMemo) error {
+	// Leave the result as the upstream sent it if it needs no change.
+	if execFn == clientFn {
+		return nil
+	}
+
+	// Rewrite the top-level output files.
+	for _, f := range ar.OutputFiles {
+		d, err := execFn.FromProto(f.Digest)
+		if err != nil {
+			return fmt.Errorf("output file %q: %w", f.Path, err)
+		}
+		m, err := e.allDigestsMemoized(execFn, memo, d)
+		if err != nil {
+			return fmt.Errorf("output file %q: %w", f.Path, err)
+		}
+		td, ok := m[clientFn]
+		if !ok {
+			return fmt.Errorf("output file %q: no %s digest for blob %s", f.Path, clientFn, d)
+		}
+		f.Digest = td.Proto()
+	}
+
+	// Translate the digests of stdout and stderr.
+	if err := e.translateResultDigest(execFn, clientFn, memo, &ar.StdoutDigest); err != nil {
+		return fmt.Errorf("stdout digest: %w", err)
+	}
+	if err := e.translateResultDigest(execFn, clientFn, memo, &ar.StderrDigest); err != nil {
+		return fmt.Errorf("stderr digest: %w", err)
+	}
+
+	// Rewrite the output directories.
+	for _, od := range ar.OutputDirectories {
+		if err := e.finalizeOutputDirectory(execFn, clientFn, od, memo); err != nil {
+			return fmt.Errorf("output dir %q: %w", od.Path, err)
+		}
+	}
+	return nil
+}
+
+// translateResultDigest replaces *pd, a digest under execFn, with the digest
+// of the same blob under clientFn. It leaves a nil *pd alone.
+func (e *Executor) translateResultDigest(execFn, clientFn digest.Function, memo digestMemo, pd **repb.Digest) error {
+	if *pd == nil {
+		return nil
+	}
+	d, err := execFn.FromProto(*pd)
+	if err != nil {
+		return err
+	}
+	m, err := e.allDigestsMemoized(execFn, memo, d)
+	if err != nil {
+		return err
+	}
+	td, ok := m[clientFn]
+	if !ok {
+		return fmt.Errorf("no %s digest for blob %s", clientFn, d)
+	}
+	*pd = td.Proto()
+	return nil
+}
+
+// finalizeOutputDirectory rewrites od's Directory tree from execFn to
+// clientFn, stores the rewritten Directory and Tree blobs in the local CAS,
+// and updates od's RootDirectoryDigest and TreeDigest.
+func (e *Executor) finalizeOutputDirectory(execFn, clientFn digest.Function, od *repb.OutputDirectory, memo digestMemo) error {
+	// Rewrite the directories, starting at the root.
+	rootDigest, err := execFn.FromProto(od.RootDirectoryDigest)
+	if err != nil {
+		return fmt.Errorf("root digest: %w", err)
+	}
+	tb := &treeBuilder{
+		fromFn:    execFn,
+		toFn:      clientFn,
+		memo:      memo,
+		rewritten: make(map[digest.Digest]digest.Digest),
+		visiting:  make(map[digest.Digest]bool),
+		byDigest:  make(map[digest.Digest]*repb.Directory),
+	}
+	newRoot, err := e.rewriteDirectory(rootDigest, tb)
+	if err != nil {
+		return err
+	}
+	od.RootDirectoryDigest = newRoot.Proto()
+
+	// Store a Tree of the rewritten directories in topological order: each
+	// distinct directory once, the root first, and every directory before
+	// the directories below it. tb.order has the reverse of that order.
+	dirs := make([]*repb.Directory, 0, len(tb.order))
+	for _, nd := range slices.Backward(tb.order) {
+		dirs = append(dirs, tb.byDigest[nd])
+	}
+	td, err := e.storeTreeFromDirs(clientFn, dirs)
+	if err != nil {
+		return fmt.Errorf("put Tree blob: %w", err)
+	}
+	od.TreeDigest = td.Proto()
+	od.IsTopologicallySorted = true
+	return nil
+}
+
+// rewriteDirectory rewrites the Directory with digest d under tb.fromFn, which
+// must be in the local CAS, and the directories below it, so that every
+// digest in them is under tb.toFn. It stores the rewritten Directory blob
+// under tb.toFn and returns its digest. It appends each distinct rewritten
+// directory to tb.order after the directories below it.
+func (e *Executor) rewriteDirectory(d digest.Digest, tb *treeBuilder) (digest.Digest, error) {
+	// Reuse the result for a directory that occurs more than once.
+	if nd, ok := tb.rewritten[d]; ok {
+		return nd, nil
+	}
+
+	// Reject cyclic directory graphs before recursing on children.
+	if tb.visiting[d] {
+		return digest.Digest{}, fmt.Errorf("directory cycle at %s", d)
+	}
+	if tb.visiting == nil {
+		tb.visiting = make(map[digest.Digest]bool)
+	}
+	tb.visiting[d] = true
+	defer delete(tb.visiting, d)
+
+	// Rewrite the directory's files.
+	dir, err := e.cas.Directory(tb.fromFn, d)
+	if err != nil {
+		return digest.Digest{}, fmt.Errorf("read directory %s: %w", d, err)
+	}
+	for _, f := range dir.Files {
+		fd, err := tb.fromFn.FromProto(f.Digest)
+		if err != nil {
+			return digest.Digest{}, fmt.Errorf("file %q: %w", f.Name, err)
+		}
+		m, err := e.allDigestsMemoized(tb.fromFn, tb.memo, fd)
+		if err != nil {
+			return digest.Digest{}, fmt.Errorf("file %q: %w", f.Name, err)
+		}
+		td, ok := m[tb.toFn]
+		if !ok {
+			return digest.Digest{}, fmt.Errorf("file %q: no %s digest for blob %s", f.Name, tb.toFn, fd)
+		}
+		f.Digest = td.Proto()
+	}
+
+	// Rewrite the subdirectories, which appends them to tb.order before
+	// this directory.
+	for _, sub := range dir.Directories {
+		sd, err := tb.fromFn.FromProto(sub.Digest)
+		if err != nil {
+			return digest.Digest{}, fmt.Errorf("subdir %q: %w", sub.Name, err)
+		}
+		nsd, err := e.rewriteDirectory(sd, tb)
+		if err != nil {
+			return digest.Digest{}, err
+		}
+		sub.Digest = nsd.Proto()
+	}
+
+	// Store the rewritten directory.
+	b, err := proto.Marshal(dir)
+	if err != nil {
+		return digest.Digest{}, fmt.Errorf("marshal directory: %w", err)
+	}
+	nd, err := e.cas.Put(tb.toFn, b)
+	if err != nil {
+		return digest.Digest{}, fmt.Errorf("put directory: %w", err)
+	}
+
+	// Record it. Directories that differ can be identical once rewritten,
+	// and the Tree lists each distinct directory once.
+	tb.rewritten[d] = nd
+	if _, dup := tb.byDigest[nd]; !dup {
+		tb.byDigest[nd] = dir
+		tb.order = append(tb.order, nd)
+	}
+	return nd, nil
+}
+
+// fetchMissingFiles downloads any digests not already present in the local CAS,
+// recording the downloaded blobs' digests in memo. digests is allowed to
+// contain duplicates and fn.Empty() entries.
+func (e *Executor) fetchMissingFiles(ctx context.Context, fn digest.Function, digests []digest.Digest, memo digestMemo) error {
 	var missing []digest.Digest
 	seen := make(map[digest.Digest]struct{}, len(digests))
 	for _, d := range digests {
@@ -165,7 +417,7 @@ func (e *Executor) fetchMissingFiles(ctx context.Context, fn digest.Function, di
 			missing = append(missing, d)
 		}
 	}
-	return e.downloadBlobs(ctx, fn, missing)
+	return e.downloadBlobs(ctx, fn, missing, memo)
 }
 
 // fetchDirectoryRecursive downloads the Directory blob at root and every
@@ -173,7 +425,7 @@ func (e *Executor) fetchMissingFiles(ctx context.Context, fn digest.Function, di
 //   - dirs: a flat slice of every Directory proto, with dirs[0] being the
 //     root. Each is also stored individually in the local CAS.
 //   - files: every file digest referenced anywhere in the subtree.
-func (e *Executor) fetchDirectoryRecursive(ctx context.Context, fn digest.Function, root digest.Digest) (dirs []*repb.Directory, files []digest.Digest, err error) {
+func (e *Executor) fetchDirectoryRecursive(ctx context.Context, fn digest.Function, root digest.Digest, memo digestMemo) (dirs []*repb.Directory, files []digest.Digest, err error) {
 	// Walk the tree breadth-first so missing directories at the same depth
 	// can share download requests.
 	queue := []digest.Digest{root}
@@ -187,7 +439,7 @@ func (e *Executor) fetchDirectoryRecursive(ctx context.Context, fn digest.Functi
 				toFetch = append(toFetch, d)
 			}
 		}
-		if err := e.downloadBlobs(ctx, fn, toFetch); err != nil {
+		if err := e.downloadBlobs(ctx, fn, toFetch, memo); err != nil {
 			return nil, nil, fmt.Errorf("fetch directory blobs: %w", err)
 		}
 
@@ -318,19 +570,25 @@ func (e *Executor) storeDirsFromTree(fn digest.Function, treeDigest digest.Diges
 }
 
 // downloadBlobs fetches every blob in digests from upstream into the local
-// CAS, in the requests that forEachBatch picks. Already-present blobs in
-// digests are still fetched (the caller is expected to have filtered via
-// cas.Has).
-func (e *Executor) downloadBlobs(ctx context.Context, fn digest.Function, digests []digest.Digest) error {
+// CAS, in the requests that forEachBatch picks, and records the digests of
+// those it fetches in batches under every configured function in memo.
+// Already-present blobs in digests are still fetched (the caller is
+// expected to have filtered via cas.Has).
+//
+// shortcut: a blob fetched through ByteStream gets no memo entry, so
+// translating the result reads and hashes it again; record its digests
+// while it streams if large outputs make that show up in profiles.
+func (e *Executor) downloadBlobs(ctx context.Context, fn digest.Function, digests []digest.Digest, memo digestMemo) error {
 	return e.forEachBatch(digests,
-		func(batch []digest.Digest) error { return e.downloadBatch(ctx, fn, batch) },
+		func(batch []digest.Digest) error { return e.downloadBatch(ctx, fn, batch, memo) },
 		func(d digest.Digest) error { return e.downloadByteStream(ctx, fn, d) })
 }
 
-// downloadBatch fetches batch via a single BatchReadBlobs request and
-// stores the returned bytes in the local CAS. It fails if a blob is missing
-// from the response, reported as failed, or doesn't match its digest.
-func (e *Executor) downloadBatch(ctx context.Context, fn digest.Function, batch []digest.Digest) error {
+// downloadBatch fetches batch via a single BatchReadBlobs request, stores
+// the returned bytes in the local CAS, and records their digests under every
+// configured function in memo. It fails if a blob is missing from the
+// response, reported as failed, or doesn't match its digest.
+func (e *Executor) downloadBatch(ctx context.Context, fn digest.Function, batch []digest.Digest, memo digestMemo) error {
 	// Request the blobs.
 	resp, err := e.casClient.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{
 		InstanceName:   e.instanceName,
@@ -341,7 +599,7 @@ func (e *Executor) downloadBatch(ctx context.Context, fn digest.Function, batch 
 		return fmt.Errorf("BatchReadBlobs: %w", err)
 	}
 
-	// Store each returned blob. cas.Put hashes the bytes it stores, so
+	// Store each returned blob. cas.PutAll hashes the bytes it stores, so
 	// comparing its digest with the requested one catches corrupted data.
 	got := make(map[digest.Digest]bool, len(batch))
 	for _, r := range resp.Responses {
@@ -353,12 +611,15 @@ func (e *Executor) downloadBatch(ctx context.Context, fn digest.Function, batch 
 		if err != nil {
 			return fmt.Errorf("BatchReadBlobs returned invalid digest: %w", err)
 		}
-		actual, err := e.cas.Put(fn, r.Data)
+		actual, digests, err := e.cas.PutAll(fn, r.Data)
 		if err != nil {
 			return fmt.Errorf("put blob %s into local CAS: %w", want, err)
 		}
 		if actual != want {
 			return fmt.Errorf("BatchReadBlobs returned wrong bytes for %s: got digest %s", want, actual)
+		}
+		if digests != nil {
+			memo[want] = digests
 		}
 		got[want] = true
 	}

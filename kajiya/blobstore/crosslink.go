@@ -181,6 +181,39 @@ func (c *ContentAddressableStorage) ensureLink(fn digest.Function, d digest.Dige
 	return err
 }
 
+// AllDigests returns the digest under every configured function of the blob
+// stored under (fn, d), and stores the blob under each function that lacks
+// it. It reads the blob once, unless only one function is configured: then
+// it returns fn's digest alone without reading the blob.
+func (c *ContentAddressableStorage) AllDigests(fn digest.Function, d digest.Digest) (map[digest.Function]digest.Digest, error) {
+	// Return the known digest if no other function is configured.
+	if len(c.fns) <= 1 {
+		return map[digest.Function]digest.Digest{fn: d}, nil
+	}
+
+	// Verify the blob exists with the expected size before reading it, so a
+	// missing or wrong-size blob surfaces as *MissingBlobsError like every
+	// other CAS read method.
+	if _, err := c.Stat(fn, d); err != nil {
+		return nil, err
+	}
+
+	// Hash the blob under the other functions.
+	digests, err := c.hashOthersFromPath(fn, d, c.Path(fn, d))
+	if err != nil {
+		return nil, err
+	}
+
+	// Store it under all of them. The canonical file, if missing, is a link
+	// of the stored blob.
+	if err := c.installAll(digests, func(dst string) error {
+		return c.LinkTo(fn, d, dst)
+	}); err != nil {
+		return nil, err
+	}
+	return digests, nil
+}
+
 // IngestFile moves the file at srcPath into the CAS under every configured
 // digest function and returns its digest under each of them. It reads the
 // file once, to hash it. It treats srcPath like Adopt does.

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -378,23 +379,44 @@ func (c *ContentAddressableStorage) Get(fn digest.Function, d digest.Digest) ([]
 // its digest. With several digest functions configured, it also stores the
 // blob under every other configured function, hashing data in memory.
 func (c *ContentAddressableStorage) Put(fn digest.Function, data []byte) (digest.Digest, error) {
+	d, _, err := c.PutAll(fn, data)
+	return d, err
+}
+
+// PutAll stores data like Put does, and also returns the blob's digest under
+// every configured function. The map is nil if only one function is
+// configured.
+func (c *ContentAddressableStorage) PutAll(fn digest.Function, data []byte) (digest.Digest, map[digest.Function]digest.Digest, error) {
 	d := fn.FromBytes(data)
-	return d, c.putVerified(fn, d, data)
+	digests, err := c.putAllVerified(fn, d, data)
+	return d, digests, err
 }
 
 // putVerified stores data in the CAS under its already-verified digest d, and
 // under every other configured digest function.
 func (c *ContentAddressableStorage) putVerified(fn digest.Function, d digest.Digest, data []byte) error {
-	// Store the blob under fn alone if no other function is configured.
+	_, err := c.putAllVerified(fn, d, data)
+	return err
+}
+
+// putAllVerified stores data under its already-verified digest d and every
+// other configured digest function, returning the digest map when multiple
+// functions are configured.
+func (c *ContentAddressableStorage) putAllVerified(fn digest.Function, d digest.Digest, data []byte) (map[digest.Function]digest.Digest, error) {
+	// Store the blob under fn alone if no other function is configured. The
+	// map would only repeat d, so skip allocating it for every blob.
 	if len(c.fns) <= 1 {
-		return c.writeBytes(fn, d, data)
+		return nil, c.writeBytes(fn, d, data)
 	}
 
 	// Hash the data under the other functions and store it under all of them.
 	digests := c.computeAllDigestsFromData(fn, d, data)
-	return c.installAll(digests, func(dst string) error {
+	if err := c.installAll(digests, func(dst string) error {
 		return fileio.WriteFile(dst, data, 0o644)
-	})
+	}); err != nil {
+		return nil, err
+	}
+	return digests, nil
 }
 
 // writeBytes stores data in the CAS under (fn, d) only. Concurrent calls for
@@ -518,6 +540,36 @@ func (c *ContentAddressableStorage) LinkTo(fn digest.Function, d digest.Digest, 
 		return err
 	}
 	return nil
+}
+
+// Functions returns the configured digest functions. The returned slice is
+// shared and must not be modified.
+func (c *ContentAddressableStorage) Functions() []digest.Function {
+	return c.fns
+}
+
+// TranslateDigest returns the digest under toFn of the blob stored under
+// (fromFn, d). It returns d if fromFn == toFn, and otherwise fails unless toFn
+// is configured. It calls AllDigests, which reads the blob once.
+func (c *ContentAddressableStorage) TranslateDigest(fromFn digest.Function, d digest.Digest, toFn digest.Function) (digest.Digest, error) {
+	// Handle the identity translation, and reject unconfigured targets.
+	if fromFn == toFn {
+		return d, nil
+	}
+	if !slices.Contains(c.fns, toFn) {
+		return digest.Digest{}, fmt.Errorf("TranslateDigest: digest function %s is not configured (have %v)", toFn, c.fns)
+	}
+
+	// Hash the blob.
+	m, err := c.AllDigests(fromFn, d)
+	if err != nil {
+		return digest.Digest{}, err
+	}
+	td, ok := m[toFn]
+	if !ok {
+		return digest.Digest{}, fmt.Errorf("TranslateDigest: no %s digest for blob %s (%s)", toFn, d, fromFn)
+	}
+	return td, nil
 }
 
 // Delete removes a file with digest d from the CAS. It removes only the file

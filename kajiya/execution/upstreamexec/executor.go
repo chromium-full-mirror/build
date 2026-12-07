@@ -63,7 +63,8 @@ type Executor struct {
 
 	// fns lists the negotiated functions, which are the locally configured
 	// digest functions that the upstream supports for both its cache and
-	// its execution service. Execute rejects actions outside this set.
+	// its execution service. Execute translates actions under other
+	// functions to fns[0] (see resolveExecFn).
 	fns []digest.Function
 
 	// knownPresent is the presence cache. It maps an fnDigest to true once
@@ -76,6 +77,10 @@ type Executor struct {
 	// confirmed entries of all of the action's inputs and checks them again,
 	// leaving in-flight *uploadOp entries for their owners to settle.
 	knownPresent sync.Map
+
+	// dirTranslations remembers the input directories that
+	// translateDirectory translated.
+	dirTranslations dirTranslationMemo
 }
 
 // New constructs an Executor over an existing gRPC connection. The connection
@@ -89,9 +94,9 @@ type Executor struct {
 // clients; empty defaults to SHA-256 only. From it, New negotiates the
 // digest functions to execute under, which are the locally configured
 // functions that the upstream supports for both cache and execution (see
-// DigestFunctions). Only Execute is limited to that set: the local CAS
-// stores the blobs that the proxy downloads under every function it is
-// configured with.
+// DigestFunctions). Execute translates actions under the other functions of
+// the local CAS to the first of those, and the local CAS stores the blobs that
+// the proxy downloads under every function it is configured with.
 //
 // New calls GetCapabilities on the upstream and fails if the call fails,
 // unless the upstream does not implement it, so that missing credentials or
@@ -207,11 +212,17 @@ func (e *Executor) MaxParallelism() int { return 0 }
 // into the local CAS before returning. An action that the upstream reports
 // as timed out fails with a *model.TimeoutError that carries the upstream's
 // partial result, whose blobs are in the local CAS too.
+//
+// An action whose digest function is outside DigestFunctions runs upstream
+// translated to the first function in DigestFunctions, and its result is
+// translated back. Such an action fails with InvalidArgument if the local CAS
+// isn't configured with its digest function either.
 func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
-	// Reject functions outside the negotiated set up front instead of
+	// Choose the digest function to execute under up front, instead of
 	// failing deep inside the upload phase.
-	if !slices.Contains(e.fns, action.Fn) {
-		return nil, status.Errorf(codes.InvalidArgument, "upstream proxy supports digest functions %s, got %s", fnNames(e.fns), action.Fn)
+	execFn, err := e.resolveExecFn(action.Fn)
+	if err != nil {
+		return nil, err
 	}
 
 	// Run the upstream calls under a background context, because a client
@@ -219,9 +230,14 @@ func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	// whose result a retrying client can find in the local action cache.
 	ctx := context.Background()
 
+	// Prepare the action to forward and the blobs that it needs.
+	fwd, inputs, err := e.prepareUpstreamAction(action, execFn)
+	if err != nil {
+		return nil, err
+	}
+
 	// Ensure the upstream has every blob this action needs.
-	inputs := collectInputDigests(action)
-	if err := e.ensurePresent(ctx, action.Fn, inputs); err != nil {
+	if err := e.ensurePresent(ctx, fwd.Fn, inputs); err != nil {
 		return nil, err
 	}
 
@@ -229,16 +245,17 @@ func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	// reports blobs missing, typically because it evicted a blob whose
 	// presence the proxy memoized, restore the inputs from the local CAS and
 	// retry once. Any other failure is returned.
-	ar, err := e.executeAndWait(ctx, action.Fn, action.ActionDigest.Proto(), action.SkipCacheLookup)
+	ar, err := e.executeAndWait(ctx, fwd.Fn, fwd.ActionDigest.Proto(), action.SkipCacheLookup)
 	if mbErr, ok := errors.AsType[*upstreamMissingBlobsError](err); ok {
-		ar, err = e.recoverMissingAndRetry(ctx, action, inputs, mbErr)
+		ar, err = e.recoverMissingAndRetry(ctx, fwd, inputs, mbErr)
 	}
 	if toErr, ok := errors.AsType[*model.TimeoutError](err); ok && toErr.Result != nil {
 		// Pull the blobs of a timed-out action's partial result, such as
-		// its stdout and stderr, into the local CAS too, so that the client
-		// can read them. If that download fails, still report the timeout
+		// its stdout and stderr, into the local CAS too, and translate the
+		// result to the client's digest function, so that the client can
+		// read them. If that download fails, still report the timeout
 		// without the partial result so clients don't retry it as Internal.
-		if derr := e.downloadOutputs(ctx, action.Fn, toErr.Result); derr != nil {
+		if derr := e.downloadOutputs(ctx, fwd.Fn, action.Fn, toErr.Result); derr != nil {
 			slog.Warn("failed to download outputs of timed-out action", "action", action.ActionDigest, "error", derr)
 			return nil, &model.TimeoutError{Timeout: toErr.Timeout}
 		}
@@ -248,11 +265,77 @@ func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	}
 
 	// Pull every blob the result references into the local CAS so future
-	// calls can hit the local action cache without the upstream.
-	if err := e.downloadOutputs(ctx, action.Fn, ar); err != nil {
+	// calls can hit the local action cache without the upstream, and
+	// translate the result to the client's digest function.
+	if err := e.downloadOutputs(ctx, fwd.Fn, action.Fn, ar); err != nil {
 		return nil, fmt.Errorf("download outputs: %w", err)
 	}
 	return ar, nil
+}
+
+// resolveExecFn returns clientFn if the upstream supports it, or e.fns[0]
+// to translate to when the local CAS supports clientFn, failing with
+// InvalidArgument otherwise.
+func (e *Executor) resolveExecFn(clientFn digest.Function) (digest.Function, error) {
+	if slices.Contains(e.fns, clientFn) {
+		return clientFn, nil
+	}
+	if !slices.Contains(e.cas.Functions(), clientFn) {
+		return digest.Function{}, status.Errorf(codes.InvalidArgument,
+			"digest function %s is neither supported by the upstream (%s) nor configured locally (%s)", clientFn, fnNames(e.fns), fnNames(e.cas.Functions()))
+	}
+	return e.fns[0], nil
+}
+
+// prepareUpstreamAction returns action unchanged if execFn == action.Fn, or
+// a copy whose Command, input root, and Action are translated and stored in
+// the local CAS under execFn, along with its required input digests.
+func (e *Executor) prepareUpstreamAction(action *model.Action, execFn digest.Function) (*model.Action, []digest.Digest, error) {
+	// Forward action as it is if the upstream supports its function.
+	if execFn == action.Fn {
+		return action, collectInputDigests(action), nil
+	}
+
+	// Find the Command and the input root under execFn. The Command is the
+	// same blob under every function, because it contains no digests.
+	cmdDigest, err := e.cas.TranslateDigest(action.Fn, action.CommandDigest, execFn)
+	if err != nil {
+		return nil, nil, fmt.Errorf("translate Command digest: %w", err)
+	}
+	inputRoot, err := e.translateDirectory(action.Fn, action.InputRootDigest, execFn)
+	if err != nil {
+		return nil, nil, fmt.Errorf("translate input root: %w", err)
+	}
+
+	// Store a copy of the Action that refers to them.
+	act, err := e.cas.Action(action.Fn, action.ActionDigest)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load Action to forward: %w", err)
+	}
+	act.CommandDigest = cmdDigest.Proto()
+	act.InputRootDigest = inputRoot.Proto()
+	actBytes, err := proto.Marshal(act)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal Action to forward: %w", err)
+	}
+	actDigest, err := e.cas.Put(execFn, actBytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("store Action to forward: %w", err)
+	}
+
+	// Return a copy of action that refers to them, and the blobs that it
+	// needs.
+	fwd := *action
+	fwd.Fn = execFn
+	fwd.ActionDigest = actDigest
+	fwd.CommandDigest = cmdDigest
+	fwd.InputRootDigest = inputRoot
+	fwd.InputTrie = nil
+	inputs, err := e.collectTranslatedInputDigests(action, &fwd)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &fwd, inputs, nil
 }
 
 // ensurePresent uploads every blob in digests that the upstream CAS lacks,
@@ -517,11 +600,12 @@ func parseBlobSubject(fn digest.Function, subject string) (digest.Digest, bool) 
 }
 
 // recoverMissingAndRetry handles an upstream report of missing blobs by
-// restoring the action's inputs, as collectInputDigests returns them, in the
-// upstream CAS and retrying Execute once. A report may name only some of the
-// missing blobs: Kajiya, for example, reports a missing Action or Command
-// alone, and leaves out what lies below a missing directory. So recovery drops
-// what the presence cache confirms about every input, checks them all with
+// restoring inputs, the blobs that the upstream needs to run the forwarded
+// action fwd (see prepareUpstreamAction), in the upstream CAS and retrying
+// Execute of fwd once. A report may name only some of the missing blobs:
+// Kajiya, for example, reports a missing Action or Command alone, and leaves
+// out what lies below a missing directory. So recovery drops what the
+// presence cache confirms about every input, checks them all with
 // FindMissingBlobs, and uploads the missing ones.
 //
 // If the local CAS lacks a reported blob too, it fails without retrying,
@@ -534,11 +618,11 @@ func parseBlobSubject(fn digest.Function, subject string) (digest.Digest, bool) 
 // The recheck goes through the same claim protocol as Execute's upload phase,
 // so concurrent Execute calls recovering from the same eviction share each
 // check and upload.
-func (e *Executor) recoverMissingAndRetry(ctx context.Context, action *model.Action, inputs []digest.Digest, mbErr *upstreamMissingBlobsError) (*repb.ActionResult, error) {
+func (e *Executor) recoverMissingAndRetry(ctx context.Context, fwd *model.Action, inputs []digest.Digest, mbErr *upstreamMissingBlobsError) (*repb.ActionResult, error) {
 	// Check that the local CAS has every reported blob.
 	var stillMissing []digest.Digest
 	for _, d := range mbErr.blobs {
-		if !e.cas.Has(action.Fn, d) {
+		if !e.cas.Has(fwd.Fn, d) {
 			stillMissing = append(stillMissing, d)
 		}
 	}
@@ -547,7 +631,7 @@ func (e *Executor) recoverMissingAndRetry(ctx context.Context, action *model.Act
 			len(stillMissing), stillMissing)
 	}
 	slog.Warn("upstreamexec: upstream reported blobs missing; restoring the inputs",
-		"reported", len(mbErr.blobs), "inputs", len(inputs), "action", action.ActionDigest)
+		"reported", len(mbErr.blobs), "inputs", len(inputs), "action", fwd.ActionDigest)
 
 	// Forget the confirmed presence of the inputs and establish it again.
 	// Only a confirmed entry is removed: an in-flight *uploadOp belongs to
@@ -556,14 +640,14 @@ func (e *Executor) recoverMissingAndRetry(ctx context.Context, action *model.Act
 	// concurrent Execute recovers too, only one of them wins each digest's
 	// LoadOrStore and the others wait on the winner's uploadOp.
 	for _, d := range inputs {
-		e.knownPresent.CompareAndDelete(fnDigest{action.Fn, d}, true)
+		e.knownPresent.CompareAndDelete(fnDigest{fwd.Fn, d}, true)
 	}
-	if err := e.ensurePresent(ctx, action.Fn, inputs); err != nil {
+	if err := e.ensurePresent(ctx, fwd.Fn, inputs); err != nil {
 		return nil, fmt.Errorf("restore inputs after upstream missing-blobs: %w", err)
 	}
 
 	// Retry Execute.
-	ar, err := e.executeAndWait(ctx, action.Fn, action.ActionDigest.Proto(), action.SkipCacheLookup)
+	ar, err := e.executeAndWait(ctx, fwd.Fn, fwd.ActionDigest.Proto(), fwd.SkipCacheLookup)
 	if mbErr, ok := errors.AsType[*upstreamMissingBlobsError](err); ok {
 		return nil, status.Errorf(codes.Internal, "upstream still reports blobs missing after the proxy restored the inputs: %v", mbErr)
 	}

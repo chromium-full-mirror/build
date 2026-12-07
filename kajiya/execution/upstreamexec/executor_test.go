@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -105,8 +106,9 @@ func stagingFiles(t *testing.T, casDir string) []string {
 }
 
 // TestExecuteRejectsUnnegotiatedFunction verifies that the proxy fails an
-// action whose digest function is outside the negotiated set up front with
-// InvalidArgument instead of deep inside the upload phase.
+// action whose digest function is outside the negotiated set and isn't
+// configured in the local CAS either, so that the proxy can't translate it,
+// up front with InvalidArgument instead of deep inside the upload phase.
 func TestExecuteRejectsUnnegotiatedFunction(t *testing.T) {
 	// Start a SHA-256 proxy and give it an action under BLAKE3.
 	fake := newFakeUpstream(t, []byte("hello"))
@@ -503,6 +505,108 @@ func TestExecuteRecoversMissingBlobs(t *testing.T) {
 	}
 }
 
+// TestExecuteRecoversEvictedBlobTranslated checks recovery from an evicted
+// blob for an action that the proxy translates to the upstream's function:
+// recovery must look up, check and upload the evicted blob under the
+// upstream's function, and retry the translated action.
+func TestExecuteRecoversEvictedBlobTranslated(t *testing.T) {
+	// Execute a GITSHA1 action once through a proxy in front of a SHA-256
+	// upstream, which primes the presence cache for every input digest.
+	fake := newFakeUpstream(t, []byte("hello\n"))
+	executor, cas := startMultiFnProxy(t, fake)
+	gitFn := fnsForTest(t, "gitsha1")[0]
+	action := loadHelloActionFn(t, cas, gitFn)
+	if _, err := executor.Execute(action); err != nil {
+		t.Fatalf("first Execute: %v", err)
+	}
+	fmAfterFirst := fake.findMissingCalls.Load()
+	buAfterFirst := fake.batchUpdateCalls.Load()
+	exAfterFirst := fake.executeCalls.Load()
+
+	// Evict the SHA-256 Command blob upstream and make the next Execute call
+	// report it missing.
+	evicted, err := cas.TranslateDigest(gitFn, action.CommandDigest, digest.SHA256)
+	if err != nil {
+		t.Fatalf("translate Command digest: %v", err)
+	}
+	fake.mu.Lock()
+	delete(fake.blobs, evicted)
+	fake.mu.Unlock()
+	fake.executeOps = missingOnCalls(t, digest.SHA256, []digest.Digest{evicted}, exAfterFirst+1)
+
+	// Execute again and check that recovery re-uploaded only the evicted
+	// blob and retried once.
+	if _, err := executor.Execute(action); err != nil {
+		t.Fatalf("second Execute (with eviction recovery): %v", err)
+	}
+	if got, want := fake.findMissingCalls.Load(), fmAfterFirst+1; got != want {
+		t.Errorf("FindMissingBlobs count = %d, want %d (one check of every input)", got, want)
+	}
+	if got, want := fake.batchUpdateCalls.Load(), buAfterFirst+1; got != want {
+		t.Errorf("BatchUpdateBlobs count = %d, want %d (one re-upload)", got, want)
+	}
+	fake.mu.Lock()
+	reuploaded := fake.batchUpdateCounts[len(fake.batchUpdateCounts)-1]
+	_, restored := fake.blobs[evicted]
+	lastFn := fake.lastExecuteFn
+	fake.mu.Unlock()
+	if got, want := reuploaded, 1; got != want {
+		t.Errorf("re-uploaded %d blobs, want %d (only the evicted one)", got, want)
+	}
+	if got, want := restored, true; got != want {
+		t.Errorf("evicted blob %s is upstream again = %t, want %t", evicted, got, want)
+	}
+	if got, want := fake.executeCalls.Load(), exAfterFirst+2; got != want {
+		t.Errorf("Execute count = %d, want %d (failed attempt + retry inside the second Execute)", got, want)
+	}
+	if got, want := lastFn, repb.DigestFunction_SHA256; got != want {
+		t.Errorf("digest function of the retry = %v, want %v", got, want)
+	}
+}
+
+// TestExecuteTranslatedActionSharesUploads checks that a SHA-256 action and
+// a GITSHA1 action with the same Command and inputs, which the proxy
+// translates to the SHA-256 upstream's function, share the proxy's checks and
+// uploads: whichever runs second needs no FindMissingBlobs or upload.
+func TestExecuteTranslatedActionSharesUploads(t *testing.T) {
+	gitFn := fnsForTest(t, "gitsha1")[0]
+	tests := []struct {
+		name string
+		fns  []digest.Function
+	}{
+		{name: "sha256_first", fns: []digest.Function{digest.SHA256, gitFn}},
+		{name: "gitsha1_first", fns: []digest.Function{gitFn, digest.SHA256}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Execute the action under the first function, which checks and
+			// uploads its inputs.
+			fake := newFakeUpstream(t, []byte("hello\n"))
+			executor, cas := startMultiFnProxy(t, fake)
+			if _, err := executor.Execute(loadHelloActionFn(t, cas, tc.fns[0])); err != nil {
+				t.Fatalf("Execute under %s: %v", tc.fns[0], err)
+			}
+			fmAfterFirst := fake.findMissingCalls.Load()
+			buAfterFirst := fake.batchUpdateCalls.Load()
+
+			// Execute it under the second function and check that only the
+			// Execute call reached the upstream.
+			if _, err := executor.Execute(loadHelloActionFn(t, cas, tc.fns[1])); err != nil {
+				t.Fatalf("Execute under %s: %v", tc.fns[1], err)
+			}
+			if got, want := fake.findMissingCalls.Load(), fmAfterFirst; got != want {
+				t.Errorf("FindMissingBlobs calls = %d, want %d", got, want)
+			}
+			if got, want := fake.batchUpdateCalls.Load(), buAfterFirst; got != want {
+				t.Errorf("BatchUpdateBlobs calls = %d, want %d", got, want)
+			}
+			if got, want := fake.executeCalls.Load(), int64(2); got != want {
+				t.Errorf("Execute calls = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
 // TestExecuteRecoveryWaitsForInFlightUpload verifies that recovering from an
 // upstream missing-blobs report waits for an upload of the same blob that
 // another Execute call's recovery has in flight, instead of uploading the
@@ -784,6 +888,50 @@ func TestExecuteKeepsPartialResultOfTimeout(t *testing.T) {
 	}
 	if got, err := casA.Get(digest.SHA256, stdoutDigest); err != nil || !bytes.Equal(got, stdout) {
 		t.Errorf("proxy CAS stdout = %q, %v; want %q", got, err, stdout)
+	}
+}
+
+// startMultiFnProxy starts a proxy whose local CAS has SHA-256 and GITSHA1 in
+// front of fake, an upstream with SHA-256 only.
+func startMultiFnProxy(t *testing.T, fake *fakeUpstream) (*upstreamexec.Executor, *blobstore.ContentAddressableStorage) {
+	t.Helper()
+	fns := []digest.Function{digest.SHA256, fnsForTest(t, "gitsha1")[0]}
+	cas := newCAS(t, filepath.Join(t.TempDir(), "cas"), fns...)
+	return newProxy(t, fake, cas, fns...), cas
+}
+
+// TestExecuteTranslatesTimedOutResult checks that the partial result of a
+// translated action that timed out upstream refers to its blobs under the
+// client's function, as a complete result does, and that the proxy's CAS
+// serves them under it.
+func TestExecuteTranslatesTimedOutResult(t *testing.T) {
+	// Make the SHA-256 upstream report a timeout with a partial result whose
+	// stdout only the fake stores.
+	fake := newFakeUpstream(t, []byte("hello\n"))
+	stdout := []byte("partial output\n")
+	fake.blobs[digest.SHA256.FromBytes(stdout)] = stdout
+	fake.executeOps = respondWith(t, &repb.ExecuteResponse{
+		Result: &repb.ActionResult{ExitCode: 137, StdoutDigest: digest.SHA256.FromBytes(stdout).Proto()},
+		Status: status.New(codes.DeadlineExceeded, "action exceeded timeout of 1s").Proto(),
+	})
+
+	// Execute a GITSHA1 action through a proxy in front of it.
+	executor, cas := startMultiFnProxy(t, fake)
+	gitFn := fnsForTest(t, "gitsha1")[0]
+	_, err := executor.Execute(loadHelloActionFn(t, cas, gitFn))
+	toErr, ok := errors.AsType[*model.TimeoutError](err)
+	if !ok || toErr.Result == nil {
+		t.Fatalf("Execute: err = %v, want a *model.TimeoutError with a result", err)
+	}
+
+	// Check that the result refers to stdout under GITSHA1, and that the
+	// proxy's CAS has it.
+	wantStdout := gitFn.FromBytes(stdout)
+	if got, want := toErr.Result.GetStdoutDigest(), wantStdout.Proto(); !proto.Equal(got, want) {
+		t.Errorf("stdout digest = %v, want %v", got, want)
+	}
+	if got, err := cas.Get(gitFn, wantStdout); err != nil || !bytes.Equal(got, stdout) {
+		t.Errorf("proxy CAS stdout under gitsha1 = %q, %v; want %q", got, err, stdout)
 	}
 }
 
@@ -1400,43 +1548,115 @@ func TestExecuteDownloadsConcurrently(t *testing.T) {
 	})
 }
 
-// countingExecutor wraps another executor and counts how many times Execute
-// is called. The counter lets a test assert that a frontend Kajiya served the
-// second invocation from its local action cache (counter doesn't increment).
+// countingExecutor wraps another executor, counts how many times Execute
+// is called, and records the actions it gets. The counter lets a test assert
+// that a frontend Kajiya served the second invocation from its local action
+// cache (counter doesn't increment), and the actions show what the upstream
+// got.
 type countingExecutor struct {
 	inner execution.ExecutorInterface
 	count atomic.Int64
+
+	mu      sync.Mutex
+	actions []*model.Action
 }
 
 // Execute implements execution.ExecutorInterface.
 func (c *countingExecutor) Execute(a *model.Action) (*repb.ActionResult, error) {
 	c.count.Add(1)
+	c.mu.Lock()
+	c.actions = append(c.actions, a)
+	c.mu.Unlock()
 	return c.inner.Execute(a)
 }
 
 // MaxParallelism returns the limit of the wrapped executor.
 func (c *countingExecutor) MaxParallelism() int { return c.inner.MaxParallelism() }
 
-// helloExecutor runs the actions that putActionWithInputs builds without a
-// sandbox: it stores "hello\n" in its CAS and reports it as out/result.txt,
-// which is what their command writes.
-type helloExecutor struct {
+// recorded returns the actions that Execute got so far.
+func (c *countingExecutor) recorded() []*model.Action {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.actions)
+}
+
+// helloScript and treeScript are the shell scripts of the actions that
+// putActionWithInputs and putTreeAction build.
+const (
+	helloScript = "echo hello > out/result.txt"
+	treeScript  = "mkdir -p out/sub && echo top > out/top.txt && echo nested > out/sub/n.txt"
+)
+
+// stubExecutor runs the actions that putActionWithInputs and putTreeAction
+// build without a sandbox: it stores the outputs that their scripts write in
+// its CAS and reports them. helloScript writes "hello\n" to out/result.txt,
+// and treeScript writes top.txt and sub/n.txt into the output directory out.
+type stubExecutor struct {
 	cas *blobstore.ContentAddressableStorage
 }
 
 // Execute implements execution.ExecutorInterface.
-func (h *helloExecutor) Execute(a *model.Action) (*repb.ActionResult, error) {
-	d, err := h.cas.Put(a.Fn, []byte("hello\n"))
-	if err != nil {
-		return nil, err
+func (s *stubExecutor) Execute(a *model.Action) (*repb.ActionResult, error) {
+	put := func(b []byte) (*repb.Digest, error) {
+		d, err := s.cas.Put(a.Fn, b)
+		return d.Proto(), err
 	}
-	return &repb.ActionResult{
-		OutputFiles: []*repb.OutputFile{{Path: "out/result.txt", Digest: d.Proto()}},
-	}, nil
+	putMessage := func(m proto.Message) (*repb.Digest, error) {
+		b, err := proto.Marshal(m)
+		if err != nil {
+			return nil, err
+		}
+		return put(b)
+	}
+	switch script := a.Args[len(a.Args)-1]; script {
+	case helloScript:
+		// Store the output file.
+		d, err := put([]byte("hello\n"))
+		if err != nil {
+			return nil, err
+		}
+		return &repb.ActionResult{
+			OutputFiles: []*repb.OutputFile{{Path: "out/result.txt", Digest: d}},
+		}, nil
+
+	case treeScript:
+		// Store the files, the Directory blobs, and the Tree of out.
+		top, err := put([]byte("top\n"))
+		if err != nil {
+			return nil, err
+		}
+		nested, err := put([]byte("nested\n"))
+		if err != nil {
+			return nil, err
+		}
+		sub := &repb.Directory{Files: []*repb.FileNode{{Name: "n.txt", Digest: nested}}}
+		subDigest, err := putMessage(sub)
+		if err != nil {
+			return nil, err
+		}
+		root := &repb.Directory{
+			Files:       []*repb.FileNode{{Name: "top.txt", Digest: top}},
+			Directories: []*repb.DirectoryNode{{Name: "sub", Digest: subDigest}},
+		}
+		rootDigest, err := putMessage(root)
+		if err != nil {
+			return nil, err
+		}
+		treeDigest, err := putMessage(&repb.Tree{Root: root, Children: []*repb.Directory{sub}})
+		if err != nil {
+			return nil, err
+		}
+		return &repb.ActionResult{
+			OutputDirectories: []*repb.OutputDirectory{
+				{Path: "out", TreeDigest: treeDigest, RootDirectoryDigest: rootDigest},
+			},
+		}, nil
+	}
+	return nil, fmt.Errorf("stubExecutor can't run %q", a.Args)
 }
 
 // MaxParallelism returns 0, which means no limit.
-func (h *helloExecutor) MaxParallelism() int { return 0 }
+func (s *stubExecutor) MaxParallelism() int { return 0 }
 
 // loopback is a "frontend" Kajiya that proxies execution to an "upstream"
 // Kajiya, both running in-process over bufconn.
@@ -1448,7 +1668,7 @@ type loopback struct {
 	proxy  *upstreamexec.Executor
 
 	// casB and upstreamCounter are the upstream's CAS and its executor,
-	// which runs actions with helloExecutor.
+	// which runs actions with stubExecutor.
 	casB            *blobstore.ContentAddressableStorage
 	upstreamCounter *countingExecutor
 
@@ -1456,9 +1676,10 @@ type loopback struct {
 	upstreamStats *rpcStats
 }
 
-// startLoopback starts a loopback with both Kajiyas configured for fn. The
-// frontend has an action cache, and the upstream has none.
-func startLoopback(t *testing.T, fn digest.Function) *loopback {
+// startLoopback starts a loopback with an upstream Kajiya configured for
+// upstreamFns and a frontend Kajiya configured for frontendFns. The frontend
+// has an action cache if withCache is set, and the upstream has none.
+func startLoopback(t *testing.T, upstreamFns, frontendFns []digest.Function, withCache bool) *loopback {
 	t.Helper()
 	ctx := t.Context()
 	baseDir := t.TempDir()
@@ -1467,14 +1688,14 @@ func startLoopback(t *testing.T, fn digest.Function) *loopback {
 	// Start server B, the upstream. It runs actions without an action
 	// cache, and serves the CAS, ByteStream and Capabilities so that the
 	// frontend can upload inputs and read outputs.
-	lb.casB = newCAS(t, filepath.Join(baseDir, "casB"), fn)
-	lb.upstreamCounter = &countingExecutor{inner: &helloExecutor{cas: lb.casB}}
-	cfg := server.Config{DigestFunctions: []digest.Function{fn}}
-	cfg.MaxRecvMsgSize = cfg.RecommendedMaxRecvMsgSize()
-	srvB := grpc.NewServer(grpc.MaxRecvMsgSize(cfg.MaxRecvMsgSize))
-	capabilities.Register(srvB, cfg)
-	blobstore.Register(srvB, lb.casB, cfg, blobstore.ServiceOptions{})
-	svcB, err := execution.NewService(ctx, lb.upstreamCounter, nil, lb.casB, cfg, execution.ServiceOptions{})
+	lb.casB = newCAS(t, filepath.Join(baseDir, "casB"), upstreamFns...)
+	lb.upstreamCounter = &countingExecutor{inner: &stubExecutor{cas: lb.casB}}
+	cfgB := server.Config{DigestFunctions: upstreamFns}
+	cfgB.MaxRecvMsgSize = cfgB.RecommendedMaxRecvMsgSize()
+	srvB := grpc.NewServer(grpc.MaxRecvMsgSize(cfgB.MaxRecvMsgSize))
+	capabilities.Register(srvB, cfgB)
+	blobstore.Register(srvB, lb.casB, cfgB, blobstore.ServiceOptions{})
+	svcB, err := execution.NewService(ctx, lb.upstreamCounter, nil, lb.casB, cfgB, execution.ServiceOptions{})
 	if err != nil {
 		t.Fatalf("register upstream execution: %v", err)
 	}
@@ -1496,21 +1717,26 @@ func startLoopback(t *testing.T, fn digest.Function) *loopback {
 	}
 	t.Cleanup(func() { _ = connToB.Close() })
 
-	// Start server A, the frontend, with a CAS, an action cache and
+	// Start server A, the frontend, with a CAS, an optional action cache and
 	// execution proxied to server B.
-	lb.casA = newCAS(t, filepath.Join(baseDir, "casA"), fn)
-	acA, err := actioncache.NewWithOpts(ctx, filepath.Join(baseDir, "acA"), lb.casA, actioncache.Options{
-		DigestFunctions: []digest.Function{fn},
-	})
-	if err != nil {
-		t.Fatalf("create frontend AC: %v", err)
+	lb.casA = newCAS(t, filepath.Join(baseDir, "casA"), frontendFns...)
+	var acA *actioncache.ActionCache
+	if withCache {
+		acA, err = actioncache.NewWithOpts(ctx, filepath.Join(baseDir, "acA"), lb.casA, actioncache.Options{
+			DigestFunctions: frontendFns,
+		})
+		if err != nil {
+			t.Fatalf("create frontend AC: %v", err)
+		}
 	}
-	lb.proxy, err = upstreamexec.New(ctx, connToB, lb.casA, "", []digest.Function{fn})
+	lb.proxy, err = upstreamexec.New(ctx, connToB, lb.casA, "", frontendFns)
 	if err != nil {
 		t.Fatalf("create frontend executor: %v", err)
 	}
-	srvA := grpc.NewServer(grpc.MaxRecvMsgSize(cfg.MaxRecvMsgSize))
-	svcA, err := execution.NewService(ctx, lb.proxy, acA, lb.casA, cfg, execution.ServiceOptions{})
+	cfgA := server.Config{DigestFunctions: frontendFns}
+	cfgA.MaxRecvMsgSize = cfgA.RecommendedMaxRecvMsgSize()
+	srvA := grpc.NewServer(grpc.MaxRecvMsgSize(cfgA.MaxRecvMsgSize))
+	svcA, err := execution.NewService(ctx, lb.proxy, acA, lb.casA, cfgA, execution.ServiceOptions{})
 	if err != nil {
 		t.Fatalf("register frontend execution: %v", err)
 	}
@@ -1552,7 +1778,7 @@ func TestExecuteThroughKajiyaUpstream(t *testing.T) {
 			// Start the loopback and build a trivial action: write "hello\n"
 			// into out/result.txt.
 			fn := fnsForTest(t, tc.fn)[0]
-			lb := startLoopback(t, fn)
+			lb := startLoopback(t, []digest.Function{fn}, []digest.Function{fn}, true)
 			actionDigest := putHelloAction(t, lb.casA, fn)
 
 			// Run the action once, which must reach the upstream and produce
@@ -1608,7 +1834,7 @@ func TestExecuteThroughKajiyaUpstream(t *testing.T) {
 func TestExecuteRestoresInputsKajiyaReportsMissing(t *testing.T) {
 	// Run an action with an input file once through a proxy in front of a
 	// Kajiya upstream.
-	lb := startLoopback(t, digest.SHA256)
+	lb := startLoopback(t, []digest.Function{digest.SHA256}, []digest.Function{digest.SHA256}, false)
 	input := []byte("input\n")
 	ad := putActionWithInputs(t, lb.casA, digest.SHA256, map[string][]byte{"in.txt": input})
 	action := loadAction(t, lb.casA, digest.SHA256, ad)
@@ -1631,6 +1857,133 @@ func TestExecuteRestoresInputsKajiyaReportsMissing(t *testing.T) {
 	if got, want := len(lb.upstreamStats.ends(executeMethod)), 3; got != want {
 		t.Errorf("upstream Execute calls = %d, want %d (first run, failed attempt, one retry)", got, want)
 	}
+}
+
+// TestExecuteTranslatesDigestFunction runs a BLAKE3 client's action through
+// a SHA-256 and BLAKE3 frontend against a SHA-256 upstream. The proxy must
+// run it upstream translated to SHA-256 and return the result under BLAKE3,
+// and a repeat run must hit the frontend's action cache under the client's
+// BLAKE3 action digest.
+func TestExecuteTranslatesDigestFunction(t *testing.T) {
+	sha256Fn := fnsForTest(t, "sha256")[0]
+	blake3Fn := fnsForTest(t, "blake3")[0]
+
+	t.Run("flat_output_file", func(t *testing.T) {
+		// Run the action.
+		lb := startLoopback(t, []digest.Function{sha256Fn}, []digest.Function{sha256Fn, blake3Fn}, true)
+		ctx := t.Context()
+		actionDigest := putHelloAction(t, lb.casA, blake3Fn)
+		ar := runOnce(t, ctx, lb.client, blake3Fn, actionDigest)
+		if got, want := ar.ExitCode, int32(0); got != want {
+			t.Fatalf("exit code = %d, want %d", got, want)
+		}
+
+		// Check that the upstream got a SHA-256 action.
+		if got, want := lb.upstreamCounter.count.Load(), int64(1); got != want {
+			t.Fatalf("upstream call count = %d, want %d", got, want)
+		}
+		if got, want := lb.upstreamCounter.recorded()[0].Fn, sha256Fn; got != want {
+			t.Errorf("upstream action digest function = %s, want %s", got, want)
+		}
+
+		// Check that the output has its BLAKE3 digest, and that the frontend
+		// CAS has it under both functions.
+		content := []byte("hello\n")
+		if len(ar.OutputFiles) != 1 || ar.OutputFiles[0].Path != "out/result.txt" {
+			t.Fatalf("output files = %+v, want only out/result.txt", ar.OutputFiles)
+		}
+		if got, want := ar.OutputFiles[0].Digest.GetHash(), blake3Fn.FromBytes(content).Hash; got != want {
+			t.Errorf("output digest = %s, want blake3 %s", got, want)
+		}
+		for _, fn := range []digest.Function{blake3Fn, sha256Fn} {
+			got, err := lb.casA.Get(fn, fn.FromBytes(content))
+			if err != nil {
+				t.Fatalf("read output from frontend CAS under %s: %v", fn, err)
+			}
+			if got, want := string(got), string(content); got != want {
+				t.Errorf("output content under %s = %q, want %q", fn, got, want)
+			}
+		}
+
+		// Run it again and check that the frontend's action cache answered.
+		ar2 := runOnce(t, ctx, lb.client, blake3Fn, actionDigest)
+		if got, want := ar2.ExitCode, int32(0); got != want {
+			t.Fatalf("second run: exit code = %d, want %d", got, want)
+		}
+		if got, want := lb.upstreamCounter.count.Load(), int64(1); got != want {
+			t.Errorf("upstream call count after second run = %d, want %d (cache hit expected)", got, want)
+		}
+		if got, want := ar2.OutputFiles[0].GetDigest(), ar.OutputFiles[0].GetDigest(); !proto.Equal(got, want) {
+			t.Errorf("output digest of second run = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("output_directory_tree", func(t *testing.T) {
+		// Run the action.
+		lb := startLoopback(t, []digest.Function{sha256Fn}, []digest.Function{sha256Fn, blake3Fn}, true)
+		ctx := t.Context()
+		actionDigest := putTreeAction(t, lb.casA, blake3Fn)
+		ar := runOnce(t, ctx, lb.client, blake3Fn, actionDigest)
+		if got, want := ar.ExitCode, int32(0); got != want {
+			t.Fatalf("exit code = %d, want %d", got, want)
+		}
+		if got, want := len(ar.OutputDirectories), 1; got != want {
+			t.Fatalf("got %d output directories (%+v), want %d", got, ar.OutputDirectories, want)
+		}
+		od := ar.OutputDirectories[0]
+
+		// Check that the frontend CAS has the tree under BLAKE3, with the
+		// files' BLAKE3 digests.
+		root, err := blake3Fn.FromProto(od.RootDirectoryDigest)
+		if err != nil {
+			t.Fatalf("root digest: %v", err)
+		}
+		_, dirs, err := lb.casA.FlattenDirectory(blake3Fn, root)
+		if err != nil {
+			t.Fatalf("FlattenDirectory under blake3: %v", err)
+		}
+		wantFiles := map[string]string{"top.txt": "top\n", "n.txt": "nested\n"}
+		seen := 0
+		for _, d := range dirs {
+			for _, f := range d.Files {
+				content, ok := wantFiles[f.Name]
+				if !ok {
+					t.Errorf("unexpected file %q in output tree", f.Name)
+					continue
+				}
+				seen++
+				want := blake3Fn.FromBytes([]byte(content))
+				if got := f.Digest.GetHash(); got != want.Hash {
+					t.Errorf("file %q digest = %s, want blake3 %s", f.Name, got, want.Hash)
+				}
+				got, err := lb.casA.Get(blake3Fn, want)
+				if err != nil {
+					t.Errorf("read %q from frontend CAS under blake3: %v", f.Name, err)
+				} else if got, want := string(got), content; got != want {
+					t.Errorf("file %q content = %q, want %q", f.Name, got, want)
+				}
+			}
+		}
+		if got, want := seen, len(wantFiles); got != want {
+			t.Errorf("found %d of the expected files in the output tree, want %d", got, want)
+		}
+		td, err := blake3Fn.FromProto(od.TreeDigest)
+		if err != nil {
+			t.Fatalf("tree digest: %v", err)
+		}
+		if _, err := lb.casA.Tree(blake3Fn, td); err != nil {
+			t.Errorf("read Tree blob under blake3: %v", err)
+		}
+
+		// Run it again and check that the frontend's action cache answered.
+		ar2 := runOnce(t, ctx, lb.client, blake3Fn, actionDigest)
+		if got, want := ar2.ExitCode, int32(0); got != want {
+			t.Fatalf("second run: exit code = %d, want %d", got, want)
+		}
+		if got, want := lb.upstreamCounter.count.Load(), int64(1); got != want {
+			t.Errorf("upstream call count after second run = %d, want %d (cache hit expected)", got, want)
+		}
+	})
 }
 
 // runOnce sends a single Execute RPC and returns the final ActionResult.
@@ -1713,7 +2066,7 @@ func putActionWithInputs(t *testing.T, cas *blobstore.ContentAddressableStorage,
 
 	// Store a Command that writes "hello" into out/result.txt.
 	cmdDigest := putProto(&repb.Command{
-		Arguments:   []string{"/bin/sh", "-c", "echo hello > out/result.txt"},
+		Arguments:   []string{"/bin/sh", "-c", helloScript},
 		OutputPaths: []string{"out/result.txt"},
 	})
 
@@ -1724,6 +2077,38 @@ func putActionWithInputs(t *testing.T, cas *blobstore.ContentAddressableStorage,
 		InputRootDigest: rootDigest,
 	})
 	ad, err := fn.FromProto(actionPb)
+	if err != nil {
+		t.Fatalf("parse action digest: %v", err)
+	}
+	return ad
+}
+
+// putTreeAction stores an action under fn that creates the output directory
+// out with the files top.txt and sub/n.txt, and returns its digest.
+func putTreeAction(t *testing.T, cas *blobstore.ContentAddressableStorage, fn digest.Function) digest.Digest {
+	t.Helper()
+	putProto := func(m proto.Message) *repb.Digest {
+		t.Helper()
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatalf("marshal proto: %v", err)
+		}
+		d, err := cas.Put(fn, b)
+		if err != nil {
+			t.Fatalf("put proto: %v", err)
+		}
+		return d.Proto()
+	}
+
+	// Store an input root with an empty out, the Command, and the Action.
+	rootDigest := putProto(&repb.Directory{
+		Directories: []*repb.DirectoryNode{{Name: "out", Digest: putProto(&repb.Directory{})}},
+	})
+	cmdDigest := putProto(&repb.Command{
+		Arguments:   []string{"/bin/sh", "-c", treeScript},
+		OutputPaths: []string{"out"},
+	})
+	ad, err := fn.FromProto(putProto(&repb.Action{CommandDigest: cmdDigest, InputRootDigest: rootDigest}))
 	if err != nil {
 		t.Fatalf("parse action digest: %v", err)
 	}
