@@ -235,6 +235,10 @@ func (s *Service) decodeBatchBlob(data []byte, size int64) ([]byte, error) {
 	return decoded, err
 }
 
+// minBatchReadCompressSize is the smallest blob that BatchReadBlobs
+// compresses, as on RBE.
+const minBatchReadCompressSize = 7 * 1024
+
 // BatchReadBlobs implements the ContentAddressableStorage.BatchReadBlobs RPC.
 func (s *Service) BatchReadBlobs(ctx context.Context, request *repb.BatchReadBlobsRequest) (resp *repb.BatchReadBlobsResponse, err error) {
 	defer func() {
@@ -330,7 +334,7 @@ func (s *Service) BatchReadBlobs(ctx context.Context, request *repb.BatchReadBlo
 			}
 		} else {
 			r.Status = status.New(codes.OK, "").Proto()
-			if shouldCompress {
+			if shouldCompress && len(data) >= minBatchReadCompressSize {
 				r.Compressor = repb.Compressor_ZSTD
 				encoder := s.encoderPool.Get().(*zstd.Encoder)
 				r.Data = encoder.EncodeAll(data, nil)

@@ -78,6 +78,9 @@ the tree.
   `-max_batch_total_size_bytes=0`, which lifts the limit, a compressed
   `BatchUpdateBlobs` request can make Kajiya allocate about 32768 times its
   size before the digest check rejects it.
+- `BatchReadBlobs` answers a client that accepts zstd with zstd only for blobs
+  of 7 KiB and more, and with `IDENTITY` for smaller ones, as RBE does. Like
+  RBE, it compresses a blob even if that makes it larger.
 - `ByteStream.Write` can't resume an upload. A first `write_offset` above zero
   fails with `UNIMPLEMENTED`, and `QueryWriteStatus` reports either a complete
   blob or no progress.

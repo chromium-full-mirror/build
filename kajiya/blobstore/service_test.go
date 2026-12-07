@@ -1150,14 +1150,18 @@ func TestReadWrongSizeIsNotFound(t *testing.T) {
 }
 
 // TestBatchOperationsZstd verifies BatchUpdateBlobs and BatchReadBlobs with
-// zstd compression, ensuring that compressed batch uploads are stored correctly
-// and can be read back with the zstd compressor field set in the response.
+// zstd compression, and that BatchReadBlobs compresses only from
+// minBatchReadCompressSize on.
 func TestBatchOperationsZstd(t *testing.T) {
 	ctx := t.Context()
 	_, casClient := setupTest(ctx, t, server.Config{})
 
-	// Create some blobs
-	blobs, digests := randomBlobs(t, 4096, 2)
+	// Create a blob just below the compression threshold and one at it.
+	small, smallDigest := randomBlob(t, minBatchReadCompressSize-1)
+	large, largeDigest := randomBlob(t, minBatchReadCompressSize)
+	blobs := [][]byte{small, large}
+	digests := []*repb.Digest{smallDigest, largeDigest}
+	wantCompressors := []repb.Compressor_Value{repb.Compressor_IDENTITY, repb.Compressor_ZSTD}
 
 	// 1. Test BatchUpdateBlobs with zstd
 	updateResp, err := casClient.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{
@@ -1199,14 +1203,17 @@ func TestBatchOperationsZstd(t *testing.T) {
 		}
 
 		// Check compressor field
-		if got, want := r.Compressor, repb.Compressor_ZSTD; got != want {
+		if got, want := r.Compressor, wantCompressors[i]; got != want {
 			t.Errorf("Compressor for blob %d got %v, want %v", i, got, want)
 		}
 
 		// Decompress and verify data
-		decompressed, err := decoder.DecodeAll(r.Data, nil)
-		if err != nil {
-			t.Errorf("Failed to decompress blob %d: %v", i, err)
+		decompressed := r.Data
+		if r.Compressor == repb.Compressor_ZSTD {
+			decompressed, err = decoder.DecodeAll(r.Data, nil)
+			if err != nil {
+				t.Errorf("Failed to decompress blob %d: %v", i, err)
+			}
 		}
 		if got, want := decompressed, blobs[i]; !bytes.Equal(got, want) {
 			t.Errorf("Data for blob %d got %v, want %v", i, got, want)
