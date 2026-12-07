@@ -319,6 +319,15 @@ func (e *Executor) saveStdOutErr(fn digest.Function, actionResult *repb.ActionRe
 	return nil
 }
 
+// nsjailArgs returns nsjail's command line up to the action's arguments,
+// with the configuration read from configPath. --rw has no field in the
+// configuration. It skips nsjail's read-only remount of the root, which can
+// fail when inherited mount flags are locked, and leaves the root read-only
+// when its mount is.
+func (e *Executor) nsjailArgs(configPath string) []string {
+	return []string{e.nsjailPath, "--config", configPath, "--rw", "--"}
+}
+
 // buildNsjailConfig returns nsjail's configuration for running action in sb,
 // one field per line in protobuf text format.
 func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model.Action) []string {
@@ -334,12 +343,9 @@ func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model
 		imageDir = "/"
 	}
 
-	// Mount the root file system. nsjail creates missing mount points in it,
-	// which in a bind-mounted image would change the image for every later
-	// action. So if the image lacks some, lay the action's own layer of
-	// mount points over it instead. Without an upper layer, the overlay is
-	// read-only like the bind mount.
-	rootMount := fmt.Sprintf(`mount { src: %q dst: "/" is_bind: true is_dir: true }`, imageDir)
+	// Bind-mount the image, or overlay it with the action's own mount points so
+	// nsjail never mutates the shared image.
+	rootMount := fmt.Sprintf(`mount { src: %q dst: "/" is_bind: true }`, imageDir)
 	if sb.imageLayerDir != "" {
 		rootMount = fmt.Sprintf(`mount { src: "overlay" dst: "/" fstype: "overlay" options: %q rw: true }`,
 			fmt.Sprintf("lowerdir=%s:%s", sb.imageLayerDir, imageDir))
@@ -459,7 +465,7 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action) (*repb.Acti
 			return nil, fmt.Errorf("failed to create nsjail config: %w", err)
 		}
 		defer nsjailConfig.Close()
-		args = []string{e.nsjailPath, "--config", "/dev/fd/3", "--"}
+		args = e.nsjailArgs("/dev/fd/3")
 	}
 
 	args = append(args, action.Args...)

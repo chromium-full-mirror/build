@@ -26,8 +26,8 @@ func TestBuildNsjailConfigDisablesTimeLimit(t *testing.T) {
 }
 
 // TestBuildNsjailConfigMountsRoot checks the root file system that nsjail
-// mounts before the input root: the host's or the image directory as a
-// read-only bind mount, or the image under a layer of mount points in an
+// mounts before the input root: a read-only bind mount of the host's root or
+// of the image directory, or the image under a layer of mount points in an
 // overlay, which leaves the image directory unchanged.
 func TestBuildNsjailConfigMountsRoot(t *testing.T) {
 	const inputRootMount = `mount { src: "/sandboxes/1" dst: "/mnt" is_bind: true rw: true }`
@@ -37,8 +37,8 @@ func TestBuildNsjailConfigMountsRoot(t *testing.T) {
 		layerDir string
 		want     string
 	}{
-		{name: "host", want: `mount { src: "/" dst: "/" is_bind: true is_dir: true }`},
-		{name: "image", imageDir: "/images/i", want: `mount { src: "/images/i" dst: "/" is_bind: true is_dir: true }`},
+		{name: "host", want: `mount { src: "/" dst: "/" is_bind: true }`},
+		{name: "image", imageDir: "/images/i", want: `mount { src: "/images/i" dst: "/" is_bind: true }`},
 		{
 			name:     "image_with_mount_point_layer",
 			imageDir: "/images/i",

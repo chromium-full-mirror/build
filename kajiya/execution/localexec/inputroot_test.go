@@ -457,17 +457,7 @@ func TestExecuteKeepsContainerImageUnchanged(t *testing.T) {
 // isn't in PATH.
 func buildStaticPwd(t *testing.T) []byte {
 	t.Helper()
-
-	// Find the go command, which go test puts in PATH.
-	goTool, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go not found in PATH")
-	}
-
-	// Write the program outside of any module.
-	dir := t.TempDir()
-	src := filepath.Join(dir, "pwd.go")
-	const source = `package main
+	return buildStaticProgram(t, `package main
 
 import "os"
 
@@ -478,13 +468,30 @@ func main() {
 	}
 	os.Stdout.WriteString(wd + "\n")
 }
-`
+`)
+}
+
+// buildStaticProgram builds source, the Go source of a main package that
+// imports only the standard library, into a statically linked program, and
+// returns its content. It skips the test if the go command isn't in PATH.
+func buildStaticProgram(t *testing.T, source string) []byte {
+	t.Helper()
+
+	// Find the go command, which go test puts in PATH.
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go not found in PATH")
+	}
+
+	// Write the program outside of any module.
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
 	if err := os.WriteFile(src, []byte(source), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
 	// Build it without cgo, which makes it static.
-	out := filepath.Join(dir, "pwd")
+	out := filepath.Join(dir, "main")
 	cmd := exec.Command(goTool, "build", "-o", out, src)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=", "GOWORK=off")
