@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -55,6 +56,10 @@ type Service struct {
 
 	// executions merges concurrent requests for the same action.
 	executions executionGroup
+
+	// simulateExecutionTime makes a cache hit take as long as the cached
+	// execution did; see ServiceOptions.SimulateExecutionTime.
+	simulateExecutionTime bool
 
 	// trackers maps the names ("operations/<uuid>") of running operations and
 	// up to maxCompletedOps recently completed ones to their *opTracker.
@@ -98,6 +103,11 @@ type ServiceOptions struct {
 	// whose blobs the CAS has but the invocation's view lacks, where an
 	// empty server would fail it with FAILED_PRECONDITION.
 	Presence *blobstore.VirtualPresence
+
+	// SimulateExecutionTime makes Execute hold a slot for the cached result's
+	// worker duration and report cached_result=false with refreshed timestamps.
+	// It affects only Execute; pair with HideCacheHits for GetActionResult clients.
+	SimulateExecutionTime bool
 }
 
 // NewService returns a Service backed by executor, ac (optional), and cas with
@@ -125,13 +135,14 @@ func NewService(ctx context.Context, executor ExecutorInterface, ac *actioncache
 
 	// Create the service.
 	return &Service{
-		executor:    executor,
-		actionCache: ac,
-		cas:         cas,
-		vp:          opts.Presence,
-		sem:         semaphore.NewWeighted(int64(parallelism)),
-		config:      cfg,
-		workRoot:    ctx,
+		executor:              executor,
+		actionCache:           ac,
+		cas:                   cas,
+		vp:                    opts.Presence,
+		sem:                   semaphore.NewWeighted(int64(parallelism)),
+		config:                cfg,
+		simulateExecutionTime: opts.SimulateExecutionTime,
+		workRoot:              ctx,
 	}, nil
 }
 
@@ -313,9 +324,38 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 			return
 		}
 		if ar != nil {
+			// With simulated execution time, transition through QUEUED and
+			// EXECUTING while holding a slot for the cached worker duration,
+			// merging concurrent hits and reporting cached_result=false.
+			cached := true
+			if s.simulateExecutionTime {
+				queuedAt := time.Now()
+				queuedOp, err := executionStage(request.ActionDigest, opName, repb.ExecutionStage_QUEUED)
+				if err != nil {
+					finalize(nil, err)
+					return
+				}
+				tr.advance(queuedOp, false, nil)
+
+				executingOp, err := executionStage(request.ActionDigest, opName, repb.ExecutionStage_EXECUTING)
+				if err != nil {
+					finalize(nil, err)
+					return
+				}
+				reportExecuting := func() { tr.advance(executingOp, false, nil) }
+				ar, err = s.executions.do(dedupKey(fn, actionDigest, opName, false, false), reportExecuting, func(started func()) (*repb.ActionResult, error) {
+					return s.simulateCacheHit(s.workRoot, ar, queuedAt, started)
+				})
+				if err != nil {
+					finalize(nil, err)
+					return
+				}
+				cached = false
+			}
+
 			s.markProduced(fn, reqMD, ar)
 			ar = stripInlineOutputs(ar)
-			doneOp, err := executionComplete(request.ActionDigest, opName, ar, true)
+			doneOp, err := executionComplete(request.ActionDigest, opName, ar, cached)
 			if err != nil {
 				finalize(nil, err)
 				return
@@ -636,6 +676,82 @@ func executionTimedOut(actionDigest *repb.Digest, opName uuid.UUID, toErr *model
 		Response: resp,
 	}
 	return op, nil
+}
+
+// simulateCacheHit holds an execution slot for ar's recorded worker duration,
+// calling started once the slot is acquired. It aborts with UNAVAILABLE if ctx
+// is canceled, and returns a clone of ar with refreshed execution timestamps.
+func (s *Service) simulateCacheHit(ctx context.Context, ar *repb.ActionResult, queuedAt time.Time, started func()) (*repb.ActionResult, error) {
+	// Read the worker duration recorded in the cached result.
+	md := ar.GetExecutionMetadata()
+	var workerDuration time.Duration
+	if md.GetWorkerStartTimestamp() == nil || md.GetWorkerCompletedTimestamp() == nil {
+		slog.Warn("simulate_execution_time: cached result has no worker timestamps, returning immediately")
+	} else {
+		workerDuration = md.GetWorkerCompletedTimestamp().AsTime().Sub(md.GetWorkerStartTimestamp().AsTime())
+		if workerDuration <= 0 {
+			slog.Warn("simulate_execution_time: cached result has non-positive worker duration, returning immediately", "duration", workerDuration)
+		}
+	}
+
+	// Acquire an execution slot and wait out workerDuration unless ctx ends.
+	var workerStart time.Time
+	if workerDuration > 0 {
+		if err := s.sem.Acquire(ctx, 1); err != nil {
+			return nil, status.Errorf(codes.Unavailable, "server is shutting down: %v", err)
+		}
+		defer s.sem.Release(1)
+
+		workerStart = time.Now()
+		if started != nil {
+			started()
+		}
+
+		timer := time.NewTimer(workerDuration)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return nil, status.Errorf(codes.Unavailable, "server is shutting down: %v", ctx.Err())
+		}
+	} else {
+		workerStart = time.Now()
+		if started != nil {
+			started()
+		}
+	}
+
+	// Clone the cached result and refresh its execution timestamps.
+	workerCompleted := time.Now()
+	out := proto.Clone(ar).(*repb.ActionResult)
+	if out.ExecutionMetadata == nil {
+		out.ExecutionMetadata = &repb.ExecutedActionMetadata{}
+	}
+	outMD := out.ExecutionMetadata
+	outMD.QueuedTimestamp = timestamppb.New(queuedAt)
+	outMD.WorkerStartTimestamp = timestamppb.New(workerStart)
+	outMD.WorkerCompletedTimestamp = timestamppb.New(workerCompleted)
+	innerTimestamps := []**timestamppb.Timestamp{
+		&outMD.InputFetchStartTimestamp,
+		&outMD.InputFetchCompletedTimestamp,
+		&outMD.ExecutionStartTimestamp,
+		&outMD.ExecutionCompletedTimestamp,
+		&outMD.OutputUploadStartTimestamp,
+		&outMD.OutputUploadCompletedTimestamp,
+	}
+	if workerDuration > 0 {
+		shift := workerStart.Sub(md.GetWorkerStartTimestamp().AsTime())
+		for _, ts := range innerTimestamps {
+			if *ts != nil {
+				*ts = timestamppb.New((*ts).AsTime().Add(shift))
+			}
+		}
+	} else {
+		for _, ts := range innerTimestamps {
+			*ts = nil
+		}
+	}
+	return out, nil
 }
 
 // WaitExecution streams the progress of the named operation, as Execute does.

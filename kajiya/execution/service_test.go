@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -1495,6 +1496,518 @@ func TestFinishedOperationExpires(t *testing.T) {
 		err = svc.WaitExecution(&repb.WaitExecutionRequest{Name: name}, newFakeOpStream(t.Context()))
 		if got, want := status.Code(err), codes.NotFound; got != want {
 			t.Errorf("WaitExecution after expiry: code = %v, want %v (err = %v)", got, want, err)
+		}
+	})
+}
+
+// workerMetadata returns execution metadata whose worker ran for d.
+func workerMetadata(d time.Duration) *repb.ExecutedActionMetadata {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	return &repb.ExecutedActionMetadata{
+		WorkerStartTimestamp:     timestamppb.New(start),
+		WorkerCompletedTimestamp: timestamppb.New(start.Add(d)),
+	}
+}
+
+// TestSimulateCacheHitWaits checks that simulateCacheHit waits for the recorded
+// duration, refreshes timestamps without mutating input, and skips <=0 durations.
+func TestSimulateCacheHitWaits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		md   *repb.ExecutedActionMetadata
+		want time.Duration
+	}{
+		{name: "worker_duration", md: workerMetadata(time.Minute), want: time.Minute},
+		{name: "no_metadata", md: nil, want: 0},
+		{name: "no_timestamps", md: &repb.ExecutedActionMetadata{}, want: 0},
+		{name: "zero_duration", md: func() *repb.ExecutedActionMetadata {
+			md := workerMetadata(0)
+			md.ExecutionStartTimestamp = md.WorkerStartTimestamp
+			return md
+		}(), want: 0},
+		{name: "negative_duration", md: workerMetadata(-time.Second), want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &Service{sem: semaphore.NewWeighted(1)}
+				in := &repb.ActionResult{ExecutionMetadata: tc.md}
+				if in.ExecutionMetadata != nil {
+					in.ExecutionMetadata.Worker = "cached-worker"
+				}
+				origStart := in.GetExecutionMetadata().GetWorkerStartTimestamp().AsTime()
+				start := time.Now()
+				startedCalled := false
+				out, err := s.simulateCacheHit(t.Context(), in, start, func() { startedCalled = true })
+				if err != nil {
+					t.Fatalf("simulateCacheHit: %v", err)
+				}
+				if got, want := time.Since(start), tc.want; got != want {
+					t.Errorf("simulateCacheHit took %v, want %v", got, want)
+				}
+				if !startedCalled {
+					t.Error("started callback was not called")
+				}
+				gotMD := out.GetExecutionMetadata()
+				if got := gotMD.GetQueuedTimestamp().AsTime(); !got.Equal(start) {
+					t.Errorf("QueuedTimestamp = %v, want %v", got, start)
+				}
+				if got := gotMD.GetWorkerStartTimestamp().AsTime(); !got.Equal(start) {
+					t.Errorf("WorkerStartTimestamp = %v, want %v", got, start)
+				}
+				if got, want := gotMD.GetWorkerCompletedTimestamp().AsTime(), start.Add(tc.want); !got.Equal(want) {
+					t.Errorf("WorkerCompletedTimestamp = %v, want %v", got, want)
+				}
+				if tc.want == 0 && gotMD.GetExecutionStartTimestamp() != nil {
+					t.Errorf("ExecutionStartTimestamp = %v, want nil when worker duration <= 0", gotMD.GetExecutionStartTimestamp())
+				}
+				if tc.md != nil && gotMD.GetWorker() != "cached-worker" {
+					t.Errorf("Worker = %q, want %q", gotMD.GetWorker(), "cached-worker")
+				}
+				if tc.md != nil && !in.GetExecutionMetadata().GetWorkerStartTimestamp().AsTime().Equal(origStart) {
+					t.Error("simulateCacheHit mutated input ActionResult")
+				}
+			})
+		})
+	}
+}
+
+// TestSimulateCacheHitHoldsSlot checks that simulateCacheHit waits for an
+// execution slot, calls started only after acquiring it, and releases it after.
+func TestSimulateCacheHitHoldsSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Take the only execution slot, and start simulating a hit of a
+		// minute-long execution.
+		s := &Service{sem: semaphore.NewWeighted(1)}
+		if err := s.sem.Acquire(t.Context(), 1); err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		start := time.Now()
+		var started atomic.Bool
+		type simResult struct {
+			ar  *repb.ActionResult
+			err error
+		}
+		resc := make(chan simResult, 1)
+		go func() {
+			ar, err := s.simulateCacheHit(t.Context(), &repb.ActionResult{ExecutionMetadata: workerMetadata(time.Minute)}, start, func() {
+				started.Store(true)
+			})
+			resc <- simResult{ar: ar, err: err}
+		}()
+
+		// Check that started has not run while blocked on the slot.
+		synctest.Wait()
+		if started.Load() {
+			t.Fatal("started called before execution slot was acquired")
+		}
+
+		// Free the slot a second later, and check that the simulation takes
+		// it and invokes started.
+		time.Sleep(time.Second)
+		s.sem.Release(1)
+		synctest.Wait()
+		if !started.Load() {
+			t.Fatal("started not called after execution slot was acquired")
+		}
+		if s.sem.TryAcquire(1) {
+			t.Fatal("execution slot is free during the simulated execution")
+		}
+
+		// Check that the simulation ends a minute after it took the slot,
+		// refreshes timestamps, and frees the slot.
+		res := <-resc
+		if res.err != nil {
+			t.Fatalf("simulateCacheHit: %v", res.err)
+		}
+		if got, want := time.Since(start), time.Second+time.Minute; got != want {
+			t.Errorf("simulateCacheHit took %v, want %v", got, want)
+		}
+		md := res.ar.GetExecutionMetadata()
+		if got, want := md.GetQueuedTimestamp().AsTime(), start; !got.Equal(want) {
+			t.Errorf("QueuedTimestamp = %v, want %v", got, want)
+		}
+		if got, want := md.GetWorkerStartTimestamp().AsTime(), start.Add(time.Second); !got.Equal(want) {
+			t.Errorf("WorkerStartTimestamp = %v, want %v", got, want)
+		}
+		if got, want := md.GetWorkerCompletedTimestamp().AsTime(), start.Add(time.Second+time.Minute); !got.Equal(want) {
+			t.Errorf("WorkerCompletedTimestamp = %v, want %v", got, want)
+		}
+		if !s.sem.TryAcquire(1) {
+			t.Error("execution slot is taken after the simulated execution")
+		}
+	})
+}
+
+// TestSimulateCacheHitWhenContextDone checks that simulateCacheHit aborts
+// promptly with UNAVAILABLE when ctx is canceled, whether waiting or running.
+func TestSimulateCacheHitWhenContextDone(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		slotTaken bool
+	}{
+		{name: "waiting_for_slot", slotTaken: true},
+		{name: "holding_slot", slotTaken: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Simulate a hit of a minute-long execution with a context
+				// that ends after a second.
+				s := &Service{sem: semaphore.NewWeighted(1)}
+				if tc.slotTaken {
+					if err := s.sem.Acquire(t.Context(), 1); err != nil {
+						t.Fatalf("Acquire: %v", err)
+					}
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				start := time.Now()
+				_, err := s.simulateCacheHit(ctx, &repb.ActionResult{ExecutionMetadata: workerMetadata(time.Minute)}, start, nil)
+
+				// Check that cancellation aborted immediately with UNAVAILABLE.
+				if got, want := status.Code(err), codes.Unavailable; got != want {
+					t.Errorf("simulateCacheHit = %v, want code %v", err, want)
+				}
+				if got, want := time.Since(start), time.Second; got != want {
+					t.Errorf("simulateCacheHit took %v, want %v", got, want)
+				}
+				if !tc.slotTaken && !s.sem.TryAcquire(1) {
+					t.Error("execution slot was not released after cancellation")
+				}
+			})
+		})
+	}
+}
+
+// TestExecuteSimulatesExecutionTime checks that Execute answers a cache hit
+// at once and as cached, and with simulated execution time, after the worker
+// duration that the cached result records and as not cached.
+func TestExecuteSimulatesExecutionTime(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		simulate   bool
+		wantTime   time.Duration
+		wantCached bool
+	}{
+		{name: "simulated", simulate: true, wantTime: time.Minute, wantCached: false},
+		{name: "not_simulated", simulate: false, wantTime: 0, wantCached: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Cache a result of a minute-long execution.
+			cas := newTestCAS(t)
+			ac, err := actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+			if err != nil {
+				t.Fatalf("actioncache.New: %v", err)
+			}
+			actionDigest := putTrivialAction(t, cas)
+			if err := ac.Put(digest.SHA256, actionDigest, &repb.ActionResult{ExecutionMetadata: workerMetadata(time.Minute)}); err != nil {
+				t.Fatalf("ActionCache.Put: %v", err)
+			}
+
+			synctest.Test(t, func(t *testing.T) {
+				// Execute the action.
+				svc, err := NewService(t.Context(), &recordingExecutor{}, ac, cas, server.Config{}, ServiceOptions{SimulateExecutionTime: tc.simulate})
+				if err != nil {
+					t.Fatalf("NewService: %v", err)
+				}
+				stream := newFakeOpStream(t.Context())
+				start := time.Now()
+				if err := svc.Execute(&repb.ExecuteRequest{ActionDigest: actionDigest.Proto()}, stream); err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+
+				// Check how long it took and how it reported the result.
+				if got, want := time.Since(start), tc.wantTime; got != want {
+					t.Errorf("Execute took %v, want %v", got, want)
+				}
+				var final *longrunningpb.Operation
+				for len(stream.ops) > 0 {
+					final = <-stream.ops
+				}
+				if got, want := unwrapResponse(t, final).GetCachedResult(), tc.wantCached; got != want {
+					t.Errorf("CachedResult = %t, want %t", got, want)
+				}
+			})
+		})
+	}
+}
+
+// TestExecuteSimulatedHitMarksBlobsPresentWhenDone checks that, with virtual
+// presence and simulated execution time, the blobs of a cached result become
+// present for the invocation only once the simulated execution finishes.
+func TestExecuteSimulatedHitMarksBlobsPresentWhenDone(t *testing.T) {
+	// Cache the result of a minute-long execution whose stdout is in the CAS.
+	cas := newTestCAS(t)
+	ac, err := actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+	if err != nil {
+		t.Fatalf("actioncache.New: %v", err)
+	}
+	actionDigest := putTrivialAction(t, cas)
+	stdout := putBlob(t, cas, []byte("stdout"))
+	if err := ac.Put(digest.SHA256, actionDigest, &repb.ActionResult{StdoutDigest: stdout, ExecutionMetadata: workerMetadata(time.Minute)}); err != nil {
+		t.Fatalf("ActionCache.Put: %v", err)
+	}
+	d, err := digest.SHA256.FromProto(stdout)
+	if err != nil {
+		t.Fatalf("FromProto: %v", err)
+	}
+	bin, err := proto.Marshal(&repb.RequestMetadata{ToolInvocationId: "inv"})
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		// Start executing the action in an invocation, on a service with
+		// virtual presence that simulates execution time.
+		vp := blobstore.NewVirtualPresence(t.Context())
+		svc, err := NewService(t.Context(), &recordingExecutor{}, ac, cas, server.Config{}, ServiceOptions{Presence: vp, SimulateExecutionTime: true})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		stream := newFakeOpStream(metadata.NewIncomingContext(t.Context(), metadata.Pairs(server.RequestMetadataKey, string(bin))))
+		errc := make(chan error, 1)
+		go func() {
+			errc <- svc.Execute(&repb.ExecuteRequest{ActionDigest: actionDigest.Proto()}, stream)
+		}()
+
+		// Check that stdout isn't present during the simulated execution.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if vp.Has("inv", digest.SHA256, d) {
+			t.Error("stdout is present during the simulated execution")
+		}
+
+		// Check that it is present once Execute returns.
+		if err := <-errc; err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if !vp.Has("inv", digest.SHA256, d) {
+			t.Error("stdout isn't present after the simulated execution")
+		}
+	})
+}
+
+// TestShutdownCancelsSimulatedExecutions checks that canceling workRoot aborts
+// both queued and running simulated cache hits promptly with UNAVAILABLE.
+func TestShutdownCancelsSimulatedExecutions(t *testing.T) {
+	// Cache the results of two minute-long executions of distinct actions.
+	cas := newTestCAS(t)
+	ac, err := actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+	if err != nil {
+		t.Fatalf("actioncache.New: %v", err)
+	}
+	runningAction := putTrivialAction(t, cas, "running")
+	queuedAction := putTrivialAction(t, cas, "queued")
+	for _, d := range []digest.Digest{runningAction, queuedAction} {
+		if err := ac.Put(digest.SHA256, d, &repb.ActionResult{ExitCode: 5, ExecutionMetadata: workerMetadata(time.Minute)}); err != nil {
+			t.Fatalf("ActionCache.Put: %v", err)
+		}
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		// Create a service with a single execution slot that simulates
+		// execution time.
+		workCtx, shutdown := context.WithCancel(t.Context())
+		svc, err := NewService(workCtx, &recordingExecutor{}, ac, cas, server.Config{}, ServiceOptions{SimulateExecutionTime: true})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		svc.sem = semaphore.NewWeighted(1)
+
+		// Start a hit that takes the slot, then one that waits for it.
+		start := time.Now()
+		runningStream, queuedStream := newFakeOpStream(t.Context()), newFakeOpStream(t.Context())
+		runningErr, queuedErr := make(chan error, 1), make(chan error, 1)
+		go func() {
+			runningErr <- svc.Execute(&repb.ExecuteRequest{ActionDigest: runningAction.Proto()}, runningStream)
+		}()
+		synctest.Wait()
+		go func() {
+			queuedErr <- svc.Execute(&repb.ExecuteRequest{ActionDigest: queuedAction.Proto()}, queuedStream)
+		}()
+		synctest.Wait()
+
+		// Shut down and verify both operations abort immediately with UNAVAILABLE.
+		shutdown()
+		waited := make(chan struct{})
+		go func() {
+			svc.Wait()
+			close(waited)
+		}()
+		for _, item := range []struct {
+			name   string
+			errc   chan error
+			stream *fakeOpStream
+		}{
+			{name: "waiting_hit", errc: queuedErr, stream: queuedStream},
+			{name: "running_hit", errc: runningErr, stream: runningStream},
+		} {
+			if err := <-item.errc; err != nil {
+				t.Fatalf("%s: %v", item.name, err)
+			}
+			var final *longrunningpb.Operation
+			for len(item.stream.ops) > 0 {
+				final = <-item.stream.ops
+			}
+			if got, want := executeStatus(t, final).Code(), codes.Unavailable; got != want {
+				t.Errorf("%s: ExecuteResponse.status code = %v, want %v", item.name, got, want)
+			}
+		}
+		<-waited
+		if got := time.Since(start); got != 0 {
+			t.Errorf("Wait returned after %v, want immediately", got)
+		}
+	})
+}
+
+// TestExecuteSimulatesExecutionTimeLifecycleAndTimestamps checks QUEUED ->
+// EXECUTING -> COMPLETED transitions and refreshed execution timestamps.
+func TestExecuteSimulatesExecutionTimeLifecycleAndTimestamps(t *testing.T) {
+	// Cache a result with stale 2026-01-01 timestamps and a worker name.
+	cas := newTestCAS(t)
+	ac, err := actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+	if err != nil {
+		t.Fatalf("actioncache.New: %v", err)
+	}
+	actionDigest := putTrivialAction(t, cas)
+	staleMD := workerMetadata(time.Minute)
+	staleMD.Worker = "original-worker"
+	staleStart := staleMD.GetWorkerStartTimestamp().AsTime()
+	staleMD.InputFetchStartTimestamp = timestamppb.New(staleStart.Add(5 * time.Second))
+	staleMD.InputFetchCompletedTimestamp = timestamppb.New(staleStart.Add(15 * time.Second))
+	staleMD.ExecutionStartTimestamp = timestamppb.New(staleStart.Add(15 * time.Second))
+	staleMD.ExecutionCompletedTimestamp = timestamppb.New(staleStart.Add(50 * time.Second))
+	staleMD.OutputUploadStartTimestamp = timestamppb.New(staleStart.Add(50 * time.Second))
+	staleMD.OutputUploadCompletedTimestamp = timestamppb.New(staleStart.Add(55 * time.Second))
+	if err := ac.Put(digest.SHA256, actionDigest, &repb.ActionResult{ExecutionMetadata: staleMD}); err != nil {
+		t.Fatalf("ActionCache.Put: %v", err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		// Hold the single slot initially so QUEUED is observable.
+		svc, err := NewService(t.Context(), &recordingExecutor{}, ac, cas, server.Config{}, ServiceOptions{SimulateExecutionTime: true})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		svc.sem = semaphore.NewWeighted(1)
+		if err := svc.sem.Acquire(t.Context(), 1); err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+
+		// Start Execute and verify it reaches QUEUED while waiting for the slot.
+		start := time.Now()
+		stream := newFakeOpStream(t.Context())
+		errc := make(chan error, 1)
+		go func() {
+			errc <- svc.Execute(&repb.ExecuteRequest{ActionDigest: actionDigest.Proto()}, stream)
+		}()
+		synctest.Wait()
+		var stages []repb.ExecutionStage_Value
+		for _, op := range receivedOps(stream) {
+			stages = append(stages, stageOf(t, op))
+		}
+		if len(stages) == 0 || stages[len(stages)-1] != repb.ExecutionStage_QUEUED {
+			t.Fatalf("stages while waiting for slot = %v, want latest QUEUED", stages)
+		}
+
+		// Release the slot after 1s and verify it reaches EXECUTING.
+		time.Sleep(time.Second)
+		svc.sem.Release(1)
+		synctest.Wait()
+		for _, op := range receivedOps(stream) {
+			stages = append(stages, stageOf(t, op))
+		}
+		if stages[len(stages)-1] != repb.ExecutionStage_EXECUTING {
+			t.Fatalf("stages after slot release = %v, want latest EXECUTING", stages)
+		}
+
+		// Wait for completion and verify final stage and refreshed timestamps.
+		if err := <-errc; err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		var final *longrunningpb.Operation
+		for _, op := range receivedOps(stream) {
+			stages = append(stages, stageOf(t, op))
+			final = op
+		}
+		if stages[len(stages)-1] != repb.ExecutionStage_COMPLETED {
+			t.Fatalf("final stages = %v, want latest COMPLETED", stages)
+		}
+		resp := unwrapResponse(t, final)
+		if resp.GetCachedResult() {
+			t.Error("CachedResult = true, want false")
+		}
+		gotMD := resp.GetResult().GetExecutionMetadata()
+		workerStart := start.Add(time.Second)
+		wantTimes := []struct {
+			name string
+			got  *timestamppb.Timestamp
+			want time.Time
+		}{
+			{"QueuedTimestamp", gotMD.GetQueuedTimestamp(), start},
+			{"WorkerStartTimestamp", gotMD.GetWorkerStartTimestamp(), workerStart},
+			{"InputFetchStartTimestamp", gotMD.GetInputFetchStartTimestamp(), workerStart.Add(5 * time.Second)},
+			{"InputFetchCompletedTimestamp", gotMD.GetInputFetchCompletedTimestamp(), workerStart.Add(15 * time.Second)},
+			{"ExecutionStartTimestamp", gotMD.GetExecutionStartTimestamp(), workerStart.Add(15 * time.Second)},
+			{"ExecutionCompletedTimestamp", gotMD.GetExecutionCompletedTimestamp(), workerStart.Add(50 * time.Second)},
+			{"OutputUploadStartTimestamp", gotMD.GetOutputUploadStartTimestamp(), workerStart.Add(50 * time.Second)},
+			{"OutputUploadCompletedTimestamp", gotMD.GetOutputUploadCompletedTimestamp(), workerStart.Add(55 * time.Second)},
+			{"WorkerCompletedTimestamp", gotMD.GetWorkerCompletedTimestamp(), workerStart.Add(time.Minute)},
+		}
+		var prev time.Time
+		for _, tc := range wantTimes {
+			got := tc.got.AsTime()
+			if !got.Equal(tc.want) {
+				t.Errorf("%s = %v, want %v", tc.name, got, tc.want)
+			}
+			if !prev.IsZero() && got.Before(prev) {
+				t.Errorf("%s (%v) < previous timestamp (%v)", tc.name, got, prev)
+			}
+			prev = got
+		}
+		if got, want := gotMD.GetWorker(), "original-worker"; got != want {
+			t.Errorf("Worker = %q, want %q", got, want)
+		}
+	})
+}
+
+// TestExecuteSimulatesExecutionTimeMergesConcurrent checks that concurrent
+// Execute calls for the same simulated cache hit share one slot and wait.
+func TestExecuteSimulatesExecutionTimeMergesConcurrent(t *testing.T) {
+	cas := newTestCAS(t)
+	ac, err := actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+	if err != nil {
+		t.Fatalf("actioncache.New: %v", err)
+	}
+	actionDigest := putTrivialAction(t, cas)
+	if err := ac.Put(digest.SHA256, actionDigest, &repb.ActionResult{ExecutionMetadata: workerMetadata(time.Minute)}); err != nil {
+		t.Fatalf("ActionCache.Put: %v", err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		svc, err := NewService(t.Context(), &recordingExecutor{}, ac, cas, server.Config{}, ServiceOptions{SimulateExecutionTime: true})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		svc.sem = semaphore.NewWeighted(1)
+
+		// Start two concurrent requests for the same cached action.
+		start := time.Now()
+		streams := []*fakeOpStream{newFakeOpStream(t.Context()), newFakeOpStream(t.Context())}
+		errcs := []chan error{make(chan error, 1), make(chan error, 1)}
+		for i := range streams {
+			go func() {
+				errcs[i] <- svc.Execute(&repb.ExecuteRequest{ActionDigest: actionDigest.Proto()}, streams[i])
+			}()
+		}
+
+		// Both should finish in 1 minute (merged) rather than 2 minutes.
+		for i, errc := range errcs {
+			if err := <-errc; err != nil {
+				t.Fatalf("request %d: Execute: %v", i+1, err)
+			}
+		}
+		if got, want := time.Since(start), time.Minute; got != want {
+			t.Errorf("concurrent simulated Execute took %v, want %v", got, want)
 		}
 	})
 }

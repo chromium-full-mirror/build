@@ -91,6 +91,7 @@ var (
 	defaultActionTimeout      = flag.Duration("default_action_timeout", 15*time.Minute, "wall-clock timeout applied to actions that don't set Action.timeout (local execution only)")
 	simulateEmptyCAS          = flag.Bool("simulate_empty_cas", false, "benchmark mode: show each client invocation (tool_invocation_id) an empty CAS until it uploads or receives each blob")
 	simulateActionCacheMisses = flag.Bool("simulate_action_cache_misses", false, "benchmark mode: make GetActionResult report every action as a cache miss, so that clients send an Execute request for each one; Execute still answers from the action cache unless the request sets skip_cache_lookup")
+	simulateExecutionTime     = flag.Bool("simulate_execution_time", false, "benchmark mode: delay Execute cache hits by the cached worker duration while holding a slot and report them as uncached (pair with -simulate_action_cache_misses for GetActionResult clients)")
 	strictClientDedupe        = flag.Bool("strict_client_dedupe", false, "diagnostic: log an error when a client invocation repeats a blob lookup or upload without affecting responses")
 
 	sb localexec.SandboxStrategy
@@ -521,7 +522,10 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 			}
 		}
 
-		svc, err := execution.NewService(ctx, executor, ac, cas, cfg, execution.ServiceOptions{Presence: vp})
+		svc, err := execution.NewService(ctx, executor, ac, cas, cfg, execution.ServiceOptions{
+			Presence:              vp,
+			SimulateExecutionTime: *simulateExecutionTime,
+		})
 		if err != nil {
 			return nil, cleanup, err
 		}
@@ -532,6 +536,9 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 			// runs them.
 			svc.Wait()
 			closeExecutor()
+		}
+		if *simulateExecutionTime {
+			slog.Warn("-simulate_execution_time: Execute cache hits take as long as the cached executions")
 		}
 		slog.Info("execution service registered")
 	} else {
