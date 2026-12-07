@@ -366,6 +366,7 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 		return
 	}
 	action.SkipCacheLookup = request.SkipCacheLookup
+	action.ActionMnemonic = reqMD.GetActionMnemonic()
 
 	action.QueuedTimestamp = time.Now()
 	queuedOp, err := executionStage(request.ActionDigest, opName, repb.ExecutionStage_QUEUED)

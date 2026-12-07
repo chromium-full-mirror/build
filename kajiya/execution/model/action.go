@@ -130,6 +130,11 @@ type Action struct {
 	// server's ActionResult keeps that server's metadata.
 	QueuedTimestamp time.Time
 
+	// ActionMnemonic is the action_mnemonic of the request's
+	// RequestMetadata, such as "CppLink", or empty if the client sent none.
+	// An executor may use it to choose where the action runs.
+	ActionMnemonic string
+
 	// The digest function used by the action and all its digests.
 	Fn digest.Function
 

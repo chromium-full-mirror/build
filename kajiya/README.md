@@ -99,7 +99,18 @@ function is supported by both sides. `ExecutionCapabilities.digest_functions`
 lists only the configured functions that the upstream supports for both its
 cache and execution; the cache keeps serving all configured functions. The local
 execution flags `-sandbox`, `-allow_host_fs`, `-allow_network`, `-trace_inputs`
-and `-default_action_timeout` are ignored.
+and `-default_action_timeout` apply only to the actions that Kajiya runs
+locally, as described next. Without `-local_mnemonics` or
+`-local_platform_properties`, Kajiya ignores them.
+
+To run some actions in its local sandbox instead of forwarding them, such as
+large links whose inputs it already has, pass `-local_mnemonics` with a
+comma-separated list of action mnemonics, such as `CppLink`, or
+`-local_platform_properties` with a list of `name=value` platform properties.
+An action runs locally if the client's `RequestMetadata` names one of the
+mnemonics, or if its platform has one of the properties. At most `GOMAXPROCS`
+of these actions run at once, the same limit as without `-upstream_proxy`.
+Forwarded actions have no such cap.
 
 ### Testing
 

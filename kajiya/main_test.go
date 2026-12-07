@@ -8,6 +8,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,6 +20,8 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/test/bufconn"
+
+	"go.chromium.org/build/kajiya/execution/routingexec"
 )
 
 // TestKeepPprofAfterShutdownWithoutTerminal checks that
@@ -135,6 +138,60 @@ func TestKeepaliveEnforcementPolicy(t *testing.T) {
 				default:
 				}
 			})
+		})
+	}
+}
+
+// TestSplitList checks that splitList trims the items of a comma-separated
+// list and drops empty ones.
+func TestSplitList(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{name: "empty", in: "", want: nil},
+		{name: "single", in: "CppLink", want: []string{"CppLink"}},
+		{name: "several", in: "CppLink,SolibSymlink", want: []string{"CppLink", "SolibSymlink"}},
+		{name: "spaces_trimmed", in: " CppLink , SolibSymlink ", want: []string{"CppLink", "SolibSymlink"}},
+		{name: "empty_items_dropped", in: ",CppLink,, ,", want: []string{"CppLink"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, want := splitList(tc.in), tc.want; !slices.Equal(got, want) {
+				t.Errorf("splitList(%q) = %q, want %q", tc.in, got, want)
+			}
+		})
+	}
+}
+
+// TestParsePlatformProperties checks that parsePlatformProperties splits each
+// item at its first "=" and rejects items without a name.
+func TestParsePlatformProperties(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		in      string
+		want    []routingexec.PlatformProperty
+		wantErr bool
+	}{
+		{name: "empty", in: "", want: nil},
+		{
+			name: "several",
+			in:   "pool=large, OSFamily=Linux",
+			want: []routingexec.PlatformProperty{{Name: "pool", Value: "large"}, {Name: "OSFamily", Value: "Linux"}},
+		},
+		{name: "empty_value", in: "pool=", want: []routingexec.PlatformProperty{{Name: "pool", Value: ""}}},
+		{name: "value_with_equals", in: "label=a=b", want: []routingexec.PlatformProperty{{Name: "label", Value: "a=b"}}},
+		{name: "missing_equals", in: "pool=large,dockerNetwork", wantErr: true},
+		{name: "missing_name", in: "=large", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parsePlatformProperties(tc.in)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Fatalf("parsePlatformProperties(%q) error = %v, want error %t", tc.in, err, tc.wantErr)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("parsePlatformProperties(%q) = %v, want %v", tc.in, got, tc.want)
+			}
 		})
 	}
 }

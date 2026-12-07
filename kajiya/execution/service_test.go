@@ -398,6 +398,35 @@ func TestExecutePassesQueuedTimestamp(t *testing.T) {
 	})
 }
 
+// TestExecutePassesActionMnemonic checks that the service hands the executor
+// the action mnemonic from the request's RequestMetadata.
+func TestExecutePassesActionMnemonic(t *testing.T) {
+	// Create a service whose executor records the actions it gets.
+	cas := newTestCAS(t)
+	exec := &recordingExecutor{}
+	svc := newTestService(t, exec, nil, cas)
+
+	// Execute an action with a mnemonic in the request metadata.
+	bin, err := proto.Marshal(&repb.RequestMetadata{ActionMnemonic: "CppLink"})
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(server.RequestMetadataKey, string(bin)))
+	req := &repb.ExecuteRequest{ActionDigest: putTrivialAction(t, cas).Proto()}
+	if err := svc.Execute(req, newFakeOpStream(ctx)); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Check the mnemonic of the recorded action.
+	calls := exec.calls()
+	if got, want := len(calls), 1; got != want {
+		t.Fatalf("got %d executor calls, want %d", got, want)
+	}
+	if got, want := calls[0].ActionMnemonic, "CppLink"; got != want {
+		t.Errorf("Action.ActionMnemonic = %q, want %q", got, want)
+	}
+}
+
 // TestExecuteRespectsMaxParallelism checks that the service runs at most as
 // many actions at once as the executor's MaxParallelism allows, and starts a
 // queued action when a running one finishes.

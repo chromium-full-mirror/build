@@ -40,6 +40,7 @@ import (
 	"go.chromium.org/build/kajiya/capabilities"
 	"go.chromium.org/build/kajiya/execution"
 	"go.chromium.org/build/kajiya/execution/localexec"
+	"go.chromium.org/build/kajiya/execution/routingexec"
 	"go.chromium.org/build/kajiya/execution/upstreamexec"
 	"go.chromium.org/build/kajiya/fileio"
 	"go.chromium.org/build/kajiya/log"
@@ -89,6 +90,8 @@ var (
 	upstreamREAPI             = flag.String("upstream_reapi", "remotebuildexecution.googleapis.com:443", "upstream REAPI endpoint to proxy Execute requests to (used when --upstream_proxy is set)")
 	upstreamInstance          = flag.String("upstream_instance", "projects/rbe-chromium-untrusted/instances/default_instance", "upstream REAPI instance name (used when --upstream_proxy is set)")
 	upstreamInsecure          = flag.Bool("upstream_insecure", false, "skip OAuth2/TLS and dial the upstream over plain gRPC, for an upstream on a trusted network")
+	localMnemonics            = flag.String("local_mnemonics", "", `comma-separated list of action mnemonics (e.g. "CppLink") to execute in the local sandbox instead of forwarding upstream (requires -upstream_proxy)`)
+	localPlatformProperties   = flag.String("local_platform_properties", "", "comma-separated list of name=value platform properties; actions whose platform contains any of them run in the local sandbox instead of forwarding upstream (requires -upstream_proxy)")
 	defaultActionTimeout      = flag.Duration("default_action_timeout", 15*time.Minute, "wall-clock timeout applied to actions that don't set Action.timeout (local execution only)")
 	simulateEmptyCAS          = flag.Bool("simulate_empty_cas", false, "benchmark mode: show each client invocation (tool_invocation_id) an empty CAS until it uploads or receives each blob")
 	simulateIsolatedCAS       = flag.Bool("simulate_isolated_cas", false, "benchmark mode: with -simulate_empty_cas, isolate each REAPI instance name of a client invocation into its own CAS view")
@@ -97,6 +100,16 @@ var (
 	strictClientDedupe        = flag.Bool("strict_client_dedupe", false, "diagnostic: log an error when a client invocation repeats a blob lookup or upload without affecting responses")
 
 	sb localexec.SandboxStrategy
+
+	// localMnemonicsList and localProps select the actions that proxy mode
+	// runs locally. run parses them from the flags before createServer reads
+	// them, as it does sb.
+	localMnemonicsList []string
+	localProps         []routingexec.PlatformProperty
+
+	// localRouting reports whether proxy mode runs the actions that
+	// localMnemonicsList or localProps select in the local sandbox.
+	localRouting bool
 )
 
 func getDefaultDataDir() string {
@@ -133,8 +146,23 @@ func run(ctx context.Context) int {
 		Level: level,
 	})))
 
-	// Validate the sandbox strategy flag, which only local execution uses.
-	if !*upstreamProxy {
+	// Parse the local-routing flags, which only proxy mode uses.
+	localMnemonicsList = splitList(*localMnemonics)
+	props, err := parsePlatformProperties(*localPlatformProperties)
+	if err != nil {
+		slog.Error("invalid flag", "error", err)
+		return 2
+	}
+	localProps = props
+	hasSelectors := len(localMnemonicsList) > 0 || len(localProps) > 0
+	localRouting = *upstreamProxy && hasSelectors
+	if !*upstreamProxy && hasSelectors {
+		slog.Warn("ignoring -local_mnemonics/-local_platform_properties without -upstream_proxy")
+	}
+
+	// Validate the sandbox strategy flag wherever actions run locally: in
+	// local mode, and in proxy mode with local routing.
+	if !*upstreamProxy || localRouting {
 		if *sandboxStrategy == "files" {
 			sb = localexec.Files
 		} else if *sandboxStrategy == "overlayfs" && runtime.GOOS == "linux" {
@@ -148,11 +176,23 @@ func run(ctx context.Context) int {
 			flag.Usage()
 			return 2
 		}
-	} else {
-		// Warn about local-execution flags, which proxy mode ignores.
-		if isFlagSet("sandbox") || isFlagSet("allow_host_fs") || isFlagSet("allow_network") || isFlagSet("trace_inputs") {
-			slog.Warn("ignoring local-execution flags in upstream proxy mode",
-				"upstream_reapi", *upstreamREAPI)
+	}
+
+	if *upstreamProxy {
+		// Warn about the local-execution flags, which proxy mode ignores
+		// unless it runs some actions locally.
+		if !localRouting {
+			var ignored []string
+			for _, name := range []string{"sandbox", "allow_host_fs", "allow_network", "trace_inputs", "default_action_timeout"} {
+				if isFlagSet(name) {
+					ignored = append(ignored, "-"+name)
+				}
+			}
+			if len(ignored) > 0 {
+				slog.Warn("ignoring local-execution flags in upstream proxy mode without -local_mnemonics or -local_platform_properties",
+					"flags", ignored,
+					"upstream_reapi", *upstreamREAPI)
+			}
 		}
 		if *upstreamREAPI == "" {
 			slog.Error("--upstream_proxy is set but --upstream_reapi is empty")
@@ -370,15 +410,28 @@ func parseAddress(addr string) (string, string) {
 // server has stopped and ctx is canceled.
 func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), error) {
 	cleanup := func() {}
+	addCleanup := func(fn func()) {
+		prev := cleanup
+		cleanup = func() {
+			fn()
+			prev()
+		}
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			cleanup()
+		}
+	}()
 
 	// If either the cert or key file is specified, both must be.
 	if (*tlsCertFile == "") != (*tlsKeyFile == "") {
-		return nil, cleanup, fmt.Errorf("both --tls_cert_file and --tls_key_file must be specified")
+		return nil, nil, fmt.Errorf("both --tls_cert_file and --tls_key_file must be specified")
 	}
 
 	fns, err := server.ParseDigestFunctions(*digestFunctions)
 	if err != nil {
-		return nil, cleanup, fmt.Errorf("invalid -digest_functions: %w", err)
+		return nil, nil, fmt.Errorf("invalid -digest_functions: %w", err)
 	}
 
 	cfg := server.Config{
@@ -411,7 +464,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 		slog.Info("using TLS", "cert", filepath.Base(*tlsCertFile), "key", filepath.Base(*tlsKeyFile))
 		creds, err := credentials.NewServerTLSFromFile(*tlsCertFile, *tlsKeyFile)
 		if err != nil {
-			return nil, cleanup, fmt.Errorf("failed to load TLS certificate and key: %v", err)
+			return nil, nil, fmt.Errorf("failed to load TLS certificate and key: %v", err)
 		}
 		opts = append(opts, grpc.Creds(creds))
 	}
@@ -431,7 +484,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 		DigestFunctions: cfg.AdvertisedDigestFunctions(),
 	})
 	if err != nil {
-		return nil, cleanup, err
+		return nil, nil, err
 	}
 
 	// Share one view of the CAS per client invocation, or per invocation and
@@ -465,7 +518,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 			DigestFunctions: cfg.AdvertisedDigestFunctions(),
 		})
 		if err != nil {
-			return nil, cleanup, err
+			return nil, nil, err
 		}
 
 		err = actioncache.Register(s, ac, cas, cfg, actioncache.ServiceOptions{
@@ -473,7 +526,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 			HideCacheHits: *simulateActionCacheMisses,
 		})
 		if err != nil {
-			return nil, cleanup, err
+			return nil, nil, err
 		}
 		if *simulateActionCacheMisses {
 			slog.Warn("-simulate_action_cache_misses: GetActionResult reports every action as a cache miss, and ListActions every lookup key")
@@ -489,19 +542,18 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 		if *upstreamProxy {
 			conn, err := upstreamexec.Dial(*upstreamREAPI, *upstreamInsecure)
 			if err != nil {
-				return nil, cleanup, fmt.Errorf("failed to dial upstream REAPI: %w", err)
+				return nil, nil, fmt.Errorf("failed to dial upstream REAPI: %w", err)
 			}
-			ue, err := upstreamexec.New(ctx, conn, cas, *upstreamInstance, cfg.AdvertisedDigestFunctions())
-			if err != nil {
-				_ = conn.Close()
-				return nil, cleanup, fmt.Errorf("failed to create upstream executor: %w", err)
-			}
-			executor = ue
-			cleanup = func() {
+			addCleanup(func() {
 				if err := conn.Close(); err != nil {
 					slog.Error("failed to close upstream connection", "error", err)
 				}
+			})
+			ue, err := upstreamexec.New(ctx, conn, cas, *upstreamInstance, cfg.AdvertisedDigestFunctions())
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to create upstream executor: %w", err)
 			}
+			executor = ue
 			// Advertise only the negotiated digest functions for execution.
 			cfg.ExecutionDigestFunctions = ue.DigestFunctions()
 			slog.Info("execution proxied upstream",
@@ -509,21 +561,49 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 				"instance", *upstreamInstance,
 				"insecure", *upstreamInsecure,
 				"digest_functions", cfg.ExecutionDigestFunctions)
+
+			// Run the selected actions in the local sandbox and forward the
+			// rest upstream.
+			if localRouting {
+				if err := fileio.CheckClones(dataDir); err != nil {
+					return nil, nil, fmt.Errorf("local execution needs file clones: %w", err)
+				}
+				execDir := filepath.Join(dataDir, "exec")
+				le, err := localexec.New(execDir, cas, sb, *allowHostFS, *allowNetwork, *traceInputs, *defaultActionTimeout)
+				if err != nil {
+					return nil, nil, fmt.Errorf("failed to create local executor: %w", err)
+				}
+				addCleanup(func() {
+					if err := le.Close(); err != nil {
+						slog.Error("failed to close local executor", "error", err)
+					}
+				})
+				re, err := routingexec.New(ctx, le, ue, localMnemonicsList, localProps)
+				if err != nil {
+					return nil, nil, fmt.Errorf("failed to create routing executor: %w", err)
+				}
+				executor = re
+				slog.Info("hybrid execution enabled: selected actions run locally",
+					"local_mnemonics", localMnemonicsList,
+					"local_platform_properties", localProps,
+					"max_parallelism", le.MaxParallelism(),
+					"sandbox", *sandboxStrategy)
+			}
 		} else {
 			if err := fileio.CheckClones(dataDir); err != nil {
-				return nil, cleanup, fmt.Errorf("local execution needs file clones: %w", err)
+				return nil, nil, fmt.Errorf("local execution needs file clones: %w", err)
 			}
 			execDir := filepath.Join(dataDir, "exec")
 			le, err := localexec.New(execDir, cas, sb, *allowHostFS, *allowNetwork, *traceInputs, *defaultActionTimeout)
 			if err != nil {
-				return nil, cleanup, err
+				return nil, nil, err
 			}
-			executor = le
-			cleanup = func() {
+			addCleanup(func() {
 				if err := le.Close(); err != nil {
 					slog.Error("failed to close executor", "error", err)
 				}
-			}
+			})
+			executor = le
 		}
 
 		svc, err := execution.NewService(ctx, executor, ac, cas, cfg, execution.ServiceOptions{
@@ -531,16 +611,11 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 			SimulateExecutionTime: *simulateExecutionTime,
 		})
 		if err != nil {
-			return nil, cleanup, err
+			return nil, nil, err
 		}
 		svc.Register(s)
-		closeExecutor := cleanup
-		cleanup = func() {
-			// Let the operations finish before closing the executor that
-			// runs them.
-			svc.Wait()
-			closeExecutor()
-		}
+		// Let the operations finish before closing the executor that runs them.
+		addCleanup(svc.Wait)
 		if *simulateExecutionTime {
 			slog.Warn("-simulate_execution_time: Execute cache hits take as long as the cached executions")
 		}
@@ -559,6 +634,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 	reflection.Register(s)
 	slog.Info("gRPC reflection service registered")
 
+	ok = true
 	return s, cleanup, nil
 }
 
@@ -612,6 +688,32 @@ func startPeriodicMemprofile(base string, interval time.Duration, gc bool) func(
 		<-doneCh
 		dump()
 	}
+}
+
+// splitList splits a comma-separated flag value into trimmed, non-empty items.
+func splitList(s string) []string {
+	var out []string
+	for p := range strings.SplitSeq(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// parsePlatformProperties parses a comma-separated list of name=value platform
+// properties, as -local_platform_properties takes them. Each item splits at its
+// first "="; the value may be empty, but the name may not.
+func parsePlatformProperties(s string) ([]routingexec.PlatformProperty, error) {
+	var out []routingexec.PlatformProperty
+	for _, item := range splitList(s) {
+		name, value, ok := strings.Cut(item, "=")
+		if !ok || name == "" {
+			return nil, fmt.Errorf("invalid -local_platform_properties entry %q: want name=value", item)
+		}
+		out = append(out, routingexec.PlatformProperty{Name: name, Value: value})
+	}
+	return out, nil
 }
 
 // isFlagSet reports whether the flag with the given name was set on the
