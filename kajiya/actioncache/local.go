@@ -211,13 +211,9 @@ func (c *ActionCache) validateAction(fn digest.Function, d digest.Digest) ([]dig
 	return blobs, nil
 }
 
-// ReferencedBlobs checks that every non-empty blob that ar references exists
-// in cas, and returns their digests: output files, stdout, stderr, and output
-// directories with the files and Directory blobs in them. If blobs are
-// missing, the error is a *blobstore.MissingBlobsError that lists each once,
-// except for the blobs below a missing Tree or Directory blob, which it can't
-// read. Other errors mean that ar or a Tree or Directory blob is malformed, or
-// that reading cas failed. fn is the digest function of ar's digests.
+// ReferencedBlobs verifies that every non-empty blob referenced by ar exists
+// in cas under fn and returns their digests. It returns typed blobstore errors
+// for missing blobs or missing/malformed digests.
 func ReferencedBlobs(cas *blobstore.ContentAddressableStorage, fn digest.Function, ar *repb.ActionResult) ([]digest.Digest, error) {
 	// Referenced blobs use the same digest function as the action.
 	empty := fn.Empty()
@@ -258,8 +254,12 @@ func ReferencedBlobs(cas *blobstore.ContentAddressableStorage, fn digest.Functio
 		return true, nil
 	}
 
-	// Collect all referenced blobs.
+	// Collect all referenced blobs. An output file needs a digest even if
+	// it is empty, while a nil stdout or stderr digest means there is none.
 	for _, file := range ar.OutputFiles {
+		if file.Digest == nil {
+			return nil, &blobstore.NoDigestError{Node: "OutputFile", Name: file.Path}
+		}
 		if _, err := addBlob(file.Digest); err != nil {
 			return nil, err
 		}

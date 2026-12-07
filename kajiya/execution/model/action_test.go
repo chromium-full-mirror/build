@@ -6,7 +6,10 @@ package model
 
 import (
 	"errors"
+	"os"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -304,6 +307,198 @@ func TestLoadAction_RejectsInvalidNames(t *testing.T) {
 			_, err = LoadAction(digest.SHA256, actionDigest, cas)
 			if _, ok := errors.AsType[*InvalidActionError](err); !ok {
 				t.Errorf("LoadAction err = %v; want *InvalidActionError", err)
+			}
+		})
+	}
+}
+
+// TestLoadAction_InvalidDirectoryBlob checks that LoadAction rejects malformed
+// input directories with *InvalidActionError while keeping CAS I/O errors distinct.
+func TestLoadAction_InvalidDirectoryBlob(t *testing.T) {
+	// notADirectory never parses: its first byte, 'n', is a field tag with
+	// the undefined wire type 6.
+	notADirectory := []byte("not a Directory")
+	marshal := func(m proto.Message) []byte {
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatalf("proto.Marshal: %v", err)
+		}
+		return b
+	}
+
+	for _, tc := range []struct {
+		name string
+		// path is the blob's path in the input tree, "" for the input root.
+		path string
+		// blob is the blob's content; nil makes the blob unreadable.
+		blob []byte
+		// wantMsgs are the parts of the *InvalidActionError's message;
+		// nil means that the error must not be one.
+		wantMsgs []string
+	}{
+		{name: "root_not_a_directory", path: "", blob: notADirectory, wantMsgs: []string{"input root: blob ", "is not a valid Directory message"}},
+		{name: "nested_not_a_directory", path: "src/sub", blob: notADirectory, wantMsgs: []string{`directory "src/sub": blob `, "is not a valid Directory message"}},
+		{name: "root_file_without_digest", path: "", blob: marshal(&repb.Directory{Files: []*repb.FileNode{{Name: "f"}}}), wantMsgs: []string{"input root: blob ", `is not a valid Directory message: FileNode "f" has no digest`}},
+		{name: "nested_directory_without_digest", path: "src/sub", blob: marshal(&repb.Directory{Directories: []*repb.DirectoryNode{{Name: "d"}}}), wantMsgs: []string{`directory "src/sub": blob `, `is not a valid Directory message: DirectoryNode "d" has no digest`}},
+		{name: "nested_file_with_malformed_digest", path: "src/sub", blob: marshal(&repb.Directory{Files: []*repb.FileNode{{Name: "f", Digest: &repb.Digest{Hash: "abc", SizeBytes: 3}}}}), wantMsgs: []string{`directory "src/sub": blob `, `is not a valid Directory message: FileNode "f" has an invalid digest`}},
+		{name: "root_directory_with_malformed_digest", path: "", blob: marshal(&repb.Directory{Directories: []*repb.DirectoryNode{{Name: "d", Digest: &repb.Digest{Hash: strings.Repeat("g", 64), SizeBytes: 1}}}}), wantMsgs: []string{"input root: blob ", `is not a valid Directory message: DirectoryNode "d" has an invalid digest`}},
+		{name: "nested_unreadable", path: "src/sub"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store the blob. A directory where the CAS expects the blob's
+			// file makes reading it fail with an I/O error.
+			cas := newCAS(t)
+			var d *repb.Digest
+			if tc.blob == nil {
+				unreadable := digest.SHA256.FromBytes([]byte("unreadable"))
+				if err := os.MkdirAll(cas.Path(digest.SHA256, unreadable), 0o755); err != nil {
+					t.Fatalf("os.MkdirAll: %v", err)
+				}
+				d = unreadable.Proto()
+			} else {
+				stored, err := cas.Put(digest.SHA256, tc.blob)
+				if err != nil {
+					t.Fatalf("cas.Put: %v", err)
+				}
+				d = stored.Proto()
+			}
+
+			// Store the directories above it on its path, and an action
+			// with the topmost one as its input root.
+			if tc.path != "" {
+				for _, name := range slices.Backward(strings.Split(tc.path, "/")) {
+					d = putProto(t, cas, &repb.Directory{Directories: []*repb.DirectoryNode{{Name: name, Digest: d}}})
+				}
+			}
+			actionDigest := uploadAction(t, cas, &repb.Command{Arguments: []string{"compile"}}, d)
+
+			// Load the action and check the error.
+			_, err := LoadAction(digest.SHA256, actionDigest, cas)
+			if err == nil {
+				t.Fatal("LoadAction succeeded, want an error")
+			}
+			_, invalid := errors.AsType[*InvalidActionError](err)
+			if tc.wantMsgs == nil {
+				if _, missing := errors.AsType[*blobstore.MissingBlobsError](err); invalid || missing {
+					t.Errorf("LoadAction: err = %T (%v), want an error that is neither an *InvalidActionError nor a *blobstore.MissingBlobsError", err, err)
+				}
+				return
+			}
+			if !invalid {
+				t.Fatalf("LoadAction: err = %T (%v), want an *InvalidActionError", err, err)
+			}
+			for _, want := range tc.wantMsgs {
+				if got := err.Error(); !strings.Contains(got, want) {
+					t.Errorf("LoadAction: err = %q, want it to contain %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestLoadAction_InvalidActionOrCommandBlob checks that LoadAction rejects
+// malformed Action/Command blobs or digests with *InvalidActionError.
+func TestLoadAction_InvalidActionOrCommandBlob(t *testing.T) {
+	// notAMessage never parses: its first byte, 'n', is a field tag with the
+	// undefined wire type 6.
+	notAMessage := []byte("not a message")
+	bad := digest.SHA256.FromBytes(notAMessage)
+
+	// stored holds the digests of the blobs that an Action can reference: a
+	// valid Command and input root, notAMessage, and a blob that can't be
+	// read.
+	type stored struct {
+		cmd, root, bad, unreadable *repb.Digest
+	}
+	marshal := func(m proto.Message) []byte {
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatalf("proto.Marshal: %v", err)
+		}
+		return b
+	}
+
+	for _, tc := range []struct {
+		name string
+		// action returns the Action blob.
+		action func(s stored) []byte
+		// wantMsgs are the parts of the *InvalidActionError's message;
+		// nil means that the error must not be one.
+		wantMsgs []string
+	}{
+		{
+			name:     "action_not_an_action",
+			action:   func(stored) []byte { return notAMessage },
+			wantMsgs: []string{"blob " + bad.String() + " is not a valid Action message"},
+		},
+		{
+			name:     "command_not_a_command",
+			action:   func(s stored) []byte { return marshal(&repb.Action{CommandDigest: s.bad, InputRootDigest: s.root}) },
+			wantMsgs: []string{"blob " + bad.String() + " is not a valid Command message"},
+		},
+		{
+			name:     "no_command_digest",
+			action:   func(s stored) []byte { return marshal(&repb.Action{InputRootDigest: s.root}) },
+			wantMsgs: []string{"invalid command_digest"},
+		},
+		{
+			name: "malformed_input_root_digest",
+			action: func(s stored) []byte {
+				return marshal(&repb.Action{CommandDigest: s.cmd, InputRootDigest: &repb.Digest{Hash: "abc", SizeBytes: 3}})
+			},
+			wantMsgs: []string{"invalid input_root_digest", `hash "abc"`},
+		},
+		{
+			name: "command_unreadable",
+			action: func(s stored) []byte {
+				return marshal(&repb.Action{CommandDigest: s.unreadable, InputRootDigest: s.root})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store the blobs that the Action can reference. A directory
+			// where the CAS expects a blob's file makes reading the blob
+			// fail with an I/O error.
+			cas := newCAS(t)
+			s := stored{
+				cmd:  putProto(t, cas, &repb.Command{Arguments: []string{"compile"}}),
+				root: putProto(t, cas, &repb.Directory{}),
+			}
+			if _, err := cas.Put(digest.SHA256, notAMessage); err != nil {
+				t.Fatalf("cas.Put: %v", err)
+			}
+			s.bad = bad.Proto()
+			unreadable := digest.SHA256.FromBytes([]byte("unreadable"))
+			if err := os.MkdirAll(cas.Path(digest.SHA256, unreadable), 0o755); err != nil {
+				t.Fatalf("os.MkdirAll: %v", err)
+			}
+			s.unreadable = unreadable.Proto()
+
+			// Store the Action.
+			actionDigest, err := cas.Put(digest.SHA256, tc.action(s))
+			if err != nil {
+				t.Fatalf("cas.Put: %v", err)
+			}
+
+			// Load the action and check the error.
+			_, err = LoadAction(digest.SHA256, actionDigest, cas)
+			if err == nil {
+				t.Fatal("LoadAction succeeded, want an error")
+			}
+			_, invalid := errors.AsType[*InvalidActionError](err)
+			if tc.wantMsgs == nil {
+				if _, missing := errors.AsType[*blobstore.MissingBlobsError](err); invalid || missing {
+					t.Errorf("LoadAction: err = %T (%v), want an error that is neither an *InvalidActionError nor a *blobstore.MissingBlobsError", err, err)
+				}
+				return
+			}
+			if !invalid {
+				t.Fatalf("LoadAction: err = %T (%v), want an *InvalidActionError", err, err)
+			}
+			for _, want := range tc.wantMsgs {
+				if got := err.Error(); !strings.Contains(got, want) {
+					t.Errorf("LoadAction: err = %q, want it to contain %q", got, want)
+				}
 			}
 		})
 	}

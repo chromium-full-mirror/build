@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -1324,22 +1325,95 @@ func TestGetTreeRootMissing(t *testing.T) {
 	}
 }
 
-// TestGetTreeMalformedDescendant verifies that GetTree fails, rather than
-// omitting the Directory, when a descendant is in the CAS but doesn't parse
-// as a Directory.
-func TestGetTreeMalformedDescendant(t *testing.T) {
-	// Start a CAS server.
-	ctx := t.Context()
-	_, casClient := setupTest(ctx, t, server.Config{})
+// TestGetTreeMalformedDirectory verifies that GetTree fails with
+// InvalidArgument, rather than omitting the Directory, when the root or a
+// descendant is in the CAS but doesn't parse as a Directory message, or has a
+// FileNode or DirectoryNode whose digest is missing or malformed.
+func TestGetTreeMalformedDirectory(t *testing.T) {
+	// notADirectory never parses: its first byte, 'n', is a field tag with
+	// the undefined wire type 6.
+	notADirectory := []byte("not a Directory")
+	fileWithoutDigest := &repb.Directory{Files: []*repb.FileNode{{Name: "f"}}}
+	dirWithoutDigest := &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "d"}}}
+	fileWithShortHash := &repb.Directory{Files: []*repb.FileNode{{Name: "f", Digest: &repb.Digest{Hash: "abc", SizeBytes: 3}}}}
+	dirWithNegativeSize := &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "d", Digest: &repb.Digest{Hash: digest.SHA256.Empty().Hash, SizeBytes: -1}}}}
 
-	// Upload a root whose subdirectory blob is not a Directory message.
-	root := putBlob(ctx, t, casClient, marshalDir(t, &repb.Directory{
-		Directories: []*repb.DirectoryNode{{Name: "bad", Digest: putBlob(ctx, t, casClient, []byte("not a Directory"))}},
-	}))
+	for _, tc := range []struct {
+		name string
+		// bad is the malformed blob.
+		bad []byte
+		// descendant puts bad below a valid root instead of making it the
+		// root.
+		descendant bool
+	}{
+		{name: "root_not_a_directory", bad: notADirectory},
+		{name: "descendant_not_a_directory", bad: notADirectory, descendant: true},
+		{name: "root_file_without_digest", bad: marshalDir(t, fileWithoutDigest)},
+		{name: "descendant_directory_without_digest", bad: marshalDir(t, dirWithoutDigest), descendant: true},
+		{name: "root_file_with_malformed_digest", bad: marshalDir(t, fileWithShortHash)},
+		{name: "descendant_directory_with_malformed_digest", bad: marshalDir(t, dirWithNegativeSize), descendant: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Start a CAS server and upload the malformed blob, and a root
+			// that lists it as subdirectory "bad" if it is a descendant.
+			ctx := t.Context()
+			_, casClient := setupTest(ctx, t, server.Config{})
+			root := putBlob(ctx, t, casClient, tc.bad)
+			if tc.descendant {
+				root = putBlob(ctx, t, casClient, marshalDir(t, &repb.Directory{
+					Directories: []*repb.DirectoryNode{{Name: "bad", Digest: root}},
+				}))
+			}
 
-	// Fetch the tree and check that the call fails.
-	if dirs, err := getTree(ctx, t, casClient, root); err == nil {
-		t.Errorf("GetTree returned %d directories, want an error", len(dirs))
+			// Fetch the tree and check that the call fails.
+			dirs, err := getTree(ctx, t, casClient, root)
+			if got, want := status.Code(err), codes.InvalidArgument; got != want {
+				t.Errorf("GetTree returned %d directories and status code %v, want %v (err: %v)", len(dirs), got, want, err)
+			}
+		})
+	}
+}
+
+// TestGetTreeUnreadableDirectory verifies that GetTree fails with Internal,
+// rather than omitting the Directory or blaming the request, when reading the
+// root or a descendant from the CAS fails.
+func TestGetTreeUnreadableDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// descendant puts the unreadable blob below a valid root instead of
+		// making it the root.
+		descendant bool
+	}{
+		{name: "root"},
+		{name: "descendant", descendant: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Start a CAS server, and put a directory where the CAS expects
+			// the file of a blob, which makes reading the blob fail with an
+			// I/O error.
+			ctx := t.Context()
+			cas := newCAS(t)
+			_, casClient := dialSimulateClients(t, startTestServer(t, cas, server.Config{}), server.Config{})
+			unreadable := digest.SHA256.FromBytes([]byte("unreadable"))
+			if err := os.MkdirAll(cas.Path(digest.SHA256, unreadable), 0o755); err != nil {
+				t.Fatalf("os.MkdirAll: %v", err)
+			}
+
+			// Upload a root that lists the blob as subdirectory "bad" if it
+			// is a descendant.
+			root := unreadable.Proto()
+			if tc.descendant {
+				root = putBlob(ctx, t, casClient, marshalDir(t, &repb.Directory{
+					Directories: []*repb.DirectoryNode{{Name: "bad", Digest: root}},
+				}))
+			}
+
+			// Fetch the tree and check that the call fails.
+			dirs, err := getTree(ctx, t, casClient, root)
+			if got, want := status.Code(err), codes.Internal; got != want {
+				t.Errorf("GetTree returned %d directories and status code %v, want %v (err: %v)", len(dirs), got, want, err)
+			}
+		})
 	}
 }
 
@@ -1375,8 +1449,8 @@ func putSmallTree(ctx context.Context, t *testing.T, casClient repb.ContentAddre
 	t.Helper()
 
 	// Upload two directories that each hold a different leaf directory.
-	_, a := putFanOut(ctx, t, casClient, &repb.Directory{Files: []*repb.FileNode{{Name: "a"}}})
-	_, b := putFanOut(ctx, t, casClient, &repb.Directory{Files: []*repb.FileNode{{Name: "b"}}})
+	_, a := putFanOut(ctx, t, casClient, &repb.Directory{Files: []*repb.FileNode{emptyFile("a")}})
+	_, b := putFanOut(ctx, t, casClient, &repb.Directory{Files: []*repb.FileNode{emptyFile("b")}})
 
 	// Upload the root that holds both.
 	root, dirs := putFanOut(ctx, t, casClient, a[0], b[0])
@@ -1384,9 +1458,14 @@ func putSmallTree(ctx context.Context, t *testing.T, casClient repb.ContentAddre
 }
 
 // sizedDir returns a Directory that holds one file whose name is size copies
-// of c, so that its encoding is a few bytes longer than size.
+// of c, so that its encoding is less than 100 bytes longer than size.
 func sizedDir(c byte, size int) *repb.Directory {
-	return &repb.Directory{Files: []*repb.FileNode{{Name: strings.Repeat(string(c), size)}}}
+	return &repb.Directory{Files: []*repb.FileNode{emptyFile(strings.Repeat(string(c), size))}}
+}
+
+// emptyFile returns a FileNode named name for the empty SHA-256 blob.
+func emptyFile(name string) *repb.FileNode {
+	return &repb.FileNode{Name: name, Digest: digest.SHA256.Empty().Proto()}
 }
 
 // getTreePageLens returns the number of directories in each of resps.

@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1458,6 +1459,215 @@ func TestExecuteOutputShapeViolationIsFailedPrecondition(t *testing.T) {
 	}
 	if !slices.EqualFunc(got, violations, func(a, b *errpb.PreconditionFailure_Violation) bool { return proto.Equal(a, b) }) {
 		t.Errorf("violations = %v, want %v", got, violations)
+	}
+}
+
+// TestExecuteInvalidInputDirectoryBlob checks that malformed input directories
+// fail with INVALID_ARGUMENT naming the path while CAS read errors stay INTERNAL.
+func TestExecuteInvalidInputDirectoryBlob(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// src stores the blob that the input root lists as directory "src"
+		// and returns its digest.
+		src      func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.Digest
+		wantCode codes.Code
+		wantMsgs []string
+	}{
+		{
+			name: "not_a_directory",
+			src: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.Digest {
+				// A file whose first byte, 'n', is a field tag with the
+				// undefined wire type 6, so it never parses.
+				return putBlob(t, cas, []byte("not a Directory"))
+			},
+			wantCode: codes.InvalidArgument,
+			wantMsgs: []string{`directory "src": blob `, "is not a valid Directory message"},
+		},
+		{
+			name: "file_without_digest",
+			src: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.Digest {
+				b, err := proto.Marshal(&repb.Directory{Files: []*repb.FileNode{{Name: "f"}}})
+				if err != nil {
+					t.Fatalf("proto.Marshal: %v", err)
+				}
+				return putBlob(t, cas, b)
+			},
+			wantCode: codes.InvalidArgument,
+			wantMsgs: []string{`directory "src": blob `, `FileNode "f" has no digest`},
+		},
+		{
+			name: "file_with_malformed_digest",
+			src: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.Digest {
+				b, err := proto.Marshal(&repb.Directory{Files: []*repb.FileNode{{Name: "f", Digest: &repb.Digest{Hash: "abc", SizeBytes: 3}}}})
+				if err != nil {
+					t.Fatalf("proto.Marshal: %v", err)
+				}
+				return putBlob(t, cas, b)
+			},
+			wantCode: codes.InvalidArgument,
+			wantMsgs: []string{`directory "src": blob `, `FileNode "f" has an invalid digest`},
+		},
+		{
+			name: "directory_with_malformed_digest",
+			src: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.Digest {
+				b, err := proto.Marshal(&repb.Directory{Directories: []*repb.DirectoryNode{{Name: "d", Digest: &repb.Digest{Hash: digest.SHA256.Empty().Hash, SizeBytes: -1}}}})
+				if err != nil {
+					t.Fatalf("proto.Marshal: %v", err)
+				}
+				return putBlob(t, cas, b)
+			},
+			wantCode: codes.InvalidArgument,
+			wantMsgs: []string{`directory "src": blob `, `DirectoryNode "d" has an invalid digest`},
+		},
+		{
+			name: "unreadable",
+			src: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.Digest {
+				// A directory where the CAS expects the blob's file makes
+				// reading it fail with an I/O error.
+				d := digest.SHA256.FromBytes([]byte("unreadable"))
+				if err := os.MkdirAll(cas.Path(digest.SHA256, d), 0o755); err != nil {
+					t.Fatalf("os.MkdirAll: %v", err)
+				}
+				return d.Proto()
+			},
+			wantCode: codes.Internal,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store an action whose input root lists the blob as directory
+			// src.
+			client, cas := startTestService(t, &recordingExecutor{})
+			put := func(m proto.Message) *repb.Digest {
+				t.Helper()
+				b, err := proto.Marshal(m)
+				if err != nil {
+					t.Fatalf("proto.Marshal: %v", err)
+				}
+				return putBlob(t, cas, b)
+			}
+			action := put(&repb.Action{
+				CommandDigest:   put(&repb.Command{Arguments: []string{"/bin/true"}}),
+				InputRootDigest: put(&repb.Directory{Directories: []*repb.DirectoryNode{{Name: "src", Digest: tc.src(t, cas)}}}),
+			})
+
+			// Run the action, and check the status of the ExecuteResponse.
+			stream, err := client.Execute(t.Context(), &repb.ExecuteRequest{ActionDigest: action})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			st := executeStatus(t, drainToDone(t, stream))
+			if got, want := st.Code(), tc.wantCode; got != want {
+				t.Fatalf("ExecuteResponse.status code = %v, want %v (%v)", got, want, st)
+			}
+			for _, want := range tc.wantMsgs {
+				if got := st.Message(); !strings.Contains(got, want) {
+					t.Errorf("ExecuteResponse.status message = %q, want it to contain %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestExecuteInvalidActionOrCommandBlob checks that an action fails with
+// INVALID_ARGUMENT, which clients don't retry, if its Action or Command blob
+// doesn't parse, or if the Action has no command_digest. The status message
+// names the message type and the blob, or the missing field. A failure to
+// read either blob from the CAS is the server's fault and stays INTERNAL.
+func TestExecuteInvalidActionOrCommandBlob(t *testing.T) {
+	// notAMessage never parses: its first byte, 'n', is a field tag with the
+	// undefined wire type 6.
+	notAMessage := []byte("not a message")
+	bad := digest.SHA256.FromBytes(notAMessage)
+
+	// stored holds the digests of the blobs that an Action can reference: a
+	// valid Command and input root, notAMessage, and a blob that can't be
+	// read.
+	type stored struct {
+		cmd, root, bad, unreadable *repb.Digest
+	}
+	for _, tc := range []struct {
+		name string
+		// action returns the digest of the Action to run, storing it with
+		// put if it is a message.
+		action   func(put func(proto.Message) *repb.Digest, s stored) *repb.Digest
+		wantCode codes.Code
+		wantMsgs []string
+	}{
+		{
+			name:     "action_not_an_action",
+			action:   func(_ func(proto.Message) *repb.Digest, s stored) *repb.Digest { return s.bad },
+			wantCode: codes.InvalidArgument,
+			wantMsgs: []string{"blob " + bad.String() + " is not a valid Action message"},
+		},
+		{
+			name: "command_not_a_command",
+			action: func(put func(proto.Message) *repb.Digest, s stored) *repb.Digest {
+				return put(&repb.Action{CommandDigest: s.bad, InputRootDigest: s.root})
+			},
+			wantCode: codes.InvalidArgument,
+			wantMsgs: []string{"blob " + bad.String() + " is not a valid Command message"},
+		},
+		{
+			name: "no_command_digest",
+			action: func(put func(proto.Message) *repb.Digest, s stored) *repb.Digest {
+				return put(&repb.Action{InputRootDigest: s.root})
+			},
+			wantCode: codes.InvalidArgument,
+			wantMsgs: []string{"invalid command_digest"},
+		},
+		{
+			name:     "action_unreadable",
+			action:   func(_ func(proto.Message) *repb.Digest, s stored) *repb.Digest { return s.unreadable },
+			wantCode: codes.Internal,
+		},
+		{
+			name: "command_unreadable",
+			action: func(put func(proto.Message) *repb.Digest, s stored) *repb.Digest {
+				return put(&repb.Action{CommandDigest: s.unreadable, InputRootDigest: s.root})
+			},
+			wantCode: codes.Internal,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store the blobs that the Action can reference, and the Action.
+			// A directory where the CAS expects a blob's file makes reading
+			// the blob fail with an I/O error.
+			client, cas := startTestService(t, &recordingExecutor{})
+			put := func(m proto.Message) *repb.Digest {
+				t.Helper()
+				b, err := proto.Marshal(m)
+				if err != nil {
+					t.Fatalf("proto.Marshal: %v", err)
+				}
+				return putBlob(t, cas, b)
+			}
+			s := stored{
+				cmd:  put(&repb.Command{Arguments: []string{"/bin/true"}}),
+				root: put(&repb.Directory{}),
+				bad:  putBlob(t, cas, notAMessage),
+			}
+			unreadable := digest.SHA256.FromBytes([]byte("unreadable"))
+			if err := os.MkdirAll(cas.Path(digest.SHA256, unreadable), 0o755); err != nil {
+				t.Fatalf("os.MkdirAll: %v", err)
+			}
+			s.unreadable = unreadable.Proto()
+			action := tc.action(put, s)
+
+			// Run the action, and check the status of the ExecuteResponse.
+			stream, err := client.Execute(t.Context(), &repb.ExecuteRequest{ActionDigest: action})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			st := executeStatus(t, drainToDone(t, stream))
+			if got, want := st.Code(), tc.wantCode; got != want {
+				t.Fatalf("ExecuteResponse.status code = %v, want %v (%v)", got, want, st)
+			}
+			for _, want := range tc.wantMsgs {
+				if got := st.Message(); !strings.Contains(got, want) {
+					t.Errorf("ExecuteResponse.status message = %q, want it to contain %q", got, want)
+				}
+			}
+		})
 	}
 }
 

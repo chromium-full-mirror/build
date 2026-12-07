@@ -774,3 +774,70 @@ func TestUpdateActionResult_UnreadableBlobIsInternal(t *testing.T) {
 		t.Errorf("GetActionResult: code = %v, want %v (err: %v)", got, want, err)
 	}
 }
+
+// TestUpdateActionResult_RejectsMissingDigests checks that UpdateActionResult
+// rejects a result with InvalidArgument, and doesn't cache it, if an output
+// file, or a FileNode or DirectoryNode of an output directory, has no digest.
+func TestUpdateActionResult_RejectsMissingDigests(t *testing.T) {
+	// outDir returns a result with the output directory d.
+	outDir := func(d *repb.OutputDirectory) *repb.ActionResult {
+		d.Path = "out"
+		return &repb.ActionResult{OutputDirectories: []*repb.OutputDirectory{d}}
+	}
+
+	// Upload each result, and check that it was rejected.
+	for _, tc := range []struct {
+		name string
+		ar   func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult
+	}{
+		{
+			name: "output_file",
+			ar: func(*testing.T, *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				return &repb.ActionResult{OutputFiles: []*repb.OutputFile{{Path: "out/no-digest.txt"}}}
+			},
+		},
+		{
+			name: "file_in_tree",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				tree := &repb.Tree{Root: &repb.Directory{Files: []*repb.FileNode{{Name: "no-digest.txt"}}}}
+				return outDir(&repb.OutputDirectory{TreeDigest: putBlob(t, cas, tree)})
+			},
+		},
+		{
+			name: "file_in_root_directory",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				root := putBlob(t, cas, &repb.Directory{Files: []*repb.FileNode{{Name: "no-digest.txt"}}})
+				return outDir(&repb.OutputDirectory{RootDirectoryDigest: root})
+			},
+		},
+		{
+			name: "directory_in_root_directory",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				root := putBlob(t, cas, &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "no-digest"}}})
+				return outDir(&repb.OutputDirectory{RootDirectoryDigest: root})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Upload the result.
+			svc, cas := newServiceForTest(t)
+			actionDigest := putAction(t, cas)
+			_, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+				ActionDigest: actionDigest,
+				ActionResult: tc.ar(t, cas),
+			})
+
+			// Check that UpdateActionResult rejected it and didn't cache it.
+			if got, want := status.Code(err), codes.InvalidArgument; got != want {
+				t.Errorf("UpdateActionResult: code = %v, want %v (err: %v)", got, want, err)
+			}
+			if got, want := status.Convert(err).Message(), "has no digest"; !strings.Contains(got, want) {
+				t.Errorf("UpdateActionResult: message = %q, want it to contain %q", got, want)
+			}
+			_, err = svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+			if got, want := status.Code(err), codes.NotFound; got != want {
+				t.Errorf("GetActionResult: code = %v, want %v (err: %v)", got, want, err)
+			}
+		})
+	}
+}

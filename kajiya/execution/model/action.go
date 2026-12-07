@@ -180,7 +180,7 @@ func LoadAction(fn digest.Function, actionDigest digest.Digest, cas *blobstore.C
 	// Fetch the Action from the CAS.
 	action, err := cas.Action(fn, actionDigest)
 	if err != nil {
-		return nil, err
+		return nil, invalidBlobError(err)
 	}
 
 	ka = &Action{
@@ -206,11 +206,11 @@ func LoadAction(fn digest.Function, actionDigest digest.Digest, cas *blobstore.C
 	// Fetch the Command from the CAS.
 	ka.CommandDigest, err = fn.FromProto(action.CommandDigest)
 	if err != nil {
-		return nil, err
+		return nil, invalidActionErrorf("invalid command_digest: %v", err)
 	}
 	cmd, err := cas.Command(fn, ka.CommandDigest)
 	if err != nil {
-		return nil, err
+		return nil, invalidBlobError(err)
 	}
 	ka.Args = cmd.Arguments
 
@@ -273,7 +273,7 @@ func LoadAction(fn digest.Function, actionDigest digest.Digest, cas *blobstore.C
 
 	ka.InputRootDigest, err = fn.FromProto(action.InputRootDigest)
 	if err != nil {
-		return nil, err
+		return nil, invalidActionErrorf("invalid input_root_digest: %v", err)
 	}
 	// Convert the input root to a radix trie.
 	ka.InputTrie, err = treeToTrie(cas, fn, action.InputRootDigest)
@@ -416,6 +416,9 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 				missingBlobs = append(missingBlobs, mberr.Blobs...)
 				continue
 			}
+			if ierr := invalidDirectoryBlobError(dirNode.Name, err); ierr != nil {
+				return nil, ierr
+			}
 			return nil, err
 		}
 		kd := KajiyaDirectory{
@@ -513,6 +516,37 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 	}
 
 	return trieBuilder.Commit(), nil
+}
+
+// invalidBlobError returns err, the error from reading a blob that an action
+// references, as an *InvalidActionError if it is or wraps a
+// *blobstore.MalformedBlobError. It returns any other error unchanged, such
+// as a *blobstore.MissingBlobsError or a failure to read the CAS.
+func invalidBlobError(err error) error {
+	if merr, ok := errors.AsType[*blobstore.MalformedBlobError](err); ok {
+		return invalidActionErrorf("%v", merr)
+	}
+	return err
+}
+
+// invalidDirectoryBlobError returns an *InvalidActionError that names the
+// input directory at path, or the input root if path is "", if err, the error
+// from reading the directory's blob, is or wraps a
+// *blobstore.MalformedBlobError: the blob isn't a valid Directory message. It
+// returns nil for any other error, such as a failure to read the CAS.
+func invalidDirectoryBlobError(path string, err error) error {
+	// Find the cause that the client can fix.
+	merr, ok := errors.AsType[*blobstore.MalformedBlobError](err)
+	if !ok {
+		return nil
+	}
+
+	// Name the directory by its path: its digest doesn't tell the user
+	// which directory of the tree is broken.
+	if path == "" {
+		return invalidActionErrorf("input root: %v", merr)
+	}
+	return invalidActionErrorf("directory %q: %v", path, merr)
 }
 
 // IsAbsSymlinkTarget reports whether target is an absolute symlink target

@@ -321,7 +321,7 @@ func TestSimulateReadGated(t *testing.T) {
 func TestSimulateGetTreeGated(t *testing.T) {
 	// Store a root Directory with a subdirectory under two names in the CAS.
 	_, casCli, cas, vp := setupSimulateTest(t)
-	sub, err := cas.Put(digest.SHA256, marshalDir(t, &repb.Directory{Files: []*repb.FileNode{{Name: "a"}}}))
+	sub, err := cas.Put(digest.SHA256, marshalDir(t, &repb.Directory{Files: []*repb.FileNode{emptyFile("a")}}))
 	if err != nil {
 		t.Fatalf("seed CAS: %v", err)
 	}

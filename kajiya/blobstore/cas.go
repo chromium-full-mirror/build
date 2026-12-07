@@ -320,7 +320,10 @@ const getTreeMaxResponseBytes = 3 * 1024 * 1024
 // REAPI asks for the part of the tree that is present instead, but a client
 // that doesn't check every DirectoryNode takes that for the whole tree. With
 // virtual presence, a Directory that the client's invocation can't see counts
-// as missing.
+// as missing. A Directory that doesn't count as missing fails the call with
+// INVALID_ARGUMENT if it doesn't parse or has a FileNode or DirectoryNode
+// with a missing or malformed digest. One that can't be read fails it with
+// INTERNAL.
 //
 // Each response holds at most page_size directories, if the request sets it,
 // and at most getTreeMaxResponseBytes of them, except that a larger Directory
@@ -375,7 +378,10 @@ func (s *Service) GetTree(request *repb.GetTreeRequest, treeServer repb.ContentA
 		return mbe.Status().Err()
 	}
 	if err != nil {
-		return err
+		if _, ok := errors.AsType[*MalformedBlobError](err); ok {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
+		return status.Errorf(codes.Internal, "failed to read the tree: %v", err)
 	}
 
 	// Check that the page_token points into the tree.
