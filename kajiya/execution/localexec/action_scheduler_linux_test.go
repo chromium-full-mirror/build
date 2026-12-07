@@ -7,10 +7,14 @@
 package localexec
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -156,6 +160,123 @@ func TestDiscoverNUMACPUDomains(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("domains = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDiscoverPhysicalCoreCount checks that discoverPhysicalCoreCount counts
+// the SMT siblings of a core once, tells apart cores with equal core IDs in
+// different packages or clusters, counts only the cores of the allowed CPUs,
+// reads the sibling lists of kernels before 5.3, and fails if the sibling
+// list of an allowed CPU is missing or empty.
+func TestDiscoverPhysicalCoreCount(t *testing.T) {
+	// Describe an x86 host with two packages of two cores with two threads
+	// each. As on x86, CPUs n and n+4 are siblings, and the cores of each
+	// package have the IDs 0 and 1.
+	x86 := t.TempDir()
+	for cpu := range 8 {
+		writeCPUTopology(t, x86, cpu, map[string]string{
+			"physical_package_id": strconv.Itoa(cpu % 4 / 2),
+			"core_id":             strconv.Itoa(cpu % 2),
+			"core_cpus_list":      fmt.Sprintf("%d,%d", cpu%4, cpu%4+4),
+		})
+	}
+
+	// Describe an arm64 host whose topology comes from a device tree, such
+	// as an Apple M1: one package with two clusters of four cores without
+	// SMT. The kernel numbers the cores of each cluster from 0
+	// (parse_cluster in drivers/base/arch_topology.c).
+	deviceTree := t.TempDir()
+	for cpu := range 8 {
+		writeCPUTopology(t, deviceTree, cpu, map[string]string{
+			"physical_package_id": "0",
+			"cluster_id":          strconv.Itoa(cpu / 4),
+			"core_id":             strconv.Itoa(cpu % 4),
+			"core_cpus_list":      strconv.Itoa(cpu),
+		})
+	}
+
+	// Describe a host with a kernel before 5.3, which names the sibling list
+	// only thread_siblings_list. CPUs 0 and 1 are siblings, and so are CPUs
+	// 2 and 3.
+	oldKernel := t.TempDir()
+	for cpu := range 4 {
+		writeCPUTopology(t, oldKernel, cpu, map[string]string{
+			"thread_siblings_list": fmt.Sprintf("%d-%d", cpu/2*2, cpu/2*2+1),
+		})
+	}
+
+	// Describe a host whose CPU 1 has no sibling list, and whose CPU 2 has
+	// an empty one.
+	broken := t.TempDir()
+	writeCPUTopology(t, broken, 0, map[string]string{"core_cpus_list": "0"})
+	writeCPUTopology(t, broken, 1, map[string]string{"core_id": "1"})
+	writeCPUTopology(t, broken, 2, map[string]string{"core_cpus_list": ""})
+
+	for _, tc := range []struct {
+		name    string
+		root    string
+		allowed []int
+		want    int
+		wantErr bool
+	}{
+		{name: "siblings_and_packages", root: x86, allowed: []int{0, 1, 2, 3, 4, 5, 6, 7}, want: 4},
+		{name: "both_siblings", root: x86, allowed: []int{0, 4}, want: 1},
+		{name: "one_sibling_each", root: x86, allowed: []int{0, 5}, want: 2},
+		{name: "equal_core_ids_in_packages", root: x86, allowed: []int{0, 2}, want: 2},
+		{name: "clusters", root: deviceTree, allowed: []int{0, 1, 2, 3, 4, 5, 6, 7}, want: 8},
+		{name: "equal_core_ids_in_clusters", root: deviceTree, allowed: []int{0, 4, 5}, want: 3},
+		{name: "old_kernel", root: oldKernel, allowed: []int{0, 1, 2, 3}, want: 2},
+		{name: "missing_sibling_list", root: broken, allowed: []int{0, 1}, wantErr: true},
+		{name: "empty_sibling_list", root: broken, allowed: []int{0, 2}, wantErr: true},
+		{name: "no_cpus", root: x86, allowed: nil, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := discoverPhysicalCoreCount(tc.root, tc.allowed)
+			if got, want := err != nil, tc.wantErr; got != want {
+				t.Fatalf("discoverPhysicalCoreCount(%v) error = %v, want error %t", tc.allowed, err, want)
+			}
+			if got, want := got, tc.want; got != want {
+				t.Errorf("discoverPhysicalCoreCount(%v) = %d, want %d", tc.allowed, got, want)
+			}
+		})
+	}
+}
+
+// TestDefaultMaxParallelism checks that defaultMaxParallelism returns the
+// number of physical cores, at most GOMAXPROCS, and GOMAXPROCS with a
+// warning if the cores can't be counted.
+func TestDefaultMaxParallelism(t *testing.T) {
+	// Run with GOMAXPROCS 8, and capture the log.
+	previousProcs := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousProcs) })
+	previousCores := hostPhysicalCores
+	t.Cleanup(func() { hostPhysicalCores = previousCores })
+	var log bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	for _, tc := range []struct {
+		name        string
+		cores       int
+		coresErr    error
+		want        int
+		wantWarning bool
+	}{
+		{name: "fewer_cores", cores: 4, want: 4},
+		{name: "more_cores", cores: 16, want: 8},
+		{name: "unknown_cores", coresErr: errors.New("no topology"), want: 8, wantWarning: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log.Reset()
+			hostPhysicalCores = func() (int, error) { return tc.cores, tc.coresErr }
+			if got, want := defaultMaxParallelism(), tc.want; got != want {
+				t.Errorf("defaultMaxParallelism() = %d, want %d", got, want)
+			}
+			if got, want := strings.Contains(log.String(), "level=WARN"), tc.wantWarning; got != want {
+				t.Errorf("log has a warning = %t, want %t; log: %q", got, want, log.String())
 			}
 		})
 	}
@@ -359,5 +480,15 @@ func writeTopologyFile(t *testing.T, root, name, contents string) {
 	}
 	if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
 		t.Fatalf("WriteFile(%q): %v", path, err)
+	}
+}
+
+// writeCPUTopology writes the files of the topology directory of cpu under
+// the fake sysfs tree root. files maps each file name to its value, which
+// gets a trailing newline as in sysfs.
+func writeCPUTopology(t *testing.T, root string, cpu int, files map[string]string) {
+	t.Helper()
+	for name, value := range files {
+		writeTopologyFile(t, root, fmt.Sprintf("cpu/cpu%d/topology/%s", cpu, name), value+"\n")
 	}
 }

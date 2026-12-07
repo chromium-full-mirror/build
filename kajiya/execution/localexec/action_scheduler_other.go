@@ -6,7 +6,16 @@
 
 package localexec
 
-import "errors"
+import (
+	"errors"
+	"runtime"
+)
+
+// defaultMaxParallelism returns GOMAXPROCS: counting the physical cores
+// needs the CPU topology in Linux's sysfs.
+func defaultMaxParallelism() int {
+	return runtime.GOMAXPROCS(0)
+}
 
 // newHostActionCPUScheduler fails: NUMA scheduling needs Linux.
 func newHostActionCPUScheduler(parallelism int) (*actionCPUScheduler, error) {

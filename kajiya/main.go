@@ -93,7 +93,7 @@ var (
 	localMnemonics            = flag.String("local_mnemonics", "", `comma-separated list of action mnemonics (e.g. "CppLink") to execute in the local sandbox instead of forwarding upstream (requires -upstream_proxy)`)
 	localPlatformProperties   = flag.String("local_platform_properties", "", "comma-separated list of name=value platform properties; actions whose platform contains any of them run in the local sandbox instead of forwarding upstream (requires -upstream_proxy)")
 	actionNUMAScheduling      = flag.Bool("action_numa_scheduling", runtime.GOOS == "linux", "pin each local action process tree to one NUMA node (Linux only)")
-	localJobs                 = flag.Int("local_jobs", 0, "maximum number of concurrent local executions, including the actions that --local_mnemonics and --local_platform_properties select in --upstream_proxy mode (0 means GOMAXPROCS)")
+	localJobs                 = flag.Int("local_jobs", 0, "maximum number of concurrent local executions, including the actions that --local_mnemonics and --local_platform_properties select in --upstream_proxy mode (0 means one per physical CPU core that Kajiya may run on, at most GOMAXPROCS, or GOMAXPROCS if the CPU topology is unknown)")
 	defaultActionTimeout      = flag.Duration("default_action_timeout", 15*time.Minute, "wall-clock timeout applied to actions that don't set Action.timeout (local execution only)")
 	simulateEmptyCAS          = flag.Bool("simulate_empty_cas", false, "benchmark mode: show each client invocation (tool_invocation_id) an empty CAS until it uploads or receives each blob")
 	simulateIsolatedCAS       = flag.Bool("simulate_isolated_cas", false, "benchmark mode: with -simulate_empty_cas, isolate each REAPI instance name of a client invocation into its own CAS view")

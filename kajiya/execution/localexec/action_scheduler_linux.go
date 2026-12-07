@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -65,6 +66,75 @@ func allowedCPUs() ([]int, error) {
 		return nil, errors.New("kajiya has no allowed CPUs")
 	}
 	return cpus, nil
+}
+
+// hostPhysicalCores counts the physical cores of the CPUs that the calling
+// thread may run on. Tests replace it.
+var hostPhysicalCores = func() (int, error) {
+	allowed, err := allowedCPUs()
+	if err != nil {
+		return 0, err
+	}
+	return discoverPhysicalCoreCount("/sys/devices/system", allowed)
+}
+
+// defaultMaxParallelism returns min(physical cores, GOMAXPROCS) to limit SMT
+// contention while honoring cgroup quotas and GOMAXPROCS, falling back to
+// GOMAXPROCS with a warning if topology lookup fails.
+func defaultMaxParallelism() int {
+	gomaxprocs := runtime.GOMAXPROCS(0)
+	cores, err := hostPhysicalCores()
+	if err != nil {
+		slog.Warn("can't count the physical CPU cores; defaulting the action concurrency to GOMAXPROCS",
+			"gomaxprocs", gomaxprocs,
+			"error", err)
+		return gomaxprocs
+	}
+	return min(gomaxprocs, cores)
+}
+
+// discoverPhysicalCoreCount counts distinct SMT sibling lists under sysfsRoot
+// for allowed CPUs (more reliable than package/core IDs on device-tree hosts).
+// It fails if allowed is empty or any sibling list is missing or empty.
+func discoverPhysicalCoreCount(sysfsRoot string, allowed []int) (int, error) {
+	cores := make(map[string]struct{}, len(allowed))
+	for _, cpu := range allowed {
+		siblings, err := readCoreCPUList(sysfsRoot, cpu)
+		if err != nil {
+			return 0, err
+		}
+		cores[siblings] = struct{}{}
+	}
+	if len(cores) == 0 {
+		return 0, errors.New("no allowed CPUs to count the physical cores of")
+	}
+	return len(cores), nil
+}
+
+// readCoreCPUList returns the list of the CPUs of the core that cpu belongs
+// to, cpu included, from the sysfs tree at sysfsRoot. The kernel formats the
+// lists of a core's CPUs alike, so equal lists mean the same core. It fails
+// if the list can't be read or is empty.
+func readCoreCPUList(sysfsRoot string, cpu int) (string, error) {
+	// Read core_cpus_list, or its older name thread_siblings_list on kernels
+	// before 5.3, which lack it.
+	topologyDir := filepath.Join(sysfsRoot, "cpu", fmt.Sprintf("cpu%d", cpu), "topology")
+	path := filepath.Join(topologyDir, "core_cpus_list")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		path = filepath.Join(topologyDir, "thread_siblings_list")
+		data, err = os.ReadFile(path)
+	}
+	if err != nil {
+		return "", fmt.Errorf("read the core CPU list of CPU %d: %w", cpu, err)
+	}
+
+	// Check that the list names at least one CPU.
+	siblings := strings.TrimSpace(string(data))
+	if siblings == "" {
+		return "", fmt.Errorf("%q is empty", path)
+	}
+	return siblings, nil
 }
 
 // discoverNUMACPUDomains reads NUMA node CPU lists from sysfsRoot, intersects

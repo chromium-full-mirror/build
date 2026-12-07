@@ -27,6 +27,12 @@ import (
 	"go.chromium.org/build/kajiya/execution/model"
 )
 
+// DefaultMaxParallelismForTest returns the action concurrency that New
+// chooses if the caller doesn't.
+func DefaultMaxParallelismForTest() int {
+	return defaultMaxParallelism()
+}
+
 // TestDeleteSandbox_WithoutWorkDir checks that deleteSandbox removes a
 // sandbox that has no overlayfs work/ directory.
 func TestDeleteSandbox_WithoutWorkDir(t *testing.T) {

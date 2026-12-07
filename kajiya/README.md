@@ -34,6 +34,13 @@ $ ./kajiya -cache=false
 $ ./kajiya -execution=false
 ```
 
+Kajiya runs at most `-local_jobs` actions locally at once, also in
+upstream proxy mode (see below). By default, that is one per physical CPU core
+that Kajiya may run on, at most `GOMAXPROCS`: on a host with SMT, two actions
+on one core would compete for its execution units. Where Kajiya can't read the
+CPU topology, such as on platforms other than Linux, the default is
+`GOMAXPROCS`.
+
 ## NUMA-aware local execution
 
 On Linux, Kajiya runs each local action on the CPUs of one NUMA node by

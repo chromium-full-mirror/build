@@ -52,8 +52,8 @@ type Executor struct {
 	// defaultTimeout applies to actions without a positive Action.timeout.
 	defaultTimeout time.Duration
 
-	// maxConcurrency, if positive, is what MaxParallelism returns.
-	maxConcurrency int
+	// maxParallelism is what MaxParallelism returns. It is positive.
+	maxParallelism int
 
 	// workerName is the ExecutedActionMetadata.worker of every result: the
 	// hostname, or "kajiya" if the hostname is unknown.
@@ -83,8 +83,10 @@ type Executor struct {
 
 // New creates a new Executor. allowNetwork makes nsjail run actions in the
 // host's network namespace instead of a new one, giving them access to the host
-// network. maxConcurrency, if positive, replaces GOMAXPROCS as the number of
-// actions that MaxParallelism lets run at once.
+// network. maxConcurrency, if positive, is the number of actions that
+// MaxParallelism lets run at once. Otherwise New uses the number of physical
+// CPU cores that the process may run on, at most GOMAXPROCS, or GOMAXPROCS
+// where it can't count the cores, such as on platforms other than Linux.
 func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStrategy, allowHostFS, allowNetwork, traceInputs bool, defaultTimeout time.Duration, maxConcurrency int) (*Executor, error) {
 	if baseDir == "" {
 		return nil, fmt.Errorf("baseDir must be set")
@@ -180,6 +182,12 @@ func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStr
 		hostname = "kajiya"
 	}
 
+	// Use the platform's default action concurrency when none is specified.
+	maxParallelism := maxConcurrency
+	if maxParallelism <= 0 {
+		maxParallelism = defaultMaxParallelism()
+	}
+
 	// Run the actions in cgroups of their own if the process may create
 	// them.
 	actionCgroups, err := actioncgroup.NewSession()
@@ -200,7 +208,7 @@ func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStr
 		allowHostFS:     allowHostFS,
 		allowNetwork:    allowNetwork,
 		defaultTimeout:  defaultTimeout,
-		maxConcurrency:  maxConcurrency,
+		maxParallelism:  maxParallelism,
 		workerName:      hostname,
 		fuse:            fuseBE,
 		actionCgroups:   actionCgroups,
@@ -221,13 +229,10 @@ func (e *Executor) Close() error {
 	return errors.Join(e.actionCgroups.Close(), e.fuse.Close())
 }
 
-// MaxParallelism returns the maxConcurrency passed to New if it is positive,
-// and otherwise GOMAXPROCS, which suits CPU-bound actions.
+// MaxParallelism returns the number of actions that may run at once, as New
+// chose it.
 func (e *Executor) MaxParallelism() int {
-	if e.maxConcurrency > 0 {
-		return e.maxConcurrency
-	}
-	return runtime.GOMAXPROCS(0)
+	return e.maxParallelism
 }
 
 // ActionCgroupTelemetryEnabled reports whether actions run in cgroup v2

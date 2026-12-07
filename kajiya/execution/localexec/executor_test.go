@@ -547,19 +547,20 @@ func TestNewRejectsNonPositiveDefaultTimeout(t *testing.T) {
 }
 
 // TestMaxParallelism checks that MaxParallelism returns the maxConcurrency
-// passed to New if it is positive, also above GOMAXPROCS, and GOMAXPROCS
-// otherwise.
+// passed to New if it is positive, also above GOMAXPROCS, and the default
+// for the host's CPUs otherwise.
 func TestMaxParallelism(t *testing.T) {
 	localexec.SkipUnlessNsjailWorks(t)
 	cas := newTestCAS(t)
 	procs := runtime.GOMAXPROCS(0)
+	defaultParallelism := localexec.DefaultMaxParallelismForTest()
 	for _, tc := range []struct {
 		name           string
 		maxConcurrency int
 		want           int
 	}{
-		{name: "zero", maxConcurrency: 0, want: procs},
-		{name: "negative", maxConcurrency: -1, want: procs},
+		{name: "zero", maxConcurrency: 0, want: defaultParallelism},
+		{name: "negative", maxConcurrency: -1, want: defaultParallelism},
 		{name: "one", maxConcurrency: 1, want: 1},
 		{name: "above_gomaxprocs", maxConcurrency: 4 * procs, want: 4 * procs},
 	} {
