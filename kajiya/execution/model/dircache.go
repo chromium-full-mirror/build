@@ -6,6 +6,7 @@ package model
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 
@@ -27,10 +28,12 @@ type dirCacheKey struct {
 	d  digest.Digest
 }
 
-// cachedDirectory holds a parsed KajiyaDirectory and its cache entry weight.
+// cachedDirectory holds a parsed KajiyaDirectory, its cache entry weight, and
+// whether all of its files have been verified present in the cache's CAS.
 type cachedDirectory struct {
-	dir    *KajiyaDirectory
-	weight int
+	dir          *KajiyaDirectory
+	weight       int
+	filesPresent atomic.Bool
 }
 
 // dirCacheShard is one mutex-protected, weight-bounded LRU shard.
@@ -47,11 +50,9 @@ func directoryWeight(kd *KajiyaDirectory) int {
 	return 1 + len(kd.Files) + len(kd.Dirs) + len(kd.Symlinks)
 }
 
-// DirectoryCache keeps the parsed form of recently loaded input directories,
-// so that LoadInputTree doesn't fetch and parse a directory again for every
-// action that shares it. It evicts the least recently used directories beyond
-// a fixed number. It is safe for concurrent use. A nil *DirectoryCache caches
-// nothing.
+// DirectoryCache is a concurrent, weight-bounded LRU cache of parsed input
+// directories for a single CAS (entries remember when all files were verified
+// present in that CAS). A nil *DirectoryCache caches nothing.
 type DirectoryCache struct {
 	shards [dirCacheShards]dirCacheShard
 }
@@ -98,8 +99,8 @@ func dirShardIndex(hash string) uint32 {
 	return h & (dirCacheShards - 1)
 }
 
-// load returns the cached directory with digest d under fn, if any.
-func (dc *DirectoryCache) load(fn digest.Function, d digest.Digest) (*KajiyaDirectory, bool) {
+// loadEntry returns the cached entry for digest d under fn, if any.
+func (dc *DirectoryCache) loadEntry(fn digest.Function, d digest.Digest) (*cachedDirectory, bool) {
 	if dc == nil {
 		return nil, false
 	}
@@ -107,35 +108,48 @@ func (dc *DirectoryCache) load(fn digest.Function, d digest.Digest) (*KajiyaDire
 	shard.mu.Lock()
 	entry, ok := shard.lru.Get(dirCacheKey{fn, d})
 	shard.mu.Unlock()
+	return entry, ok
+}
+
+// load returns the cached directory with digest d under fn, if any.
+func (dc *DirectoryCache) load(fn digest.Function, d digest.Digest) (*KajiyaDirectory, bool) {
+	entry, ok := dc.loadEntry(fn, d)
 	if !ok {
 		return nil, false
 	}
 	return entry.dir, true
 }
 
-// store caches kd as the directory with digest d under fn, evicting least
-// recently used entries until the shard fits within its entry budget.
-// Directories heavier than a shard's budget are not cached.
-func (dc *DirectoryCache) store(fn digest.Function, d digest.Digest, kd *KajiyaDirectory) {
+// storeEntry caches kd under (fn, d) and returns its cache entry, or nil if dc
+// is nil or kd exceeds the shard budget. If (fn, d) is already cached, it
+// returns the existing entry so verified file presence is preserved.
+func (dc *DirectoryCache) storeEntry(fn digest.Function, d digest.Digest, kd *KajiyaDirectory) *cachedDirectory {
 	if dc == nil {
-		return
+		return nil
 	}
 	weight := directoryWeight(kd)
 	shard := &dc.shards[dirShardIndex(d.Hash)]
 	if weight > shard.maxEntries {
-		return
+		return nil
 	}
 	key := dirCacheKey{fn, d}
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	if old, ok := shard.lru.Peek(key); ok {
-		shard.used -= old.weight
+	if existing, ok := shard.lru.Get(key); ok {
+		return existing
 	}
-	shard.lru.Add(key, &cachedDirectory{dir: kd, weight: weight})
+	entry := &cachedDirectory{dir: kd, weight: weight}
+	shard.lru.Add(key, entry)
 	shard.used += weight
 	for shard.used > shard.maxEntries {
 		if _, _, ok := shard.lru.RemoveOldest(); !ok {
 			break
 		}
 	}
+	return entry
+}
+
+// store caches kd as the directory with digest d under fn.
+func (dc *DirectoryCache) store(fn digest.Function, d digest.Digest, kd *KajiyaDirectory) {
+	dc.storeEntry(fn, d, kd)
 }

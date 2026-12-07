@@ -294,9 +294,58 @@ func TestTreeToTrie_InvalidDirectoryNamesPath(t *testing.T) {
 	}
 }
 
+// TestTreeToTrie_RechecksMissingFiles checks that treeToTrie reports an
+// input file that the CAS lacks on every load from a DirectoryCache until
+// the file arrives, and loads the tree once it has.
+func TestTreeToTrie_RechecksMissingFiles(t *testing.T) {
+	// Store a directory whose file the CAS lacks.
+	cas := newCAS(t)
+	contents := []byte("arrives later")
+	file := digest.SHA256.FromBytes(contents)
+	root, err := digest.SHA256.FromProto(putProto(t, cas, &repb.Directory{
+		Files: []*repb.FileNode{{Name: "input.txt", Digest: file.Proto()}},
+	}))
+	if err != nil {
+		t.Fatalf("FromProto: %v", err)
+	}
+
+	// Check that two loads from the same cache both report the file.
+	dc := NewDirectoryCache()
+	for load := 1; load <= 2; load++ {
+		_, err := treeToTrie(cas, digest.SHA256, root, dc)
+		mberr, ok := errors.AsType[*blobstore.MissingBlobsError](err)
+		if !ok {
+			t.Fatalf("load %d: treeToTrie: err = %v, want a *blobstore.MissingBlobsError", load, err)
+		}
+		if got, want := mberr.Blobs, []digest.Digest{file}; !slices.Equal(got, want) {
+			t.Errorf("load %d: missing blobs = %v, want %v", load, got, want)
+		}
+	}
+
+	// Store the file, and check that the next load succeeds.
+	if _, err := cas.Put(digest.SHA256, contents); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if _, err := treeToTrie(cas, digest.SHA256, root, dc); err != nil {
+		t.Errorf("treeToTrie after storing the file: %v", err)
+	}
+
+	// Once verified present, cached loads skip re-statting the file while
+	// uncached loads still check the CAS.
+	if err := cas.Delete(digest.SHA256, file); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := treeToTrie(cas, digest.SHA256, root, dc); err != nil {
+		t.Errorf("cached treeToTrie after verified presence: %v", err)
+	}
+	if _, err := treeToTrie(cas, digest.SHA256, root, nil); err == nil {
+		t.Error("uncached treeToTrie with deleted file = nil, want MissingBlobsError")
+	}
+}
+
 // TestTreeToTrie_Cached checks that treeToTrie builds the same trie from a
-// DirectoryCache as without one, that it doesn't read cached directories
-// from the CAS, and that it still reports input files that the CAS lacks.
+// DirectoryCache as without one, and that it doesn't read cached directories
+// from the CAS.
 func TestTreeToTrie_Cached(t *testing.T) {
 	// Store an input tree in which two paths share a subtree.
 	cas := newCAS(t)
@@ -326,13 +375,14 @@ func TestTreeToTrie_Cached(t *testing.T) {
 		t.Fatalf("treeToTrie from the cache: %v", err)
 	}
 
-	// Check that both tries have the same directories under the same keys.
+	// Check that both tries have identical KajiyaDirectory values (also
+	// verifying that KajiyaDirectory is pure copyable data without locks/atomics).
 	if got, want := trieEntries(cached), trieEntries(uncached); !reflect.DeepEqual(got, want) {
 		t.Errorf("trie from the cache =\n%v\nwant\n%v", got, want)
 	}
 
 	// Remove the shared subtree's Directory blob, which a cached load
-	// doesn't read, and an input file, which every load checks.
+	// doesn't read, and check that the cached load still succeeds.
 	sharedDigest, err := digest.SHA256.FromProto(shared)
 	if err != nil {
 		t.Fatalf("FromProto: %v", err)
@@ -340,25 +390,13 @@ func TestTreeToTrie_Cached(t *testing.T) {
 	if err := cas.Delete(digest.SHA256, sharedDigest); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	stdio := digest.SHA256.FromBytes([]byte("contents of stdio.h"))
-	if err := cas.Delete(digest.SHA256, stdio); err != nil {
-		t.Fatalf("Delete: %v", err)
-	}
-
-	// Check that the cached load reports exactly the missing file, once per
-	// path at which it occurs.
-	_, err = treeToTrie(cas, digest.SHA256, root, dc)
-	mberr, ok := errors.AsType[*blobstore.MissingBlobsError](err)
-	if !ok {
-		t.Fatalf("treeToTrie from the cache: err = %v, want a *blobstore.MissingBlobsError", err)
-	}
-	if got, want := mberr.Blobs, []digest.Digest{stdio, stdio}; !slices.Equal(got, want) {
-		t.Errorf("missing blobs = %v, want %v", got, want)
+	if _, err := treeToTrie(cas, digest.SHA256, root, dc); err != nil {
+		t.Errorf("treeToTrie from the cache without the shared Directory blob: %v", err)
 	}
 }
 
-// trieEntries returns the directories of trie by key, as values, so that
-// tries can be compared regardless of which pointers they hold.
+// trieEntries returns the directories of trie by key as copied values, so that
+// tries can be compared regardless of pointer identity.
 func trieEntries(trie *DirectoryTrie) map[string]KajiyaDirectory {
 	entries := make(map[string]KajiyaDirectory)
 	trie.Root().Walk(func(k []byte, kd *KajiyaDirectory) bool {

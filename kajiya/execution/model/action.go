@@ -86,12 +86,9 @@ type KajiyaOutput struct {
 	Type FileType
 }
 
-// KajiyaDirectory represents a directory in the input root of an Action. It
-// describes only the Directory blob with the given Digest, so it is the same
-// for every action whose input tree contains that blob. A DirectoryCache
-// shares it among concurrent actions and among all paths with the same
-// content, so it is never modified once built. Don't key anything by its
-// address. Action.Outputs holds the outputs that an action declares in it.
+// KajiyaDirectory is the immutable parsed form of a Directory blob shared
+// across concurrent actions and identical subtrees. Do not key anything by its
+// pointer address; Action.Outputs holds per-action declared outputs.
 type KajiyaDirectory struct {
 	Digest   digest.Digest
 	Files    []KajiyaFile
@@ -577,8 +574,11 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 
 		// Get the parsed directory from the cache, or else fetch, parse,
 		// and cache it.
-		kd, ok := dirs.load(fn, q.digest)
-		if !ok {
+		entry, ok := dirs.loadEntry(fn, q.digest)
+		var kd *KajiyaDirectory
+		if ok {
+			kd = entry.dir
+		} else {
 			dir, err := cas.Directory(fn, q.digest)
 			if err != nil {
 				if mberr, ok := errors.AsType[*blobstore.MissingBlobsError](err); ok {
@@ -591,15 +591,23 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 			if err != nil {
 				return nil, inputDirectoryError(q.path, err)
 			}
-			dirs.store(fn, q.digest, kd)
+			entry = dirs.storeEntry(fn, q.digest, kd)
 		}
 
-		// Check that the files are in the CAS. This runs on a cache hit too,
-		// because the cache also keeps directories whose files were missing
-		// when they were parsed.
-		for _, f := range kd.Files {
-			if !cas.Has(fn, f.Digest) {
-				missingBlobs = append(missingBlobs, f.Digest)
+		// Check that the files are in the CAS, unless an earlier load found
+		// them all. Only Kajiya modifies its CAS while it runs, and it never
+		// removes blobs, so presence is monotonic: a directory's files need
+		// checking only until they were all found once.
+		if entry == nil || !entry.filesPresent.Load() {
+			allPresent := true
+			for _, f := range kd.Files {
+				if !cas.Has(fn, f.Digest) {
+					missingBlobs = append(missingBlobs, f.Digest)
+					allPresent = false
+				}
+			}
+			if allPresent && entry != nil {
+				entry.filesPresent.Store(true)
 			}
 		}
 
