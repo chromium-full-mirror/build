@@ -292,6 +292,80 @@ func TestExecutePassesEnvironmentOnlyToAction(t *testing.T) {
 	}
 }
 
+// TestExecuteInputRootAbsolutePath checks that an action runs with its input
+// root at its InputRootAbsolutePath, or at DefaultInputRootAbsolutePath if
+// that is empty.
+func TestExecuteInputRootAbsolutePath(t *testing.T) {
+	localexec.SkipUnlessNsjailWorks(t)
+	cas := newTestCAS(t)
+	executor := newTestExecutor(t, cas, time.Hour)
+
+	for _, tc := range []struct {
+		name string
+		root string
+		want string
+	}{
+		{name: "default", want: model.DefaultInputRootAbsolutePath},
+		// This executor runs actions in the host's root file system, where
+		// the path must exist, so use a directory that every Linux host has.
+		{name: "explicit", root: "/var", want: "/var"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Run an action that writes its working directory, which is the
+			// input root, to an output. The output proves that the input
+			// root is mounted there, because a directory of the host at the
+			// same path would print the same.
+			action := loadAction(t, cas, putAction(t, cas, &repb.Command{
+				Arguments:   []string{"/bin/sh", "-c", "pwd > pwd.txt"},
+				OutputPaths: []string{"pwd.txt"},
+			}, nil))
+			action.InputRootAbsolutePath = tc.root
+			ar, err := executor.Execute(action)
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if got, want := ar.GetExitCode(), int32(0); got != want {
+				t.Fatalf("exit code = %d, want %d", got, want)
+			}
+
+			// Check that it wrote the expected path.
+			if got, want := len(ar.GetOutputFiles()), 1; got != want {
+				t.Fatalf("got %d output files, want %d", got, want)
+			}
+			d, err := digest.SHA256.FromProto(ar.GetOutputFiles()[0].GetDigest())
+			if err != nil {
+				t.Fatalf("output digest %v: %v", ar.GetOutputFiles()[0].GetDigest(), err)
+			}
+			out, err := cas.Get(digest.SHA256, d)
+			if err != nil {
+				t.Fatalf("cas.Get: %v", err)
+			}
+			if got, want := string(out), tc.want+"\n"; got != want {
+				t.Errorf("working directory = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestExecuteRejectsUnusableInputRootAbsolutePath checks that Execute
+// rejects an action whose input root the sandbox can't mount at its
+// InputRootAbsolutePath as invalid, instead of running it.
+func TestExecuteRejectsUnusableInputRootAbsolutePath(t *testing.T) {
+	localexec.SkipUnlessNsjailWorks(t)
+
+	// Run an action whose input root a later tmpfs mount would hide.
+	cas := newTestCAS(t)
+	executor := newTestExecutor(t, cas, time.Hour)
+	action := loadAction(t, cas, putCommandAction(t, cas, []string{"/bin/true"}, nil))
+	action.InputRootAbsolutePath = "/tmp/input"
+	_, err := executor.Execute(action)
+
+	// Check that Execute rejected it as invalid.
+	if _, ok := errors.AsType[*model.InvalidActionError](err); !ok {
+		t.Errorf("Execute: err = %v, want an *InvalidActionError", err)
+	}
+}
+
 // TestNewRejectsNonPositiveDefaultTimeout checks that New rejects a default
 // timeout <= 0, which would kill every action right away.
 func TestNewRejectsNonPositiveDefaultTimeout(t *testing.T) {

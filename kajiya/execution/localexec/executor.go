@@ -177,7 +177,10 @@ func (e *Executor) MaxParallelism() int {
 // Execute executes the given action locally and returns the result. The
 // ExecutedActionMetadata of the result, and of the partial result of a
 // *model.TimeoutError, names this worker, times each phase, and carries
-// action.QueuedTimestamp unless it is zero.
+// action.QueuedTimestamp unless it is zero. Its error wraps an
+// *model.InvalidActionError if the sandbox can't mount the input root at the
+// action's InputRootAbsolutePath, or if the action's container image has a
+// symlink or another non-directory on the way to a mount point.
 func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	// Start the timing metadata that both complete and timed-out results
 	// carry.
@@ -187,6 +190,11 @@ func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	}
 	if !action.QueuedTimestamp.IsZero() {
 		md.QueuedTimestamp = timestamppb.New(action.QueuedTimestamp)
+	}
+
+	// Reject an input root path that the sandbox can't mount.
+	if err := e.checkInputRootAbsolutePath(action); err != nil {
+		return nil, err
 	}
 
 	// Build a sandbox directory for the action.
@@ -306,11 +314,7 @@ func (e *Executor) saveStdOutErr(fn digest.Function, actionResult *repb.ActionRe
 // buildNsjailConfig returns nsjail's configuration for running action in sb,
 // one field per line in protobuf text format.
 func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model.Action) []string {
-	// We use /mnt as the input root inside the sandbox. The exact path doesn't matter,
-	// because all paths in REAPI are relative to the input root anyway, so the action
-	// is relocatable and not tied to a specific input root.
-	// TODO: Add support for overriding this via RBE's InputRootAbsolutePath feature?
-	inputRoot := "/mnt"
+	inputRoot := action.EffectiveInputRootAbsolutePath()
 
 	workDir := filepath.Join(inputRoot, action.WorkingDir)
 	searchPath := []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"}
@@ -322,10 +326,21 @@ func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model
 		imageDir = "/"
 	}
 
+	// Mount the root file system. nsjail creates missing mount points in it,
+	// which in a bind-mounted image would change the image for every later
+	// action. So if the image lacks some, lay the action's own layer of
+	// mount points over it instead. Without an upper layer, the overlay is
+	// read-only like the bind mount.
+	rootMount := fmt.Sprintf(`mount { src: %q dst: "/" is_bind: true is_dir: true }`, imageDir)
+	if sb.imageLayerDir != "" {
+		rootMount = fmt.Sprintf(`mount { src: "overlay" dst: "/" fstype: "overlay" options: %q rw: true }`,
+			fmt.Sprintf("lowerdir=%s:%s", sb.imageLayerDir, imageDir))
+	}
+
 	cfg := []string{
 		"log_level: WARNING",
 		"mount_proc: true",
-		fmt.Sprintf(`mount { src: %q dst: "/" is_bind: true is_dir: true }`, imageDir),
+		rootMount,
 		fmt.Sprintf("cwd: %q", workDir),
 		fmt.Sprintf("envar: %q", "HOME="+workDir),
 		fmt.Sprintf("envar: %q", "PATH="+strings.Join(searchPath, ":")),
@@ -406,6 +421,20 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action) (*repb.Acti
 			imageDir, err = e.images.FetchImage(action.ContainerImage)
 			if err != nil {
 				return nil, fmt.Errorf("failed to fetch container image: %w", err)
+			}
+
+			// Create the mount points that the image lacks in a layer of
+			// this action's own, next to the sandbox directory, which is
+			// the input root itself under the Files strategy.
+			layerDir := sb.sandboxDir + ".mounts"
+			defer deleteSandbox(layerDir)
+			mountPoints := append([]string{action.EffectiveInputRootAbsolutePath()}, systemMountPoints...)
+			created, err := createMountPoints(layerDir, imageDir, mountPoints)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create mount points for container image: %w", err)
+			}
+			if created {
+				sb.imageLayerDir = layerDir
 			}
 		}
 

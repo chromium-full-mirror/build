@@ -517,3 +517,55 @@ func TestLoadAction_UnknownOutputDirectoryFormatIsTreeOnly(t *testing.T) {
 		t.Errorf("OutputDirectoryFormat = %v, want %v", got, want)
 	}
 }
+
+// TestLoadAction_InputRootAbsolutePath checks that LoadAction reads a single
+// non-empty, NUL-free InputRootAbsolutePath (including Windows paths).
+func TestLoadAction_InputRootAbsolutePath(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		values  []string // values of the property; none leaves it unset
+		want    string   // Action.InputRootAbsolutePath
+		wantEff string   // Action.EffectiveInputRootAbsolutePath()
+		wantErr bool
+	}{
+		{name: "unset", wantEff: "/mnt"},
+		{name: "absolute_clean_path", values: []string{"/build/work"}, want: "/build/work", wantEff: "/build/work"},
+		{name: "windows_path", values: []string{`C:\b\f\w`}, want: `C:\b\f\w`, wantEff: `C:\b\f\w`},
+		{name: "empty_value", values: []string{""}, wantErr: true},
+		{name: "nul_byte", values: []string{"/build\x00/work"}, wantErr: true},
+		{name: "multiple_values", values: []string{"/a", "/b"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store an action whose platform sets the property to the values.
+			// REAPI allows a property name to repeat.
+			platform := &repb.Platform{}
+			for _, v := range tc.values {
+				platform.Properties = append(platform.Properties, &repb.Platform_Property{Name: "InputRootAbsolutePath", Value: v})
+			}
+			cas := newCAS(t)
+			b := &inputRootBuilder{t: t, cas: cas}
+			actionDigest := uploadAction(t, cas, &repb.Command{
+				Arguments: []string{"/bin/true"},
+				Platform:  platform, //nolint:staticcheck // LoadAction falls back to it for clients older than REAPI v2.2.
+			}, b.dir(nil, nil))
+
+			// Load it, and check the error or the path.
+			ka, err := LoadAction(digest.SHA256, actionDigest, cas)
+			if tc.wantErr {
+				if _, ok := errors.AsType[*InvalidActionError](err); !ok {
+					t.Errorf("LoadAction: err = %v, want an *InvalidActionError", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadAction: %v", err)
+			}
+			if got, want := ka.InputRootAbsolutePath, tc.want; got != want {
+				t.Errorf("InputRootAbsolutePath = %q, want %q", got, want)
+			}
+			if got, want := ka.EffectiveInputRootAbsolutePath(), tc.wantEff; got != want {
+				t.Errorf("EffectiveInputRootAbsolutePath() = %q, want %q", got, want)
+			}
+		})
+	}
+}

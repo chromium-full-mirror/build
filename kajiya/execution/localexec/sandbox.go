@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 
@@ -71,6 +72,11 @@ type Sandbox struct {
 	overlayUpperDir string
 	overlayWorkDir  string
 	nsjailMounts    []string
+
+	// imageLayerDir holds the mount points that the action's container
+	// image lacks, for an overlay over the image, or is empty if the action
+	// has no image or the image has every mount point.
+	imageLayerDir string
 
 	// FuseFS-specific machinery. Nil for non-FUSE strategies.
 	fuse          *fuseBackend
@@ -159,6 +165,11 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 
 	}
 
+	// Mount the input tree at the path where the action expects its input
+	// root. The executor rejects a path that the sandbox can't mount before
+	// it runs nsjail.
+	inputRootMount := action.EffectiveInputRootAbsolutePath()
+
 	// FuseFS handles the entire input tree via FUSE inodes, so we skip
 	// the materialization walk.
 	if sb.strategy != FuseFS {
@@ -176,7 +187,7 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 					return true
 				}
 			case NestedOverlayFS:
-				mntTarget := filepath.Join("/mnt", string(k))
+				mntTarget := path.Join(inputRootMount, string(k))
 				mntLowerDir := sb.trees.Path(sb.digestFn, dir.Digest)
 				mntUpperDir := filepath.Join(sb.overlayUpperDir, mountID(dir))
 				if err = os.Mkdir(mntUpperDir, 0755); err != nil {
@@ -212,13 +223,13 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 	case Files:
 		sb.nsjailMounts = append(
 			sb.nsjailMounts,
-			fmt.Sprintf(`mount { src: %q dst: %q is_bind: true rw: true }`, sb.sandboxDir, "/mnt"),
+			fmt.Sprintf(`mount { src: %q dst: %q is_bind: true rw: true }`, sb.sandboxDir, inputRootMount),
 		)
 	case OverlayFS, FuseFS:
 		sb.nsjailMounts = append(
 			sb.nsjailMounts,
 			fmt.Sprintf(`mount { src: "overlay" dst: %q fstype: "overlay" options: %q rw: true }`,
-				"/mnt",
+				inputRootMount,
 				fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,userxattr,index=off,xino=off,volatile",
 					sb.overlayLowerDir,
 					sb.overlayUpperDir,

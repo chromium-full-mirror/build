@@ -64,6 +64,13 @@ func invalidActionErrorf(format string, args ...any) error {
 	return &InvalidActionError{msg: fmt.Sprintf(format, args...)}
 }
 
+// InvalidActionErrorf returns an *InvalidActionError with a message formatted
+// as by fmt.Sprintf, for executors that find an action unusable on their
+// host.
+func InvalidActionErrorf(format string, args ...any) error {
+	return invalidActionErrorf(format, args...)
+}
+
 // FileType specifies whether an output file is a file, directory, or unknown type.
 type FileType int
 
@@ -144,9 +151,28 @@ type Action struct {
 	Platform       map[string][]string
 	ContainerImage string
 
+	// InputRootAbsolutePath holds the "InputRootAbsolutePath" Platform property,
+	// or empty for DefaultInputRootAbsolutePath; executors validate OS-specific paths.
+	InputRootAbsolutePath string
+
 	// Parameters influencing the handling of outputs.
 	CaptureWholeTree      bool
 	OutputDirectoryFormat repb.Command_OutputDirectoryFormat
+}
+
+// DefaultInputRootAbsolutePath is the path inside the sandbox at which an
+// action sees its input root unless it sets the "InputRootAbsolutePath"
+// Platform property.
+const DefaultInputRootAbsolutePath = "/mnt"
+
+// EffectiveInputRootAbsolutePath returns the path inside the sandbox at which
+// the action sees its input root: InputRootAbsolutePath, or
+// DefaultInputRootAbsolutePath if that is empty.
+func (ka *Action) EffectiveInputRootAbsolutePath() string {
+	if ka.InputRootAbsolutePath != "" {
+		return ka.InputRootAbsolutePath
+	}
+	return DefaultInputRootAbsolutePath
 }
 
 // LoadAction loads an Action from the CAS given its digest function and digest.
@@ -227,6 +253,22 @@ func LoadAction(fn digest.Function, actionDigest digest.Digest, cas *blobstore.C
 			return nil, invalidActionErrorf("platform property container-image must have exactly one value, but got %d", len(containerImages))
 		}
 		ka.ContainerImage = containerImages[0]
+	}
+
+	// Read the path at which the action expects its input root. Executors
+	// validate OS-specific path syntax so proxy mode can forward Windows paths.
+	if roots, ok := ka.Platform["InputRootAbsolutePath"]; ok {
+		if len(roots) != 1 {
+			return nil, invalidActionErrorf("platform property InputRootAbsolutePath must have exactly one value, but got %d", len(roots))
+		}
+		root := roots[0]
+		if root == "" {
+			return nil, invalidActionErrorf("platform property InputRootAbsolutePath must not be empty")
+		}
+		if strings.Contains(root, "\x00") {
+			return nil, invalidActionErrorf("platform property InputRootAbsolutePath %q contains a NUL byte", root)
+		}
+		ka.InputRootAbsolutePath = root
 	}
 
 	ka.InputRootDigest, err = fn.FromProto(action.InputRootDigest)

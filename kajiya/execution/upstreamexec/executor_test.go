@@ -863,6 +863,52 @@ func TestExecuteForwardsSkipCacheLookup(t *testing.T) {
 	}
 }
 
+// TestExecuteForwardsWindowsInputRootAbsolutePath checks that a Windows
+// InputRootAbsolutePath passes model.LoadAction and forwards through the proxy.
+func TestExecuteForwardsWindowsInputRootAbsolutePath(t *testing.T) {
+	// Store an action whose Platform specifies a Windows InputRootAbsolutePath.
+	fake := newFakeUpstream(t, []byte("hello\n"))
+	executor, cas := startProxy(t, fake)
+	putProto := func(m proto.Message) *repb.Digest {
+		t.Helper()
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatalf("proto.Marshal: %v", err)
+		}
+		d, err := cas.Put(digest.SHA256, b)
+		if err != nil {
+			t.Fatalf("cas.Put: %v", err)
+		}
+		return d.Proto()
+	}
+	const wantRoot = `C:\b\f\w`
+	cmdDigest := putProto(&repb.Command{
+		Arguments: []string{"cmd.exe", "/c", "echo", "hello"},
+	})
+	rootDigest := putProto(&repb.Directory{})
+	actionDigest, err := digest.SHA256.FromProto(putProto(&repb.Action{
+		CommandDigest:   cmdDigest,
+		InputRootDigest: rootDigest,
+		Platform: &repb.Platform{
+			Properties: []*repb.Platform_Property{
+				{Name: "InputRootAbsolutePath", Value: wantRoot},
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("action digest: %v", err)
+	}
+
+	// Verify LoadAction preserves the Windows path and upstreamexec forwards it.
+	action := loadAction(t, cas, digest.SHA256, actionDigest)
+	if got := action.InputRootAbsolutePath; got != wantRoot {
+		t.Fatalf("InputRootAbsolutePath = %q, want %q", got, wantRoot)
+	}
+	if _, err := executor.Execute(action); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+}
+
 // TestExecuteFillsBothOutputDirectoryForms verifies that when the upstream
 // returns an OutputDirectory with only RootDirectoryDigest set (and no
 // TreeDigest), the proxy still pulls the root, nested directories, and every
