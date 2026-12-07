@@ -362,3 +362,24 @@ func TestConfigureGoMaxProcs(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckMaxBatchTotalSizeBytesFlag checks that -max_batch_total_size_bytes
+// accepts 0 and positive values and rejects negative ones.
+func TestCheckMaxBatchTotalSizeBytesFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		n       int64
+		wantErr bool
+	}{
+		{name: "negative", n: -1, wantErr: true},
+		{name: "zero", n: 0, wantErr: false},
+		{name: "positive", n: 10 * 1024 * 1024, wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkMaxBatchTotalSizeBytesFlag(tc.n)
+			if got, want := err != nil, tc.wantErr; got != want {
+				t.Errorf("checkMaxBatchTotalSizeBytesFlag(%d) = %v, want error %t", tc.n, err, want)
+			}
+		})
+	}
+}

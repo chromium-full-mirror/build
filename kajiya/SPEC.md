@@ -73,6 +73,11 @@ the tree.
   chunk lists registered with `SpliceBlob`, or `NOT_FOUND` as REAPI allows.
   The FastCDC and RepMaxCDC parameters that `-enable_chunked_blobs` advertises
   describe what clients should use; Kajiya never chunks a blob itself.
+- `max_batch_total_size_bytes` is 10 MiB by default, as on RBE, and counts
+  the uncompressed sizes that the digests claim. With
+  `-max_batch_total_size_bytes=0`, which lifts the limit, a compressed
+  `BatchUpdateBlobs` request can make Kajiya allocate about 32768 times its
+  size before the digest check rejects it.
 - `ByteStream.Write` can't resume an upload. A first `write_offset` above zero
   fails with `UNIMPLEMENTED`, and `QueryWriteStatus` reports either a complete
   blob or no progress.

@@ -77,7 +77,7 @@ var (
 	sandboxStrategy        = flag.String("sandbox", defaultSandboxStrategy(), "sandbox strategy to use (one of: files, overlayfs, nested-overlayfs, fuse)")
 	quiet                  = flag.Bool("quiet", false, "if true, print only warnings and errors in log output")
 	maxRecvMsgSize         = flag.Int("max_recv_msg_size", 0, "maximum size of a single gRPC message that can be received")
-	maxBatchTotalSizeBytes = flag.Int64("max_batch_total_size_bytes", 0, "maximum combined total size of blobs in batch requests (0 means unlimited)")
+	maxBatchTotalSizeBytes = flag.Int64("max_batch_total_size_bytes", 10*1024*1024, "maximum combined uncompressed size of blobs in batch requests (0 means unlimited)")
 	digestFunctions        = flag.String("digest_functions", "sha256", "comma-separated list of digest functions to advertise and accept (e.g. sha256,blake3); md5 and murmur3 cannot be enabled together")
 
 	enableChunkedBlobs = flag.Bool("enable_chunked_blobs", false, "enable chunked blob. e.g. SpliceBlob and SplitBlob")
@@ -182,6 +182,12 @@ func run(ctx context.Context) int {
 
 	// Validate -local_jobs.
 	if err := checkLocalJobsFlag(*localJobs); err != nil {
+		slog.Error("invalid flag", "error", err)
+		return 2
+	}
+
+	// Validate -max_batch_total_size_bytes.
+	if err := checkMaxBatchTotalSizeBytesFlag(*maxBatchTotalSizeBytes); err != nil {
 		slog.Error("invalid flag", "error", err)
 		return 2
 	}
@@ -811,6 +817,14 @@ func setActionNUMAScheduling(le interface{ SetActionNUMAScheduling(bool) (bool, 
 func checkLocalJobsFlag(n int) error {
 	if n < 0 {
 		return fmt.Errorf("-local_jobs must be non-negative, got %d", n)
+	}
+	return nil
+}
+
+// checkMaxBatchTotalSizeBytesFlag returns an error if n is negative.
+func checkMaxBatchTotalSizeBytesFlag(n int64) error {
+	if n < 0 {
+		return fmt.Errorf("-max_batch_total_size_bytes must be non-negative, got %d", n)
 	}
 	return nil
 }
