@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/term"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/reflection"
@@ -281,6 +282,9 @@ func run(ctx context.Context) int {
 			}
 		}()
 		defer func() {
+			if !keepPprofAfterShutdown(os.Stdin) {
+				return
+			}
 			slog.Info("pprof is still listening", "url", fmt.Sprintf("http://%s/debug/pprof/", *pprofAddr))
 			slog.Info("press Ctrl-C to terminate the process")
 			sigch := make(chan os.Signal, 1)
@@ -327,6 +331,12 @@ func run(ctx context.Context) int {
 	}
 
 	return 0
+}
+
+// keepPprofAfterShutdown reports whether stdin is a terminal, in which case
+// run keeps pprof alive after shutdown until a second SIGINT or SIGTERM.
+func keepPprofAfterShutdown(stdin *os.File) bool {
+	return term.IsTerminal(int(stdin.Fd()))
 }
 
 // parseAddress parses the listen address from the command line flag.
