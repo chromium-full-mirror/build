@@ -30,6 +30,7 @@ import (
 	"golang.org/x/term"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
 
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -339,6 +340,13 @@ func keepPprofAfterShutdown(stdin *os.File) bool {
 	return term.IsTerminal(int(stdin.Fd()))
 }
 
+// keepaliveEnforcementPolicy allows client keepalive pings every 10s, even
+// without an active stream, so long idle connections don't hit GOAWAY.
+var keepaliveEnforcementPolicy = keepalive.EnforcementPolicy{
+	MinTime:             10 * time.Second,
+	PermitWithoutStream: true,
+}
+
 // parseAddress parses the listen address from the command line flag.
 // The address can be a TCP address (e.g. localhost:50051) or a Unix domain socket (e.g. unix:///tmp/kajiya.sock).
 func parseAddress(addr string) (string, string) {
@@ -402,6 +410,10 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 		opts = append(opts, grpc.Creds(creds))
 	}
 	opts = append(opts, grpc.MaxRecvMsgSize(cfg.MaxRecvMsgSize))
+
+	// Allow keepalive pings at intervals of at least 10 seconds, also without
+	// active RPCs.
+	opts = append(opts, grpc.KeepaliveEnforcementPolicy(keepaliveEnforcementPolicy))
 
 	s := grpc.NewServer(opts...)
 
