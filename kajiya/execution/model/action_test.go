@@ -238,6 +238,77 @@ func TestLoadAction_OutputErrorPropagates(t *testing.T) {
 	}
 }
 
+// TestLoadAction_RejectsInvalidNames checks that LoadAction rejects invalid
+// names and paths.
+func TestLoadAction_RejectsInvalidNames(t *testing.T) {
+	tests := []struct {
+		name    string
+		root    func(fileDigest, dirDigest *repb.Digest) *repb.Directory
+		outputs []string
+	}{
+		{
+			name: "file_name_dot",
+			root: func(f, _ *repb.Digest) *repb.Directory {
+				return &repb.Directory{Files: []*repb.FileNode{{Name: ".", Digest: f}}}
+			},
+		},
+		{
+			name: "directory_name_dotdot",
+			root: func(_, d *repb.Digest) *repb.Directory {
+				return &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "..", Digest: d}}}
+			},
+		},
+		{
+			name: "symlink_name_dotdot",
+			root: func(_, _ *repb.Digest) *repb.Directory {
+				return &repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "..", Target: "a"}}}
+			},
+		},
+		{
+			name: "file_name_with_nul",
+			root: func(f, _ *repb.Digest) *repb.Directory {
+				return &repb.Directory{Files: []*repb.FileNode{{Name: "a\x00b", Digest: f}}}
+			},
+		},
+		{
+			name: "directory_name_with_nul",
+			root: func(_, d *repb.Digest) *repb.Directory {
+				return &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "a\x00b", Digest: d}}}
+			},
+		},
+		{
+			name: "symlink_target_with_nul",
+			root: func(_, _ *repb.Digest) *repb.Directory {
+				return &repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "link", Target: "a\x00b"}}}
+			},
+		},
+		{
+			name:    "output_with_nul",
+			root:    func(_, _ *repb.Digest) *repb.Directory { return &repb.Directory{} },
+			outputs: []string{"a\x00b.o"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store an action with the invalid name, target or output path.
+			cas := newCAS(t)
+			fd, err := cas.Put(digest.SHA256, []byte("contents"))
+			if err != nil {
+				t.Fatalf("cas.Put: %v", err)
+			}
+			rootDigest := putProto(t, cas, tc.root(fd.Proto(), putProto(t, cas, &repb.Directory{})))
+			cmd := &repb.Command{Arguments: []string{"compile"}, OutputPaths: tc.outputs}
+			actionDigest := uploadAction(t, cas, cmd, rootDigest)
+
+			// Check that loading it fails as an invalid action.
+			_, err = LoadAction(digest.SHA256, actionDigest, cas)
+			if _, ok := errors.AsType[*InvalidActionError](err); !ok {
+				t.Errorf("LoadAction err = %v; want *InvalidActionError", err)
+			}
+		})
+	}
+}
+
 // TestLoadAction_WindowsReservedOutputName is a regression test for the
 // case where an output path's basename is a Windows DOS reserved name. The
 // production trigger was a chromium build action declaring "aux.out" on
@@ -271,5 +342,85 @@ func TestLoadAction_WindowsReservedOutputName(t *testing.T) {
 	}
 	if _, ok := errors.AsType[*InvalidActionError](err); !ok {
 		t.Errorf("LoadAction err = %T (%v); want *InvalidActionError", err, err)
+	}
+}
+
+// TestLoadAction_WindowsReservedInputName checks that LoadAction rejects input
+// files, directories, and symlinks with Windows DOS reserved names on Windows.
+func TestLoadAction_WindowsReservedInputName(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("filepath.IsLocal only flags DOS reserved names on Windows")
+	}
+
+	tests := []struct {
+		name string
+		root func(fileDigest, dirDigest *repb.Digest) *repb.Directory
+	}{
+		{
+			name: "file",
+			root: func(f, _ *repb.Digest) *repb.Directory {
+				return &repb.Directory{Files: []*repb.FileNode{{Name: "aux", Digest: f}}}
+			},
+		},
+		{
+			name: "directory",
+			root: func(_, d *repb.Digest) *repb.Directory {
+				return &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "aux", Digest: d}}}
+			},
+		},
+		{
+			name: "symlink",
+			root: func(_, _ *repb.Digest) *repb.Directory {
+				return &repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "aux", Target: "a"}}}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store an action with a DOS-reserved input node name.
+			cas := newCAS(t)
+			fd, err := cas.Put(digest.SHA256, []byte("contents"))
+			if err != nil {
+				t.Fatalf("cas.Put: %v", err)
+			}
+			rootDigest := putProto(t, cas, tc.root(fd.Proto(), putProto(t, cas, &repb.Directory{})))
+			actionDigest := uploadAction(t, cas, &repb.Command{Arguments: []string{"compile"}}, rootDigest)
+
+			// Check that loading fails with *InvalidActionError.
+			_, err = LoadAction(digest.SHA256, actionDigest, cas)
+			if _, ok := errors.AsType[*InvalidActionError](err); !ok {
+				t.Errorf("LoadAction err = %T (%v); want *InvalidActionError", err, err)
+			}
+		})
+	}
+}
+
+// TestIsValidNodeName checks Unix and Windows path-component validation.
+func TestIsValidNodeName(t *testing.T) {
+	tests := []struct {
+		node    string
+		windows bool
+		want    bool
+	}{
+		{node: "file.txt", windows: false, want: true},
+		{node: "file.txt", windows: true, want: true},
+		{node: "", windows: false, want: false},
+		{node: ".", windows: false, want: false},
+		{node: "..", windows: false, want: false},
+		{node: "a/b", windows: false, want: false},
+		{node: "a\x00b", windows: false, want: false},
+		{node: `a\b`, windows: false, want: true},
+		{node: `a\b`, windows: true, want: false},
+		{node: `..\escape`, windows: true, want: false},
+		{node: `C:\evil`, windows: true, want: false},
+		{node: "C:evil", windows: true, want: false},
+		{node: "a:b", windows: false, want: true},
+		{node: "a:b", windows: true, want: false},
+	}
+	for _, tc := range tests {
+		if got := isValidNodeName(tc.node, tc.windows); got != tc.want {
+			t.Errorf("isValidNodeName(%q, windows=%t) = %t, want %t", tc.node, tc.windows, got, tc.want)
+		}
 	}
 }

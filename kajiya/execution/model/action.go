@@ -265,6 +265,9 @@ func (ka *Action) addOutputsToTrie(outputs []string, ft FileType) error {
 		if strings.HasPrefix(path, "/") || strings.HasSuffix(path, "/") {
 			return invalidActionErrorf("invalid output path %q (has a leading or trailing slash)", path)
 		}
+		if strings.Contains(path, "\x00") {
+			return invalidActionErrorf("invalid output path %q (contains a NUL byte)", path)
+		}
 		if path != filepath.ToSlash(filepath.Clean(path)) || path == "." {
 			return invalidActionErrorf("invalid output path %q (is not clean)", path)
 		}
@@ -298,6 +301,23 @@ func convertUnixMode(explicitMode uint32, isExecutable bool) (fs.FileMode, error
 		return 0755, nil
 	}
 	return 0644, nil
+}
+
+// isNodeName validates that name is a single local path component on the host OS.
+func isNodeName(name string) bool {
+	return isValidNodeName(name, filepath.Separator == '\\') && filepath.IsLocal(name)
+}
+
+// isValidNodeName reports whether name is a single path component on Unix
+// (windows == false) or Windows (windows == true).
+func isValidNodeName(name string, windows bool) bool {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		return false
+	}
+	if windows && strings.ContainsAny(name, `\:`) {
+		return false
+	}
+	return true
 }
 
 func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, rootDigest *repb.Digest) (*DirectoryTrie, error) {
@@ -349,11 +369,8 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 			prevName = file.Name
 
 			// Validate the file name.
-			if file.Name == "" {
-				return nil, invalidActionErrorf("file name must not be empty")
-			}
-			if strings.IndexByte(file.Name, '/') >= 0 {
-				return nil, invalidActionErrorf("file name %q contains path separators", file.Name)
+			if !isNodeName(file.Name) {
+				return nil, invalidActionErrorf("invalid file name %q", file.Name)
 			}
 
 			// Check if the file is present in the CAS.
@@ -389,14 +406,14 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 			prevName = symlink.Name
 
 			// Validate the symlink name and target.
-			if symlink.Name == "" {
-				return nil, invalidActionErrorf("symlink name must not be empty")
-			}
-			if strings.IndexByte(symlink.Name, '/') >= 0 {
-				return nil, invalidActionErrorf("symlink name %q contains path separators", symlink.Name)
+			if !isNodeName(symlink.Name) {
+				return nil, invalidActionErrorf("invalid symlink name %q", symlink.Name)
 			}
 			if filepath.IsAbs(symlink.Target) {
 				return nil, invalidActionErrorf("symlink %q points to absolute path %q", symlink.Name, symlink.Target)
+			}
+			if strings.Contains(symlink.Target, "\x00") {
+				return nil, invalidActionErrorf("symlink %q target contains a NUL byte", symlink.Name)
 			}
 			if symlink.GetNodeProperties().GetMtime() != nil {
 				return nil, invalidActionErrorf("symlink %q specifies an mtime, which is unsupported", symlink.Name)
@@ -418,11 +435,8 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 			prevName = subDir.Name
 
 			// Validate the subdirectory name and target.
-			if subDir.Name == "" {
-				return nil, invalidActionErrorf("directory name must not be empty")
-			}
-			if strings.IndexByte(subDir.Name, '/') >= 0 {
-				return nil, invalidActionErrorf("directory name %q contains path separators", subDir.Name)
+			if !isNodeName(subDir.Name) {
+				return nil, invalidActionErrorf("invalid directory name %q", subDir.Name)
 			}
 
 			kd.Dirs = append(kd.Dirs, subDir.Name)
