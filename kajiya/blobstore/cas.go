@@ -44,25 +44,52 @@ func (s *Service) FindMissingBlobs(ctx context.Context, request *repb.FindMissin
 
 	// Look the blobs up in the CAS, or with virtual presence, in the view
 	// of the client's invocation.
+	var invID string
+	if s.vp != nil || s.dc != nil {
+		invID = server.InvocationID(ctx)
+	}
 	has := s.cas.Has
 	if s.vp != nil {
-		invID := server.InvocationID(ctx)
 		has = func(fn digest.Function, d digest.Digest) bool { return s.vp.Has(invID, fn, d) }
 	}
 
-	// Filter the list in place so that only the missing blobs remain.
-	n := 0
-	for _, d := range request.BlobDigests {
-		fn, dg, err := s.config.ResolveWith(reqFn, d)
-		if err != nil {
-			return nil, err
+	// Filter the list in place so that only the missing blobs remain. With
+	// the dedupe checker, validate all digests first so a malformed request
+	// cannot pollute the checker state.
+	if s.dc != nil {
+		keys := make([]blobKey, len(request.BlobDigests))
+		for i, d := range request.BlobDigests {
+			fn, dg, err := s.config.ResolveWith(reqFn, d)
+			if err != nil {
+				return nil, err
+			}
+			keys[i] = blobKey{fn, dg}
 		}
-		if !has(fn, dg) {
-			request.BlobDigests[n] = d
-			n++
+		for _, dg := range s.dc.noteKeys(invID, keys, false) {
+			slog.Error("strict dedupe: FindMissingBlobs queried same blob twice", "digest", dg, "tool_invocation_id", invID)
 		}
+		n := 0
+		for i, k := range keys {
+			if !has(k.fn, k.d) {
+				request.BlobDigests[n] = request.BlobDigests[i]
+				n++
+			}
+		}
+		request.BlobDigests = request.BlobDigests[:n]
+	} else {
+		n := 0
+		for _, d := range request.BlobDigests {
+			fn, dg, err := s.config.ResolveWith(reqFn, d)
+			if err != nil {
+				return nil, err
+			}
+			if !has(fn, dg) {
+				request.BlobDigests[n] = d
+				n++
+			}
+		}
+		request.BlobDigests = request.BlobDigests[:n]
 	}
-	request.BlobDigests = request.BlobDigests[:n]
 
 	// Return the list of missing blobs to the client.
 	return &repb.FindMissingBlobsResponse{
@@ -110,11 +137,13 @@ func (s *Service) BatchUpdateBlobs(ctx context.Context, request *repb.BatchUpdat
 
 	// Store each blob and report its outcome in its own response. With
 	// virtual presence, each stored blob becomes present for the client's
-	// invocation.
+	// invocation, and with the dedupe checker, each stored blob that the
+	// invocation uploaded before is logged.
 	var invID string
-	if s.vp != nil {
+	if s.vp != nil || s.dc != nil {
 		invID = server.InvocationID(ctx)
 	}
+	var uploaded []blobKey
 	for _, blob := range request.Requests {
 		// Add the blob's response. Each outcome below sets its status.
 		r := &repb.BatchUpdateBlobsResponse_Response{Digest: blob.Digest}
@@ -165,8 +194,16 @@ func (s *Service) BatchUpdateBlobs(ctx context.Context, request *repb.BatchUpdat
 		if s.vp != nil {
 			s.vp.MarkPresent(invID, fn, expectedDigest)
 		}
+		if s.dc != nil {
+			uploaded = append(uploaded, blobKey{fn, expectedDigest})
+		}
 
 		r.Status = status.New(codes.OK, "").Proto()
+	}
+	if len(uploaded) > 0 {
+		for _, dg := range s.dc.noteKeys(invID, uploaded, true) {
+			slog.Error("strict dedupe: BatchUpdateBlobs uploaded same blob twice", "digest", dg, "tool_invocation_id", invID)
+		}
 	}
 
 	// Return the response to the client.

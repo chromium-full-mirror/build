@@ -14,13 +14,14 @@ import (
 )
 
 // virtualPresenceTTL is how long VirtualPresence keeps the view of an
-// invocation after the last Has or MarkPresent call for it. It only has to
+// invocation after the last Has or MarkPresent call for it, and how long
+// DedupeChecker keeps the record of an idle invocation. It only has to
 // exceed the longest pause in an invocation's CAS traffic, such as the wait
 // for a long action, not the length of a build.
 const virtualPresenceTTL = time.Hour
 
-// virtualPresenceSweepInterval is how often VirtualPresence looks for views
-// to drop.
+// virtualPresenceSweepInterval is how often VirtualPresence and
+// DedupeChecker look for idle views and records to drop.
 const virtualPresenceSweepInterval = 5 * time.Minute
 
 // VirtualPresence is a view of the CAS per client invocation, identified by
@@ -57,7 +58,7 @@ type blobKey struct {
 // It drops idle views until ctx is done.
 func NewVirtualPresence(ctx context.Context) *VirtualPresence {
 	v := &VirtualPresence{invs: make(map[string]*invocationState)}
-	go v.runSweeper(ctx)
+	go runSweeper(ctx, v.sweep)
 	return v
 }
 
@@ -108,9 +109,9 @@ func (v *VirtualPresence) MarkPresent(invID string, fn digest.Function, ds ...di
 	}
 }
 
-// runSweeper drops idle views every virtualPresenceSweepInterval until ctx is
+// runSweeper calls sweep every virtualPresenceSweepInterval until ctx is
 // done.
-func (v *VirtualPresence) runSweeper(ctx context.Context) {
+func runSweeper(ctx context.Context, sweep func()) {
 	t := time.NewTicker(virtualPresenceSweepInterval)
 	defer t.Stop()
 	for {
@@ -118,7 +119,7 @@ func (v *VirtualPresence) runSweeper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			v.sweep()
+			sweep()
 		}
 	}
 }

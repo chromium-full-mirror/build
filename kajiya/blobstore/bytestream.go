@@ -465,6 +465,19 @@ func (s *Service) Write(server bspb.ByteStream_WriteServer) (err error) {
 		}
 	}()
 
+	// Record each upload that Write accepts with the dedupe checker. Write
+	// accepts an upload whenever it returns nil, which includes the upload of
+	// a blob that the CAS already has or that another upload stores first.
+	defer func() {
+		if err != nil || s.dc == nil {
+			return
+		}
+		invID := srvcfg.InvocationID(server.Context())
+		if !s.dc.NoteUpload(invID, req.fn, req.expectedDigest) {
+			slog.Error("strict dedupe: ByteStream Write uploaded same blob twice", "digest", req.expectedDigest, "tool_invocation_id", invID)
+		}
+	}()
+
 	// Create an UploadWriter for the blob that will store it in the CAS.
 	uw, err := s.cas.NewUploadWriter(req.fn, req.expectedDigest, req.uploadID)
 	if err != nil {

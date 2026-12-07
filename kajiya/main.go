@@ -91,6 +91,7 @@ var (
 	defaultActionTimeout      = flag.Duration("default_action_timeout", 15*time.Minute, "wall-clock timeout applied to actions that don't set Action.timeout (local execution only)")
 	simulateEmptyCAS          = flag.Bool("simulate_empty_cas", false, "benchmark mode: show each client invocation (tool_invocation_id) an empty CAS until it uploads or receives each blob")
 	simulateActionCacheMisses = flag.Bool("simulate_action_cache_misses", false, "benchmark mode: make GetActionResult report every action as a cache miss, so that clients send an Execute request for each one; Execute still answers from the action cache unless the request sets skip_cache_lookup")
+	strictClientDedupe        = flag.Bool("strict_client_dedupe", false, "diagnostic: log an error when a client invocation repeats a blob lookup or upload without affecting responses")
 
 	sb localexec.SandboxStrategy
 )
@@ -438,8 +439,16 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 		slog.Warn("-simulate_empty_cas: each client invocation sees an empty CAS")
 	}
 
+	// Record the blobs that each client invocation looks up and uploads if
+	// asked to log repeats.
+	var dc *blobstore.DedupeChecker
+	if *strictClientDedupe {
+		dc = blobstore.NewDedupeChecker(ctx)
+		slog.Warn("-strict_client_dedupe: repeated blob lookups and uploads of a client invocation are logged as errors")
+	}
+
 	// CAS service.
-	blobstore.Register(s, cas, cfg, blobstore.ServiceOptions{Presence: vp})
+	blobstore.Register(s, cas, cfg, blobstore.ServiceOptions{Presence: vp, Dedupe: dc})
 	slog.Info("content-addressable storage service registered")
 
 	// Action cache service.

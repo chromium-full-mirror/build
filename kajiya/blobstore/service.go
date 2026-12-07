@@ -36,6 +36,10 @@ type Service struct {
 	// sees; see ServiceOptions.Presence.
 	vp *VirtualPresence
 
+	// dc, if not nil, records the blobs that each client invocation looks
+	// up and uploads; see ServiceOptions.Dedupe.
+	dc *DedupeChecker
+
 	encoderPool   sync.Pool
 	decoderPool   sync.Pool
 	bufWriterPool sync.Pool
@@ -49,6 +53,10 @@ type ServiceOptions struct {
 	// a blob that the CAS already has when the upload starts is received in
 	// full and verified, but not stored again.
 	Presence *VirtualPresence
+
+	// Dedupe, if not nil, logs an error on repeated blob lookups or uploads
+	// within a client invocation without affecting responses.
+	Dedupe *DedupeChecker
 }
 
 // Register creates a Service with the optional settings in opts and registers
@@ -58,6 +66,7 @@ func Register(s *grpc.Server, cas *ContentAddressableStorage, cfg server.Config,
 		cas:    cas,
 		config: cfg,
 		vp:     opts.Presence,
+		dc:     opts.Dedupe,
 		encoderPool: sync.Pool{
 			New: func() any {
 				e, err := zstd.NewWriter(nil)
