@@ -88,14 +88,20 @@ type KajiyaOutput struct {
 
 // KajiyaDirectory represents a directory in the input root of an Action. It
 // describes only the Directory blob with the given Digest, so it is the same
-// for every action whose input tree contains that blob. Nothing modifies it
-// once the trie that holds it is built; Action.Outputs holds the outputs
-// that an action declares in it.
+// for every action whose input tree contains that blob. A DirectoryCache
+// shares it among concurrent actions and among all paths with the same
+// content, so it is never modified once built. Don't key anything by its
+// address. Action.Outputs holds the outputs that an action declares in it.
 type KajiyaDirectory struct {
 	Digest   digest.Digest
 	Files    []KajiyaFile
 	Symlinks []KajiyaSymlink
 	Dirs     []string
+
+	// subDirDigests holds the digest of each subdirectory, in the order of
+	// Dirs, so that treeToTrie can walk the tree below a cached directory
+	// without parsing its Directory blob again.
+	subDirDigests []digest.Digest
 }
 
 // DirectoryTrie is an immutable Radix Trie that contains a KajiyaDirectory for each input present
@@ -197,13 +203,13 @@ func (ka *Action) EffectiveInputRootAbsolutePath() string {
 
 // LoadAction loads an Action from the CAS given its digest function and
 // digest, including its input tree. It is equivalent to LoadActionMetadata
-// followed by LoadInputTree.
+// followed by LoadInputTree without a DirectoryCache.
 func LoadAction(fn digest.Function, actionDigest digest.Digest, cas *blobstore.ContentAddressableStorage) (*Action, error) {
 	ka, err := LoadActionMetadata(fn, actionDigest, cas)
 	if err != nil {
 		return nil, err
 	}
-	if err := ka.LoadInputTree(cas); err != nil {
+	if err := ka.LoadInputTree(cas, nil); err != nil {
 		return nil, err
 	}
 	return ka, nil
@@ -342,20 +348,17 @@ func LoadActionMetadata(fn digest.Function, actionDigest digest.Digest, cas *blo
 	return ka, nil
 }
 
-// LoadInputTree loads the action's input tree into InputTrie, checks the
-// working directory and the output paths against it, and records the
-// outputs in Outputs. It returns a *blobstore.MissingBlobsError if the CAS
-// lacks a Directory or a file of the tree and an *InvalidActionError if a
-// check fails. InputTrie and Outputs stay nil on error, so a repeated call
-// repeats the checks; a call after a successful one does nothing.
-func (ka *Action) LoadInputTree(cas *blobstore.ContentAddressableStorage) error {
+// LoadInputTree populates InputTrie and Outputs (reusing parsed directories
+// from dirs if non-nil) and validates working directory and output paths.
+// InputTrie and Outputs stay nil on error; repeated calls after success no-op.
+func (ka *Action) LoadInputTree(cas *blobstore.ContentAddressableStorage, dirs *DirectoryCache) error {
 	// Skip the work if an earlier call succeeded.
 	if ka.InputTrie != nil {
 		return nil
 	}
 
 	// Convert the input root to a radix trie.
-	trie, err := treeToTrie(cas, ka.Fn, ka.InputRootDigest.Proto())
+	trie, err := treeToTrie(cas, ka.Fn, ka.InputRootDigest, dirs)
 	if err != nil {
 		return err
 	}
@@ -464,122 +467,159 @@ func isValidNodeName(name string, windows bool) bool {
 	return true
 }
 
-func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, rootDigest *repb.Digest) (*DirectoryTrie, error) {
-	var dirQueue []*repb.DirectoryNode
+// buildKajiyaDirectory validates dir and returns its shareable parsed form
+// without checking CAS file presence. Invalid directories return an
+// *InvalidActionError without path context (added by the caller).
+func buildKajiyaDirectory(fn digest.Function, dirDigest digest.Digest, dir *repb.Directory) (*KajiyaDirectory, error) {
+	// Create the parsed directory.
+	kd := &KajiyaDirectory{
+		Digest:        dirDigest,
+		Files:         make([]KajiyaFile, 0, len(dir.Files)),
+		Symlinks:      make([]KajiyaSymlink, 0, len(dir.Symlinks)),
+		Dirs:          make([]string, 0, len(dir.Directories)),
+		subDirDigests: make([]digest.Digest, 0, len(dir.Directories)),
+	}
+
+	// Add the files.
+	prevName := ""
+	for _, file := range dir.Files {
+		if file.Name <= prevName {
+			return nil, invalidActionErrorf("file names must be sorted and unique, but %q <= %q", file.Name, prevName)
+		}
+		prevName = file.Name
+
+		// Validate the file name.
+		if !isNodeName(file.Name) {
+			return nil, invalidActionErrorf("invalid file name %q", file.Name)
+		}
+
+		fileDigest, err := fn.FromProto(file.Digest)
+		if err != nil {
+			return nil, invalidActionErrorf("file %q: invalid digest: %v", file.Name, err)
+		}
+
+		// Construct a KajiyaFile for this file and add it to the directory.
+		kd.Files = append(kd.Files, KajiyaFile{
+			Name:       file.Name,
+			Digest:     fileDigest,
+			Executable: file.IsExecutable,
+		})
+	}
+
+	// Add the symlinks.
+	prevName = ""
+	for _, symlink := range dir.Symlinks {
+		if symlink.Name <= prevName {
+			return nil, invalidActionErrorf("symlink names must be sorted and unique, but %q <= %q", symlink.Name, prevName)
+		}
+		prevName = symlink.Name
+
+		// Validate the symlink name and target.
+		if !isNodeName(symlink.Name) {
+			return nil, invalidActionErrorf("invalid symlink name %q", symlink.Name)
+		}
+		if IsAbsSymlinkTarget(symlink.Target) {
+			return nil, invalidActionErrorf("symlink %q points to absolute path %q", symlink.Name, symlink.Target)
+		}
+		if strings.Contains(symlink.Target, "\x00") {
+			return nil, invalidActionErrorf("symlink %q target contains a NUL byte", symlink.Name)
+		}
+		kd.Symlinks = append(kd.Symlinks, KajiyaSymlink{
+			Name:   symlink.Name,
+			Target: symlink.Target,
+		})
+	}
+
+	// Add the subdirectories.
+	prevName = ""
+	for _, subDir := range dir.Directories {
+		if subDir.Name <= prevName {
+			return nil, invalidActionErrorf("directory names must be sorted and unique, but %q <= %q", subDir.Name, prevName)
+		}
+		prevName = subDir.Name
+
+		// Validate the subdirectory name.
+		if !isNodeName(subDir.Name) {
+			return nil, invalidActionErrorf("invalid directory name %q", subDir.Name)
+		}
+
+		subDigest, err := fn.FromProto(subDir.Digest)
+		if err != nil {
+			return nil, invalidActionErrorf("directory %q: invalid digest: %v", subDir.Name, err)
+		}
+		kd.Dirs = append(kd.Dirs, subDir.Name)
+		kd.subDirDigests = append(kd.subDirDigests, subDigest)
+	}
+
+	return kd, nil
+}
+
+// treeToTrie builds a radix trie of the input tree rooted at rootDigest (using
+// dirs as an optional parsed-directory cache). Missing blobs return
+// *blobstore.MissingBlobsError; invalid trees return *InvalidActionError with path.
+func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, rootDigest digest.Digest, dirs *DirectoryCache) (*DirectoryTrie, error) {
+	// queued is a directory still to be added: its digest and its path in
+	// the tree, "" for the root.
+	type queued struct {
+		path   string
+		digest digest.Digest
+	}
 	trieBuilder := iradix.New[*KajiyaDirectory]().Txn()
 	var missingBlobs []digest.Digest
 
 	// Iteratively add directories to the trie. The root directory is keyed
 	// with the empty string so that LongestPrefix lookups for any path under
 	// the input root can resolve back to it.
-	dirQueue = append(dirQueue, &repb.DirectoryNode{Digest: rootDigest, Name: ""})
+	dirQueue := []queued{{path: "", digest: rootDigest}}
 	for len(dirQueue) > 0 {
-		dirNode := dirQueue[0]
+		q := dirQueue[0]
 		dirQueue = dirQueue[1:]
 
-		// Get the directory from the CAS.
-		dirDigest, err := fn.FromProto(dirNode.Digest)
-		if err != nil {
-			return nil, err
-		}
-		dir, err := cas.Directory(fn, dirDigest)
-		if err != nil {
-			if mberr, ok := errors.AsType[*blobstore.MissingBlobsError](err); ok {
-				missingBlobs = append(missingBlobs, mberr.Blobs...)
-				continue
-			}
-			if ierr := invalidDirectoryBlobError(dirNode.Name, err); ierr != nil {
-				return nil, ierr
-			}
-			return nil, err
-		}
-		kd := KajiyaDirectory{
-			Digest:   dirDigest,
-			Files:    make([]KajiyaFile, 0, len(dir.Files)),
-			Symlinks: make([]KajiyaSymlink, 0, len(dir.Symlinks)),
-			Dirs:     make([]string, 0, len(dir.Directories)),
-		}
-
-		prevName := ""
-		for _, file := range dir.Files {
-			if file.Name <= prevName {
-				return nil, invalidActionErrorf("file names must be sorted and unique, but %q <= %q", file.Name, prevName)
-			}
-			prevName = file.Name
-
-			// Validate the file name.
-			if !isNodeName(file.Name) {
-				return nil, invalidActionErrorf("invalid file name %q", file.Name)
-			}
-
-			// Check if the file is present in the CAS.
-			fileDigest, err := fn.FromProto(file.Digest)
+		// Get the parsed directory from the cache, or else fetch, parse,
+		// and cache it.
+		kd, ok := dirs.load(fn, q.digest)
+		if !ok {
+			dir, err := cas.Directory(fn, q.digest)
 			if err != nil {
-				return nil, err
+				if mberr, ok := errors.AsType[*blobstore.MissingBlobsError](err); ok {
+					missingBlobs = append(missingBlobs, mberr.Blobs...)
+					continue
+				}
+				return nil, inputDirectoryError(q.path, invalidBlobError(err))
 			}
-			if !cas.Has(fn, fileDigest) {
-				missingBlobs = append(missingBlobs, fileDigest)
+			kd, err = buildKajiyaDirectory(fn, q.digest, dir)
+			if err != nil {
+				return nil, inputDirectoryError(q.path, err)
 			}
+			dirs.store(fn, q.digest, kd)
+		}
 
-			// Construct a KajiyaFile for this file and add it to the directory.
-			kd.Files = append(kd.Files, KajiyaFile{
-				Name:       file.Name,
-				Digest:     fileDigest,
-				Executable: file.IsExecutable,
+		// Check that the files are in the CAS. This runs on a cache hit too,
+		// because the cache also keeps directories whose files were missing
+		// when they were parsed.
+		for _, f := range kd.Files {
+			if !cas.Has(fn, f.Digest) {
+				missingBlobs = append(missingBlobs, f.Digest)
+			}
+		}
+
+		// Queue the subdirectories under their paths.
+		for i, name := range kd.Dirs {
+			dirQueue = append(dirQueue, queued{
+				path:   filepath.ToSlash(filepath.Join(q.path, name)),
+				digest: kd.subDirDigests[i],
 			})
 		}
 
-		prevName = ""
-		for _, symlink := range dir.Symlinks {
-			if symlink.Name <= prevName {
-				return nil, invalidActionErrorf("symlink names must be sorted and unique, but %q <= %q", symlink.Name, prevName)
-			}
-			prevName = symlink.Name
-
-			// Validate the symlink name and target.
-			if !isNodeName(symlink.Name) {
-				return nil, invalidActionErrorf("invalid symlink name %q", symlink.Name)
-			}
-			if IsAbsSymlinkTarget(symlink.Target) {
-				return nil, invalidActionErrorf("symlink %q points to absolute path %q", symlink.Name, symlink.Target)
-			}
-			if strings.Contains(symlink.Target, "\x00") {
-				return nil, invalidActionErrorf("symlink %q target contains a NUL byte", symlink.Name)
-			}
-			kd.Symlinks = append(kd.Symlinks, KajiyaSymlink{
-				Name:   symlink.Name,
-				Target: symlink.Target,
-			})
-		}
-
-		prevName = ""
-		for _, subDir := range dir.Directories {
-			if subDir.Name <= prevName {
-				return nil, invalidActionErrorf("directory names must be sorted and unique, but %q <= %q", subDir.Name, prevName)
-			}
-			prevName = subDir.Name
-
-			// Validate the subdirectory name and target.
-			if !isNodeName(subDir.Name) {
-				return nil, invalidActionErrorf("invalid directory name %q", subDir.Name)
-			}
-
-			kd.Dirs = append(kd.Dirs, subDir.Name)
-
-			// Prepend the parent directory's name so that we can insert the node with its full path into the trie.
-			subDir.Name = filepath.ToSlash(filepath.Join(dirNode.Name, subDir.Name))
-			dirQueue = append(dirQueue, subDir)
-		}
-
-		// Add the directory to the trie. The root directory uses the empty key;
-		// all other directory names get a trailing slash so that we can prefix-
-		// match paths safely in the trie later.
-		key := dirNode.Name
+		// Add the directory to the trie. The root directory uses the empty
+		// key; all other directory names get a trailing slash so that we can
+		// prefix-match paths safely in the trie later.
+		key := q.path
 		if key != "" {
-			key = filepath.ToSlash(key) + "/"
+			key += "/"
 		}
-		if _, didUpdate := trieBuilder.Insert([]byte(key), &kd); didUpdate {
-			return nil, invalidActionErrorf("duplicate directory name in tree %q", dirNode.Name)
+		if _, didUpdate := trieBuilder.Insert([]byte(key), kd); didUpdate {
+			return nil, invalidActionErrorf("duplicate directory name in tree %q", q.path)
 		}
 	}
 
@@ -601,24 +641,15 @@ func invalidBlobError(err error) error {
 	return err
 }
 
-// invalidDirectoryBlobError returns an *InvalidActionError that names the
-// input directory at path, or the input root if path is "", if err, the error
-// from reading the directory's blob, is or wraps a
-// *blobstore.MalformedBlobError: the blob isn't a valid Directory message. It
-// returns nil for any other error, such as a failure to read the CAS.
-func invalidDirectoryBlobError(path string, err error) error {
-	// Find the cause that the client can fix.
-	merr, ok := errors.AsType[*blobstore.MalformedBlobError](err)
-	if !ok {
-		return nil
-	}
-
-	// Name the directory by its path: its digest doesn't tell the user
-	// which directory of the tree is broken.
+// inputDirectoryError wraps err, an error about the input directory at path,
+// so that it names the directory by its path, or as the input root if path
+// is "". A digest wouldn't tell the user which directory of the tree is
+// invalid.
+func inputDirectoryError(path string, err error) error {
 	if path == "" {
-		return invalidActionErrorf("input root: %v", merr)
+		return fmt.Errorf("input root: %w", err)
 	}
-	return invalidActionErrorf("directory %q: %v", path, merr)
+	return fmt.Errorf("directory %q: %w", path, err)
 }
 
 // IsAbsSymlinkTarget reports whether target is an absolute symlink target

@@ -789,7 +789,7 @@ func TestLoadActionMetadata_DefersInputTree(t *testing.T) {
 	}
 
 	// Load the input tree and check that the output is recorded in Action.Outputs.
-	if err := ka.LoadInputTree(cas); err != nil {
+	if err := ka.LoadInputTree(cas, nil); err != nil {
 		t.Fatalf("LoadInputTree: %v", err)
 	}
 	trie := ka.InputTrie
@@ -802,7 +802,7 @@ func TestLoadActionMetadata_DefersInputTree(t *testing.T) {
 	}
 
 	// Load it again, which keeps the loaded tree.
-	if err := ka.LoadInputTree(cas); err != nil {
+	if err := ka.LoadInputTree(cas, nil); err != nil {
 		t.Fatalf("second LoadInputTree: %v", err)
 	}
 	if ka.InputTrie != trie {
@@ -856,7 +856,7 @@ func TestLoadInputTree_Errors(t *testing.T) {
 
 			// Check that loading the input tree fails every time.
 			for i := range 2 {
-				err := ka.LoadInputTree(cas)
+				err := ka.LoadInputTree(cas, nil)
 				if tc.missingRoot || tc.missingFile {
 					if _, ok := errors.AsType[*blobstore.MissingBlobsError](err); !ok {
 						t.Errorf("LoadInputTree call %d: err = %v, want a *blobstore.MissingBlobsError", i+1, err)

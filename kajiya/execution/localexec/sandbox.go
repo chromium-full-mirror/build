@@ -5,6 +5,8 @@
 package localexec
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -88,14 +90,14 @@ type Sandbox struct {
 	recorder *AccessRecorder
 }
 
-// Id returns a unique identifier for the mount point of a directory. This is used to construct
-// mount paths in the overlay filesystem. We use the address of the directory as the identifier,
-// because it's unique, cheap to compute, deterministic, and short enough to be used as a filename.
-// It is not visible to the action itself, and the sandbox is deleted after each action, so it
-// doesn't matter that these IDs aren't stable across Kajiya invocations.
-func mountID(dir *model.KajiyaDirectory) string {
-	// Drop the "0x". It's cleaner.
-	return fmt.Sprintf("%p", dir)[2:]
+// mountID returns the name of the upper and work directories of the overlay
+// that NestedOverlayFS mounts for the input directory with trie key k. It is
+// a hash of k, because k contains slashes and can be longer than a file name
+// may be. Don't derive it from the *model.KajiyaDirectory: a
+// model.DirectoryCache gives all paths with the same content the same one.
+func mountID(k string) string {
+	sum := sha256.Sum256([]byte(k))
+	return hex.EncodeToString(sum[:16])
 }
 
 // Prepare creates the directories and files in the sandbox for the given DirectoryTrie.
@@ -183,11 +185,11 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 			case NestedOverlayFS:
 				mntTarget := path.Join(inputRootMount, string(k))
 				mntLowerDir := sb.trees.Path(sb.digestFn, dir.Digest)
-				mntUpperDir := filepath.Join(sb.overlayUpperDir, mountID(dir))
+				mntUpperDir := filepath.Join(sb.overlayUpperDir, mountID(string(k)))
 				if err = os.Mkdir(mntUpperDir, 0755); err != nil {
 					return true
 				}
-				mntWorkDir := filepath.Join(sb.overlayWorkDir, mountID(dir))
+				mntWorkDir := filepath.Join(sb.overlayWorkDir, mountID(string(k)))
 				if err = os.Mkdir(mntWorkDir, 0755); err != nil {
 					return true
 				}
@@ -376,15 +378,15 @@ func (sb *Sandbox) walkMerkleTree(path, pathFromWorkDir string, seen map[digest.
 // directory k of the input root. Each sandbox strategy keeps writable files
 // in a different place: Files in the sandbox directory, OverlayFS and FuseFS
 // in the shared overlay upper directory, and NestedOverlayFS in the upper
-// directory of the overlay mounted for dir.
-func (sb *Sandbox) outputFullPath(k string, dir *model.KajiyaDirectory, name string) string {
+// directory of the overlay mounted for k.
+func (sb *Sandbox) outputFullPath(k, name string) string {
 	switch sb.strategy {
 	case Files:
 		return filepath.Join(sb.sandboxDir, k, name)
 	case OverlayFS, FuseFS:
 		return filepath.Join(sb.overlayUpperDir, k, name)
 	case NestedOverlayFS:
-		return filepath.Join(sb.overlayUpperDir, mountID(dir), name)
+		return filepath.Join(sb.overlayUpperDir, mountID(k), name)
 	}
 	return ""
 }
@@ -410,11 +412,10 @@ func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.Action
 	// the same order every time.
 	var violations []*errpb.PreconditionFailure_Violation
 	for _, k := range slices.Sorted(maps.Keys(action.Outputs)) {
-		dir, _ := action.InputTrie.Get([]byte(k))
 		for _, outputPath := range action.Outputs[k] {
 			// Locate the output on disk and relative to the working
 			// directory.
-			fullPath := sb.outputFullPath(k, dir, outputPath.Name)
+			fullPath := sb.outputFullPath(k, outputPath.Name)
 			pathFromWorkDir, err := filepath.Rel(action.WorkingDir, filepath.Join(k, outputPath.Name))
 			if err != nil {
 				slog.Error("failed to get relative path", "error", err)

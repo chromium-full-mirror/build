@@ -61,6 +61,11 @@ type Service struct {
 	// execution did; see ServiceOptions.SimulateExecutionTime.
 	simulateExecutionTime bool
 
+	// inputDirs keeps parsed input directories for the actions to share.
+	// Input roots differ between most actions, but the directories below
+	// them mostly don't.
+	inputDirs *model.DirectoryCache
+
 	// trackers maps the names ("operations/<uuid>") of running operations and
 	// up to maxCompletedOps recently completed ones to their *opTracker.
 	trackers trackerStore
@@ -137,6 +142,7 @@ func NewService(ctx context.Context, executor ExecutorInterface, ac *actioncache
 		sem:                   semaphore.NewWeighted(int64(parallelism)),
 		config:                cfg,
 		simulateExecutionTime: opts.SimulateExecutionTime,
+		inputDirs:             model.NewDirectoryCache(),
 		workRoot:              ctx,
 	}, nil
 }
@@ -289,10 +295,12 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 				err = mberr.Status().Err()
 			} else if verr, ok := errors.AsType[*model.OutputShapeViolationError](err); ok {
 				err = formatOutputShapeViolationError(verr)
-			} else if iaerr, ok := errors.AsType[*model.InvalidActionError](err); ok {
+			} else if _, ok := errors.AsType[*model.InvalidActionError](err); ok {
 				// Client-supplied Action/Command was malformed or unsupported on
-				// this server. Use InvalidArgument so clients do not retry.
-				err = status.Error(codes.InvalidArgument, iaerr.Error())
+				// this server. Use InvalidArgument so clients do not retry, and
+				// keep the context that wraps the error, such as the path of
+				// an invalid input directory.
+				err = status.Error(codes.InvalidArgument, err.Error())
 			} else if _, ok := status.FromError(err); !ok {
 				// Any error that reaches this point and is not already a gRPC status is an
 				// unexpected internal error and not due to client input. We wrap it in a
@@ -405,7 +413,7 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 		}
 
 		// Load the action's input tree.
-		if err := action.LoadInputTree(s.cas); err != nil {
+		if err := action.LoadInputTree(s.cas, s.inputDirs); err != nil {
 			return nil, err
 		}
 

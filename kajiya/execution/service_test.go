@@ -1829,6 +1829,41 @@ func TestExecuteInvalidActionOrCommandBlob(t *testing.T) {
 	}
 }
 
+// TestExecuteInvalidInputDirectoryNamesPath checks that an action with an
+// invalid directory in its input tree fails with INVALID_ARGUMENT, and that
+// the status message names the directory's path.
+func TestExecuteInvalidInputDirectoryNamesPath(t *testing.T) {
+	// Store an action whose input directory src has a symlink with an
+	// absolute target, which Kajiya rejects.
+	client, cas := startTestService(t, &recordingExecutor{})
+	put := func(m proto.Message) *repb.Digest {
+		t.Helper()
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatalf("proto.Marshal: %v", err)
+		}
+		return putBlob(t, cas, b)
+	}
+	src := put(&repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "link", Target: "/etc/passwd"}}})
+	action := put(&repb.Action{
+		CommandDigest:   put(&repb.Command{Arguments: []string{"/bin/true"}}),
+		InputRootDigest: put(&repb.Directory{Directories: []*repb.DirectoryNode{{Name: "src", Digest: src}}}),
+	})
+
+	// Run the action, and check the status of the ExecuteResponse.
+	stream, err := client.Execute(t.Context(), &repb.ExecuteRequest{ActionDigest: action})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	st := executeStatus(t, drainToDone(t, stream))
+	if got, want := st.Code(), codes.InvalidArgument; got != want {
+		t.Fatalf("ExecuteResponse.status code = %v, want %v (%v)", got, want, st)
+	}
+	if got, want := st.Message(), `directory "src"`; !strings.Contains(got, want) {
+		t.Errorf("ExecuteResponse.status message = %q, want it to contain %q", got, want)
+	}
+}
+
 // TestFinishedOperationExpires checks that WaitExecution and GetOperation find
 // a finished operation until completedOpTTL after it finished, and report
 // NotFound afterwards.
