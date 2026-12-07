@@ -198,6 +198,13 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 					return true
 				}
 
+				// Create the parent directories of the declared outputs in
+				// this directory's upper layer. The lower layer is a shared
+				// tree that actions must not change.
+				if err = CreateOutputDirectories(mntUpperDir, dir); err != nil {
+					return true
+				}
+
 				sb.nsjailMounts = append(
 					sb.nsjailMounts,
 					fmt.Sprintf(`mount { src: "overlay" dst: %q fstype: "overlay" options: %q rw: true }`,
