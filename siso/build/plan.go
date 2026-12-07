@@ -242,6 +242,14 @@ type targetInfo struct {
 	criticalPathWeight int
 }
 
+// edgeReleaser is an optional interface of Graph.
+type edgeReleaser interface {
+	// ReleaseEdges releases the Edges returned by Graph.Edge, which
+	// are no longer needed once scheduling has finished. Graph.Edge
+	// must still report ErrDuplicateStep for a released edge.
+	ReleaseEdges()
+}
+
 // plan maintains which step to execute next.
 type plan struct {
 	mu     sync.Mutex
@@ -867,6 +875,9 @@ func (s *scheduler) finish(ctx context.Context, started time.Time, graph Graph) 
 		s.plan.waits[i] = s.plan.targets[i].waits
 	}
 	s.plan.targets = nil
+	if r, ok := graph.(edgeReleaser); ok {
+		r.ReleaseEdges()
+	}
 
 	s.plan.pushReadyUnlocked()
 	nready := len(s.plan.q) + len(s.plan.ready)

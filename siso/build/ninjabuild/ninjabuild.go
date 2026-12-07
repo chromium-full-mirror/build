@@ -44,6 +44,9 @@ var (
 type Graph struct {
 	fname string
 
+	// visited records the ninja edges that Edge returned a build.Edge
+	// for, to detect duplicate steps. ReleaseEdges sets the values to
+	// nil when scheduling is done, so the key set stays.
 	visited map[*ninjautil.Edge]*build.Edge
 
 	globals *globals
@@ -744,7 +747,7 @@ func (g *Graph) Edge(ctx context.Context, target build.Target, next build.StepDe
 	if !ok {
 		return nil, build.ErrTargetIsSource
 	}
-	v := g.visited[edge]
+	v, seen := g.visited[edge]
 	if v != nil {
 		return v, build.ErrDuplicateStep
 	}
@@ -780,7 +783,22 @@ func (g *Graph) Edge(ctx context.Context, target build.Target, next build.StepDe
 		Validations: validations,
 	}
 	g.visited[edge] = edgeStepDef
+	if seen {
+		// An earlier build visited the edge. A later visit of an
+		// ignored target in this build needs the Edge.
+		return edgeStepDef, build.ErrDuplicateStep
+	}
 	return edgeStepDef, nil
+}
+
+// ReleaseEdges releases the build.Edges (and their StepDefs) that Edge
+// returned, while keeping which ninja edges were visited. The scheduler
+// calls it when it has finished scheduling, so the StepDefs of finished
+// steps can be collected during the build.
+func (g *Graph) ReleaseEdges() {
+	for e := range g.visited {
+		g.visited[e] = nil
+	}
 }
 
 // InputDeps returns input deps.

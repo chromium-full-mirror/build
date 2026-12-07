@@ -9,6 +9,14 @@ import (
 	"time"
 )
 
+// releasingGraph records whether ReleaseEdges was called.
+type releasingGraph struct {
+	classifyGraph
+	released bool
+}
+
+func (g *releasingGraph) ReleaseEdges() { g.released = true }
+
 // TestPlan_FinishedStepsAreCollectable checks that the plan doesn't keep
 // finished steps alive: neither through the scheduling-only target table
 // nor through the waits of a completed target, where a step that waits for
@@ -21,7 +29,7 @@ func TestPlan_FinishedStepsAreCollectable(t *testing.T) {
 		tB
 		tC
 	)
-	g := classifyGraph{paths: map[Target]string{
+	g := &releasingGraph{paths: map[Target]string{
 		tA: "out/Default/a",
 		tB: "out/Default/b",
 		tC: "out/Default/c",
@@ -50,6 +58,9 @@ func TestPlan_FinishedStepsAreCollectable(t *testing.T) {
 	sched.addStep(ctx, c, g, tC)
 	if err := sched.finish(ctx, time.Now(), g); err != nil {
 		t.Fatalf("sched.finish()=%v; want nil", err)
+	}
+	if !g.released {
+		t.Errorf("finish didn't call graph.ReleaseEdges")
 	}
 	p := sched.plan
 
