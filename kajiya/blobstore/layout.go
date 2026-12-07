@@ -43,8 +43,9 @@ func EnsureFunctionRoots(dataDir string, fns []digest.Function, sharded bool) (m
 }
 
 // EnsureLayout creates the necessary directory structure for a hash-addressed
-// storage. Existing blobs (file names of exactly hexLen hex chars) are migrated
-// without data loss. Returns the number of blobs moved during migration (if any).
+// storage. Existing blobs (file names of exactly hexLen hex chars, with or
+// without exeSuffix) are migrated without data loss. Returns the number of
+// blobs moved during migration (if any).
 func EnsureLayout(dataDir string, sharded bool, hexLen int) (moved int, err error) {
 	var layout string
 	if sharded {
@@ -253,7 +254,10 @@ func SkipStrayFile(path, name string, hexLen int) (stray bool, err error) {
 	return true, nil
 }
 
+// looksLikeBlobName reports whether name is a blob's file name: hexLen hex
+// chars, optionally followed by exeSuffix.
 func looksLikeBlobName(name string, hexLen int) bool {
+	name = strings.TrimSuffix(name, exeSuffix)
 	if len(name) != hexLen {
 		return false
 	}

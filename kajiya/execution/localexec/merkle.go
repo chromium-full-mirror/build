@@ -65,6 +65,12 @@ func materializeDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Fu
 		}
 	}
 
+	// Finally, make the directory 0755. It may have any initial mode, such as
+	// 0700 for a directory from the tree repository.
+	if err := os.Chmod(path, 0755); err != nil {
+		return fmt.Errorf("failed to set mode: %w", err)
+	}
+
 	return nil
 }
 
@@ -99,9 +105,13 @@ func MaterializeFile(cas *blobstore.ContentAddressableStorage, fn digest.Functio
 }
 
 // materializeFile puts the file f from the CAS at filePath with f's mode. It
-// calls place with the blob's file.
+// calls place with a CAS file that has the mode.
 func materializeFile(cas *blobstore.ContentAddressableStorage, fn digest.Function, filePath string, f model.KajiyaFile, place func(source, destination string) error) error {
-	src := cas.Path(fn, f.Digest)
+	// Find a CAS file with the mode and place it.
+	src, err := cas.InputPath(fn, f.Digest, f.Executable)
+	if err != nil {
+		return fmt.Errorf("failed to find file in CAS: %w", err)
+	}
 	if err := place(src, filePath); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			if _, statErr := os.Lstat(src); errors.Is(statErr, fs.ErrNotExist) {
@@ -110,12 +120,5 @@ func materializeFile(cas *blobstore.ContentAddressableStorage, fn digest.Functio
 		}
 		return fmt.Errorf("failed to materialize file from CAS: %w", err)
 	}
-
-	if f.Executable {
-		if err := os.Chmod(filePath, f.Mode()); err != nil {
-			return fmt.Errorf("failed to set mode: %w", err)
-		}
-	}
-
 	return nil
 }

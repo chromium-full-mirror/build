@@ -40,7 +40,7 @@ func TestTreeRepositoryDigestFunctionNamespacing(t *testing.T) {
 	// One file digest, two different contents: plant them directly at each
 	// function's CAS path so a mixed-up materialization is observable.
 	contents := map[digest.Function]string{
-		digest.SHA256: "content-sha256\n",
+		digest.SHA256: "content-sha256-val\n",
 		sha256treeFn:  "content-sha256tree\n",
 	}
 	fileDigest := digest.Digest{Hash: strings.Repeat("ab", 32), SizeBytes: int64(len(contents[digest.SHA256]))}

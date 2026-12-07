@@ -7,6 +7,7 @@ package localexec
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"go.chromium.org/build/hashigo/digest"
@@ -45,8 +46,8 @@ func newCASWithBlob(t *testing.T, payload []byte) (*blobstore.ContentAddressable
 }
 
 // TestCopyDirectory_PrivateInputs checks that copyDirectory gives every input
-// file, plain or executable, its own inode, so that an action that changes it
-// changes neither the CAS nor another sandbox.
+// file, plain or executable, its own inode with the input's mode, so that an
+// action that changes it changes neither the CAS nor another sandbox.
 func TestCopyDirectory_PrivateInputs(t *testing.T) {
 	// Copy a blob as a plain and an executable input into two directories.
 	cas, d := newCASWithBlob(t, []byte("original"))
@@ -66,12 +67,17 @@ func TestCopyDirectory_PrivateInputs(t *testing.T) {
 		t.Fatalf("Stat: %v", err)
 	}
 
-	// Check that each input has its own inode.
+	// Check that each input has its own inode and its mode.
 	for _, f := range dir.Files {
 		p := filepath.Join(roots[0], f.Name)
 		for _, other := range []string{filepath.Join(roots[1], f.Name), blob} {
 			if sameFile(t, p, other) {
 				t.Errorf("%s shares its inode with %s", p, other)
+			}
+		}
+		if runtime.GOOS != "windows" {
+			if got, want := lstatMode(t, p), f.Mode(); got != want {
+				t.Errorf("%s has mode %v, want %v", f.Name, got, want)
 			}
 		}
 	}

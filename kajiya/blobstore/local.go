@@ -6,6 +6,7 @@ package blobstore
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -199,10 +201,17 @@ func (c *ContentAddressableStorage) validateRoot(ctx context.Context, g *errgrou
 		default:
 		}
 
-		// Skip files whose name is not a valid digest of the expected length;
-		// delete leftover temporary files from a crashed write.
-		if stray, err := SkipStrayFile(path, d.Name(), hexLen); err != nil || stray {
+		// Skip files whose name is not a valid digest of the expected length,
+		// with or without exeSuffix; delete leftover temporary files from a
+		// crashed write.
+		name, exe := strings.CutSuffix(d.Name(), exeSuffix)
+		if stray, err := SkipStrayFile(path, name, hexLen); err != nil || stray {
 			return err
+		}
+
+		// Leave executable copies out of the stats and the hash check.
+		if exe {
+			return nil
 		}
 
 		// Keep stats about the found blobs.
@@ -366,10 +375,7 @@ func (c *ContentAddressableStorage) Put(fn digest.Function, data []byte) (digest
 		}
 
 		// Add the file to the CAS.
-		if err := fileio.WriteFile(c.Path(fn, d), data, 0o600); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		return nil, fileio.WriteFile(c.Path(fn, d), data, 0o644)
 	})
 	return d, err
 }
@@ -384,7 +390,7 @@ func (c *ContentAddressableStorage) Adopt(fn digest.Function, d digest.Digest, s
 		}
 
 		// Move the file into the CAS.
-		return nil, os.Rename(srcPath, c.Path(fn, d))
+		return nil, c.installStagedAt(srcPath, c.Path(fn, d))
 	})
 	if err != nil {
 		return err
@@ -395,6 +401,59 @@ func (c *ContentAddressableStorage) Adopt(fn digest.Function, d digest.Digest, s
 		return err
 	}
 	return nil
+}
+
+// installStagedAt installs the regular file at srcPath to dst with mode 0644,
+// cloning instead of chmodding if the inode has other hardlinks.
+func (c *ContentAddressableStorage) installStagedAt(srcPath, dst string) error {
+	// Reject anything but a regular file. os.Chmod follows a symlink to its
+	// target, which can be any file on the host.
+	fi, err := os.Lstat(srcPath)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("can't store %s in the CAS: not a regular file", srcPath)
+	}
+
+	// Move a file that has the mode as is.
+	if !unixModes || fi.Mode() == 0o644 {
+		return os.Rename(srcPath, dst)
+	}
+
+	// Fix the mode of a private inode before it becomes visible in the CAS.
+	if n, ok := fileio.LinkCount(fi); ok && n == 1 {
+		if err := os.Chmod(srcPath, 0o644); err != nil {
+			return err
+		}
+		return os.Rename(srcPath, dst)
+	}
+
+	// Install a copy of a shared inode, whose other links keep their mode.
+	return installClone(srcPath, dst, 0o644)
+}
+
+// installClone installs a clone of the file at srcPath with the given mode at
+// dst, replacing any existing file. It clones the file to a temporary file next
+// to dst and renames it, so dst never has another mode.
+func installClone(srcPath, dst string, mode fs.FileMode) (err error) {
+	// Clone the file to a new temporary path, removed again unless it
+	// becomes dst.
+	tmp := filepath.Join(filepath.Dir(dst), "tmp_"+rand.Text())
+	if err := fileio.Clone(srcPath, tmp); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			os.Remove(tmp)
+		}
+	}()
+
+	// Set its mode and move it into place.
+	if err = os.Chmod(tmp, mode); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
 }
 
 // LinkTo creates a hardlink `path` of the file with digest `d` in the CAS.
@@ -411,10 +470,16 @@ func (c *ContentAddressableStorage) LinkTo(fn digest.Function, d digest.Digest, 
 // Delete removes a file with digest d from the CAS.
 func (c *ContentAddressableStorage) Delete(fn digest.Function, d digest.Digest) error {
 	p := c.Path(fn, d)
-	err := os.Remove(p)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+
+	// Remove the executable copy before the canonical blob so a failure cannot
+	// leave an orphaned .exe that InputPath would still serve.
+	if err := os.Remove(p + exeSuffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	_ = os.Remove(c.splitPath(fn, d))
+
 	return nil
 }
