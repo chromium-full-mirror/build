@@ -947,6 +947,51 @@ func TestBatchOperations(t *testing.T) {
 	}
 }
 
+// TestReadWrongSizeIsNotFound checks that reads of a stored blob's hash with
+// another size report the blob as missing.
+func TestReadWrongSizeIsNotFound(t *testing.T) {
+	ctx := t.Context()
+	bsClient, casClient := setupTest(ctx, t, server.Config{})
+
+	// Store a blob.
+	blobs, digests := randomBlobs(t, 100, 1)
+	resp, err := casClient.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{
+		Requests: []*repb.BatchUpdateBlobsRequest_Request{{Digest: digests[0], Data: blobs[0]}},
+	})
+	if err != nil {
+		t.Fatalf("BatchUpdateBlobs: %v", err)
+	}
+	if got, want := codes.Code(resp.Responses[0].Status.Code), codes.OK; got != want {
+		t.Fatalf("BatchUpdateBlobs status = %v, want %v", got, want)
+	}
+
+	for _, size := range []int64{99, 101} {
+		wrong := &repb.Digest{Hash: digests[0].Hash, SizeBytes: size}
+
+		// Read it with ByteStream.
+		stream, err := bsClient.Read(ctx, &bspb.ReadRequest{
+			ResourceName: fmt.Sprintf("test-instance/blobs/%s/%d", wrong.Hash, wrong.SizeBytes),
+		})
+		if err == nil {
+			_, err = stream.Recv()
+		}
+		if got, want := status.Code(err), codes.NotFound; got != want {
+			t.Errorf("Read of size %d: code = %v, want %v (error: %v)", size, got, want, err)
+		}
+
+		// Read it with BatchReadBlobs.
+		readResp, err := casClient.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{
+			Digests: []*repb.Digest{wrong},
+		})
+		if err != nil {
+			t.Fatalf("BatchReadBlobs: %v", err)
+		}
+		if got, want := codes.Code(readResp.Responses[0].Status.Code), codes.NotFound; got != want {
+			t.Errorf("BatchReadBlobs of size %d: code = %v, want %v", size, got, want)
+		}
+	}
+}
+
 // TestBatchOperationsZstd verifies BatchUpdateBlobs and BatchReadBlobs with
 // zstd compression, ensuring that compressed batch uploads are stored correctly
 // and can be read back with the zstd compressor field set in the response.
