@@ -66,6 +66,10 @@ type entry struct {
 	isChanged bool
 	// isMissingChecked indicates the file is checked in ForgetMissings.
 	isMissingChecked bool
+	// inPlace allows flushing buf by creating the file in place,
+	// without a temp file and rename, when it doesn't exist on disk.
+	// Set by WriteFileInPlace.
+	inPlace bool
 
 	target string // symlink.
 
@@ -668,8 +672,7 @@ func (e *entry) flushRegularFile(ctx context.Context, fname string, osfs *osfs.O
 		clog.Infof(ctx, "flush %s: empty file", fname)
 		err = osfs.WriteFile(ctx, fname, nil, 0644)
 	case len(e.buf) > 0:
-		clog.Infof(ctx, "flush %s from embedded buf", fname)
-		err = writeFileAtomic(ctx, fname, osfs, e.buf, e.mode, removeReason)
+		err = e.flushBuf(ctx, fname, osfs, removeReason)
 	case d.IsZero():
 		return fmt.Errorf("no data: retrieve %s: ", fname)
 	case removeReason == "" && e.isSourceFile(osfs, fname):
@@ -746,6 +749,21 @@ func flushRemoveReason(fi os.FileInfo) string {
 func (e *entry) isSourceFile(osfs *osfs.OSFS, fname string) bool {
 	lsrc, ok := osfs.AsFileSource(e.src)
 	return ok && lsrc.Fname == fname
+}
+
+// flushBuf writes e.buf to fname. For an inPlace entry, it creates fname
+// directly if it doesn't exist, which saves creating a temp file and
+// renaming it. Otherwise it writes fname atomically.
+func (e *entry) flushBuf(ctx context.Context, fname string, osfs *osfs.OSFS, removeReason string) error {
+	if e.inPlace {
+		err := osfs.CreateFile(ctx, fname, e.buf, e.mode)
+		if !errors.Is(err, fs.ErrExist) {
+			clog.Infof(ctx, "flush %s from embedded buf in place: %v", fname, err)
+			return err
+		}
+	}
+	clog.Infof(ctx, "flush %s from embedded buf", fname)
+	return writeFileAtomic(ctx, fname, osfs, e.buf, e.mode, removeReason)
 }
 
 // writeFileAtomic writes data to fname via a temp file and rename, so a

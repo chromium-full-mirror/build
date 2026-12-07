@@ -935,6 +935,20 @@ func (hfs *HashFS) ReadFile(ctx context.Context, root string, fname path.Path) (
 
 // WriteFile writes a contents in root/fname with mtime and cmdhash, edgehash.
 func (hfs *HashFS) WriteFile(ctx context.Context, root string, fname path.Path, b []byte, isExecutable bool, mtime time.Time, cmdhash, edgehash []byte) error {
+	return hfs.writeFile(ctx, root, fname, b, isExecutable, mtime, cmdhash, edgehash, false)
+}
+
+// WriteFileInPlace is like WriteFile, but when the file is flushed and
+// doesn't exist on disk yet, it is created in place instead of via a
+// temp file and rename. A reader may see the file partially written,
+// and a crash may leave it partially written, so use it only for files
+// that no other process reads while siso flushes them and that siso
+// rewrites when needed, such as response files.
+func (hfs *HashFS) WriteFileInPlace(ctx context.Context, root string, fname path.Path, b []byte, isExecutable bool, mtime time.Time, cmdhash, edgehash []byte) error {
+	return hfs.writeFile(ctx, root, fname, b, isExecutable, mtime, cmdhash, edgehash, true)
+}
+
+func (hfs *HashFS) writeFile(ctx context.Context, root string, fname path.Path, b []byte, isExecutable bool, mtime time.Time, cmdhash, edgehash []byte, inPlace bool) error {
 	ctx, span := trace.NewSpan(ctx, "write-file")
 	defer span.Close(nil)
 	if log.V(1) {
@@ -958,6 +972,7 @@ func (hfs *HashFS) WriteFile(ctx context.Context, root string, fname path.Path, 
 		src:         data,
 		d:           data.Digest(),
 		buf:         b,
+		inPlace:     inPlace,
 		cmdhash:     cmdhash,
 		edgehash:    edgehash,
 		updatedTime: time.Now(),

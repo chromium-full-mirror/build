@@ -47,7 +47,9 @@ func (b *Builder) setupRSP(ctx context.Context, step *Step) error {
 			}
 		}
 	}
-	err := b.hashFS.WriteFile(ctx, step.cmd.WorkspaceRoot, path.New(rsp), content, false, time.Now(), nil, nil)
+	// The rsp file is written before the cmd runs and rewritten by
+	// every run, so it doesn't need an atomic write when created.
+	err := b.hashFS.WriteFileInPlace(ctx, step.cmd.WorkspaceRoot, path.New(rsp), content, false, time.Now(), nil, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create rsp %s: %w", rsp, err)
 	}

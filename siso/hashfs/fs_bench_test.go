@@ -70,29 +70,38 @@ func BenchmarkFlushBuf(b *testing.B) {
 				}
 			}
 		})
-		b.Run(fmt.Sprintf("create/%dB", size), func(b *testing.B) {
-			dir := b.TempDir()
-			fname := filepath.Join(dir, "out.bin")
-			mtime := time.Now()
-			b.ReportAllocs()
-			i := 0
-			for b.Loop() {
-				buf := make([]byte, size)
-				copy(buf, base)
-				buf[0] = byte(i)
-				mtime = mtime.Add(time.Second)
-				i++
-				if err := newEntry(fname, buf, mtime).flush(ctx, fname, ofs, time.Minute); err != nil {
-					b.Fatal(err)
-				}
-				// Remove so the next iteration is a fresh create. This cost is
-				// constant across baseline/patched runs, so benchstat's delta
-				// still isolates the added rename.
-				if err := os.Remove(fname); err != nil {
-					b.Fatal(err)
-				}
+		for _, inPlace := range []bool{false, true} {
+			name := "create"
+			if inPlace {
+				// as WriteFileInPlace, used for rsp files.
+				name = "create-inplace"
 			}
-		})
+			b.Run(fmt.Sprintf("%s/%dB", name, size), func(b *testing.B) {
+				dir := b.TempDir()
+				fname := filepath.Join(dir, "out.bin")
+				mtime := time.Now()
+				b.ReportAllocs()
+				i := 0
+				for b.Loop() {
+					buf := make([]byte, size)
+					copy(buf, base)
+					buf[0] = byte(i)
+					mtime = mtime.Add(time.Second)
+					i++
+					e := newEntry(fname, buf, mtime)
+					e.inPlace = inPlace
+					if err := e.flush(ctx, fname, ofs, time.Minute); err != nil {
+						b.Fatal(err)
+					}
+					// Remove so the next iteration is a fresh create. This cost is
+					// constant across baseline/patched runs, so benchstat's delta
+					// still isolates the added rename.
+					if err := os.Remove(fname); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }
 

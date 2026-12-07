@@ -261,6 +261,35 @@ func (ofs *OSFS) WriteFile(ctx context.Context, name string, data []byte, perm f
 	return err
 }
 
+// CreateFile creates a new file name with data. Unlike WriteFile, it
+// fails with fs.ErrExist if name already exists, so it never truncates
+// or writes through an existing file or hardlink. If writing fails, the
+// partially written file is removed.
+func (ofs *OSFS) CreateFile(ctx context.Context, name string, data []byte, perm fs.FileMode) error {
+	started := time.Now()
+	err := createFile(name, data, perm)
+	ofs.WriteDone(len(data), err)
+	if dur := time.Since(started); dur > 1*time.Minute {
+		logSlow(ctx, name, dur, err)
+	}
+	return err
+}
+
+func createFile(name string, data []byte, perm fs.FileMode) error {
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(name)
+	}
+	return err
+}
+
 type measuringReader struct {
 	r io.Reader
 
