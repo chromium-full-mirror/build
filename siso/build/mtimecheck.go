@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"sync"
 	"time"
 
 	log "github.com/golang/glog"
@@ -19,6 +18,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/sync/shardmap"
 )
 
 type targetState struct {
@@ -31,7 +31,7 @@ type targetState struct {
 // (DirTargetPath) so a directory artifact stored as "gen/" and looked up as
 // "gen" (or vice versa) always meet under the same key.
 type targetMap struct {
-	m sync.Map
+	m shardmap.Map[string, targetState]
 }
 
 func (t *targetMap) Store(target string, st targetState) {
@@ -43,11 +43,7 @@ func (t *targetMap) StoreIfMissing(target string, st targetState) {
 }
 
 func (t *targetMap) Load(target string) (targetState, bool) {
-	v, ok := t.m.Load(DirTargetPath(target))
-	if !ok {
-		return targetState{}, false
-	}
-	return v.(targetState), true
+	return t.m.Load(DirTargetPath(target))
 }
 
 // needToRun checks whether step needs to run or not.

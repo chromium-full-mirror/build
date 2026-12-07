@@ -8,10 +8,12 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"sync"
+	"runtime"
+	"strings"
 
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/sync/shardmap"
 )
 
 // Path manages paths used by the build.
@@ -22,7 +24,7 @@ type Path struct {
 	// Symbol table for seen paths.
 	intern symtab
 	// Stores paths converted from out dir relative to workspace relative.
-	m sync.Map
+	m shardmap.Map[string, string]
 }
 
 // NewPath returns new path for the build.
@@ -83,9 +85,13 @@ func (p *Path) FromRelative(s string) (string, error) {
 	if s == "" {
 		return "", nil
 	}
-	v, ok := p.m.Load(s)
-	if ok {
-		return v.(string), nil
+	if (p.BaseDir == "." || p.BaseDir == "") && runtime.GOOS != "windows" && isCleanRel(s) {
+		// filepath.Join(p.BaseDir, s) is s. Don't keep the same
+		// string in both p.m and p.intern.
+		return p.intern.Intern(s), nil
+	}
+	if v, ok := p.m.Load(s); ok {
+		return v, nil
 	}
 	if filepath.IsAbs(s) {
 		rel, err := filepath.Rel(p.WorkspaceRoot, s)
@@ -98,12 +104,34 @@ func (p *Path) FromRelative(s string) (string, error) {
 			return s, nil
 		}
 		pp := p.intern.Intern(filepath.ToSlash(rel))
-		v, _ = p.m.LoadOrStore(s, pp)
-		return v.(string), nil
+		v, _ := p.m.LoadOrStore(s, pp)
+		return v, nil
 	}
 	pp := p.intern.Intern(filepath.ToSlash(filepath.Join(p.BaseDir, s)))
-	v, _ = p.m.LoadOrStore(s, pp)
-	return v.(string), nil
+	v, _ := p.m.LoadOrStore(s, pp)
+	return v, nil
+}
+
+// isCleanRel reports whether s is a relative slash-separated path that
+// path.Clean leaves as is, other than ".", without allocating.
+func isCleanRel(s string) bool {
+	if s == "" || s[0] == '/' {
+		return false
+	}
+	leading := true // in the leading ".." elements.
+	for elem := range strings.SplitSeq(s, "/") {
+		switch elem {
+		case "", ".":
+			return false
+		case "..":
+			if !leading {
+				return false
+			}
+		default:
+			leading = false
+		}
+	}
+	return true
 }
 
 // MaybeToRelative converts from workspace path to base directory

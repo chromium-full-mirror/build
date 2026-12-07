@@ -6,29 +6,26 @@ package build
 
 import (
 	"strings"
-	"sync"
+
+	"go.chromium.org/build/siso/sync/shardmap"
 )
 
 type symtab struct {
 	// Map of string => string, where both key and value are the same.
-	m sync.Map
+	m shardmap.Map[string, string]
 }
 
 func (s *symtab) Lookup(v string) (string, bool) {
-	vv, ok := s.m.Load(v)
-	if !ok {
-		return "", false
-	}
-	return vv.(string), true
+	return s.m.Load(v)
 }
 
 func (s *symtab) Intern(v string) string {
 	if vv, ok := s.m.Load(v); ok {
-		return vv.(string)
+		return vv
 	}
 	v = strings.Clone(v)
 	vv, _ := s.m.LoadOrStore(v, v)
-	return vv.(string)
+	return vv
 }
 
 // InternSlice returns a copy of list with its strings interned, except
@@ -42,7 +39,7 @@ func (s *symtab) InternSlice(list []string, maxLen int) []string {
 		}
 		vv, ok := s.m.Load(v)
 		if ok {
-			ret = append(ret, vv.(string))
+			ret = append(ret, vv)
 			continue
 		}
 		// Make a copy of the string.
@@ -51,7 +48,7 @@ func (s *symtab) InternSlice(list []string, maxLen int) []string {
 		// https://github.com/golang/go/issues/40200
 		v = strings.Clone(v)
 		vv, _ = s.m.LoadOrStore(v, v)
-		ret = append(ret, vv.(string))
+		ret = append(ret, vv)
 	}
 	return ret
 }

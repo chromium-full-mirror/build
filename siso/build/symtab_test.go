@@ -13,12 +13,7 @@ import (
 )
 
 func symtabLen(s *symtab) int {
-	n := 0
-	s.m.Range(func(_, _ any) bool {
-		n++
-		return true
-	})
-	return n
+	return s.m.Len()
 }
 
 func TestSymtabInternSlice(t *testing.T) {

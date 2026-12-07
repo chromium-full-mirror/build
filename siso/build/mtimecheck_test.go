@@ -10,6 +10,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/metrics"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -303,4 +305,49 @@ func BenchmarkDirEffectiveMtime(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkTargetMapStore stores the states of distinct targets, and
+// reports the heap objects and scannable bytes that the map keeps per
+// target.
+func BenchmarkTargetMapStore(b *testing.B) {
+	const n = 100000
+	targets := make([]string, n)
+	for i := range targets {
+		targets[i] = fmt.Sprintf("out/soong/.intermediates/dir%d/file%d.o", i%1000, i)
+	}
+	now := time.Now()
+	fill := func() *targetMap {
+		m := new(targetMap)
+		for _, target := range targets {
+			m.Store(target, targetState{mtime: now})
+		}
+		return m
+	}
+	objects, scan := liveHeap(func() any { return fill() })
+	b.ReportAllocs()
+	for b.Loop() {
+		fill()
+	}
+	b.ReportMetric(objects/n, "objects/target")
+	b.ReportMetric(scan/n, "scanB/target")
+}
+
+// liveHeap returns the number of heap objects and of scannable heap
+// bytes that the value returned by f keeps alive. Call it before other
+// allocations of the benchmark: the runtime's count of small pointer-free
+// objects lags when their spans are reused.
+func liveHeap(f func() any) (objects, scanBytes float64) {
+	read := func() (uint64, uint64) {
+		s := []metrics.Sample{{Name: "/gc/heap/objects:objects"}, {Name: "/gc/scan/heap:bytes"}}
+		metrics.Read(s)
+		return s[0].Value.Uint64(), s[1].Value.Uint64()
+	}
+	runtime.GC()
+	o0, b0 := read()
+	v := f()
+	runtime.GC()
+	o1, b1 := read()
+	runtime.KeepAlive(v)
+	return float64(o1) - float64(o0), float64(b1) - float64(b0)
 }
