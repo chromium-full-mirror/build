@@ -326,6 +326,7 @@ func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.Action
 				slog.Error("failed to get relative path", "error", err)
 				return true
 			}
+			pathFromWorkDir = filepath.ToSlash(pathFromWorkDir)
 
 			var lfi os.FileInfo
 			lfi, err = os.Lstat(fullPath)

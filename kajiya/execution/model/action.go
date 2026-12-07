@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -383,7 +384,7 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 			if !isNodeName(symlink.Name) {
 				return nil, invalidActionErrorf("invalid symlink name %q", symlink.Name)
 			}
-			if filepath.IsAbs(symlink.Target) {
+			if IsAbsSymlinkTarget(symlink.Target) {
 				return nil, invalidActionErrorf("symlink %q points to absolute path %q", symlink.Name, symlink.Target)
 			}
 			if strings.Contains(symlink.Target, "\x00") {
@@ -431,4 +432,10 @@ func treeToTrie(cas *blobstore.ContentAddressableStorage, fn digest.Function, ro
 	}
 
 	return trieBuilder.Commit(), nil
+}
+
+// IsAbsSymlinkTarget reports whether target is an absolute symlink target
+// (rooted with / or \, or carrying a Windows volume name such as C:).
+func IsAbsSymlinkTarget(target string) bool {
+	return path.IsAbs(filepath.ToSlash(target)) || filepath.VolumeName(target) != ""
 }

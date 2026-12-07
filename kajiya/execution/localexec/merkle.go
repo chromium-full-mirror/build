@@ -83,7 +83,7 @@ func CreateOutputDirectories(path string, d *model.KajiyaDirectory) error {
 			continue
 		}
 		// Create all parent directories.
-		parts := strings.Split(outputDir, "/")
+		parts := strings.Split(filepath.ToSlash(outputDir), "/")
 		dirName := ""
 		for _, part := range parts {
 			dirName = filepath.Join(dirName, part)

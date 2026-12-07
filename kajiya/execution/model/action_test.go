@@ -309,6 +309,46 @@ func TestLoadAction_RejectsInvalidNames(t *testing.T) {
 	}
 }
 
+// TestIsAbsSymlinkTarget checks which symlink targets count as absolute,
+// including the Windows forms that only Windows recognizes.
+func TestIsAbsSymlinkTarget(t *testing.T) {
+	for _, tc := range []struct {
+		target string
+		want   bool
+		// windowsOnly marks a target that is absolute only on Windows.
+		windowsOnly bool
+	}{
+		{target: "/etc/passwd", want: true},
+		{target: "a/b", want: false},
+		{target: "../a", want: false},
+		{target: "./a", want: false},
+		{target: `\etc\passwd`, want: true, windowsOnly: true},
+		{target: `C:\x`, want: true, windowsOnly: true},
+		{target: "C:x", want: true, windowsOnly: true},
+		{target: `\\srv\share\x`, want: true, windowsOnly: true},
+		{target: `a\b`, want: false},
+	} {
+		want := tc.want && (!tc.windowsOnly || runtime.GOOS == "windows")
+		if got := IsAbsSymlinkTarget(tc.target); got != want {
+			t.Errorf("IsAbsSymlinkTarget(%q) = %v, want %v", tc.target, got, want)
+		}
+	}
+}
+
+// TestLoadAction_AbsoluteSymlinkTarget checks that an input symlink whose
+// target is an absolute REAPI path fails the action with an
+// *InvalidActionError on every OS.
+func TestLoadAction_AbsoluteSymlinkTarget(t *testing.T) {
+	cas := newCAS(t)
+	rootDigest := putProto(t, cas, &repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "link", Target: "/etc/passwd"}}})
+	actionDigest := uploadAction(t, cas, &repb.Command{Arguments: []string{"echo"}}, rootDigest)
+
+	_, err := LoadAction(digest.SHA256, actionDigest, cas)
+	if _, ok := errors.AsType[*InvalidActionError](err); !ok {
+		t.Errorf("LoadAction err = %v, want an *InvalidActionError", err)
+	}
+}
+
 // TestLoadAction_WindowsReservedOutputName is a regression test for the
 // case where an output path's basename is a Windows DOS reserved name. The
 // production trigger was a chromium build action declaring "aux.out" on
