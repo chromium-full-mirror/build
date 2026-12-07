@@ -13,15 +13,9 @@ import (
 	"go.chromium.org/build/hashigo/digest"
 )
 
-// DedupeChecker records, per client invocation, which blobs the client looked
-// up with FindMissingBlobs and which it uploaded. A client that deduplicates
-// its requests looks up and uploads each blob at most once per invocation, so
-// a repeat points at a gap in the client's deduplication, or at a retry of a
-// request whose response was lost.
-//
-// Invocations are identified as in VirtualPresence, and the record of an
-// invocation is dropped once the invocation hasn't been seen for
-// virtualPresenceTTL. DedupeChecker is safe for concurrent use.
+// DedupeChecker tracks per-invocation blob lookups and uploads (across all
+// REAPI instance names) to detect redundant client requests. Idle records
+// expire after virtualPresenceTTL; safe for concurrent use.
 type DedupeChecker struct {
 	mu   sync.Mutex
 	invs map[string]*dedupeState

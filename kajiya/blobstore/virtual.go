@@ -13,35 +13,35 @@ import (
 	"go.chromium.org/build/hashigo/digest"
 )
 
-// virtualPresenceTTL is how long VirtualPresence keeps the view of an
-// invocation after the last Has or MarkPresent call for it, and how long
-// DedupeChecker keeps the record of an idle invocation. It only has to
-// exceed the longest pause in an invocation's CAS traffic, such as the wait
-// for a long action, not the length of a build.
+// virtualPresenceTTL is how long VirtualPresence keeps a view after the last
+// Has or MarkPresent call for it, and how long DedupeChecker keeps the record
+// of an idle invocation. It only has to exceed the longest pause in a view's
+// CAS traffic, such as the wait for a long action, not the length of a build.
 const virtualPresenceTTL = time.Hour
 
 // virtualPresenceSweepInterval is how often VirtualPresence and
 // DedupeChecker look for idle views and records to drop.
 const virtualPresenceSweepInterval = 5 * time.Minute
 
-// VirtualPresence is a view of the CAS per client invocation, identified by
-// the tool_invocation_id of the client's RequestMetadata, in which a blob is
-// present only once MarkPresent added it, whether or not the CAS has it.
-// Requests without RequestMetadata share the view of the invocation "".
-//
-// Services that answer from these views instead of from the CAS hide each
-// nonempty blob from a build until the build uploads or splices it, or gets an
-// action result that references it. This makes a client's upload path
-// repeatable across builds without wiping the CAS.
-//
-// A view is dropped once its invocation hasn't been seen for an hour.
-// VirtualPresence is safe for concurrent use.
+// VirtualPresence tracks per-invocation CAS views (optionally isolated by REAPI
+// instance name), hiding nonempty blobs until marked present. Idle views expire
+// after virtualPresenceTTL; safe for concurrent use.
 type VirtualPresence struct {
+	isolateInstances bool
+
 	mu   sync.Mutex
-	invs map[string]*invocationState
+	invs map[invocationKey]*invocationState
 }
 
-// invocationState is the view of a single invocation.
+// invocationKey identifies a view. Its instance is always "" without
+// instance isolation, so that all instance names of an invocation map to the
+// same key.
+type invocationKey struct {
+	invID    string
+	instance string
+}
+
+// invocationState is a single view.
 type invocationState struct {
 	present  map[blobKey]struct{}
 	lastSeen time.Time
@@ -54,57 +54,158 @@ type blobKey struct {
 	d  digest.Digest
 }
 
-// NewVirtualPresence returns a VirtualPresence in which every view is empty.
-// It drops idle views until ctx is done.
-func NewVirtualPresence(ctx context.Context) *VirtualPresence {
-	v := &VirtualPresence{invs: make(map[string]*invocationState)}
+// NewVirtualPresence returns a VirtualPresence in which every view is empty,
+// with instance isolation if isolateInstances is true. It drops idle views
+// until ctx is done.
+func NewVirtualPresence(ctx context.Context, isolateInstances bool) *VirtualPresence {
+	v := &VirtualPresence{
+		isolateInstances: isolateInstances,
+		invs:             make(map[invocationKey]*invocationState),
+	}
 	go runSweeper(ctx, v.sweep)
 	return v
 }
 
-// stateFor returns the view of invID, creating it if needed, and marks it as
-// seen now. The caller must hold v.mu.
-func (v *VirtualPresence) stateFor(invID string) *invocationState {
-	inv, ok := v.invs[invID]
+// stateFor returns the view of invID and instance, creating it if needed, and
+// marks it as used now. The caller must hold v.mu.
+func (v *VirtualPresence) stateFor(invID, instance string) *invocationState {
+	key := invocationKey{invID: invID}
+	if v.isolateInstances {
+		key.instance = instance
+	}
+	inv, ok := v.invs[key]
 	if !ok {
 		inv = &invocationState{present: make(map[blobKey]struct{})}
-		v.invs[invID] = inv
+		v.invs[key] = inv
+	}
+	inv.lastSeen = time.Now()
+	return inv
+}
+
+// lookupStateLocked returns the view of invID and instance if it exists and
+// refreshes its lastSeen timestamp. The caller must hold v.mu.
+func (v *VirtualPresence) lookupStateLocked(invID, instance string) *invocationState {
+	key := invocationKey{invID: invID}
+	if v.isolateInstances {
+		key.instance = instance
+	}
+	inv, ok := v.invs[key]
+	if !ok {
+		return nil
 	}
 	inv.lastSeen = time.Now()
 	return inv
 }
 
 // Has reports whether d, a digest of function fn, is present in the view of
-// invID. The empty blob, fn.Empty(), is always present. Any other digest of
-// size 0 names no content, so it is never present.
-func (v *VirtualPresence) Has(invID string, fn digest.Function, d digest.Digest) bool {
-	if d == fn.Empty() {
+// invID and the REAPI instance name instance. The empty blob, fn.Empty(), is
+// always present. Any other digest of size 0 names no content, so it is never
+// present.
+func (v *VirtualPresence) Has(invID, instance string, fn digest.Function, d digest.Digest) bool {
+	if d.SizeBytes == 0 && d == fn.Empty() {
 		return true
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	inv, ok := v.invs[invID]
-	if !ok {
+	inv := v.lookupStateLocked(invID, instance)
+	if inv == nil {
 		return false
 	}
-	inv.lastSeen = time.Now()
-	_, ok = inv.present[blobKey{fn, d}]
+	_, ok := inv.present[blobKey{fn, d}]
 	return ok
 }
 
-// MarkPresent adds ds, digests of function fn, to the view of invID. It skips
-// digests of size 0: the empty blob is always present, and no other size-0
-// digest can be.
-func (v *VirtualPresence) MarkPresent(invID string, fn digest.Function, ds ...digest.Digest) {
+// FilterMissing returns the digests in ds not present in the view of invID and
+// instance under fn, acquiring the lock once. The empty blob is always present.
+func (v *VirtualPresence) FilterMissing(invID, instance string, fn digest.Function, ds []digest.Digest) []digest.Digest {
+	if len(ds) == 0 {
+		return nil
+	}
+	empty := fn.Empty()
+	v.mu.Lock()
+	inv := v.lookupStateLocked(invID, instance)
+	if inv == nil {
+		v.mu.Unlock()
+		var missing []digest.Digest
+		for _, d := range ds {
+			if d.SizeBytes == 0 && d == empty {
+				continue
+			}
+			missing = append(missing, d)
+		}
+		return missing
+	}
+	var missing []digest.Digest
+	for _, d := range ds {
+		if d.SizeBytes == 0 && d == empty {
+			continue
+		}
+		if _, ok := inv.present[blobKey{fn, d}]; !ok {
+			missing = append(missing, d)
+		}
+	}
+	v.mu.Unlock()
+	return missing
+}
+
+// hasKeys reports presence for each mixed-function key in keys in the view of
+// invID and instance under a single lock acquisition.
+func (v *VirtualPresence) hasKeys(invID, instance string, keys []blobKey) []bool {
+	present := make([]bool, len(keys))
+	if len(keys) == 0 {
+		return present
+	}
+	v.mu.Lock()
+	inv := v.lookupStateLocked(invID, instance)
+	if inv == nil {
+		v.mu.Unlock()
+		for i, k := range keys {
+			if k.d.SizeBytes == 0 && k.d == k.fn.Empty() {
+				present[i] = true
+			}
+		}
+		return present
+	}
+	for i, k := range keys {
+		if k.d.SizeBytes == 0 && k.d == k.fn.Empty() {
+			present[i] = true
+			continue
+		}
+		_, present[i] = inv.present[k]
+	}
+	v.mu.Unlock()
+	return present
+}
+
+// MarkPresent adds ds, digests of function fn, to the view of invID and the
+// REAPI instance name instance. It skips digests of size 0: the empty blob is
+// always present, and no other size-0 digest can be.
+func (v *VirtualPresence) MarkPresent(invID, instance string, fn digest.Function, ds ...digest.Digest) {
 	if len(ds) == 0 {
 		return
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	inv := v.stateFor(invID)
+	inv := v.stateFor(invID, instance)
 	for _, d := range ds {
 		if d.SizeBytes > 0 {
 			inv.present[blobKey{fn, d}] = struct{}{}
+		}
+	}
+}
+
+// markPresentKeys adds mixed-function keys with positive size to the view of
+// invID and instance under a single lock acquisition.
+func (v *VirtualPresence) markPresentKeys(invID, instance string, keys []blobKey) {
+	if len(keys) == 0 {
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	inv := v.stateFor(invID, instance)
+	for _, k := range keys {
+		if k.d.SizeBytes > 0 {
+			inv.present[k] = struct{}{}
 		}
 	}
 }
@@ -124,12 +225,12 @@ func runSweeper(ctx context.Context, sweep func()) {
 	}
 }
 
-// sweep drops the views that haven't been seen for virtualPresenceTTL.
+// sweep drops the views that haven't been used for virtualPresenceTTL.
 func (v *VirtualPresence) sweep() {
 	cutoff := time.Now().Add(-virtualPresenceTTL)
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	maps.DeleteFunc(v.invs, func(_ string, inv *invocationState) bool {
+	maps.DeleteFunc(v.invs, func(_ invocationKey, inv *invocationState) bool {
 		return inv.lastSeen.Before(cutoff)
 	})
 }

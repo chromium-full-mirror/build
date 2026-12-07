@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"uuid"
@@ -26,6 +27,27 @@ import (
 	srvcfg "go.chromium.org/build/kajiya/server"
 )
 
+// readResourceMarkers are the segments of a Read resource name, the first of
+// which ends the {instance_name}.
+var readResourceMarkers = []string{"blobs", "compressed-blobs"}
+
+// writeResourceMarker is the segment of a Write resource name that ends the
+// {instance_name}.
+const writeResourceMarker = "uploads"
+
+// splitResourceName splits the ByteStream resource name at its first segment
+// that is one of markers, into the {instance_name} before that segment and
+// the segments from that one on. If no segment is a marker, it returns "" and
+// all segments.
+func splitResourceName(name string, markers ...string) (instance string, rest []string) {
+	fields := strings.Split(name, "/")
+	i := slices.IndexFunc(fields, func(f string) bool { return slices.Contains(markers, f) })
+	if i < 0 {
+		return "", fields
+	}
+	return strings.Join(fields[:i], "/"), fields[i:]
+}
+
 // parseReadResource parses a ReadRequest.ResourceName and returns the validated Digest and the
 // compressor. There is a difference on the resource name form between uncompressed data and
 // compressed data. For uncompressed data, it is in the following form:
@@ -39,15 +61,8 @@ func (s *Service) parseReadResource(name string) (digest.Function, digest.Digest
 	var fn digest.Function
 	var d digest.Digest
 
-	fields := strings.Split(name, "/")
-
-	// Strip any parts before "blobs"/"compressed-blobs", as they'll belong to an instance name.
-	for i := range fields {
-		if fields[i] == "blobs" || fields[i] == "compressed-blobs" {
-			fields = fields[i:]
-			break
-		}
-	}
+	// Strip the instance name.
+	_, fields := splitResourceName(name, readResourceMarkers...)
 
 	var c repb.Compressor_Value
 	var hash string
@@ -148,15 +163,8 @@ func (s *Service) parseWriteResource(name string) (digest.Function, digest.Diges
 		return fn, d, u, c, status.Error(codes.InvalidArgument, "resource name is empty")
 	}
 
-	fields := strings.Split(name, "/")
-
-	// Strip any parts before "uploads", as they'll belong to an instance name.
-	for i := range fields {
-		if fields[i] == "uploads" {
-			fields = fields[i:]
-			break
-		}
-	}
+	// Strip the instance name.
+	_, fields := splitResourceName(name, writeResourceMarker)
 
 	if len(fields) < 3 || fields[0] != "uploads" {
 		return fn, d, u, c, status.Errorf(codes.InvalidArgument, "invalid resource name, must follow format {instance_name}/uploads/{uuid}/blobs/{hash}/{size}[/{optionalmetadata}] or {instance_name}/uploads/{uuid}/compressed-blobs/{compressor}/{hash}/{size}[/{optionalmetadata}]: %s", name)
@@ -279,10 +287,13 @@ func (s *Service) Read(request *bspb.ReadRequest, server bspb.ByteStream_ReadSer
 		return status.Error(codes.OutOfRange, "limit must be zero when reading compressed blob")
 	}
 
-	// Hide a blob that isn't present for the client's invocation, even if
-	// the CAS has it.
-	if s.vp != nil && !s.vp.Has(srvcfg.InvocationID(server.Context()), fn, d) {
-		return status.Errorf(codes.NotFound, "blob not found: %s", d)
+	// Hide a blob that isn't present in the client's view, even if the CAS
+	// has it.
+	if s.vp != nil {
+		instance, _ := splitResourceName(request.ResourceName, readResourceMarkers...)
+		if !s.vp.Has(srvcfg.InvocationID(server.Context()), instance, fn, d) {
+			return status.Errorf(codes.NotFound, "blob not found: %s", d)
+		}
 	}
 
 	// Open the file and seek to the offset.
@@ -338,6 +349,7 @@ type writeRequestReader struct {
 
 	buf            []byte
 	resName        string
+	instance       string
 	fn             digest.Function
 	expectedDigest digest.Digest
 	uploadID       uuid.UUID
@@ -364,6 +376,7 @@ func (s *Service) newWriteRequestReader(ws bspb.ByteStream_WriteServer) (*writeR
 	if err != nil {
 		return nil, err
 	}
+	r.instance, _ = splitResourceName(r.resName, writeResourceMarker)
 	if r.writeOffset < 0 {
 		return nil, status.Error(codes.InvalidArgument, "write_offset must be non-negative")
 	} else if r.writeOffset > 0 {
@@ -517,10 +530,10 @@ func (s *Service) Write(server bspb.ByteStream_WriteServer) (err error) {
 	// because `uw.Close()` does this during verification of the digest already.
 	if _, err = r.WriteTo(uw); err != nil {
 		// Another upload stored the blob first, so end this one early. With
-		// virtual presence, make the blob present for the client's invocation
-		// and answer as for a finished upload. That answer's committed_size is
-		// the blob's size even for a compressed upload, where REAPI asks for
-		// -1, because the remote-apis-sdks uploader requires the blob's size.
+		// virtual presence, make the blob present in the client's view and
+		// answer as for a finished upload. That answer's committed_size is the
+		// blob's size even for a compressed upload, where REAPI asks for -1,
+		// because the remote-apis-sdks uploader requires the blob's size.
 		if errors.Is(err, ErrBlobExists) {
 			if s.vp != nil {
 				return s.commitWrite(server, req)
@@ -542,11 +555,11 @@ func (s *Service) Write(server bspb.ByteStream_WriteServer) (err error) {
 }
 
 // commitWrite ends a Write whose blob is in the CAS: it makes the blob present
-// for the client's invocation if s has virtual presence, and sends the
-// response of a finished upload, whose committed_size is the blob's size.
+// in the client's view if s has virtual presence, and sends the response of a
+// finished upload, whose committed_size is the blob's size.
 func (s *Service) commitWrite(server bspb.ByteStream_WriteServer, req *writeRequestReader) error {
 	if s.vp != nil {
-		s.vp.MarkPresent(srvcfg.InvocationID(server.Context()), req.fn, req.expectedDigest)
+		s.vp.MarkPresent(srvcfg.InvocationID(server.Context()), req.instance, req.fn, req.expectedDigest)
 	}
 	return server.SendAndClose(&bspb.WriteResponse{
 		CommittedSize: req.expectedDigest.SizeBytes,
@@ -627,14 +640,17 @@ func (s *Service) QueryWriteStatus(ctx context.Context, request *bspb.QueryWrite
 		return nil, err
 	}
 
-	// Report the upload of a blob that isn't present for the client's
-	// invocation as not started, even if the CAS has the blob, so that the
-	// client uploads it.
-	if s.vp != nil && !s.vp.Has(srvcfg.InvocationID(ctx), fn, d) {
-		return &bspb.QueryWriteStatusResponse{
-			CommittedSize: 0,
-			Complete:      false,
-		}, nil
+	// Report the upload of a blob that isn't present in the client's view
+	// as not started, even if the CAS has the blob, so that the client
+	// uploads it.
+	if s.vp != nil {
+		instance, _ := splitResourceName(request.ResourceName, writeResourceMarker)
+		if !s.vp.Has(srvcfg.InvocationID(ctx), instance, fn, d) {
+			return &bspb.QueryWriteStatusResponse{
+				CommittedSize: 0,
+				Complete:      false,
+			}, nil
+		}
 	}
 
 	// Check if the file exists in the CAS, if yes, the upload is complete.

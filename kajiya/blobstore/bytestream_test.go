@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -124,4 +125,36 @@ func TestWriteRetryAfterClientDisconnect(t *testing.T) {
 
 	// Check that no staging file is left.
 	waitFor(t, "the server to remove the staging files", func() bool { return stagingFiles() == 0 })
+}
+
+// TestSplitResourceName checks that splitResourceName splits resource names
+// as the parsers of Read and Write resource names do.
+func TestSplitResourceName(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		resName      string
+		markers      []string
+		wantInstance string
+		wantRest     []string
+	}{
+		{name: "read", resName: "inst/blobs/h/1", markers: readResourceMarkers, wantInstance: "inst", wantRest: []string{"blobs", "h", "1"}},
+		{name: "read_compressed", resName: "inst/compressed-blobs/zstd/h/1", markers: readResourceMarkers, wantInstance: "inst", wantRest: []string{"compressed-blobs", "zstd", "h", "1"}},
+		{name: "read_nested_instance", resName: "projects/p/instances/i/blobs/h/1", markers: readResourceMarkers, wantInstance: "projects/p/instances/i", wantRest: []string{"blobs", "h", "1"}},
+		{name: "read_empty_instance", resName: "blobs/h/1", markers: readResourceMarkers, wantInstance: "", wantRest: []string{"blobs", "h", "1"}},
+		{name: "read_uploads_in_instance", resName: "uploads/blobs/h/1", markers: readResourceMarkers, wantInstance: "uploads", wantRest: []string{"blobs", "h", "1"}},
+		{name: "read_without_marker", resName: "inst/h/1", markers: readResourceMarkers, wantInstance: "", wantRest: []string{"inst", "h", "1"}},
+		{name: "write", resName: "inst/uploads/u/blobs/h/1", markers: []string{writeResourceMarker}, wantInstance: "inst", wantRest: []string{"uploads", "u", "blobs", "h", "1"}},
+		{name: "write_blobs_in_instance", resName: "blobs/uploads/u/blobs/h/1", markers: []string{writeResourceMarker}, wantInstance: "blobs", wantRest: []string{"uploads", "u", "blobs", "h", "1"}},
+		{name: "write_empty_instance", resName: "uploads/u/blobs/h/1", markers: []string{writeResourceMarker}, wantInstance: "", wantRest: []string{"uploads", "u", "blobs", "h", "1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instance, rest := splitResourceName(tc.resName, tc.markers...)
+			if got, want := instance, tc.wantInstance; got != want {
+				t.Errorf("instance = %q, want %q", got, want)
+			}
+			if got, want := rest, tc.wantRest; !slices.Equal(got, want) {
+				t.Errorf("rest = %q, want %q", got, want)
+			}
+		})
+	}
 }

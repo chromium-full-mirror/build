@@ -218,50 +218,67 @@ func TestGetActionResult_SanitizesStoredRawBytes(t *testing.T) {
 
 // TestGetActionResult_MarksReferencedBlobsPresent checks that, with virtual
 // presence, a cache hit makes the blobs that the result references present in
-// the view of the client's invocation, and in no other.
+// the view of the client's invocation, and in no other, and with instance
+// isolation only under the request's instance name.
 func TestGetActionResult_MarksReferencedBlobsPresent(t *testing.T) {
-	// Cache a result whose stdout and output file are in the CAS, on a
-	// service with virtual presence.
-	svc, cas := newServiceForTest(t)
-	vp := blobstore.NewVirtualPresence(t.Context())
-	svc.vp = vp
-	actionDigest := putAction(t, cas)
-	blobs := []*repb.Digest{
-		putBytes(t, cas, []byte("file-content")),
-		putBytes(t, cas, []byte("stdout-content")),
-	}
-	if _, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
-		ActionDigest: actionDigest,
-		ActionResult: &repb.ActionResult{
-			OutputFiles:  []*repb.OutputFile{{Path: "out/result.txt", Digest: blobs[0]}},
-			StdoutDigest: blobs[1],
-		},
-	}); err != nil {
-		t.Fatalf("UpdateActionResult: %v", err)
-	}
+	for _, tc := range []struct {
+		name             string
+		isolateInstances bool
+	}{
+		{name: "shared_instances", isolateInstances: false},
+		{name: "isolated_instances", isolateInstances: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Cache a result whose stdout and output file are in the CAS, on
+			// a service with virtual presence.
+			svc, cas := newServiceForTest(t)
+			vp := blobstore.NewVirtualPresence(t.Context(), tc.isolateInstances)
+			svc.vp = vp
+			actionDigest := putAction(t, cas)
+			blobs := []*repb.Digest{
+				putBytes(t, cas, []byte("file-content")),
+				putBytes(t, cas, []byte("stdout-content")),
+			}
+			if _, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+				ActionDigest: actionDigest,
+				ActionResult: &repb.ActionResult{
+					OutputFiles:  []*repb.OutputFile{{Path: "out/result.txt", Digest: blobs[0]}},
+					StdoutDigest: blobs[1],
+				},
+			}); err != nil {
+				t.Fatalf("UpdateActionResult: %v", err)
+			}
 
-	// Get the result in an invocation.
-	bin, err := proto.Marshal(&repb.RequestMetadata{ToolInvocationId: "inv"})
-	if err != nil {
-		t.Fatalf("proto.Marshal: %v", err)
-	}
-	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("build.bazel.remote.execution.v2.requestmetadata-bin", string(bin)))
-	if _, err := svc.GetActionResult(ctx, &repb.GetActionResultRequest{ActionDigest: actionDigest}); err != nil {
-		t.Fatalf("GetActionResult: %v", err)
-	}
+			// Get the result in an invocation, under an instance name.
+			bin, err := proto.Marshal(&repb.RequestMetadata{ToolInvocationId: "inv"})
+			if err != nil {
+				t.Fatalf("proto.Marshal: %v", err)
+			}
+			ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("build.bazel.remote.execution.v2.requestmetadata-bin", string(bin)))
+			if _, err := svc.GetActionResult(ctx, &repb.GetActionResultRequest{InstanceName: "instance-a", ActionDigest: actionDigest}); err != nil {
+				t.Fatalf("GetActionResult: %v", err)
+			}
 
-	// Check that the blobs are present for that invocation only.
-	for _, b := range blobs {
-		d, err := digest.SHA256.FromProto(b)
-		if err != nil {
-			t.Fatalf("FromProto: %v", err)
-		}
-		if got, want := vp.Has("inv", digest.SHA256, d), true; got != want {
-			t.Errorf("Has(inv, %v) = %t, want %t", d, got, want)
-		}
-		if got, want := vp.Has("other", digest.SHA256, d), false; got != want {
-			t.Errorf("Has(other, %v) = %t, want %t", d, got, want)
-		}
+			// Check where the blobs are present.
+			for _, b := range blobs {
+				d, err := digest.SHA256.FromProto(b)
+				if err != nil {
+					t.Fatalf("FromProto: %v", err)
+				}
+				for _, c := range []struct {
+					invID, instance string
+					want            bool
+				}{
+					{invID: "inv", instance: "instance-a", want: true},
+					{invID: "inv", instance: "instance-b", want: !tc.isolateInstances},
+					{invID: "other", instance: "instance-a", want: false},
+				} {
+					if got, want := vp.Has(c.invID, c.instance, digest.SHA256, d), c.want; got != want {
+						t.Errorf("Has(%s, %s, %v) = %t, want %t", c.invID, c.instance, d, got, want)
+					}
+				}
+			}
+		})
 	}
 }
 

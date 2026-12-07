@@ -71,7 +71,7 @@ func startDedupeTestServer(t *testing.T, presence bool) (bspb.ByteStreamClient, 
 	}
 	opts := ServiceOptions{Dedupe: NewDedupeChecker(t.Context())}
 	if presence {
-		opts.Presence = NewVirtualPresence(t.Context())
+		opts.Presence = NewVirtualPresence(t.Context(), false)
 	}
 	lis := bufconn.Listen(bufferSize)
 	s := grpc.NewServer(grpc.MaxRecvMsgSize(cfg.RecommendedMaxRecvMsgSize()))

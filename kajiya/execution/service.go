@@ -94,14 +94,8 @@ type ExecutorInterface interface {
 // ServiceOptions holds the optional settings of the execution service. Its
 // zero value selects the defaults.
 type ServiceOptions struct {
-	// Presence, if not nil, is the view of the CAS that each client
-	// invocation sees. A result that Execute returns, from the action cache
-	// or the executor and including the partial result of a timed-out
-	// action, makes every blob that it references present in the view of
-	// the request's invocation. Execute still reads the action and its
-	// inputs from the CAS itself, not from the view, so it runs an action
-	// whose blobs the CAS has but the invocation's view lacks, where an
-	// empty server would fail it with FAILED_PRECONDITION.
+	// Presence, if not nil, marks blobs referenced by Execute results present in
+	// the client's view while still reading action inputs from the full CAS.
 	Presence *blobstore.VirtualPresence
 
 	// SimulateExecutionTime makes Execute hold a slot for the cached result's
@@ -264,10 +258,9 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 		duration := time.Since(start)
 		if err != nil {
 			if toErr, ok := errors.AsType[*model.TimeoutError](err); ok {
-				// Make the blobs of the partial result present for this
-				// request's invocation, as the ExecuteResponse references
-				// them.
-				s.markProduced(fn, reqMD, toErr.Result)
+				// Make the blobs of the partial result present in this
+				// request's view, as the ExecuteResponse references them.
+				s.markProduced(fn, reqMD, request.InstanceName, toErr.Result)
 
 				// Keep the stored Operation digest-only; prepareFinal inlines on read.
 				digestOnly := &model.TimeoutError{
@@ -315,8 +308,8 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 	}
 
 	// Look the action up in the action cache. On a hit, make the cached
-	// result's blobs present for this request's invocation, and finish with
-	// the result and the content that this request asked to receive inline.
+	// result's blobs present in this request's view, and finish with the
+	// result and the content that this request asked to receive inline.
 	if s.actionCache != nil && !request.SkipCacheLookup {
 		ar, err := s.actionCache.Get(fn, actionDigest)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -353,7 +346,7 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 				cached = false
 			}
 
-			s.markProduced(fn, reqMD, ar)
+			s.markProduced(fn, reqMD, request.InstanceName, ar)
 			ar = stripInlineOutputs(ar)
 			doneOp, err := executionComplete(request.ActionDigest, opName, ar, cached)
 			if err != nil {
@@ -433,9 +426,9 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 		return
 	}
 
-	// Make the result's blobs present for this request's invocation. Each
-	// merged request marks them for its own invocation.
-	s.markProduced(fn, reqMD, result)
+	// Make the result's blobs present in this request's view. Each merged
+	// request marks them in its own view.
+	s.markProduced(fn, reqMD, request.InstanceName, result)
 
 	// Finish the operation with a digest-only result; prepareFinal inlines
 	// requested outputs per caller on read.
@@ -549,12 +542,9 @@ func stripInlineOutputs(ar *repb.ActionResult) *repb.ActionResult {
 	return out
 }
 
-// markProduced makes the blobs that ar references present in the view of the
-// invocation that reqMD names, if s has virtual presence. ar may be nil, as
-// for an upstream timeout without a partial result. If the blobs can't be
-// listed, for example because the CAS lacks one of them, it logs a warning
-// and marks nothing.
-func (s *Service) markProduced(fn digest.Function, reqMD *repb.RequestMetadata, ar *repb.ActionResult) {
+// markProduced marks all blobs referenced by ar present in the client view for
+// reqMD and instance (logging a warning if listing fails). ar may be nil.
+func (s *Service) markProduced(fn digest.Function, reqMD *repb.RequestMetadata, instance string, ar *repb.ActionResult) {
 	// List the blobs.
 	if s.vp == nil || ar == nil {
 		return
@@ -566,7 +556,7 @@ func (s *Service) markProduced(fn digest.Function, reqMD *repb.RequestMetadata, 
 	}
 
 	// Mark them.
-	s.vp.MarkPresent(reqMD.GetToolInvocationId(), fn, blobs...)
+	s.vp.MarkPresent(reqMD.GetToolInvocationId(), instance, fn, blobs...)
 }
 
 // dedupKey returns the key under which Service.executions merges an Execute

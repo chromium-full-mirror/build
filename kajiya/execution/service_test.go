@@ -450,12 +450,26 @@ func TestExecuteRespectsMaxParallelism(t *testing.T) {
 // TestExecuteMarksResultBlobsPresent checks that, with virtual presence, the
 // blobs that an executed or cached result, or the partial result of a
 // timed-out action, references become present in the view of the invocation
-// that requested the execution, also without an action cache.
+// that requested the execution, also without an action cache, and with
+// instance isolation only under the request's instance name.
 func TestExecuteMarksResultBlobsPresent(t *testing.T) {
+	executed := func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
+		exec.releaseOnce(ar)
+	}
+	cacheHit := func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
+		if err := ac.Put(digest.SHA256, actionDigest, ar); err != nil {
+			t.Fatalf("ActionCache.Put: %v", err)
+		}
+	}
+	timedOut := func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
+		exec.releaseErr(&model.TimeoutError{Result: ar, Timeout: time.Second})
+	}
 	for _, tc := range []struct {
 		name string
 		// withCache gives the service an action cache.
 		withCache bool
+		// isolateInstances gives each instance name a view of its own.
+		isolateInstances bool
 		// serve makes the action cache or exec return ar for the action.
 		serve func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult)
 		// wantCode is the status code of the ExecuteResponse.
@@ -463,44 +477,13 @@ func TestExecuteMarksResultBlobsPresent(t *testing.T) {
 		// wantPresent is whether ar's stdout is present afterwards.
 		wantPresent bool
 	}{
-		{
-			name:      "executed",
-			withCache: true,
-			serve: func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
-				exec.releaseOnce(ar)
-			},
-			wantCode:    codes.OK,
-			wantPresent: true,
-		},
-		{
-			name:      "executed_without_action_cache",
-			withCache: false,
-			serve: func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
-				exec.releaseOnce(ar)
-			},
-			wantCode:    codes.OK,
-			wantPresent: true,
-		},
-		{
-			name:      "cache_hit",
-			withCache: true,
-			serve: func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
-				if err := ac.Put(digest.SHA256, actionDigest, ar); err != nil {
-					t.Fatalf("ActionCache.Put: %v", err)
-				}
-			},
-			wantCode:    codes.OK,
-			wantPresent: true,
-		},
-		{
-			name:      "timed_out",
-			withCache: false,
-			serve: func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
-				exec.releaseErr(&model.TimeoutError{Result: ar, Timeout: time.Second})
-			},
-			wantCode:    codes.DeadlineExceeded,
-			wantPresent: true,
-		},
+		{name: "executed", withCache: true, serve: executed, wantCode: codes.OK, wantPresent: true},
+		{name: "executed_without_action_cache", withCache: false, serve: executed, wantCode: codes.OK, wantPresent: true},
+		{name: "cache_hit", withCache: true, serve: cacheHit, wantCode: codes.OK, wantPresent: true},
+		{name: "timed_out", withCache: false, serve: timedOut, wantCode: codes.DeadlineExceeded, wantPresent: true},
+		{name: "executed_isolated_instances", withCache: true, isolateInstances: true, serve: executed, wantCode: codes.OK, wantPresent: true},
+		{name: "cache_hit_isolated_instances", withCache: true, isolateInstances: true, serve: cacheHit, wantCode: codes.OK, wantPresent: true},
+		{name: "timed_out_isolated_instances", withCache: false, isolateInstances: true, serve: timedOut, wantCode: codes.DeadlineExceeded, wantPresent: true},
 		{
 			name:      "timed_out_without_partial_result",
 			withCache: false,
@@ -523,7 +506,7 @@ func TestExecuteMarksResultBlobsPresent(t *testing.T) {
 					t.Fatalf("actioncache.New: %v", err)
 				}
 			}
-			vp := blobstore.NewVirtualPresence(t.Context())
+			vp := blobstore.NewVirtualPresence(t.Context(), tc.isolateInstances)
 			exec := newControlledExecutor()
 			svc, err := NewService(t.Context(), exec, ac, cas, server.Config{}, ServiceOptions{Presence: vp})
 			if err != nil {
@@ -536,14 +519,14 @@ func TestExecuteMarksResultBlobsPresent(t *testing.T) {
 			stdout := putBlob(t, cas, []byte("stdout"))
 			tc.serve(t, ac, exec, actionDigest, &repb.ActionResult{StdoutDigest: stdout})
 
-			// Execute the action in an invocation, and check how the
-			// operation finished.
+			// Execute the action in an invocation, under an instance name,
+			// and check how the operation finished.
 			bin, err := proto.Marshal(&repb.RequestMetadata{ToolInvocationId: "inv"})
 			if err != nil {
 				t.Fatalf("proto.Marshal: %v", err)
 			}
 			stream := newFakeOpStream(metadata.NewIncomingContext(t.Context(), metadata.Pairs(server.RequestMetadataKey, string(bin))))
-			if err := svc.Execute(&repb.ExecuteRequest{ActionDigest: actionDigest.Proto()}, stream); err != nil {
+			if err := svc.Execute(&repb.ExecuteRequest{InstanceName: "instance-a", ActionDigest: actionDigest.Proto()}, stream); err != nil {
 				t.Fatalf("Execute: %v", err)
 			}
 			var last *longrunningpb.Operation
@@ -554,16 +537,22 @@ func TestExecuteMarksResultBlobsPresent(t *testing.T) {
 				t.Errorf("ExecuteResponse status code = %v, want %v", got, want)
 			}
 
-			// Check that stdout is present for that invocation only.
+			// Check where stdout is present.
 			d, err := digest.SHA256.FromProto(stdout)
 			if err != nil {
 				t.Fatalf("FromProto: %v", err)
 			}
-			if got, want := vp.Has("inv", digest.SHA256, d), tc.wantPresent; got != want {
-				t.Errorf("Has(inv) = %t, want %t", got, want)
-			}
-			if got, want := vp.Has("other", digest.SHA256, d), false; got != want {
-				t.Errorf("Has(other) = %t, want %t", got, want)
+			for _, c := range []struct {
+				invID, instance string
+				want            bool
+			}{
+				{invID: "inv", instance: "instance-a", want: tc.wantPresent},
+				{invID: "inv", instance: "instance-b", want: tc.wantPresent && !tc.isolateInstances},
+				{invID: "other", instance: "instance-a", want: false},
+			} {
+				if got, want := vp.Has(c.invID, c.instance, digest.SHA256, d), c.want; got != want {
+					t.Errorf("Has(%s, %s) = %t, want %t", c.invID, c.instance, got, want)
+				}
 			}
 		})
 	}
@@ -1968,7 +1957,7 @@ func TestExecuteSimulatedHitMarksBlobsPresentWhenDone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Start executing the action in an invocation, on a service with
 		// virtual presence that simulates execution time.
-		vp := blobstore.NewVirtualPresence(t.Context())
+		vp := blobstore.NewVirtualPresence(t.Context(), false)
 		svc, err := NewService(t.Context(), &recordingExecutor{}, ac, cas, server.Config{}, ServiceOptions{Presence: vp, SimulateExecutionTime: true})
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
@@ -1982,7 +1971,7 @@ func TestExecuteSimulatedHitMarksBlobsPresentWhenDone(t *testing.T) {
 		// Check that stdout isn't present during the simulated execution.
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if vp.Has("inv", digest.SHA256, d) {
+		if vp.Has("inv", "", digest.SHA256, d) {
 			t.Error("stdout is present during the simulated execution")
 		}
 
@@ -1990,7 +1979,7 @@ func TestExecuteSimulatedHitMarksBlobsPresentWhenDone(t *testing.T) {
 		if err := <-errc; err != nil {
 			t.Fatalf("Execute: %v", err)
 		}
-		if !vp.Has("inv", digest.SHA256, d) {
+		if !vp.Has("inv", "", digest.SHA256, d) {
 			t.Error("stdout isn't present after the simulated execution")
 		}
 	})

@@ -36,8 +36,8 @@ type Service struct {
 
 	config server.Config
 
-	// vp, if not nil, is the view of the CAS that each client invocation
-	// sees; see ServiceOptions.Presence.
+	// vp, if not nil, holds the clients' views of the CAS; see
+	// ServiceOptions.Presence.
 	vp *blobstore.VirtualPresence
 
 	// hideHits makes GetActionResult report every action as a cache miss;
@@ -48,12 +48,11 @@ type Service struct {
 // ServiceOptions holds the optional settings of the action cache service. Its
 // zero value selects the defaults.
 type ServiceOptions struct {
-	// Presence, if not nil, is the view of the CAS that each client
-	// invocation sees. A cache hit makes every blob that the result
-	// references present in the view of the client's invocation.
-	// UpdateActionResult still checks the action and the result's blobs in
-	// the CAS itself, not in the view, so it accepts a result whose blobs
-	// the CAS has but the invocation's view lacks.
+	// Presence, if not nil, holds the clients' views of the CAS. A cache
+	// hit makes every blob that the result references present in the
+	// client's view. UpdateActionResult still checks the action and the
+	// result's blobs in the CAS itself, not in the view, so it accepts a
+	// result whose blobs the CAS has but the client's view lacks.
 	Presence *blobstore.VirtualPresence
 
 	// HideCacheHits makes GetActionResult return NotFound for every action,
@@ -120,12 +119,12 @@ func (s *Service) GetActionResult(ctx context.Context, request *repb.GetActionRe
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	// Mark the blobs that the result references as present for the client's
-	// invocation: to a client that sees an empty CAS, a cache hit is what
+	// Mark the blobs that the result references as present in the client's
+	// view: to a client that sees an empty CAS, a cache hit is what
 	// produces them. A result whose blobs can't be listed marks nothing.
 	if s.vp != nil {
 		if blobs, err := ReferencedBlobs(s.cas, fn, actionResult); err == nil {
-			s.vp.MarkPresent(server.InvocationID(ctx), fn, blobs...)
+			s.vp.MarkPresent(server.InvocationID(ctx), request.InstanceName, fn, blobs...)
 		}
 	}
 

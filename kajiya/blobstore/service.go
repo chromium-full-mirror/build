@@ -32,8 +32,8 @@ type Service struct {
 
 	config server.Config
 
-	// vp, if not nil, is the view of the CAS that each client invocation
-	// sees; see ServiceOptions.Presence.
+	// vp, if not nil, holds the clients' views of the CAS; see
+	// ServiceOptions.Presence.
 	vp *VirtualPresence
 
 	// dc, if not nil, records the blobs that each client invocation looks
@@ -48,10 +48,8 @@ type Service struct {
 // ServiceOptions holds the optional settings of the CAS and ByteStream
 // services. Its zero value selects the defaults.
 type ServiceOptions struct {
-	// Presence, if not nil, hides each nonempty blob from a client
-	// invocation until the invocation uploads or produces it. The upload of
-	// a blob that the CAS already has when the upload starts is received in
-	// full and verified, but not stored again.
+	// Presence, if not nil, hides nonempty blobs per client view until uploaded
+	// or produced, verifying already-stored uploads without rewriting them.
 	Presence *VirtualPresence
 
 	// Dedupe, if not nil, logs an error on repeated blob lookups or uploads
