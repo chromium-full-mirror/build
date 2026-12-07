@@ -283,6 +283,9 @@ func (s *Service) Read(request *bspb.ReadRequest, server bspb.ByteStream_ReadSer
 	if request.ReadOffset > d.SizeBytes {
 		return status.Error(codes.OutOfRange, "offset is greater than the size of the file")
 	}
+	if request.ReadLimit < 0 {
+		return status.Error(codes.InvalidArgument, "limit is negative")
+	}
 	if shouldCompress && request.ReadLimit != 0 {
 		return status.Error(codes.InvalidArgument, "limit must be zero when reading compressed blob")
 	}
