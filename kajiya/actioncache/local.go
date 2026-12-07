@@ -26,8 +26,8 @@ import (
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
-	"go.chromium.org/build/kajiya/atomicio"
 	"go.chromium.org/build/kajiya/blobstore"
+	"go.chromium.org/build/kajiya/fileio"
 )
 
 // ActionCache is a simple action cache implementation that stores ActionResults on the local disk.
@@ -350,7 +350,7 @@ func (c *ActionCache) Put(fn digest.Function, actionDigest digest.Digest, ar *re
 		}
 
 		// Store the action result in our action cache.
-		err = atomicio.WriteFile(c.path(fn, actionDigest), actionResultRaw)
+		err = fileio.WriteFile(c.path(fn, actionDigest), actionResultRaw, 0o600)
 		return nil, err
 	})
 	return err

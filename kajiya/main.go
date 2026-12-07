@@ -39,6 +39,7 @@ import (
 	"go.chromium.org/build/kajiya/execution"
 	"go.chromium.org/build/kajiya/execution/localexec"
 	"go.chromium.org/build/kajiya/execution/upstreamexec"
+	"go.chromium.org/build/kajiya/fileio"
 	"go.chromium.org/build/kajiya/log"
 	"go.chromium.org/build/kajiya/server"
 
@@ -152,7 +153,7 @@ func run(ctx context.Context) int {
 
 	// Reset the umask to a known value, so we know which permissions newly
 	// created files and directories will have.
-	blobstore.ResetUmask()
+	fileio.ResetUmask()
 
 	if *blockprofile != "" && *blockprofRate == 0 {
 		*blockprofRate = 1

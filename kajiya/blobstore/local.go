@@ -21,7 +21,7 @@ import (
 
 	"go.chromium.org/build/hashigo/digest"
 
-	"go.chromium.org/build/kajiya/atomicio"
+	"go.chromium.org/build/kajiya/fileio"
 )
 
 // ContentAddressableStorage is a simple CAS implementation that stores files on the local disk.
@@ -366,7 +366,7 @@ func (c *ContentAddressableStorage) Put(fn digest.Function, data []byte) (digest
 		}
 
 		// Add the file to the CAS.
-		if err := atomicio.WriteFile(c.Path(fn, d), data); err != nil {
+		if err := fileio.WriteFile(c.Path(fn, d), data, 0o600); err != nil {
 			return nil, err
 		}
 		return nil, nil

@@ -21,7 +21,7 @@ import (
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
-	"go.chromium.org/build/kajiya/atomicio"
+	"go.chromium.org/build/kajiya/fileio"
 )
 
 // splitPath returns the path to the file storing the split mapping for the blob with digest d in the CAS.
@@ -175,7 +175,7 @@ func (c *ContentAddressableStorage) Splice(fn digest.Function, blobDigest digest
 			return nil, fmt.Errorf("failed to marshal split mapping: %w", err)
 		}
 
-		if err := atomicio.WriteFile(c.splitPath(fn, blobDigest), mappingBytes); err != nil {
+		if err := fileio.WriteFile(c.splitPath(fn, blobDigest), mappingBytes, 0o600); err != nil {
 			return nil, fmt.Errorf("failed to save split mapping: %w", err)
 		}
 

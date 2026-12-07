@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-package atomicio_test
+package fileio_test
 
 import (
 	"bytes"
@@ -10,14 +10,14 @@ import (
 	"path/filepath"
 	"testing"
 
-	"go.chromium.org/build/kajiya/atomicio"
+	"go.chromium.org/build/kajiya/fileio"
 )
 
 func TestAtomicWriteFile(t *testing.T) {
 	var want = bytes.Repeat([]byte{byte(32)}, 50)
 
 	filePath := filepath.Join(t.TempDir(), "test")
-	if err := atomicio.WriteFile(filePath, want); err != nil {
+	if err := fileio.WriteFile(filePath, want, 0o600); err != nil {
 		t.Fatalf("Test subroutines not completed due to %v", err)
 	}
 

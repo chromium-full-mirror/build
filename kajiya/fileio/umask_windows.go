@@ -4,7 +4,7 @@
 
 //go:build !unix
 
-package blobstore
+package fileio
 
 // ResetUmask is neither needed nor implemented on Windows.
 func ResetUmask() {

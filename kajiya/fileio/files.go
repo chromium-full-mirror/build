@@ -2,18 +2,21 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// Package atomicio provides atomic I/O operations that are used in various places in Kajiya.
-package atomicio
+// Package fileio provides file operations that are used in various places in
+// Kajiya.
+package fileio
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
 
-// WriteFile writes data to a file named by filename by first writing to a
-// temporary file in the same directory, then renaming it to the final name.
-func WriteFile(filename string, data []byte) error {
+// WriteFile writes data to a file named by filename with mode perm by first
+// writing to a temporary file in the same directory, then renaming it to the
+// final name.
+func WriteFile(filename string, data []byte, perm fs.FileMode) error {
 	fileClosed := false
 	f, err := os.CreateTemp(filepath.Dir(filename), "tmp_")
 	if err != nil {
@@ -35,6 +38,9 @@ func WriteFile(filename string, data []byte) error {
 	}()
 
 	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Chmod(perm); err != nil {
 		return err
 	}
 	if err = f.Close(); err != nil {

@@ -4,7 +4,7 @@
 
 //go:build unix
 
-package blobstore
+package fileio
 
 import "syscall"
 
