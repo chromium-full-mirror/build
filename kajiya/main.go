@@ -698,7 +698,10 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 	}
 
 	// Register the capabilities service.
-	capabilities.Register(s, cfg)
+	capabilities.Register(s, cfg, capabilities.ServiceOptions{
+		ActionCache: *enableCache,
+		Execution:   *enableExecution,
+	})
 	slog.Info("capabilities service registered")
 
 	// Register the reflection service provided by gRPC.

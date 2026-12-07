@@ -1693,7 +1693,7 @@ func startLoopback(t *testing.T, upstreamFns, frontendFns []digest.Function, wit
 	cfgB := server.Config{DigestFunctions: upstreamFns}
 	cfgB.MaxRecvMsgSize = cfgB.RecommendedMaxRecvMsgSize()
 	srvB := grpc.NewServer(grpc.MaxRecvMsgSize(cfgB.MaxRecvMsgSize))
-	capabilities.Register(srvB, cfgB)
+	capabilities.Register(srvB, cfgB, capabilities.ServiceOptions{Execution: true})
 	blobstore.Register(srvB, lb.casB, cfgB, blobstore.ServiceOptions{})
 	svcB, err := execution.NewService(ctx, lb.upstreamCounter, nil, lb.casB, cfgB, execution.ServiceOptions{})
 	if err != nil {

@@ -27,7 +27,7 @@ const bufferSize = 1024 * 1024
 
 // startTestServer sets up a gRPC server listening on a bufconn listener.
 // It returns the listener (to dial to) and a cleanup function.
-func startTestServer(t *testing.T, cfg server.Config) *bufconn.Listener {
+func startTestServer(t *testing.T, cfg server.Config, opts ServiceOptions) *bufconn.Listener {
 	t.Helper()
 
 	// Create an in-memory listener
@@ -37,7 +37,7 @@ func startTestServer(t *testing.T, cfg server.Config) *bufconn.Listener {
 	s := grpc.NewServer(grpc.MaxRecvMsgSize(cfg.RecommendedMaxRecvMsgSize()))
 
 	// Register the service implementation
-	Register(s, cfg)
+	Register(s, cfg, opts)
 
 	// Start serving in a background goroutine
 	go func() {
@@ -57,12 +57,12 @@ func startTestServer(t *testing.T, cfg server.Config) *bufconn.Listener {
 	return lis
 }
 
-// getCapabilities starts a server with the given config and returns its
-// GetCapabilities response.
-func getCapabilities(t *testing.T, cfg server.Config) *repb.ServerCapabilities {
+// getCapabilities starts a server with the given config and options and
+// returns its GetCapabilities response.
+func getCapabilities(t *testing.T, cfg server.Config, opts ServiceOptions) *repb.ServerCapabilities {
 	t.Helper()
 
-	lis := startTestServer(t, cfg)
+	lis := startTestServer(t, cfg, opts)
 
 	// Create a client that dials the in-memory listener.
 	ctx := t.Context()
@@ -114,7 +114,7 @@ func TestGetCapabilities(t *testing.T) {
 			MinChunkSizeBytes: 256 * 1024,
 			HorizonSizeBytes:  8 * 256 * 1024,
 		},
-	})
+	}, ServiceOptions{ActionCache: true, Execution: true})
 
 	advertised := []repb.DigestFunction_Value{repb.DigestFunction_SHA256, repb.DigestFunction_BLAKE3}
 	want := &repb.ServerCapabilities{
@@ -170,7 +170,7 @@ func TestGetCapabilities(t *testing.T) {
 // TestGetCapabilitiesDefaultSHA256Only verifies that a server without a
 // configured digest-function set advertises only SHA-256.
 func TestGetCapabilitiesDefaultSHA256Only(t *testing.T) {
-	resp := getCapabilities(t, server.Config{})
+	resp := getCapabilities(t, server.Config{}, ServiceOptions{ActionCache: true, Execution: true})
 
 	wantFns := []repb.DigestFunction_Value{repb.DigestFunction_SHA256}
 	if diff := cmp.Diff(wantFns, resp.GetCacheCapabilities().GetDigestFunctions(), protocmp.Transform()); diff != "" {
@@ -181,5 +181,31 @@ func TestGetCapabilitiesDefaultSHA256Only(t *testing.T) {
 	}
 	if got, want := resp.GetExecutionCapabilities().GetDigestFunction(), repb.DigestFunction_SHA256; got != want {
 		t.Errorf("ExecutionCapabilities.DigestFunction = %v, want %v", got, want)
+	}
+}
+
+// TestGetCapabilitiesDisabledServices verifies that a server without the
+// action cache or the execution service doesn't advertise action cache
+// updates or execution.
+func TestGetCapabilitiesDisabledServices(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		opts       ServiceOptions
+		wantUpdate bool
+		wantExec   bool
+	}{
+		{name: "no_cache", opts: ServiceOptions{Execution: true}, wantExec: true},
+		{name: "no_execution", opts: ServiceOptions{ActionCache: true}, wantUpdate: true},
+		{name: "neither", opts: ServiceOptions{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := getCapabilities(t, server.Config{}, tc.opts)
+			if got, want := resp.GetCacheCapabilities().GetActionCacheUpdateCapabilities().GetUpdateEnabled(), tc.wantUpdate; got != want {
+				t.Errorf("ActionCacheUpdateCapabilities.UpdateEnabled = %v, want %v", got, want)
+			}
+			if got, want := resp.GetExecutionCapabilities().GetExecEnabled(), tc.wantExec; got != want {
+				t.Errorf("ExecutionCapabilities.ExecEnabled = %v, want %v", got, want)
+			}
+		})
 	}
 }

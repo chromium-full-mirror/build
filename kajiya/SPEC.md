@@ -180,8 +180,6 @@ upstream server answered from its cache.
 
 Kajiya differs from REAPI in these places without a reason:
 
-- `GetCapabilities` advertises the execution service and action cache updates
-  even with `-execution=false` or `-cache=false`.
 - `supported_batch_update_compressors` is empty, although `BatchUpdateBlobs`
   accepts zstd.
 - `ByteStream.Read` of a compressed blob with a non-zero `read_limit` fails

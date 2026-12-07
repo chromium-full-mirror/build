@@ -22,12 +22,24 @@ type Service struct {
 	repb.UnimplementedCapabilitiesServer
 
 	config server.Config
+	opts   ServiceOptions
+}
+
+// ServiceOptions says which of the optional services the server runs, so that
+// GetCapabilities advertises only those.
+type ServiceOptions struct {
+	// ActionCache is whether the ActionCache service is registered.
+	ActionCache bool
+
+	// Execution is whether the Execution service is registered.
+	Execution bool
 }
 
 // Register creates and registers a new Service with the given gRPC server.
-func Register(s *grpc.Server, cfg server.Config) {
+func Register(s *grpc.Server, cfg server.Config, opts ServiceOptions) {
 	repb.RegisterCapabilitiesServer(s, &Service{
 		config: cfg,
+		opts:   opts,
 	})
 }
 
@@ -52,7 +64,7 @@ func (s *Service) GetCapabilities(ctx context.Context, request *repb.GetCapabili
 		CacheCapabilities: &repb.CacheCapabilities{
 			DigestFunctions: values,
 			ActionCacheUpdateCapabilities: &repb.ActionCacheUpdateCapabilities{
-				UpdateEnabled: true,
+				UpdateEnabled: s.opts.ActionCache,
 			},
 			CachePriorityCapabilities: &repb.PriorityCapabilities{
 				Priorities: []*repb.PriorityCapabilities_PriorityRange{
@@ -76,7 +88,7 @@ func (s *Service) GetCapabilities(ctx context.Context, request *repb.GetCapabili
 		ExecutionCapabilities: &repb.ExecutionCapabilities{
 			DigestFunction:  values[0],
 			DigestFunctions: values,
-			ExecEnabled:     true,
+			ExecEnabled:     s.opts.Execution,
 			ExecutionPriorityCapabilities: &repb.PriorityCapabilities{
 				Priorities: []*repb.PriorityCapabilities_PriorityRange{
 					{
