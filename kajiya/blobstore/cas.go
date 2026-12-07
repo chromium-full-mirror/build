@@ -18,6 +18,8 @@ import (
 
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
+
+	"go.chromium.org/build/kajiya/server"
 )
 
 // FindMissingBlobs implements the ContentAddressableStorage.FindMissingBlobs RPC.
@@ -40,6 +42,14 @@ func (s *Service) FindMissingBlobs(ctx context.Context, request *repb.FindMissin
 		return nil, err
 	}
 
+	// Look the blobs up in the CAS, or with virtual presence, in the view
+	// of the client's invocation.
+	has := s.cas.Has
+	if s.vp != nil {
+		invID := server.InvocationID(ctx)
+		has = func(fn digest.Function, d digest.Digest) bool { return s.vp.Has(invID, fn, d) }
+	}
+
 	// Filter the list in place so that only the missing blobs remain.
 	n := 0
 	for _, d := range request.BlobDigests {
@@ -47,7 +57,7 @@ func (s *Service) FindMissingBlobs(ctx context.Context, request *repb.FindMissin
 		if err != nil {
 			return nil, err
 		}
-		if !s.cas.Has(fn, dg) {
+		if !has(fn, dg) {
 			request.BlobDigests[n] = d
 			n++
 		}
@@ -98,7 +108,13 @@ func (s *Service) BatchUpdateBlobs(ctx context.Context, request *repb.BatchUpdat
 		Responses: make([]*repb.BatchUpdateBlobsResponse_Response, 0, len(request.Requests)),
 	}
 
-	// Store each blob and report its outcome in its own response.
+	// Store each blob and report its outcome in its own response. With
+	// virtual presence, each stored blob becomes present for the client's
+	// invocation.
+	var invID string
+	if s.vp != nil {
+		invID = server.InvocationID(ctx)
+	}
 	for _, blob := range request.Requests {
 		// Add the blob's response. Each outcome below sets its status.
 		r := &repb.BatchUpdateBlobsResponse_Response{Digest: blob.Digest}
@@ -137,13 +153,17 @@ func (s *Service) BatchUpdateBlobs(ctx context.Context, request *repb.BatchUpdat
 			continue
 		}
 
-		// Store the blob without hashing it a second time.
+		// Store the blob without hashing it a second time. putVerified
+		// doesn't write a blob that the CAS already has.
 		if err := s.cas.putVerified(fn, expectedDigest, data); err != nil {
 			// Log the failure, which the client sees only in this blob's
 			// status.
 			slog.Error("failed to store blob", "digest", expectedDigest, "error", err)
 			r.Status = status.Newf(codes.Internal, "could not store blob in CAS: %v", err).Proto()
 			continue
+		}
+		if s.vp != nil {
+			s.vp.MarkPresent(invID, fn, expectedDigest)
 		}
 
 		r.Status = status.New(codes.OK, "").Proto()
@@ -192,6 +212,13 @@ func (s *Service) BatchReadBlobs(ctx context.Context, request *repb.BatchReadBlo
 		Responses: make([]*repb.BatchReadBlobsResponse_Response, 0, len(request.Digests)),
 	}
 
+	// Find the client's invocation, whose view decides which blobs exist
+	// with virtual presence.
+	var invID string
+	if s.vp != nil {
+		invID = server.InvocationID(ctx)
+	}
+
 	// For each blob in the list, check if it exists in the CAS. If yes, read it from the CAS.
 	for _, d := range request.Digests {
 		// Parse the digest with the request's function.
@@ -203,6 +230,14 @@ func (s *Service) BatchReadBlobs(ctx context.Context, request *repb.BatchReadBlo
 		// Prepare the response proto for this blob.
 		r := &repb.BatchReadBlobsResponse_Response{
 			Digest: d,
+		}
+
+		// Report a blob that isn't present for the invocation as missing,
+		// even if the CAS has it.
+		if s.vp != nil && !s.vp.Has(invID, fn, dg) {
+			r.Status = status.New(codes.NotFound, "").Proto()
+			response.Responses = append(response.Responses, r)
+			continue
 		}
 
 		// Read the blob from the CAS.
@@ -246,7 +281,9 @@ const getTreeMaxResponseBytes = 3 * 1024 * 1024
 // any other Directory of the tree is missing, it sends nothing and fails with
 // FAILED_PRECONDITION and a MISSING violation for each one that it can reach.
 // REAPI asks for the part of the tree that is present instead, but a client
-// that doesn't check every DirectoryNode takes that for the whole tree.
+// that doesn't check every DirectoryNode takes that for the whole tree. With
+// virtual presence, a Directory that the client's invocation can't see counts
+// as missing.
 //
 // Each response holds at most page_size directories, if the request sets it,
 // and at most getTreeMaxResponseBytes of them, except that a larger Directory
@@ -285,8 +322,15 @@ func (s *Service) GetTree(request *repb.GetTreeRequest, treeServer repb.ContentA
 		}
 	}
 
-	// Flatten the directory tree, and fail if any of it is missing.
-	_, dirs, err := s.cas.FlattenDirectory(fn, d)
+	// Flatten the directory tree, and fail if any of it is missing. With
+	// virtual presence, a Directory that the client's invocation can't see
+	// counts as missing, even if the CAS has it.
+	var present func(digest.Digest) bool
+	if s.vp != nil {
+		invID := server.InvocationID(treeServer.Context())
+		present = func(dir digest.Digest) bool { return s.vp.Has(invID, fn, dir) }
+	}
+	_, dirs, err := s.cas.flattenDirectory(fn, d, present)
 	if mbe, ok := errors.AsType[*MissingBlobsError](err); ok {
 		if len(dirs) == 0 {
 			return status.Errorf(codes.NotFound, "root directory not found: %v", err)
@@ -338,7 +382,9 @@ func getTreePageLen(dirs []*repb.Directory, pageSize int) int {
 	return n
 }
 
-// SplitBlob implements the ContentAddressableStorage.SplitBlob RPC.
+// SplitBlob implements the ContentAddressableStorage.SplitBlob RPC. With
+// virtual presence, a blob or chunk that the client's invocation can't see
+// counts as missing.
 func (s *Service) SplitBlob(ctx context.Context, request *repb.SplitBlobRequest) (resp *repb.SplitBlobResponse, err error) {
 	defer func() {
 		if err != nil {
@@ -348,11 +394,23 @@ func (s *Service) SplitBlob(ctx context.Context, request *repb.SplitBlobRequest)
 		}
 	}()
 
+	// Resolve the digest function and parse the digest.
 	fn, d, err := s.config.ResolveDigest(request.DigestFunction, request.BlobDigest)
 	if err != nil {
 		return nil, err
 	}
 
+	// Hide a blob that isn't present for the client's invocation, even if
+	// the CAS has it.
+	var invID string
+	if s.vp != nil {
+		invID = server.InvocationID(ctx)
+		if !s.vp.Has(invID, fn, d) {
+			return nil, status.Errorf(codes.NotFound, "blob not found: %s", d)
+		}
+	}
+
+	// Read the split, and check that its chunks are in the CAS.
 	resp, err = s.cas.Split(fn, d)
 	if err != nil {
 		if _, ok := errors.AsType[*MissingSplitError](err); ok {
@@ -364,10 +422,30 @@ func (s *Service) SplitBlob(ctx context.Context, request *repb.SplitBlobRequest)
 		return nil, status.Errorf(codes.Internal, "failed to read split mapping: %v", err)
 	}
 
+	// With virtual presence, also report the chunks that the invocation
+	// can't see as missing.
+	if s.vp != nil {
+		var missing []digest.Digest
+		for _, chunk := range resp.ChunkDigests {
+			cd, err := fn.FromProto(chunk)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "invalid chunk digest in split mapping: %v", err)
+			}
+			if !s.vp.Has(invID, fn, cd) {
+				missing = append(missing, cd)
+			}
+		}
+		if len(missing) > 0 {
+			return nil, status.Errorf(codes.NotFound, "split chunks not found: %v", &MissingBlobsError{Fn: fn, Blobs: missing})
+		}
+	}
+
 	return resp, nil
 }
 
-// SpliceBlob implements the ContentAddressableStorage.SpliceBlob RPC.
+// SpliceBlob implements the ContentAddressableStorage.SpliceBlob RPC. With
+// virtual presence, a chunk that the client's invocation can't see counts as
+// missing, and the spliced blob becomes present for the invocation.
 func (s *Service) SpliceBlob(ctx context.Context, request *repb.SpliceBlobRequest) (resp *repb.SpliceBlobResponse, err error) {
 	defer func() {
 		if err != nil {
@@ -377,6 +455,7 @@ func (s *Service) SpliceBlob(ctx context.Context, request *repb.SpliceBlobReques
 		}
 	}()
 
+	// Parse the blob's digest with the request's function.
 	reqFn, err := s.config.ResolveFunction(request.DigestFunction)
 	if err != nil {
 		return nil, err
@@ -386,6 +465,7 @@ func (s *Service) SpliceBlob(ctx context.Context, request *repb.SpliceBlobReques
 		return nil, err
 	}
 
+	// Parse the chunks' digests, which must use the blob's function.
 	var chunkDigests []digest.Digest
 	for _, d := range request.ChunkDigests {
 		cfn, cd, err := s.config.ResolveWith(reqFn, d)
@@ -397,6 +477,25 @@ func (s *Service) SpliceBlob(ctx context.Context, request *repb.SpliceBlobReques
 		}
 		chunkDigests = append(chunkDigests, cd)
 	}
+
+	// With virtual presence, report the chunks that the client's invocation
+	// can't see as missing, even if the CAS has them.
+	var invID string
+	if s.vp != nil {
+		invID = server.InvocationID(ctx)
+		var missing []digest.Digest
+		for _, cd := range chunkDigests {
+			if !s.vp.Has(invID, fn, cd) {
+				missing = append(missing, cd)
+			}
+		}
+		if len(missing) > 0 {
+			return nil, status.Errorf(codes.NotFound, "missing chunks: %v", &MissingBlobsError{Fn: fn, Blobs: missing})
+		}
+	}
+
+	// Splice the blob, and with virtual presence make it present for the
+	// invocation.
 	err = s.cas.Splice(fn, blobDigest, chunkDigests, request.ChunkingFunction)
 	if err != nil {
 		if _, ok := errors.AsType[*MissingBlobsError](err); ok {
@@ -406,6 +505,9 @@ func (s *Service) SpliceBlob(ctx context.Context, request *repb.SpliceBlobReques
 			return nil, status.Errorf(codes.InvalidArgument, "spliced blob digest mismatch: %v", err)
 		}
 		return nil, status.Errorf(codes.Internal, "failed to splice blob: %v", err)
+	}
+	if s.vp != nil {
+		s.vp.MarkPresent(invID, fn, blobDigest)
 	}
 
 	return &repb.SpliceBlobResponse{

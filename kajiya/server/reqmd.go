@@ -43,3 +43,15 @@ func RequestMetadata(ctx context.Context) (*repb.RequestMetadata, error) {
 	}
 	return rmd, nil
 }
+
+// InvocationID returns the tool_invocation_id of the RequestMetadata that the
+// client sent with the incoming RPC of ctx. It returns "" if the client sent
+// no RequestMetadata or a malformed one, so that callers that only group
+// requests by invocation don't fail RPCs over it.
+func InvocationID(ctx context.Context) string {
+	rmd, err := RequestMetadata(ctx)
+	if err != nil {
+		return ""
+	}
+	return rmd.GetToolInvocationId()
+}

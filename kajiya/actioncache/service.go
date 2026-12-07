@@ -35,11 +35,23 @@ type Service struct {
 	cas *blobstore.ContentAddressableStorage
 
 	config server.Config
+
+	// vp, if not nil, is the view of the CAS that each client invocation
+	// sees; see ServiceOptions.Presence.
+	vp *blobstore.VirtualPresence
 }
 
 // ServiceOptions holds the optional settings of the action cache service. Its
 // zero value selects the defaults.
-type ServiceOptions struct{}
+type ServiceOptions struct {
+	// Presence, if not nil, is the view of the CAS that each client
+	// invocation sees. A cache hit makes every blob that the result
+	// references present in the view of the client's invocation.
+	// UpdateActionResult still checks the action and the result's blobs in
+	// the CAS itself, not in the view, so it accepts a result whose blobs
+	// the CAS has but the invocation's view lacks.
+	Presence *blobstore.VirtualPresence
+}
 
 // Register creates a Service with the optional settings in opts and registers
 // it with s as the ActionCache service.
@@ -56,6 +68,7 @@ func Register(s *grpc.Server, ac *ActionCache, cas *blobstore.ContentAddressable
 		ac:     ac,
 		cas:    cas,
 		config: cfg,
+		vp:     opts.Presence,
 	}
 	repb.RegisterActionCacheServer(s, service)
 	return nil
@@ -88,6 +101,15 @@ func (s *Service) GetActionResult(ctx context.Context, request *repb.GetActionRe
 			return nil, status.Errorf(codes.NotFound, "action digest %s not found in cache", actionDigest)
 		}
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	// Mark the blobs that the result references as present for the client's
+	// invocation: to a client that sees an empty CAS, a cache hit is what
+	// produces them. A result whose blobs can't be listed marks nothing.
+	if s.vp != nil {
+		if blobs, err := ReferencedBlobs(s.cas, fn, actionResult); err == nil {
+			s.vp.MarkPresent(server.InvocationID(ctx), fn, blobs...)
+		}
 	}
 
 	// Return the result with the content that the client asked to receive

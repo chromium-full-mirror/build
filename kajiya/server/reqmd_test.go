@@ -93,3 +93,33 @@ func TestRequestMetadataMalformedProtoErrors(t *testing.T) {
 		t.Fatal("RequestMetadata succeeded; want an error for malformed protobuf")
 	}
 }
+
+// TestInvocationID checks that InvocationID returns the tool_invocation_id
+// of the incoming RequestMetadata, and "" if there is none or it is
+// malformed.
+func TestInvocationID(t *testing.T) {
+	bin, err := proto.Marshal(&repb.RequestMetadata{ToolInvocationId: "inv-123"})
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		md   metadata.MD
+		want string
+	}{
+		{name: "no_metadata", md: nil, want: ""},
+		{name: "valid", md: metadata.Pairs(RequestMetadataKey, string(bin)), want: "inv-123"},
+		{name: "malformed", md: metadata.Pairs(RequestMetadataKey, "\xff"), want: ""},
+		{name: "repeated", md: metadata.Pairs(RequestMetadataKey, string(bin), RequestMetadataKey, string(bin)), want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.md != nil {
+				ctx = metadata.NewIncomingContext(ctx, tc.md)
+			}
+			if got, want := InvocationID(ctx), tc.want; got != want {
+				t.Errorf("InvocationID() = %q, want %q", got, want)
+			}
+		})
+	}
+}

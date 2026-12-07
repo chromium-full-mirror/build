@@ -89,6 +89,7 @@ var (
 	upstreamInstance     = flag.String("upstream_instance", "projects/rbe-chromium-untrusted/instances/default_instance", "upstream REAPI instance name (used when --upstream_proxy is set)")
 	upstreamInsecure     = flag.Bool("upstream_insecure", false, "skip OAuth2/TLS and dial the upstream over plain gRPC, for an upstream on a trusted network")
 	defaultActionTimeout = flag.Duration("default_action_timeout", 15*time.Minute, "wall-clock timeout applied to actions that don't set Action.timeout (local execution only)")
+	simulateEmptyCAS     = flag.Bool("simulate_empty_cas", false, "benchmark mode: show each client invocation (tool_invocation_id) an empty CAS until it uploads or receives each blob")
 
 	sb localexec.SandboxStrategy
 )
@@ -428,8 +429,16 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 		return nil, cleanup, err
 	}
 
+	// Share one view of the CAS per client invocation among the services
+	// if asked to simulate an empty CAS.
+	var vp *blobstore.VirtualPresence
+	if *simulateEmptyCAS {
+		vp = blobstore.NewVirtualPresence(ctx)
+		slog.Warn("-simulate_empty_cas: each client invocation sees an empty CAS")
+	}
+
 	// CAS service.
-	blobstore.Register(s, cas, cfg, blobstore.ServiceOptions{})
+	blobstore.Register(s, cas, cfg, blobstore.ServiceOptions{Presence: vp})
 	slog.Info("content-addressable storage service registered")
 
 	// Action cache service.
@@ -444,7 +453,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 			return nil, cleanup, err
 		}
 
-		err = actioncache.Register(s, ac, cas, cfg, actioncache.ServiceOptions{})
+		err = actioncache.Register(s, ac, cas, cfg, actioncache.ServiceOptions{Presence: vp})
 		if err != nil {
 			return nil, cleanup, err
 		}
@@ -496,7 +505,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 			}
 		}
 
-		svc, err := execution.NewService(ctx, executor, ac, cas, cfg, execution.ServiceOptions{})
+		svc, err := execution.NewService(ctx, executor, ac, cas, cfg, execution.ServiceOptions{Presence: vp})
 		if err != nil {
 			return nil, cleanup, err
 		}

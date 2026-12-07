@@ -32,6 +32,10 @@ type Service struct {
 
 	config server.Config
 
+	// vp, if not nil, is the view of the CAS that each client invocation
+	// sees; see ServiceOptions.Presence.
+	vp *VirtualPresence
+
 	encoderPool   sync.Pool
 	decoderPool   sync.Pool
 	bufWriterPool sync.Pool
@@ -39,7 +43,13 @@ type Service struct {
 
 // ServiceOptions holds the optional settings of the CAS and ByteStream
 // services. Its zero value selects the defaults.
-type ServiceOptions struct{}
+type ServiceOptions struct {
+	// Presence, if not nil, hides each nonempty blob from a client
+	// invocation until the invocation uploads or produces it. The upload of
+	// a blob that the CAS already has when the upload starts is received in
+	// full and verified, but not stored again.
+	Presence *VirtualPresence
+}
 
 // Register creates a Service with the optional settings in opts and registers
 // it with s as the CAS and the ByteStream service.
@@ -47,6 +57,7 @@ func Register(s *grpc.Server, cas *ContentAddressableStorage, cfg server.Config,
 	service := &Service{
 		cas:    cas,
 		config: cfg,
+		vp:     opts.Presence,
 		encoderPool: sync.Pool{
 			New: func() any {
 				e, err := zstd.NewWriter(nil)

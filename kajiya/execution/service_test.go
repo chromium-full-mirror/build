@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
@@ -442,6 +443,128 @@ func TestExecuteRespectsMaxParallelism(t *testing.T) {
 			t.Errorf("got %d executor calls, want %d", got, want)
 		}
 	})
+}
+
+// TestExecuteMarksResultBlobsPresent checks that, with virtual presence, the
+// blobs that an executed or cached result, or the partial result of a
+// timed-out action, references become present in the view of the invocation
+// that requested the execution, also without an action cache.
+func TestExecuteMarksResultBlobsPresent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// withCache gives the service an action cache.
+		withCache bool
+		// serve makes the action cache or exec return ar for the action.
+		serve func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult)
+		// wantCode is the status code of the ExecuteResponse.
+		wantCode codes.Code
+		// wantPresent is whether ar's stdout is present afterwards.
+		wantPresent bool
+	}{
+		{
+			name:      "executed",
+			withCache: true,
+			serve: func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
+				exec.releaseOnce(ar)
+			},
+			wantCode:    codes.OK,
+			wantPresent: true,
+		},
+		{
+			name:      "executed_without_action_cache",
+			withCache: false,
+			serve: func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
+				exec.releaseOnce(ar)
+			},
+			wantCode:    codes.OK,
+			wantPresent: true,
+		},
+		{
+			name:      "cache_hit",
+			withCache: true,
+			serve: func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
+				if err := ac.Put(digest.SHA256, actionDigest, ar); err != nil {
+					t.Fatalf("ActionCache.Put: %v", err)
+				}
+			},
+			wantCode:    codes.OK,
+			wantPresent: true,
+		},
+		{
+			name:      "timed_out",
+			withCache: false,
+			serve: func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
+				exec.releaseErr(&model.TimeoutError{Result: ar, Timeout: time.Second})
+			},
+			wantCode:    codes.DeadlineExceeded,
+			wantPresent: true,
+		},
+		{
+			name:      "timed_out_without_partial_result",
+			withCache: false,
+			serve: func(t *testing.T, ac *actioncache.ActionCache, exec *controlledExecutor, actionDigest digest.Digest, ar *repb.ActionResult) {
+				exec.releaseErr(&model.TimeoutError{})
+			},
+			wantCode:    codes.DeadlineExceeded,
+			wantPresent: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Create a service with virtual presence, and with an action
+			// cache if the case asks for one.
+			cas := newTestCAS(t)
+			var ac *actioncache.ActionCache
+			if tc.withCache {
+				var err error
+				ac, err = actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+				if err != nil {
+					t.Fatalf("actioncache.New: %v", err)
+				}
+			}
+			vp := blobstore.NewVirtualPresence(t.Context())
+			exec := newControlledExecutor()
+			svc, err := NewService(t.Context(), exec, ac, cas, server.Config{}, ServiceOptions{Presence: vp})
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+
+			// Have the cache or the executor return a result whose stdout is
+			// in the CAS.
+			actionDigest := putTrivialAction(t, cas)
+			stdout := putBlob(t, cas, []byte("stdout"))
+			tc.serve(t, ac, exec, actionDigest, &repb.ActionResult{StdoutDigest: stdout})
+
+			// Execute the action in an invocation, and check how the
+			// operation finished.
+			bin, err := proto.Marshal(&repb.RequestMetadata{ToolInvocationId: "inv"})
+			if err != nil {
+				t.Fatalf("proto.Marshal: %v", err)
+			}
+			stream := newFakeOpStream(metadata.NewIncomingContext(t.Context(), metadata.Pairs(server.RequestMetadataKey, string(bin))))
+			if err := svc.Execute(&repb.ExecuteRequest{ActionDigest: actionDigest.Proto()}, stream); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			var last *longrunningpb.Operation
+			for len(stream.ops) > 0 {
+				last = <-stream.ops
+			}
+			if got, want := executeStatus(t, last).Code(), tc.wantCode; got != want {
+				t.Errorf("ExecuteResponse status code = %v, want %v", got, want)
+			}
+
+			// Check that stdout is present for that invocation only.
+			d, err := digest.SHA256.FromProto(stdout)
+			if err != nil {
+				t.Fatalf("FromProto: %v", err)
+			}
+			if got, want := vp.Has("inv", digest.SHA256, d), tc.wantPresent; got != want {
+				t.Errorf("Has(inv) = %t, want %t", got, want)
+			}
+			if got, want := vp.Has("other", digest.SHA256, d), false; got != want {
+				t.Errorf("Has(other) = %t, want %t", got, want)
+			}
+		})
+	}
 }
 
 // TestExecuteCancelThenWaitExecution checks that an operation keeps running

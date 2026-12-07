@@ -68,15 +68,28 @@ func (c *ContentAddressableStorage) Tree(fn digest.Function, treeDigest digest.D
 // in breadth-first order. Subdirectories use the same digest function as the root. If directories
 // are missing, it returns the rest of the tree along with a *MissingBlobsError that lists them.
 func (c *ContentAddressableStorage) FlattenDirectory(fn digest.Function, rootDigest digest.Digest) (dirDigests []digest.Digest, dirs []*repb.Directory, err error) {
+	return c.flattenDirectory(fn, rootDigest, nil)
+}
+
+// flattenDirectory implements FlattenDirectory. If present is not nil, a directory for which
+// present returns false counts as missing even if the CAS has it.
+func (c *ContentAddressableStorage) flattenDirectory(fn digest.Function, rootDigest digest.Digest, present func(digest.Digest) bool) (dirDigests []digest.Digest, dirs []*repb.Directory, err error) {
 	// Create a queue of directories to process and add the root directory.
 	queue := []digest.Digest{rootDigest}
 	var missing []digest.Digest
 
 	// Iteratively process the directories.
 	for i := 0; i < len(queue); i++ {
-		// Get the blob for the directory message from the CAS. A missing
-		// directory's own subdirectories never enter the queue, so its whole
-		// subtree is left out.
+		// Get the blob for the directory message from the CAS. A directory
+		// that present rejects counts as missing. A missing directory's own
+		// subdirectories never enter the queue, so its whole subtree is left
+		// out.
+		if present != nil && !present(queue[i]) {
+			if !slices.Contains(missing, queue[i]) {
+				missing = append(missing, queue[i])
+			}
+			continue
+		}
 		directory, err := c.Directory(fn, queue[i])
 		if _, ok := errors.AsType[*MissingBlobsError](err); ok {
 			if !slices.Contains(missing, queue[i]) {

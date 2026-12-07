@@ -7,6 +7,7 @@ package blobstore
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
@@ -22,6 +23,8 @@ import (
 
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
+
+	srvcfg "go.chromium.org/build/kajiya/server"
 )
 
 // parseReadResource parses a ReadRequest.ResourceName and returns the validated Digest and the
@@ -277,6 +280,12 @@ func (s *Service) Read(request *bspb.ReadRequest, server bspb.ByteStream_ReadSer
 		return status.Error(codes.OutOfRange, "limit must be zero when reading compressed blob")
 	}
 
+	// Hide a blob that isn't present for the client's invocation, even if
+	// the CAS has it.
+	if s.vp != nil && !s.vp.Has(srvcfg.InvocationID(server.Context()), fn, d) {
+		return status.Errorf(codes.NotFound, "blob not found: %s", d)
+	}
+
 	// Open the file and seek to the offset.
 	f, err := s.cas.Open(fn, d, request.ReadOffset, request.ReadLimit)
 	if err != nil {
@@ -460,6 +469,15 @@ func (s *Service) Write(server bspb.ByteStream_WriteServer) (err error) {
 	uw, err := s.cas.NewUploadWriter(req.fn, req.expectedDigest, req.uploadID)
 	if err != nil {
 		if errors.Is(err, ErrBlobExists) {
+			// With virtual presence, receive the whole upload of a blob
+			// that the CAS already has, as from a client that sees an
+			// empty CAS, but only verify it instead of storing it again.
+			if s.vp != nil {
+				if err := s.discardUpload(req); err != nil {
+					return err
+				}
+				return s.commitWrite(server, req)
+			}
 			return server.SendAndClose(blobAlreadyExists(req.expectedDigest, req.compressor))
 		} else if errors.Is(err, fs.ErrExist) {
 			return status.Error(codes.InvalidArgument, "upload with same uuid already in progress")
@@ -484,7 +502,15 @@ func (s *Service) Write(server bspb.ByteStream_WriteServer) (err error) {
 	// We don't need to check the number of written bytes vs. the expected count,
 	// because `uw.Close()` does this during verification of the digest already.
 	if _, err = r.WriteTo(uw); err != nil {
+		// Another upload stored the blob first, so end this one early. With
+		// virtual presence, make the blob present for the client's invocation
+		// and answer as for a finished upload. That answer's committed_size is
+		// the blob's size even for a compressed upload, where REAPI asks for
+		// -1, because the remote-apis-sdks uploader requires the blob's size.
 		if errors.Is(err, ErrBlobExists) {
+			if s.vp != nil {
+				return s.commitWrite(server, req)
+			}
 			return server.SendAndClose(blobAlreadyExists(req.expectedDigest, req.compressor))
 		}
 		return status.Errorf(codes.Internal, "write during upload failed: %v", err)
@@ -499,9 +525,64 @@ func (s *Service) Write(server bspb.ByteStream_WriteServer) (err error) {
 	uw = nil
 
 	// Send the response to the client.
+	return s.commitWrite(server, req)
+}
+
+// commitWrite ends a Write whose blob is in the CAS: it makes the blob present
+// for the client's invocation if s has virtual presence, and sends the
+// response of a finished upload, whose committed_size is the blob's size.
+func (s *Service) commitWrite(server bspb.ByteStream_WriteServer, req *writeRequestReader) error {
+	if s.vp != nil {
+		s.vp.MarkPresent(srvcfg.InvocationID(server.Context()), req.fn, req.expectedDigest)
+	}
 	return server.SendAndClose(&bspb.WriteResponse{
 		CommittedSize: req.expectedDigest.SizeBytes,
 	})
+}
+
+// discardUpload receives the rest of the upload of req and checks its
+// uncompressed content against the expected digest without storing it. It
+// returns nil if the content matches, and otherwise a gRPC status error.
+func (s *Service) discardUpload(req *writeRequestReader) error {
+	// Decompress the upload if needed.
+	var src io.Reader = req
+	if req.compressor == repb.Compressor_ZSTD {
+		decoder := s.decoderPool.Get().(*zstd.Decoder)
+		if err := decoder.Reset(req); err != nil {
+			return status.Errorf(codes.Internal, "failed to reset decoder: %v", err)
+		}
+		defer func() {
+			_ = decoder.Reset(nil)
+			s.decoderPool.Put(decoder)
+		}()
+		src = decoder
+	}
+
+	// Hash the content, stopping once it exceeds the expected size.
+	hasher := req.fn.NewContentHasher(req.expectedDigest.SizeBytes)
+	n, err := io.Copy(hasher, io.LimitReader(src, req.expectedDigest.SizeBytes+1))
+	if err != nil {
+		if !req.finishWrite && errors.Is(err, io.ErrUnexpectedEOF) {
+			return status.Error(codes.Canceled, "upload stream closed before finish_write")
+		}
+		if st, ok := status.FromError(err); ok {
+			return st.Err()
+		}
+		if req.compressor == repb.Compressor_ZSTD {
+			return status.Errorf(codes.InvalidArgument, "failed to decompress upload: %v", err)
+		}
+		return status.Errorf(codes.Internal, "failed to read upload: %v", err)
+	}
+
+	// Check the size, then the hash. A DigestMismatchError without an actual
+	// hash reports a size mismatch.
+	if n != req.expectedDigest.SizeBytes {
+		return status.Error(codes.InvalidArgument, (&DigestMismatchError{Actual: digest.Digest{SizeBytes: n}, Expected: req.expectedDigest}).Error())
+	}
+	if actual := (digest.Digest{Hash: hex.EncodeToString(hasher.Sum(nil)), SizeBytes: n}); actual != req.expectedDigest {
+		return status.Error(codes.InvalidArgument, (&DigestMismatchError{Actual: actual, Expected: req.expectedDigest}).Error())
+	}
+	return nil
 }
 
 func blobAlreadyExists(d digest.Digest, compressor repb.Compressor_Value) *bspb.WriteResponse {
@@ -531,6 +612,16 @@ func (s *Service) QueryWriteStatus(ctx context.Context, request *bspb.QueryWrite
 	fn, d, _, _, err := s.parseWriteResource(request.ResourceName)
 	if err != nil {
 		return nil, err
+	}
+
+	// Report the upload of a blob that isn't present for the client's
+	// invocation as not started, even if the CAS has the blob, so that the
+	// client uploads it.
+	if s.vp != nil && !s.vp.Has(srvcfg.InvocationID(ctx), fn, d) {
+		return &bspb.QueryWriteStatusResponse{
+			CommittedSize: 0,
+			Complete:      false,
+		}, nil
 	}
 
 	// Check if the file exists in the CAS, if yes, the upload is complete.
