@@ -55,6 +55,11 @@ func (e StepError) Unwrap() error {
 // can control the flows with the experiment ids, defined in experiments.go.
 func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 	step.startTime = time.Now()
+	if h, ok := step.def.(commandHolder); ok {
+		// release after the deferred func below, which logs the command.
+		h.HoldCommand()
+		defer h.ReleaseCommand()
+	}
 	var tc *trace.Context
 	if b.TraceEnabled() {
 		tc = trace.New(ctx, step.def.String())

@@ -147,6 +147,15 @@ type StepDef interface {
 	RuleFix(ctx context.Context, inadds, outadds []string) []byte
 }
 
+// commandHolder is implemented by a StepDef that can cache its evaluated
+// command binding while its step runs. runStep calls HoldCommand when the
+// step starts and ReleaseCommand when it finishes, so the command isn't
+// kept for finished steps.
+type commandHolder interface {
+	HoldCommand()
+	ReleaseCommand()
+}
+
 // Edge contains StepDef and the dependency targets of the edge.
 type Edge struct {
 	StepDef     StepDef

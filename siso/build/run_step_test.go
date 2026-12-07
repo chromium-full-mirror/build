@@ -5,6 +5,7 @@
 package build
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
+	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
@@ -132,5 +134,59 @@ func TestRunStep_RestatContent_CacheHit(t *testing.T) {
 	}
 	if !fi.UpdatedTime().After(oldTime) {
 		t.Errorf("fi.UpdatedTime()=%v; want > %v", fi.UpdatedTime(), oldTime)
+	}
+}
+
+// holdingStepDef is a fakeStepDef that records HoldCommand and
+// ReleaseCommand calls.
+type holdingStepDef struct {
+	fakeStepDef
+	held     bool
+	holds    int
+	releases int
+	// heldAtHandle is whether the command was held when Handle ran.
+	heldAtHandle bool
+}
+
+func (s *holdingStepDef) HoldCommand() {
+	s.held = true
+	s.holds++
+}
+
+func (s *holdingStepDef) ReleaseCommand() {
+	s.held = false
+	s.releases++
+}
+
+// Handle completes the step, so that runStep returns without running the
+// command.
+func (s *holdingStepDef) Handle(ctx context.Context, cmd *execute.Cmd) error {
+	s.heldAtHandle = s.held
+	cmd.SetActionResult(&rpb.ActionResult{}, false)
+	return nil
+}
+
+// TestRunStep_HoldsCommand checks that runStep holds the command of a
+// StepDef while the step runs and releases it when the step finishes.
+func TestRunStep_HoldsCommand(t *testing.T) {
+	ctx := t.Context()
+	env := newRacingTestEnv(t, &reapitest.Fake{})
+	b := env.newBuilder(t, nil)
+	b.plan = &plan{closed: true}
+	b.stats = newStats(1)
+	def := &holdingStepDef{
+		actionName: "gen",
+		command:    "touch out/siso/gen.txt",
+		outputs:    []path.Path{"out/siso/gen.txt"},
+	}
+	step := &Step{state: &stepState{}, def: def}
+	if err := b.runStep(ctx, step); err != nil {
+		t.Fatalf("runStep=%v; want nil", err)
+	}
+	if !def.heldAtHandle {
+		t.Error("command not held while the step ran")
+	}
+	if def.holds != 1 || def.releases != 1 || def.held {
+		t.Errorf("holds=%d releases=%d held=%t; want 1, 1, false", def.holds, def.releases, def.held)
 	}
 }

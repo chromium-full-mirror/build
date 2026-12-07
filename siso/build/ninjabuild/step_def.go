@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -49,6 +50,11 @@ type StepDef struct {
 	shellOnce sync.Once
 	needShell bool
 
+	// command caches the evaluated command binding while the step
+	// runs, between HoldCommand and ReleaseCommand. nil otherwise, so
+	// the command isn't kept for finished steps.
+	command atomic.Pointer[commandCache]
+
 	ruleReady bool
 	rule      StepRule
 	pure      bool
@@ -62,6 +68,62 @@ type StepDef struct {
 	envfile string // for ninja -t msvc -e <envfile> --
 
 	globals *globals
+}
+
+// commandCache is the evaluated command binding of a step and, lazily,
+// its split args.
+type commandCache struct {
+	cmdOnce sync.Once
+	cmdline string
+
+	splitOnce sync.Once
+	args      []string
+	splitErr  error
+}
+
+// HoldCommand makes the step evaluate its command binding at most once
+// until ReleaseCommand is called. Without it, every Binding("command")
+// re-evaluates the binding and Args and usesShell split it again.
+func (s *StepDef) HoldCommand() {
+	s.command.CompareAndSwap(nil, &commandCache{})
+}
+
+// ReleaseCommand drops the command cached since HoldCommand.
+func (s *StepDef) ReleaseCommand() {
+	s.command.Store(nil)
+}
+
+// cmdline returns the command binding of the step.
+func (s *StepDef) cmdline() string {
+	c := s.command.Load()
+	if c == nil {
+		return s.edge.Binding("command")
+	}
+	return c.cmdlineOf(s)
+}
+
+// cmdlineOf returns the command binding of s, evaluated once for c.
+func (c *commandCache) cmdlineOf(s *StepDef) string {
+	c.cmdOnce.Do(func() {
+		c.cmdline = s.edge.Binding("command")
+	})
+	return c.cmdline
+}
+
+// splitCmdline returns the command line split by shutil.Split. The
+// returned args must not be modified.
+func (s *StepDef) splitCmdline() ([]string, string, error) {
+	c := s.command.Load()
+	if c == nil {
+		cmdline := s.edge.Binding("command")
+		args, err := shutil.Split(cmdline)
+		return args, cmdline, err
+	}
+	cmdline := c.cmdlineOf(s)
+	c.splitOnce.Do(func() {
+		c.args, c.splitErr = shutil.Split(cmdline)
+	})
+	return c.args, cmdline, c.splitErr
 }
 
 type edgeRuleHolder struct {
@@ -218,8 +280,7 @@ func (s *StepDef) usesShell() bool {
 			// hermetic shells are not supported on windows currently.
 			s.needShell = false
 		} else {
-			cmdline := s.edge.Binding("command")
-			_, err := shutil.Split(cmdline)
+			_, _, err := s.splitCmdline()
 			s.needShell = err != nil
 		}
 	})
@@ -272,15 +333,15 @@ func (s *StepDef) stepArgs() []string {
 	if s.edge == nil {
 		return nil
 	}
-	cmdline := s.edge.Binding("command")
 	if runtime.GOOS == "windows" {
+		cmdline := s.cmdline()
 		args, err := cmdutil.Split(cmdline) //nolint:staticcheck // SA4023: cmdutil.Split can return nil on windows.
 		if err != nil {                     //nolint:staticcheck // SA4023: cmdutil.Split can return nil on windows.
 			return []string{"cmd.exe", "/C", cmdline}
 		}
 		return args
 	}
-	args, err := shutil.Split(cmdline)
+	args, cmdline, err := s.splitCmdline()
 	if err != nil {
 		shell := "/bin/sh"
 		if s.globals.shellCmd != "" {
@@ -292,7 +353,8 @@ func (s *StepDef) stepArgs() []string {
 		res = append(res, "-c", cmdline)
 		return res
 	}
-	return args
+	// args may be cached. callers may modify the returned args.
+	return slices.Clone(args)
 }
 
 // IsPhony returns whether the step if phony or not.
@@ -316,6 +378,8 @@ func (s *StepDef) CmdHash() []byte {
 // StepDef also has custom bindings. e.g. remote_wrapper, remote_command.
 func (s *StepDef) Binding(name string) string {
 	switch name {
+	case "command":
+		return s.cmdline()
 	case "deps":
 		if s.rule.Deps == "none" {
 			return ""
