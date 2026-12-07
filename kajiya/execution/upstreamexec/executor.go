@@ -202,7 +202,9 @@ func (e *Executor) MaxParallelism() int { return 0 }
 
 // Execute implements execution.ExecutorInterface. It uploads any blobs the
 // upstream is missing, calls Execute upstream, and pulls every output blob
-// into the local CAS before returning.
+// into the local CAS before returning. An action that the upstream reports
+// as timed out fails with a *model.TimeoutError that carries the upstream's
+// partial result, whose blobs are in the local CAS too.
 func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	// Reject functions outside the negotiated set up front instead of
 	// failing deep inside the upload phase.
@@ -228,6 +230,16 @@ func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	ar, err := e.executeAndWait(ctx, action.Fn, action.ActionDigest.Proto(), action.SkipCacheLookup)
 	if mbErr, ok := errors.AsType[*upstreamMissingBlobsError](err); ok {
 		ar, err = e.recoverMissingAndRetry(ctx, action, inputs, mbErr)
+	}
+	if toErr, ok := errors.AsType[*model.TimeoutError](err); ok && toErr.Result != nil {
+		// Pull the blobs of a timed-out action's partial result, such as
+		// its stdout and stderr, into the local CAS too, so that the client
+		// can read them. If that download fails, still report the timeout
+		// without the partial result so clients don't retry it as Internal.
+		if derr := e.downloadOutputs(ctx, action.Fn, toErr.Result); derr != nil {
+			slog.Warn("failed to download outputs of timed-out action", "action", action.ActionDigest, "error", derr)
+			return nil, &model.TimeoutError{Timeout: toErr.Timeout}
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -389,8 +401,9 @@ func executeCallError(fn digest.Function, what string, err error) error {
 // action that ran and exited non-zero is a successful result. A failure in
 // Operation.error yields that status as an error. A failed
 // ExecuteResponse.status yields *upstreamMissingBlobsError if it reports
-// missing blobs under fn, and otherwise a gRPC status error with the
-// upstream's code.
+// missing blobs under fn, a *model.TimeoutError with the partial result if it
+// is DEADLINE_EXCEEDED, and otherwise a gRPC status error with the upstream's
+// code.
 func unwrapExecuteResponse(fn digest.Function, op *longrunningpb.Operation) (*repb.ActionResult, error) {
 	// Reject a failed operation. REAPI forbids an upstream to set
 	// Operation.error, but keep the code of one that does.
@@ -415,6 +428,11 @@ func unwrapExecuteResponse(fn digest.Function, op *longrunningpb.Operation) (*re
 	if resp.Status != nil && codes.Code(resp.Status.Code) != codes.OK {
 		if mb := parseMissingBlobsStatus(fn, resp.Status); mb != nil {
 			return nil, mb
+		}
+		// Pass a timeout on as a *model.TimeoutError, so that the execution
+		// service reports it like a local one.
+		if codes.Code(resp.Status.Code) == codes.DeadlineExceeded {
+			return nil, &model.TimeoutError{Result: resp.Result}
 		}
 		return nil, status.Errorf(codes.Code(resp.Status.Code),
 			"upstream Execute failed: %s", resp.Status.Message)

@@ -237,7 +237,13 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 					tr.advance(nil, true, oerr)
 					return
 				}
-				slog.Info("Execute", "action", request.ActionDigest, "duration", duration, "timeout", toErr.Timeout)
+				// Tag the timeout, and include the limit when the executor
+				// knows it (an upstream server doesn't report it).
+				attrs := []any{"action", request.ActionDigest, "duration", duration, "timed_out", true}
+				if toErr.Timeout > 0 {
+					attrs = append(attrs, "timeout", toErr.Timeout)
+				}
+				slog.Info("Execute", attrs...)
 				tr.advance(doneOp, true, nil)
 				return
 			}
@@ -419,7 +425,7 @@ const timeoutStatusMessage = "execution timeout exceeded"
 // executionTimedOut returns a finished Operation for an action that exceeded
 // its timeout. Its ExecuteResponse carries the partial ActionResult from
 // toErr and a DEADLINE_EXCEEDED status. Its message is toErr's description,
-// which names the timeout.
+// which names the timeout if the executor knows it.
 func executionTimedOut(actionDigest *repb.Digest, opName uuid.UUID, toErr *model.TimeoutError) (*longrunningpb.Operation, error) {
 	// Report the COMPLETED stage.
 	op, err := executionStage(actionDigest, opName, repb.ExecutionStage_COMPLETED)

@@ -5,6 +5,7 @@
 package upstreamexec_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -705,6 +706,84 @@ func TestExecuteReportsUpstreamResponse(t *testing.T) {
 				t.Errorf("exit code = %d, want %d", got, want)
 			}
 		})
+	}
+}
+
+// TestExecuteKeepsPartialResultOfTimeout checks that an upstream timeout
+// completes with DEADLINE_EXCEEDED and its partial result in the proxy's CAS.
+func TestExecuteKeepsPartialResultOfTimeout(t *testing.T) {
+	// Make the fake upstream report a timeout with a partial result whose
+	// stdout only the fake stores.
+	fake := newFakeUpstream(t, []byte("hello\n"))
+	stdout := []byte("partial output\n")
+	stdoutDigest := digest.SHA256.FromBytes(stdout)
+	fake.blobs[stdoutDigest] = stdout
+	fake.executeOps = respondWith(t, &repb.ExecuteResponse{
+		Result: &repb.ActionResult{ExitCode: 137, StdoutDigest: stdoutDigest.Proto()},
+		Status: status.New(codes.DeadlineExceeded, "action exceeded timeout of 1s").Proto(),
+	})
+
+	// Serve the execution service with a proxy in front of the fake.
+	executor, casA := startProxy(t, fake)
+	srv := grpc.NewServer()
+	svc, err := execution.NewService(t.Context(), executor, nil, casA, server.Config{})
+	if err != nil {
+		t.Fatalf("register execution: %v", err)
+	}
+	svc.Register(srv)
+	lis := bufconn.Listen(bufSize)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(func() { srv.Stop(); _ = lis.Close() })
+	conn, err := grpc.NewClient("passthrough://proxy",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+			return lis.Dial()
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	// Execute an action through the proxy and wait for its response.
+	ad := putHelloAction(t, casA, digest.SHA256)
+	stream, err := repb.NewExecutionClient(conn).Execute(t.Context(), &repb.ExecuteRequest{
+		ActionDigest:   ad.Proto(),
+		DigestFunction: digest.SHA256.Value(),
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var op *longrunningpb.Operation
+	for op == nil || !op.Done {
+		if op, err = stream.Recv(); err != nil {
+			t.Fatalf("Execute recv: %v", err)
+		}
+	}
+	var resp repb.ExecuteResponse
+	if err := op.GetResponse().UnmarshalTo(&resp); err != nil {
+		t.Fatalf("unmarshal ExecuteResponse: %v", err)
+	}
+
+	// Check the status, which Siso matches by code and message, the
+	// response's message, and the partial result.
+	if got, want := codes.Code(resp.GetStatus().GetCode()), codes.DeadlineExceeded; got != want {
+		t.Errorf("status code = %v, want %v", got, want)
+	}
+	if got, want := resp.GetStatus().GetMessage(), "execution timeout exceeded"; got != want {
+		t.Errorf("status message = %q, want %q", got, want)
+	}
+	if got, want := resp.GetMessage(), "action exceeded its timeout"; got != want {
+		t.Errorf("message = %q, want %q", got, want)
+	}
+	if got, want := resp.GetResult().GetExitCode(), int32(137); got != want {
+		t.Errorf("exit code = %d, want %d", got, want)
+	}
+	if got, want := resp.GetResult().GetStdoutDigest(), stdoutDigest.Proto(); !proto.Equal(got, want) {
+		t.Errorf("stdout digest = %v, want %v", got, want)
+	}
+	if got, err := casA.Get(digest.SHA256, stdoutDigest); err != nil || !bytes.Equal(got, stdout) {
+		t.Errorf("proxy CAS stdout = %q, %v; want %q", got, err, stdout)
 	}
 }
 

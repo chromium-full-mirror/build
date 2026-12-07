@@ -96,14 +96,19 @@ type DirectoryTrie = iradix.Tree[*KajiyaDirectory]
 // timeout.
 type TimeoutError struct {
 	// Result is the partial result: the exit code, and the stdout and
-	// stderr that the action wrote before it was killed.
+	// stderr that the action wrote before it was killed. It is nil if an
+	// upstream server reported the timeout without one.
 	Result *repb.ActionResult
-	// Timeout is the timeout that the action exceeded.
+	// Timeout is the timeout that the action exceeded, or zero if the
+	// executor doesn't know it because an upstream server enforced it.
 	Timeout time.Duration
 }
 
-// Error returns a message that names the exceeded timeout.
+// Error returns a message that names the exceeded timeout if it is known.
 func (e *TimeoutError) Error() string {
+	if e.Timeout <= 0 {
+		return "action exceeded its timeout"
+	}
 	return fmt.Sprintf("action exceeded timeout of %s", e.Timeout)
 }
 
