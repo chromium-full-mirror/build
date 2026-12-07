@@ -167,15 +167,61 @@ func ensureExpanded(ctx context.Context, b *Builder, step *Step) {
 }
 
 // depsFixCmd checks the purity of the command by checking step inputs and deps.
-func depsFixCmd(ctx context.Context, b *Builder, step *Step, deps []path.Path) {
+// verified tells which of deps checkDeps has found to exist (see
+// canonicalDeps); it may be nil. Only the other deps, and their case
+// sensitive variants, are checked again.
+func depsFixCmd(ctx context.Context, b *Builder, step *Step, deps []path.Path, verified []bool) {
 	depPaths := step.def.ExpandedCaseSensitives(ctx, deps)
-	err := checkDepsExist(ctx, b, depPaths)
-	if err != nil {
-		clog.Warningf(ctx, "check deps exist: %v", err)
-		step.cmd.Pure = false
-		return
+	depPaths = unverifiedDeps(deps, verified, depPaths)
+	if len(depPaths) > 0 {
+		err := checkDepsExist(ctx, b, depPaths)
+		if err != nil {
+			clog.Warningf(ctx, "check deps exist: %v", err)
+			step.cmd.Pure = false
+			return
+		}
 	}
 	step.cmd.Pure = true
+}
+
+// unverifiedDeps returns the paths of expanded, which are deps and
+// their case sensitive variants, that are not verified to exist.
+// verified[i] tells whether deps[i] is verified; it may be nil. If
+// expanded has case sensitive variants, it returns all of expanded.
+func unverifiedDeps(deps []path.Path, verified []bool, expanded []path.Path) []path.Path {
+	if verified == nil || !slices.Equal(expanded, deps) {
+		return expanded
+	}
+	unverified := make([]path.Path, 0, len(deps))
+	for i, dep := range deps {
+		if !verified[i] {
+			unverified = append(unverified, dep)
+		}
+	}
+	return unverified
+}
+
+// canonicalDeps returns the workspace relative paths of deps, which are
+// relative to the out dir, and which of them checkDeps has verified to
+// exist. checkDeps has already converted and stat'ed most deps, so this
+// takes those paths from step.depsVerified instead of converting them
+// again, and depsFixCmd doesn't check them again.
+func canonicalDeps(ctx context.Context, b *Builder, step *Step, deps []string) ([]path.Path, []bool) {
+	checked, checkedPaths := step.depsChecked, step.depsVerified
+	paths := make([]path.Path, len(deps))
+	var verified []bool
+	for i, dep := range deps {
+		if i < len(checkedPaths) && checkedPaths[i] != "" && checked[i] == dep {
+			if verified == nil {
+				verified = make([]bool, len(deps))
+			}
+			paths[i] = checkedPaths[i]
+			verified[i] = true
+			continue
+		}
+		paths[i] = b.path.FromRelativePath(ctx, dep)
+	}
+	return paths, verified
 }
 
 func depsCmd(ctx context.Context, b *Builder, step *Step) error {
@@ -317,9 +363,14 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 	var inputsToCheckMissingDeps []path.Path
 	var unsandboxed []string
 
+	// Record which deps exist for updateDeps (see canonicalDeps).
+	verified := make([]path.Path, len(deps))
+	step.depsChecked = deps
+	step.depsVerified = verified
+
 	platform := step.cmd.Platform
 	relocatableReq := platform["InputRootAbsolutePath"] == ""
-	for _, dep := range deps {
+	for i, dep := range deps {
 		relDep := dep
 		// remote relocatableReq should not have absolute path dep.
 		if filepath.IsAbs(dep) {
@@ -367,6 +418,11 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 		// input should not be output.
 		if slices.Contains(step.cmd.Outputs, input) {
 			return DepsError{Err: fmt.Errorf("deps input %q is output", dep)}
+		}
+		// checkDepsExist would find it with Entries without
+		// computing a digest or resolving a symlink.
+		if fi.IsDir() || (fi.Mode().IsRegular() && fi.HasDigest()) {
+			verified[i] = input
 		}
 		if len(fi.CmdHash()) == 0 {
 			// source, not generated file

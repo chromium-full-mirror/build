@@ -115,6 +115,34 @@ func TestEntryCompute_CanceledCallerDoesNotFailWaiter(t *testing.T) {
 	}
 }
 
+func TestEntryCompute_PreservesDigestOnLateError(t *testing.T) {
+	ctx := t.Context()
+	fix := setupBlockingInput(ctx, t)
+	fix.entry.src.(*blockingLocalFileSource).openErr = errors.New("injected open error")
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- fix.entry.compute(ctx, digest.SHA256, fix.fname)
+	}()
+	<-fix.started
+
+	if _, err := fix.hfs.ReadFile(ctx, fix.dir, "in.txt"); err != nil {
+		t.Fatalf("ReadFile() = %v; want nil", err)
+	}
+	fix.release()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("entry.compute() = %v; want nil once digest is populated", err)
+	}
+	ents, err := fix.hfs.Entries(ctx, fix.dir, []path.Path{"in.txt"})
+	if err != nil {
+		t.Fatalf("Entries() = %v; want nil", err)
+	}
+	if len(ents) != 1 || ents[0].Data.Digest() != fix.want {
+		t.Fatalf("Entries() = %v; want 1 entry with digest %v", ents, fix.want)
+	}
+}
+
 // TestReadsDuringFailingDigest verifies that reading an entry's error does
 // not race with a failing digest computation that records it.
 func TestReadsDuringFailingDigest(t *testing.T) {

@@ -2699,6 +2699,12 @@ func (fi FileInfo) Sys() any {
 	}
 }
 
+// HasDigest reports whether the digest of the file is known, so that
+// Entries returns the file without computing its digest.
+func (fi FileInfo) HasDigest() bool {
+	return !fi.e.digest().IsZero()
+}
+
 // CmdHash returns a cmdhash that created the file.
 func (fi FileInfo) CmdHash() []byte {
 	return fi.e.cmdhash

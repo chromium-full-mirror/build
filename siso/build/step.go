@@ -215,6 +215,12 @@ type Step struct {
 
 	// depsExpanded is set once depsExpandInputs has run. See ensureExpanded.
 	depsExpanded bool
+
+	// depsVerified[i] is the workspace relative path of depsChecked[i] if
+	// checkDeps found it as a directory or as a regular file with a known
+	// digest, and "" otherwise. updateDeps uses and clears both.
+	depsChecked  []string
+	depsVerified []sisopath.Path
 }
 
 // Clone creates a shallow clone of the step with a cloned Cmd

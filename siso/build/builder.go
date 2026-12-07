@@ -1556,6 +1556,9 @@ var errFlushOutput = errors.New("failed to flush outputs to local")
 func (b *Builder) updateDeps(ctx context.Context, step *Step) error {
 	ctx, span := trace.NewSpan(ctx, "update-deps")
 	defer span.Close(nil)
+	// checkDeps, called by depsAfterRun, records what it found for
+	// canonicalDeps.
+	defer func() { step.depsChecked, step.depsVerified = nil, nil }()
 	if len(step.cmd.Outputs) == 0 || len(step.outputPaths) == 0 {
 		// A directory-only edge cannot carry a depfile or deps.
 		if step.cmd.Deps != "" || step.cmd.Depfile != "" {
@@ -1587,11 +1590,8 @@ func (b *Builder) updateDeps(ctx context.Context, step *Step) error {
 	clog.Infof(ctx, "update deps=%s: %s %s %d updated:%t pure:%t/%t->true", step.cmd.Deps, outputInNinja, base64.StdEncoding.EncodeToString(step.cmd.CmdHash), len(deps), updated, step.cmd.Pure, step.cmd.Pure)
 	span.SetAttr("deps", len(deps))
 	span.SetAttr("updated", updated)
-	canonicalizedDeps := make([]sisopath.Path, 0, len(deps))
-	for _, dep := range deps {
-		canonicalizedDeps = append(canonicalizedDeps, b.path.FromRelativePath(ctx, dep))
-	}
-	depsFixCmd(ctx, b, step, canonicalizedDeps)
+	canonicalizedDeps, verified := canonicalDeps(ctx, b, step, deps)
+	depsFixCmd(ctx, b, step, canonicalizedDeps, verified)
 	return nil
 }
 

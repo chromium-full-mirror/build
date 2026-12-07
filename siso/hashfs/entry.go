@@ -239,10 +239,12 @@ func (e *entry) computeWith(ctx context.Context, fn digest.Function, fname strin
 		go func() {
 			data, err := localDigest(dctx, fn, src, fname)
 			e.mu.Lock()
-			if err != nil {
-				e.err = err
-			} else {
-				e.d = data.Digest()
+			if e.d.IsZero() {
+				if err != nil {
+					e.err = err
+				} else {
+					e.d = data.Digest()
+				}
 			}
 			e.entryErrLogged.Store(false)
 			close(dch)
