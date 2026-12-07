@@ -21,12 +21,14 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/kajiya/blobstore"
+	"go.chromium.org/build/kajiya/execution/actionmetrics"
 	"go.chromium.org/build/kajiya/execution/model"
 )
 
@@ -547,11 +549,7 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpu
 	}
 	if runErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return nil, &model.TimeoutError{
-			Result: &repb.ActionResult{
-				ExitCode:  int32(c.ProcessState.ExitCode()),
-				StdoutRaw: stdout.Bytes(),
-				StderrRaw: stderr.Bytes(),
-			},
+			Result:  commandResult(c.ProcessState, &stdout, &stderr),
 			Timeout: effectiveTimeout,
 		}
 	}
@@ -565,16 +563,47 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpu
 		}
 	}
 
-	exitCode := int32(c.ProcessState.ExitCode())
-	if ws, ok := c.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-		exitCode = 128 + int32(ws.Signal())
-	}
+	return commandResult(c.ProcessState, &stdout, &stderr), nil
+}
 
-	return &repb.ActionResult{
-		ExitCode:  exitCode,
+// commandResult returns the ActionResult of a command that exited with state,
+// or that never started if state is nil, with the raw stdout and stderr it
+// wrote. The result carries the command's resource usage, if the platform
+// reports it, as AuxiliaryMetadata that actionmetrics.FromAuxiliaryMetadata
+// decodes.
+func commandResult(state *os.ProcessState, stdout, stderr *bytes.Buffer) *repb.ActionResult {
+	// Record the exit code and output.
+	result := &repb.ActionResult{
+		ExitCode:  exitCode(state),
 		StdoutRaw: stdout.Bytes(),
 		StderrRaw: stderr.Bytes(),
-	}, nil
+	}
+
+	// Attach the resource usage of the command and the descendants it waited
+	// for. A failure to encode it loses only diagnostics, so it doesn't fail
+	// the action.
+	if usage, ok := processResourceUsage(state); ok {
+		metadata, err := actionmetrics.NewAuxiliaryMetadata(usage)
+		if err != nil {
+			slog.Warn("failed to encode action resource usage", "error", err)
+		} else {
+			result.ExecutionMetadata = &repb.ExecutedActionMetadata{AuxiliaryMetadata: []*anypb.Any{metadata}}
+		}
+	}
+	return result
+}
+
+// exitCode returns the exit code of a command that exited with state, or -1
+// if state is nil. Like shells, it reports a command that a signal killed as
+// 128 plus the signal number.
+func exitCode(state *os.ProcessState) int32 {
+	if state == nil {
+		return -1
+	}
+	if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int32(ws.Signal())
+	}
+	return int32(state.ExitCode())
 }
 
 func deleteSandbox(dir string) {

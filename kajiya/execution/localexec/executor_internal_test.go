@@ -5,6 +5,7 @@
 package localexec
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"os"
@@ -160,5 +161,20 @@ func TestBuildNsjailConfig_AllowNetwork(t *testing.T) {
 				t.Errorf("config contains clone_newnet: false = %t, want %t; config: %q", got, want, cfg)
 			}
 		})
+	}
+}
+
+// TestCommandResultWithoutProcessState checks that the result of a command
+// that never started keeps its output and has no resource usage.
+func TestCommandResultWithoutProcessState(t *testing.T) {
+	result := commandResult(nil, bytes.NewBufferString("out"), bytes.NewBufferString("err"))
+	if got, want := result.GetExitCode(), int32(-1); got != want {
+		t.Errorf("ExitCode = %d, want %d", got, want)
+	}
+	if got, want := string(result.GetStdoutRaw()), "out"; got != want {
+		t.Errorf("StdoutRaw = %q, want %q", got, want)
+	}
+	if got := result.GetExecutionMetadata(); got != nil {
+		t.Errorf("ExecutionMetadata = %v, want nil", got)
 	}
 }

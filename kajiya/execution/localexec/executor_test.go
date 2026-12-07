@@ -22,6 +22,7 @@ import (
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/kajiya/blobstore"
+	"go.chromium.org/build/kajiya/execution/actionmetrics"
 	"go.chromium.org/build/kajiya/execution/localexec"
 	"go.chromium.org/build/kajiya/execution/model"
 )
@@ -208,6 +209,57 @@ func TestExecuteRecordsTimingMetadata(t *testing.T) {
 				if prev := stamps[i-1]; s.ts.AsTime().Before(prev.ts.AsTime()) {
 					t.Errorf("%s = %v, before %s = %v", s.name, s.ts.AsTime(), prev.name, prev.ts.AsTime())
 				}
+			}
+		})
+	}
+}
+
+// TestExecuteRecordsResourceUsage checks that the result of an action, and
+// the partial result of one that timed out, carry the resource usage of the
+// action's processes.
+func TestExecuteRecordsResourceUsage(t *testing.T) {
+	localexec.SkipUnlessNsjailWorks(t)
+	cas := newTestCAS(t)
+	executor := newTestExecutor(t, cas, time.Hour)
+
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		timeout  *durationpb.Duration
+		timedOut bool
+	}{
+		{name: "completed", args: []string{"/bin/true"}},
+		{name: "timed_out", args: []string{"/bin/sleep", "600"}, timeout: durationpb.New(200 * time.Millisecond), timedOut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Run the action, and take the partial result if it timed out.
+			action := loadAction(t, cas, putCommandAction(t, cas, tc.args, tc.timeout))
+			ar, err := executor.Execute(action)
+			if tc.timedOut {
+				toErr, ok := errors.AsType[*model.TimeoutError](err)
+				if !ok {
+					t.Fatalf("Execute: err = %v, want a *model.TimeoutError", err)
+				}
+				ar = toErr.Result
+			} else if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			// Check that the result carries plausible resource usage. Any
+			// process has a resident set, but a short one may use no
+			// measurable CPU time.
+			usage, found, err := actionmetrics.FromAuxiliaryMetadata(ar.GetExecutionMetadata().GetAuxiliaryMetadata())
+			if err != nil {
+				t.Fatalf("FromAuxiliaryMetadata: %v", err)
+			}
+			if !found {
+				t.Fatal("FromAuxiliaryMetadata found no resource usage")
+			}
+			if usage.UserTimeNanos < 0 || usage.SystemTimeNanos < 0 {
+				t.Errorf("CPU time = %d ns user, %d ns system, want >= 0", usage.UserTimeNanos, usage.SystemTimeNanos)
+			}
+			if got := usage.MaxRSSBytes; got <= 0 {
+				t.Errorf("MaxRSSBytes = %d, want > 0", got)
 			}
 		})
 	}
