@@ -621,6 +621,8 @@ func TestReadLimit(t *testing.T) {
 		wantData   string
 	}{
 		{name: "within_blob", offset: 2, limit: 3, wantData: "234"},
+		{name: "past_end", limit: 20, wantData: "0123456789"},
+		{name: "past_end_from_offset", offset: 7, limit: 5, wantData: "789"},
 		{name: "compressed_with_limit", compressed: true, limit: 3, wantCode: codes.InvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

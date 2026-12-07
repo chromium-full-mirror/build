@@ -314,10 +314,10 @@ func (c *ContentAddressableStorage) Has(fn digest.Function, d digest.Digest) boo
 }
 
 // Open returns an io.ReadCloser for the requested digest if it exists. A digest
-// whose size isn't the blob's doesn't exist. The returned ReadCloser is limited
-// to the given offset and limit. The offset must be non-negative and no larger
-// than the file size. A limit of 0 means no limit, and a limit that's larger
-// than the file size is truncated to the file size.
+// whose size isn't the blob's doesn't exist. The offset and limit must be
+// non-negative, and the offset must not exceed the file size. A limit of 0
+// reads to the end of the file. Otherwise, the reader returns at most limit
+// bytes from offset on.
 func (c *ContentAddressableStorage) Open(fn digest.Function, d digest.Digest, offset int64, limit int64) (io.ReadCloser, error) {
 	p := c.Path(fn, d)
 
@@ -345,8 +345,9 @@ func (c *ContentAddressableStorage) Open(fn digest.Function, d digest.Digest, of
 		return nil, &MissingBlobsError{Fn: fn, Blobs: []digest.Digest{d}}
 	}
 
-	// Ensure that the offset and limit are not negative and not larger than the file size.
-	if offset < 0 || offset > d.SizeBytes || limit < 0 || limit > d.SizeBytes-offset {
+	// Check that the offset and limit aren't negative and that the offset
+	// isn't past the end of the file.
+	if offset < 0 || offset > d.SizeBytes || limit < 0 {
 		_ = f.Close()
 		return nil, fs.ErrInvalid
 	}
