@@ -78,7 +78,7 @@ func BenchmarkExecuteE2E(b *testing.B) {
 					}
 
 					// Create executor.
-					executor, err := localexec.New(filepath.Join(baseDir, "exec"), cas, strategy.s, true, false, 15*time.Minute)
+					executor, err := localexec.New(filepath.Join(baseDir, "exec"), cas, strategy.s, true, false, false, 15*time.Minute)
 					if err != nil {
 						b.Fatal(err)
 					}

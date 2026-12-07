@@ -327,7 +327,7 @@ func TestExecuteRejectsImageSymlinkToInputRoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("blobstore.New: %v", err)
 	}
-	executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, Files, false, false, time.Minute)
+	executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, Files, false, false, false, time.Minute)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -399,7 +399,7 @@ func TestExecuteKeepsContainerImageUnchanged(t *testing.T) {
 					if err != nil {
 						t.Fatalf("blobstore.New: %v", err)
 					}
-					executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, strategy.s, false, false, time.Minute)
+					executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, strategy.s, false, false, false, time.Minute)
 					if err != nil {
 						t.Fatalf("New: %v", err)
 					}

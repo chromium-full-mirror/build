@@ -42,6 +42,7 @@ type Executor struct {
 	sandboxStrategy SandboxStrategy
 	trees           *TreeRepository
 	allowHostFS     bool
+	allowNetwork    bool // run actions in the host's network namespace
 	traceInputs     bool
 
 	// defaultTimeout applies to actions without a positive Action.timeout.
@@ -57,8 +58,10 @@ type Executor struct {
 	fuse *fuseBackend
 }
 
-// New creates a new Executor.
-func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStrategy, allowHostFS bool, traceInputs bool, defaultTimeout time.Duration) (*Executor, error) {
+// New creates a new Executor. allowNetwork makes nsjail run actions in the
+// host's network namespace instead of a new one, giving them access to the host
+// network.
+func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStrategy, allowHostFS, allowNetwork, traceInputs bool, defaultTimeout time.Duration) (*Executor, error) {
 	if baseDir == "" {
 		return nil, fmt.Errorf("baseDir must be set")
 	}
@@ -158,6 +161,7 @@ func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStr
 		traceInputs:     traceInputs,
 		trees:           trees,
 		allowHostFS:     allowHostFS,
+		allowNetwork:    allowNetwork,
 		defaultTimeout:  defaultTimeout,
 		workerName:      hostname,
 		fuse:            fuseBE,
@@ -383,6 +387,12 @@ func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model
 	// reported as exit code 137. Killing nsjail also kills the jailed process
 	// through its parent-death signal.
 	cfg = append(cfg, "time_limit: 0")
+
+	// Keep actions in the host's network namespace when network access is
+	// allowed.
+	if e.allowNetwork {
+		cfg = append(cfg, "clone_newnet: false")
+	}
 
 	// nsjail doesn't look up argv[0] in PATH, so we need to resolve it ourselves
 	// and pass it to nsjail via exec_bin.

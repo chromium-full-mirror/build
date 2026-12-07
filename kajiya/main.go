@@ -83,6 +83,7 @@ var (
 
 	skipCASValidation         = flag.Bool("skip_cas_validation", false, "skip CAS integrity validation on startup (faster startup, but won't detect corrupted blobs)")
 	allowHostFS               = flag.Bool("allow_host_fs", false, "allow actions without a container image to run with access to the host filesystem")
+	allowNetwork              = flag.Bool("allow_network", false, "run actions in the host's network namespace instead of a new one, which gives them network access and saves creating a namespace per action (Linux only)")
 	traceInputs               = flag.Bool("trace_inputs", false, "trace which input files each action opens and report as auxiliary metadata (FuseFS sandbox only)")
 	upstreamProxy             = flag.Bool("upstream_proxy", false, "if true, proxy Execute requests to an upstream REAPI backend instead of running them locally")
 	upstreamREAPI             = flag.String("upstream_reapi", "remotebuildexecution.googleapis.com:443", "upstream REAPI endpoint to proxy Execute requests to (used when --upstream_proxy is set)")
@@ -149,7 +150,7 @@ func run(ctx context.Context) int {
 		}
 	} else {
 		// Warn about local-execution flags, which proxy mode ignores.
-		if isFlagSet("sandbox") || isFlagSet("allow_host_fs") || isFlagSet("trace_inputs") {
+		if isFlagSet("sandbox") || isFlagSet("allow_host_fs") || isFlagSet("allow_network") || isFlagSet("trace_inputs") {
 			slog.Warn("ignoring local-execution flags in upstream proxy mode",
 				"upstream_reapi", *upstreamREAPI)
 		}
@@ -513,7 +514,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 				return nil, cleanup, fmt.Errorf("local execution needs file clones: %w", err)
 			}
 			execDir := filepath.Join(dataDir, "exec")
-			le, err := localexec.New(execDir, cas, sb, *allowHostFS, *traceInputs, *defaultActionTimeout)
+			le, err := localexec.New(execDir, cas, sb, *allowHostFS, *allowNetwork, *traceInputs, *defaultActionTimeout)
 			if err != nil {
 				return nil, cleanup, err
 			}

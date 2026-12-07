@@ -1127,7 +1127,7 @@ func runFuseTestAction(t *testing.T, cas *blobstore.ContentAddressableStorage, i
 	}
 
 	// Run it in a new executor.
-	executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, FuseFS, true, false, time.Minute)
+	executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, FuseFS, true, false, false, time.Minute)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

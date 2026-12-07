@@ -380,7 +380,7 @@ func TestNewRejectsNonPositiveDefaultTimeout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// New fails for other reasons too, for example without nsjail, so
 			// check that the error is about defaultTimeout.
-			_, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, tc.timeout)
+			_, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, false, tc.timeout)
 			if err == nil {
 				t.Fatalf("New(defaultTimeout=%v) succeeded, want an error", tc.timeout)
 			}
@@ -406,7 +406,7 @@ func newTestCAS(t *testing.T) *blobstore.ContentAddressableStorage {
 // default timeout. The executor is closed when the test ends.
 func newTestExecutor(t *testing.T, cas *blobstore.ContentAddressableStorage, defaultTimeout time.Duration) *localexec.Executor {
 	t.Helper()
-	executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, defaultTimeout)
+	executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, false, defaultTimeout)
 	if err != nil {
 		t.Fatalf("localexec.New: %v", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -138,5 +139,26 @@ func TestExecuteTimeoutKillsSubprocessesWithoutNsjail(t *testing.T) {
 	}
 	if elapsed > 3*time.Second {
 		t.Errorf("Execute took %v, want prompt timeout after 150ms", elapsed)
+	}
+}
+
+// TestBuildNsjailConfig_AllowNetwork checks that nsjail gets
+// clone_newnet: false, which keeps the action in the host's network
+// namespace, if and only if the executor allows network access.
+func TestBuildNsjailConfig_AllowNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		allowNetwork bool
+	}{
+		{name: "allowed", allowNetwork: true},
+		{name: "isolated", allowNetwork: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &Executor{nsjailPath: "/usr/bin/nsjail", allowNetwork: tc.allowNetwork}
+			cfg := e.buildNsjailConfig(&Sandbox{}, "", &model.Action{Args: []string{"/bin/true"}})
+			if got, want := slices.Contains(cfg, "clone_newnet: false"), tc.allowNetwork; got != want {
+				t.Errorf("config contains clone_newnet: false = %t, want %t; config: %q", got, want, cfg)
+			}
+		})
 	}
 }
