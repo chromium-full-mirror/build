@@ -92,6 +92,7 @@ var (
 	upstreamInsecure          = flag.Bool("upstream_insecure", false, "skip OAuth2/TLS and dial the upstream over plain gRPC, for an upstream on a trusted network")
 	localMnemonics            = flag.String("local_mnemonics", "", `comma-separated list of action mnemonics (e.g. "CppLink") to execute in the local sandbox instead of forwarding upstream (requires -upstream_proxy)`)
 	localPlatformProperties   = flag.String("local_platform_properties", "", "comma-separated list of name=value platform properties; actions whose platform contains any of them run in the local sandbox instead of forwarding upstream (requires -upstream_proxy)")
+	actionNUMAScheduling      = flag.Bool("action_numa_scheduling", runtime.GOOS == "linux", "pin each local action process tree to one NUMA node (Linux only)")
 	defaultActionTimeout      = flag.Duration("default_action_timeout", 15*time.Minute, "wall-clock timeout applied to actions that don't set Action.timeout (local execution only)")
 	simulateEmptyCAS          = flag.Bool("simulate_empty_cas", false, "benchmark mode: show each client invocation (tool_invocation_id) an empty CAS until it uploads or receives each blob")
 	simulateIsolatedCAS       = flag.Bool("simulate_isolated_cas", false, "benchmark mode: with -simulate_empty_cas, isolate each REAPI instance name of a client invocation into its own CAS view")
@@ -183,7 +184,7 @@ func run(ctx context.Context) int {
 		// unless it runs some actions locally.
 		if !localRouting {
 			var ignored []string
-			for _, name := range []string{"sandbox", "allow_host_fs", "allow_network", "trace_inputs", "default_action_timeout"} {
+			for _, name := range []string{"sandbox", "allow_host_fs", "allow_network", "trace_inputs", "action_numa_scheduling", "default_action_timeout"} {
 				if isFlagSet(name) {
 					ignored = append(ignored, "-"+name)
 				}
@@ -576,6 +577,10 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 						slog.Error("failed to close local executor", "error", err)
 					}
 				})
+				numaEnabled, err := setActionNUMAScheduling(le, *actionNUMAScheduling, isFlagSet("action_numa_scheduling"))
+				if err != nil {
+					return nil, nil, fmt.Errorf("configure -action_numa_scheduling: %w", err)
+				}
 				re, err := routingexec.New(ctx, le, ue, localMnemonicsList, localProps)
 				if err != nil {
 					return nil, nil, fmt.Errorf("failed to create routing executor: %w", err)
@@ -585,6 +590,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 					"local_mnemonics", localMnemonicsList,
 					"local_platform_properties", localProps,
 					"max_parallelism", le.MaxParallelism(),
+					"action_numa_scheduling", numaEnabled,
 					"sandbox", *sandboxStrategy)
 			}
 		} else {
@@ -601,6 +607,9 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 					slog.Error("failed to close executor", "error", err)
 				}
 			})
+			if _, err := setActionNUMAScheduling(le, *actionNUMAScheduling, isFlagSet("action_numa_scheduling")); err != nil {
+				return nil, nil, fmt.Errorf("configure -action_numa_scheduling: %w", err)
+			}
 			executor = le
 		}
 
@@ -710,6 +719,22 @@ func parsePlatformProperties(s string) ([]routingexec.PlatformProperty, error) {
 		out = append(out, routingexec.PlatformProperty{Name: name, Value: value})
 	}
 	return out, nil
+}
+
+// setActionNUMAScheduling configures NUMA scheduling on le and reports whether
+// it is active. Topology errors fail only when -action_numa_scheduling was set
+// explicitly; otherwise it logs a warning and disables scheduling.
+func setActionNUMAScheduling(le interface{ SetActionNUMAScheduling(bool) (bool, error) }, enabled, explicit bool) (bool, error) {
+	active, err := le.SetActionNUMAScheduling(enabled)
+	if err == nil {
+		return active, nil
+	}
+	if explicit {
+		return false, err
+	}
+	slog.Warn("running local actions without NUMA scheduling", "error", err)
+	_, err = le.SetActionNUMAScheduling(false)
+	return false, err
 }
 
 // isFlagSet reports whether the flag with the given name was set on the

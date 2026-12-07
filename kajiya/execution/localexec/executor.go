@@ -56,6 +56,10 @@ type Executor struct {
 	// Lifecycle (mount + register/unregister + unmount) is owned entirely
 	// by this struct so non-FUSE strategies can leave it nil.
 	fuse *fuseBackend
+
+	// actionCPUScheduler assigns each action process tree to one disjoint CPU
+	// domain. Nil preserves the kernel's default unrestricted scheduling.
+	actionCPUScheduler *actionCPUScheduler
 }
 
 // New creates a new Executor. allowNetwork makes nsjail run actions in the
@@ -174,6 +178,15 @@ func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStr
 
 // Close cleans up resources held by the Executor. Must be called on shutdown.
 func (e *Executor) Close() error {
+	// Log how long actions waited for a CPU slot. They wait only if the
+	// caller runs more than MaxParallelism actions at once.
+	if e.actionCPUScheduler != nil {
+		stats := e.actionCPUScheduler.stats()
+		slog.Info("action CPU scheduler stopped",
+			"actions", stats.actions,
+			"wait", stats.wait,
+			"max_wait", stats.maxWait)
+	}
 	return e.fuse.Close()
 }
 
@@ -243,7 +256,7 @@ func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 
 	// Execute the command.
 	md.ExecutionStartTimestamp = timestamppb.Now()
-	actionResult, err := e.executeCommand(sb, action)
+	actionResult, err := e.executeScheduledCommand(sb, action)
 	md.ExecutionCompletedTimestamp = timestamppb.Now()
 	if err != nil {
 		// Store a timed-out action's stdout and stderr in the CAS, so that
@@ -284,6 +297,18 @@ func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	md.WorkerCompletedTimestamp = timestamppb.Now()
 	attachExecutionMetadata(actionResult, md)
 	return actionResult, nil
+}
+
+// executeScheduledCommand runs executeCommand on a CPU domain from the
+// executor's actionCPUScheduler, waiting for a free slot first, or without
+// a domain if NUMA scheduling is disabled.
+func (e *Executor) executeScheduledCommand(sb *Sandbox, action *model.Action) (*repb.ActionResult, error) {
+	if e.actionCPUScheduler == nil {
+		return e.executeCommand(sb, action, nil)
+	}
+	domain := e.actionCPUScheduler.acquire()
+	defer e.actionCPUScheduler.release(domain)
+	return e.executeCommand(sb, action, domain)
 }
 
 // attachExecutionMetadata sets ar.ExecutionMetadata to md, and moves the
@@ -421,8 +446,9 @@ func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model
 // executeCommand runs action in the prepared sandbox sb. A command that
 // finishes returns an ActionResult and no error, including for a nonzero exit
 // code. A timeout kills the command and returns a *model.TimeoutError with its
-// exit code, stdout and stderr.
-func (e *Executor) executeCommand(sb *Sandbox, action *model.Action) (*repb.ActionResult, error) {
+// exit code, stdout and stderr. If domain is not nil, the command and every
+// process it starts run on the domain's CPUs.
+func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpuDomain) (*repb.ActionResult, error) {
 	if action.ContainerImage == "" && !e.allowHostFS {
 		return nil, fmt.Errorf("action has no container image and --allow_host_fs is not set; refusing to expose host filesystem")
 	}
@@ -503,9 +529,13 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action) (*repb.Acti
 	c.Stdout = &stdout
 	c.Stderr = &stderr
 
-	// Run the command. Run's error doesn't tell the deadline from other
-	// signals, so check ctx to recognize the timeout.
-	runErr := c.Run()
+	// Run the command, starting it on the domain's CPUs if there is a
+	// domain. Wait's error doesn't tell the deadline from other signals, so
+	// check ctx to recognize the timeout.
+	runErr := startWithCPUAffinity(domain, c.Start)
+	if runErr == nil {
+		runErr = c.Wait()
+	}
 	if runErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return nil, &model.TimeoutError{
 			Result: &repb.ActionResult{

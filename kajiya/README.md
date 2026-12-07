@@ -34,6 +34,29 @@ $ ./kajiya -cache=false
 $ ./kajiya -execution=false
 ```
 
+## NUMA-aware local execution
+
+On Linux, Kajiya runs each local action on the CPUs of one NUMA node by
+default. It splits the local executor's concurrency cap into slots, which it
+distributes among the nodes in proportion to the number of CPUs of each node
+that Kajiya may run on. An action waits for a free slot, and then its sandbox
+starts on the CPUs of the slot's node.
+
+The whole sandbox process tree, nsjail included, inherits that CPU mask; the
+rest of Kajiya runs unrestricted. Kajiya sets no memory policy: the default
+policy allocates memory on the node of the CPU that first touches it, which
+keeps an action's memory on its node while that node has free memory.
+
+If Kajiya can't read the host's NUMA topology, it warns and runs local
+actions without NUMA scheduling, unless `-action_numa_scheduling=true` was
+set explicitly, which makes it fail to start instead.
+
+To disable NUMA-aware action scheduling:
+
+```sh
+./kajiya -action_numa_scheduling=false
+```
+
 ## Network emulation
 
 As part of evaluating the performance of remote execution, it's important
@@ -99,10 +122,10 @@ supports none of the configured digest functions for both its cache and
 execution. Actions under the other configured functions run too: Kajiya
 forwards them translated to the first configured function that the upstream
 supports, and translates their results back. The local execution flags
-`-sandbox`, `-allow_host_fs`, `-allow_network`, `-trace_inputs` and
-`-default_action_timeout` apply only to the actions that Kajiya runs locally,
-as described next. Without `-local_mnemonics` or `-local_platform_properties`,
-Kajiya ignores them.
+`-sandbox`, `-allow_host_fs`, `-allow_network`, `-trace_inputs`,
+`-action_numa_scheduling` and `-default_action_timeout` apply only to the
+actions that Kajiya runs locally, as described next. Without
+`-local_mnemonics` or `-local_platform_properties`, Kajiya ignores them.
 
 To run some actions in its local sandbox instead of forwarding them, such as
 large links whose inputs it already has, pass `-local_mnemonics` with a

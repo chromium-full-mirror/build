@@ -6,9 +6,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"net"
 	"os"
+	"runtime"
 	"slices"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -191,6 +195,75 @@ func TestParsePlatformProperties(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("parsePlatformProperties(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestActionNUMASchedulingFlag checks that NUMA scheduling of local actions
+// is on by default exactly on Linux, the only platform that supports it.
+func TestActionNUMASchedulingFlag(t *testing.T) {
+	f := flag.Lookup("action_numa_scheduling")
+	if f == nil {
+		t.Fatal("-action_numa_scheduling is not registered")
+	}
+	if got, want := f.DefValue, strconv.FormatBool(runtime.GOOS == "linux"); got != want {
+		t.Errorf("-action_numa_scheduling default = %q, want %q", got, want)
+	}
+}
+
+// fakeNUMAScheduler records the NUMA scheduling setting that it was given,
+// simulates single-node skip when singleNode is set, and fails if failEnable
+// is set.
+type fakeNUMAScheduler struct {
+	failEnable bool
+	singleNode bool
+	enabled    bool
+}
+
+// SetActionNUMAScheduling records enabled, skips pinning on a single node, or
+// fails for true if failEnable is set.
+func (f *fakeNUMAScheduler) SetActionNUMAScheduling(enabled bool) (bool, error) {
+	if enabled && f.failEnable {
+		return false, errors.New("no NUMA topology")
+	}
+	if enabled && f.singleNode {
+		f.enabled = false
+		return false, nil
+	}
+	f.enabled = enabled
+	return enabled, nil
+}
+
+// TestSetActionNUMAScheduling checks that a failure to enable NUMA
+// scheduling fails only for an explicit -action_numa_scheduling, and
+// otherwise leaves the scheduling off.
+func TestSetActionNUMAScheduling(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failEnable  bool
+		singleNode  bool
+		enabled     bool
+		explicit    bool
+		wantErr     bool
+		wantEnabled bool
+	}{
+		{name: "default_on", enabled: true, wantEnabled: true},
+		{name: "default_on_single_node", singleNode: true, enabled: true, wantEnabled: false},
+		{name: "default_on_failing", failEnable: true, enabled: true},
+		{name: "explicit_on", enabled: true, explicit: true, wantEnabled: true},
+		{name: "explicit_on_single_node", singleNode: true, enabled: true, explicit: true, wantEnabled: false},
+		{name: "explicit_on_failing", failEnable: true, enabled: true, explicit: true, wantErr: true},
+		{name: "explicit_off", failEnable: true, explicit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			le := &fakeNUMAScheduler{failEnable: tc.failEnable, singleNode: tc.singleNode}
+			gotEnabled, err := setActionNUMAScheduling(le, tc.enabled, tc.explicit)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Fatalf("setActionNUMAScheduling(%t, explicit %t) error = %v, want error: %t", tc.enabled, tc.explicit, err, tc.wantErr)
+			}
+			if err == nil && (le.enabled != tc.wantEnabled || gotEnabled != tc.wantEnabled) {
+				t.Errorf("NUMA scheduling enabled = (%t, returned %t), want %t", le.enabled, gotEnabled, tc.wantEnabled)
 			}
 		})
 	}
