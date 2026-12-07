@@ -663,15 +663,18 @@ func (s *Service) BatchUpdateBlobs(ctx context.Context, request *repb.BatchUpdat
 		return nil, err
 	}
 
-	// Enforce the max batch total size limit. The getter counts a missing
-	// digest as empty; parsing the digest below rejects it.
+	// Enforce the max batch total size limit. Ignore negative sizes, which
+	// per-blob validation rejects below, so they can't cancel out large
+	// positive sizes, and guard against int64 overflow.
 	if s.config.MaxBatchTotalSizeBytes > 0 {
 		var totalSize int64
 		for _, blob := range request.Requests {
-			totalSize += blob.GetDigest().GetSizeBytes()
-		}
-		if totalSize > s.config.MaxBatchTotalSizeBytes {
-			return nil, status.Errorf(codes.InvalidArgument, "total batch size %d exceeds the maximum allowed %d bytes", totalSize, s.config.MaxBatchTotalSizeBytes)
+			if sz := blob.GetDigest().GetSizeBytes(); sz > 0 {
+				if sz > s.config.MaxBatchTotalSizeBytes-totalSize {
+					return nil, status.Errorf(codes.InvalidArgument, "total batch size exceeds the maximum allowed %d bytes", s.config.MaxBatchTotalSizeBytes)
+				}
+				totalSize += sz
+			}
 		}
 	}
 
@@ -680,45 +683,54 @@ func (s *Service) BatchUpdateBlobs(ctx context.Context, request *repb.BatchUpdat
 		Responses: make([]*repb.BatchUpdateBlobsResponse_Response, 0, len(request.Requests)),
 	}
 
-	// For each blob in the list, check if it exists in the CAS. If not, write it to the CAS.
+	// Store each blob and report its outcome in its own response.
 	for _, blob := range request.Requests {
-		var data []byte
+		// Add the blob's response. Each outcome below sets its status.
+		r := &repb.BatchUpdateBlobsResponse_Response{Digest: blob.Digest}
+		response.Responses = append(response.Responses, r)
 
+		// Decompress the data.
+		var data []byte
 		switch blob.Compressor {
 		case repb.Compressor_IDENTITY:
 			data = blob.Data
 		case repb.Compressor_ZSTD:
 			decoder := s.decoderPool.Get().(*zstd.Decoder)
-			data, err = decoder.DecodeAll(blob.Data, nil)
+			decoded, err := decoder.DecodeAll(blob.Data, nil)
 			s.decoderPool.Put(decoder)
 			if err != nil {
-				return nil, status.Errorf(codes.InvalidArgument, "failed to decompress blob: %v", err)
+				r.Status = status.Newf(codes.InvalidArgument, "failed to decompress blob: %v", err).Proto()
+				continue
 			}
+			data = decoded
 		default:
-			return nil, status.Error(codes.InvalidArgument, "unsupported compression algorithm")
+			r.Status = status.New(codes.InvalidArgument, "unsupported compression algorithm").Proto()
+			continue
 		}
 
 		// Parse the digest with the request's function.
 		fn, expectedDigest, err := s.config.ResolveWith(reqFn, blob.Digest)
 		if err != nil {
-			return nil, err
+			r.Status = status.Convert(err).Proto()
+			continue
 		}
 
 		actualDigest, err := s.cas.Put(fn, data)
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "could not store blob in CAS: %v", err)
+			// Log the failure, which the client sees only in this blob's
+			// status.
+			slog.Error("failed to store blob", "digest", expectedDigest, "error", err)
+			r.Status = status.Newf(codes.Internal, "could not store blob in CAS: %v", err).Proto()
+			continue
 		}
 
 		// Check that the calculated digest matches the data.
 		if actualDigest != expectedDigest {
-			return nil, status.Errorf(codes.InvalidArgument, "digest does not match data (expected %s, actual %s)", expectedDigest, actualDigest)
+			r.Status = status.Newf(codes.InvalidArgument, "digest does not match data (expected %s, actual %s)", expectedDigest, actualDigest).Proto()
+			continue
 		}
 
-		// Add the response to the list.
-		response.Responses = append(response.Responses, &repb.BatchUpdateBlobsResponse_Response{
-			Digest: blob.Digest,
-			Status: status.New(codes.OK, "").Proto(),
-		})
+		r.Status = status.New(codes.OK, "").Proto()
 	}
 
 	// Return the response to the client.
@@ -742,15 +754,18 @@ func (s *Service) BatchReadBlobs(ctx context.Context, request *repb.BatchReadBlo
 		return nil, err
 	}
 
-	// Enforce the max batch total size limit. The getter counts a missing
-	// digest as empty; parsing the digest below rejects it.
+	// Enforce the max batch total size limit. Ignore negative sizes, which
+	// per-blob validation rejects below, so they can't cancel out large
+	// positive sizes, and guard against int64 overflow.
 	if s.config.MaxBatchTotalSizeBytes > 0 {
 		var totalSize int64
 		for _, d := range request.Digests {
-			totalSize += d.GetSizeBytes()
-		}
-		if totalSize > s.config.MaxBatchTotalSizeBytes {
-			return nil, status.Errorf(codes.InvalidArgument, "total batch size %d exceeds the maximum allowed %d bytes", totalSize, s.config.MaxBatchTotalSizeBytes)
+			if sz := d.GetSizeBytes(); sz > 0 {
+				if sz > s.config.MaxBatchTotalSizeBytes-totalSize {
+					return nil, status.Errorf(codes.InvalidArgument, "total batch size exceeds the maximum allowed %d bytes", s.config.MaxBatchTotalSizeBytes)
+				}
+				totalSize += sz
+			}
 		}
 	}
 

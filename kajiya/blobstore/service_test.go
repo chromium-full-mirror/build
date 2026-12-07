@@ -1117,8 +1117,10 @@ func TestBatchOperationsBlobsLargeBlobs(t *testing.T) {
 }
 
 // TestBatchBlobsRejectsNilDigest verifies that BatchUpdateBlobs and
-// BatchReadBlobs reject a blob without a digest as InvalidArgument when the
-// batch size is limited, which makes them add up the blobs' sizes first.
+// BatchReadBlobs reject a blob without a digest when the batch size is
+// limited, which makes them add up the blobs' sizes first. BatchUpdateBlobs
+// fails that blob's response with InvalidArgument, and BatchReadBlobs fails
+// the call with InvalidArgument.
 func TestBatchBlobsRejectsNilDigest(t *testing.T) {
 	// Start a server with a batch size limit, and create a service with the
 	// same limit to call directly. BatchUpdateBlobs goes over gRPC, because
@@ -1141,11 +1143,19 @@ func TestBatchBlobsRejectsNilDigest(t *testing.T) {
 		{
 			name: "batch_update_blobs",
 			call: func() error {
-				_, err := client.BatchUpdateBlobs(t.Context(), &repb.BatchUpdateBlobsRequest{
+				resp, err := client.BatchUpdateBlobs(t.Context(), &repb.BatchUpdateBlobsRequest{
 					Requests:       []*repb.BatchUpdateBlobsRequest_Request{{Data: []byte("no digest")}},
 					DigestFunction: repb.DigestFunction_SHA256,
 				})
-				return err
+				if err != nil {
+					// Drop the status (%v), so that a call-level
+					// InvalidArgument doesn't pass for a per-blob one.
+					return fmt.Errorf("call failed: %v", err)
+				}
+				if got, want := len(resp.Responses), 1; got != want {
+					return fmt.Errorf("got %d responses, want %d", got, want)
+				}
+				return status.ErrorProto(resp.Responses[0].Status)
 			},
 		},
 		{
@@ -1620,5 +1630,141 @@ func TestGetTreeNegativePageSize(t *testing.T) {
 	_, err := getTreeResponses(ctx, t, casClient, &repb.GetTreeRequest{RootDigest: root, PageSize: -1})
 	if got, want := status.Code(err), codes.InvalidArgument; got != want {
 		t.Errorf("GetTree: status code = %s, want %s (err: %v)", got, want, err)
+	}
+}
+
+// TestBatchUpdateBlobs_PerBlobFailure verifies that BatchUpdateBlobs reports a
+// blob that it can't store in that blob's response, and stores the other blobs
+// of the batch.
+func TestBatchUpdateBlobs_PerBlobFailure(t *testing.T) {
+	// Start a CAS server.
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+
+	// Upload a batch with each kind of failing blob.
+	for _, tc := range []struct {
+		name string
+		// bad returns the request for the blob that fails.
+		bad func(t *testing.T) *repb.BatchUpdateBlobsRequest_Request
+	}{
+		{
+			name: "digest_mismatch",
+			bad: func(t *testing.T) *repb.BatchUpdateBlobsRequest_Request {
+				data, _ := randomBlob(t, 100)
+				_, otherDigest := randomBlob(t, 100)
+				return &repb.BatchUpdateBlobsRequest_Request{Digest: otherDigest, Data: data}
+			},
+		},
+		{
+			name: "corrupt_zstd",
+			bad: func(t *testing.T) *repb.BatchUpdateBlobsRequest_Request {
+				// Claim the digest of the uncompressed data, so that only
+				// the decompression of the truncated frame fails.
+				data, d := randomBlob(t, 100)
+				compressed := encoder.EncodeAll(data, nil)
+				return &repb.BatchUpdateBlobsRequest_Request{Digest: d, Data: compressed[:len(compressed)/2], Compressor: repb.Compressor_ZSTD}
+			},
+		},
+		{
+			name: "unsupported_compressor",
+			bad: func(t *testing.T) *repb.BatchUpdateBlobsRequest_Request {
+				data, d := randomBlob(t, 100)
+				return &repb.BatchUpdateBlobsRequest_Request{Digest: d, Data: data, Compressor: repb.Compressor_DEFLATE}
+			},
+		},
+		{
+			name: "invalid_digest",
+			bad: func(t *testing.T) *repb.BatchUpdateBlobsRequest_Request {
+				return &repb.BatchUpdateBlobsRequest_Request{Digest: &repb.Digest{Hash: "abc", SizeBytes: 3}, Data: []byte("abc")}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Upload the failing blob between two valid ones, one of them
+			// compressed.
+			good1, good1Digest := randomBlob(t, 100)
+			good2, good2Digest := randomBlob(t, 100)
+			reqs := []*repb.BatchUpdateBlobsRequest_Request{
+				{Digest: good1Digest, Data: good1},
+				tc.bad(t),
+				{Digest: good2Digest, Data: encoder.EncodeAll(good2, nil), Compressor: repb.Compressor_ZSTD},
+			}
+			resp, err := casClient.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{Requests: reqs})
+			if err != nil {
+				t.Fatalf("BatchUpdateBlobs: %v", err)
+			}
+
+			// Check that each response belongs to its blob and has its outcome.
+			if got, want := len(resp.Responses), len(reqs); got != want {
+				t.Fatalf("got %d responses, want %d", got, want)
+			}
+			for i, wantCode := range []codes.Code{codes.OK, codes.InvalidArgument, codes.OK} {
+				r := resp.Responses[i]
+				if !proto.Equal(r.Digest, reqs[i].Digest) {
+					t.Errorf("response %d: digest = %v, want %v", i, r.Digest, reqs[i].Digest)
+				}
+				if got, want := codes.Code(r.Status.GetCode()), wantCode; got != want {
+					t.Errorf("response %d: status = %v, want %v (%s)", i, got, want, r.Status.GetMessage())
+				}
+			}
+
+			// Check that the valid blobs were stored.
+			readResp, err := casClient.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{
+				Digests: []*repb.Digest{good1Digest, good2Digest},
+			})
+			if err != nil {
+				t.Fatalf("BatchReadBlobs: %v", err)
+			}
+			for i, data := range [][]byte{good1, good2} {
+				r := readResp.Responses[i]
+				if got, want := codes.Code(r.Status.GetCode()), codes.OK; got != want {
+					t.Errorf("read of valid blob %d: status = %v, want %v", i, got, want)
+				}
+				if !bytes.Equal(r.Data, data) {
+					t.Errorf("read of valid blob %d: data differs from the uploaded data", i)
+				}
+			}
+		})
+	}
+}
+
+// TestBatchSizeLimitRejectsNegativeAndOverflow checks that neither negative
+// digest sizes nor int64 overflow can bypass MaxBatchTotalSizeBytes.
+func TestBatchSizeLimitRejectsNegativeAndOverflow(t *testing.T) {
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{MaxBatchTotalSizeBytes: 1024})
+	zeroHash := digest.SHA256.Empty().Hash
+
+	for _, tc := range []struct {
+		name    string
+		digests []*repb.Digest
+	}{
+		{
+			name: "negative_offsets_positive",
+			digests: []*repb.Digest{
+				{Hash: zeroHash, SizeBytes: 2048},
+				{Hash: zeroHash, SizeBytes: -2048},
+			},
+		},
+		{
+			name: "int64_overflow",
+			digests: []*repb.Digest{
+				{Hash: zeroHash, SizeBytes: 1<<63 - 1},
+				{Hash: zeroHash, SizeBytes: 1<<63 - 1},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqs := make([]*repb.BatchUpdateBlobsRequest_Request, len(tc.digests))
+			for i, d := range tc.digests {
+				reqs[i] = &repb.BatchUpdateBlobsRequest_Request{Digest: d}
+			}
+			if _, err := casClient.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{Requests: reqs}); status.Code(err) != codes.InvalidArgument {
+				t.Errorf("BatchUpdateBlobs: status = %s, want InvalidArgument (err: %v)", status.Code(err), err)
+			}
+			if _, err := casClient.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{Digests: tc.digests}); status.Code(err) != codes.InvalidArgument {
+				t.Errorf("BatchReadBlobs: status = %s, want InvalidArgument (err: %v)", status.Code(err), err)
+			}
+		})
 	}
 }
