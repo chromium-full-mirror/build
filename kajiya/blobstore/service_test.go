@@ -12,6 +12,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"uuid"
 
@@ -1200,25 +1203,43 @@ func putBlob(ctx context.Context, t *testing.T, casClient repb.ContentAddressabl
 // of all responses in order, or the error that ended the stream.
 func getTree(ctx context.Context, t *testing.T, casClient repb.ContentAddressableStorageClient, root *repb.Digest) ([]*repb.Directory, error) {
 	t.Helper()
+	resps, err := getTreeResponses(ctx, t, casClient, &repb.GetTreeRequest{RootDigest: root})
+	return getTreeDirs(resps), err
+}
+
+// getTreeResponses reads the whole GetTree stream for request and returns its
+// responses in order, or the error that ended the stream and the responses
+// before it.
+func getTreeResponses(ctx context.Context, t *testing.T, casClient repb.ContentAddressableStorageClient, request *repb.GetTreeRequest) ([]*repb.GetTreeResponse, error) {
+	t.Helper()
 
 	// Start the stream.
-	stream, err := casClient.GetTree(ctx, &repb.GetTreeRequest{RootDigest: root})
+	stream, err := casClient.GetTree(ctx, request)
 	if err != nil {
 		return nil, err
 	}
 
-	// Collect the directories of every response until the stream ends.
-	var dirs []*repb.Directory
+	// Collect every response until the stream ends.
+	var resps []*repb.GetTreeResponse
 	for {
 		resp, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			return dirs, nil
+			return resps, nil
 		}
 		if err != nil {
-			return dirs, err
+			return resps, err
 		}
+		resps = append(resps, resp)
+	}
+}
+
+// getTreeDirs returns the directories of resps in order.
+func getTreeDirs(resps []*repb.GetTreeResponse) []*repb.Directory {
+	var dirs []*repb.Directory
+	for _, resp := range resps {
 		dirs = append(dirs, resp.Directories...)
 	}
+	return dirs
 }
 
 // TestGetTreeMissingDescendants verifies that GetTree fails with
@@ -1309,5 +1330,295 @@ func TestGetTreeMalformedDescendant(t *testing.T) {
 	// Fetch the tree and check that the call fails.
 	if dirs, err := getTree(ctx, t, casClient, root); err == nil {
 		t.Errorf("GetTree returned %d directories, want an error", len(dirs))
+	}
+}
+
+// fanOutRoot returns a Directory that references children as dir0, dir1, and
+// so on.
+func fanOutRoot(t *testing.T, children []*repb.Directory) *repb.Directory {
+	t.Helper()
+	root := &repb.Directory{}
+	for i, child := range children {
+		root.Directories = append(root.Directories, &repb.DirectoryNode{
+			Name:   fmt.Sprintf("dir%d", i),
+			Digest: digest.SHA256.FromBytes(marshalDir(t, child)).Proto(),
+		})
+	}
+	return root
+}
+
+// putFanOut uploads children and the fanOutRoot that references them, and
+// returns the root's digest and the tree's directories in breadth-first order.
+func putFanOut(ctx context.Context, t *testing.T, casClient repb.ContentAddressableStorageClient, children ...*repb.Directory) (*repb.Digest, []*repb.Directory) {
+	t.Helper()
+	for _, child := range children {
+		putBlob(ctx, t, casClient, marshalDir(t, child))
+	}
+	root := fanOutRoot(t, children)
+	return putBlob(ctx, t, casClient, marshalDir(t, root)), append([]*repb.Directory{root}, children...)
+}
+
+// putSmallTree uploads a tree of five directories whose breadth-first and
+// depth-first orders differ, and returns the root's digest and the
+// directories in breadth-first order.
+func putSmallTree(ctx context.Context, t *testing.T, casClient repb.ContentAddressableStorageClient) (*repb.Digest, []*repb.Directory) {
+	t.Helper()
+
+	// Upload two directories that each hold a different leaf directory.
+	_, a := putFanOut(ctx, t, casClient, &repb.Directory{Files: []*repb.FileNode{{Name: "a"}}})
+	_, b := putFanOut(ctx, t, casClient, &repb.Directory{Files: []*repb.FileNode{{Name: "b"}}})
+
+	// Upload the root that holds both.
+	root, dirs := putFanOut(ctx, t, casClient, a[0], b[0])
+	return root, append(dirs, a[1], b[1])
+}
+
+// sizedDir returns a Directory that holds one file whose name is size copies
+// of c, so that its encoding is a few bytes longer than size.
+func sizedDir(c byte, size int) *repb.Directory {
+	return &repb.Directory{Files: []*repb.FileNode{{Name: strings.Repeat(string(c), size)}}}
+}
+
+// getTreePageLens returns the number of directories in each of resps.
+func getTreePageLens(resps []*repb.GetTreeResponse) []int {
+	lens := make([]int, len(resps))
+	for i, resp := range resps {
+		lens[i] = len(resp.Directories)
+	}
+	return lens
+}
+
+// checkTreeDirs reports an error unless got and want hold equal directories in
+// the same order. It reports only their counts, as a diff of directories
+// that are megabytes in size is useless.
+func checkTreeDirs(t *testing.T, got, want []*repb.Directory) {
+	t.Helper()
+	equal := func(a, b *repb.Directory) bool { return proto.Equal(a, b) }
+	if !slices.EqualFunc(got, want, equal) {
+		t.Errorf("GetTree returned %d directories, want the %d directories of the tree in breadth-first order", len(got), len(want))
+	}
+}
+
+// checkPageTokens reports an error unless every response in resps but the last
+// has a next_page_token.
+func checkPageTokens(t *testing.T, resps []*repb.GetTreeResponse) {
+	t.Helper()
+	for i, resp := range resps {
+		if got, want := resp.NextPageToken != "", i < len(resps)-1; got != want {
+			t.Errorf("response %d of %d: next_page_token = %q, want it set on all but the last response", i+1, len(resps), resp.NextPageToken)
+		}
+	}
+}
+
+// TestGetTreeSingleResponse verifies that GetTree sends a small tree in one
+// response without a next_page_token.
+func TestGetTreeSingleResponse(t *testing.T) {
+	// Start a CAS server and upload a small tree.
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+	root, dirs := putSmallTree(ctx, t, casClient)
+
+	// Fetch the tree.
+	resps, err := getTreeResponses(ctx, t, casClient, &repb.GetTreeRequest{RootDigest: root})
+	if err != nil {
+		t.Fatalf("GetTree: %v", err)
+	}
+
+	// Check that one response holds all of it.
+	if got, want := len(resps), 1; got != want {
+		t.Fatalf("got %d responses, want %d", got, want)
+	}
+	checkTreeDirs(t, getTreeDirs(resps), dirs)
+	checkPageTokens(t, resps)
+}
+
+// TestGetTreePageSize verifies that GetTree splits the tree into pages of
+// page_size directories, in breadth-first order.
+func TestGetTreePageSize(t *testing.T) {
+	// Start a CAS server and upload a small tree.
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+	root, dirs := putSmallTree(ctx, t, casClient)
+
+	// Fetch the tree in pages of two directories.
+	resps, err := getTreeResponses(ctx, t, casClient, &repb.GetTreeRequest{RootDigest: root, PageSize: 2})
+	if err != nil {
+		t.Fatalf("GetTree: %v", err)
+	}
+
+	// Check the page boundaries and that the pages hold the whole tree.
+	if got, want := getTreePageLens(resps), []int{2, 2, 1}; !slices.Equal(got, want) {
+		t.Errorf("directories per response = %v, want %v", got, want)
+	}
+	checkTreeDirs(t, getTreeDirs(resps), dirs)
+	checkPageTokens(t, resps)
+}
+
+// TestGetTreeByteBudget verifies that GetTree splits a tree that is larger
+// than a gRPC client accepts in one message into responses of at most
+// getTreeMaxResponseBytes.
+func TestGetTreeByteBudget(t *testing.T) {
+	// Start a CAS server and upload a tree of about 5 MiB.
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+	var children []*repb.Directory
+	for c := range byte(5) {
+		children = append(children, sizedDir('a'+c, 1<<20))
+	}
+	root, dirs := putFanOut(ctx, t, casClient, children...)
+
+	// Fetch it and check that every response with more than one directory
+	// fits in the budget.
+	resps, err := getTreeResponses(ctx, t, casClient, &repb.GetTreeRequest{RootDigest: root})
+	if err != nil {
+		t.Fatalf("GetTree: %v", err)
+	}
+	for i, resp := range resps {
+		size := proto.Size(&repb.GetTreeResponse{Directories: resp.Directories})
+		if len(resp.Directories) > 1 && size > getTreeMaxResponseBytes {
+			t.Errorf("response %d holds %d bytes of directories, want at most %d", i+1, size, getTreeMaxResponseBytes)
+		}
+	}
+	checkTreeDirs(t, getTreeDirs(resps), dirs)
+	checkPageTokens(t, resps)
+}
+
+// TestGetTreeByteBudgetCountsFraming verifies that GetTree charges each
+// Directory's field tag and length prefix in the response to
+// getTreeMaxResponseBytes, not only its encoded size: directories whose
+// encoded sizes add up to exactly the budget don't fit in one response.
+func TestGetTreeByteBudgetCountsFraming(t *testing.T) {
+	// Size three children so that their encoded sizes and the root's add up
+	// to exactly getTreeMaxResponseBytes. Shrinking the last child by a few
+	// bytes keeps the encoded length of its digest, and with it the root's
+	// size.
+	children := []*repb.Directory{sizedDir('a', 1<<20), sizedDir('b', 1<<20), sizedDir('c', 1<<20)}
+	treeSize := func() int {
+		size := proto.Size(fanOutRoot(t, children))
+		for _, child := range children {
+			size += proto.Size(child)
+		}
+		return size
+	}
+	children[2] = sizedDir('c', 1<<20-(treeSize()-getTreeMaxResponseBytes))
+	if got, want := treeSize(), getTreeMaxResponseBytes; got != want {
+		t.Fatalf("encoded size of the tree = %d, want %d", got, want)
+	}
+
+	// Start a CAS server and upload the tree.
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+	root, dirs := putFanOut(ctx, t, casClient, children...)
+
+	// Fetch it and check that the last child goes out in a response of its
+	// own.
+	resps, err := getTreeResponses(ctx, t, casClient, &repb.GetTreeRequest{RootDigest: root})
+	if err != nil {
+		t.Fatalf("GetTree: %v", err)
+	}
+	if got, want := getTreePageLens(resps), []int{3, 1}; !slices.Equal(got, want) {
+		t.Errorf("directories per response = %v, want %v", got, want)
+	}
+	checkTreeDirs(t, getTreeDirs(resps), dirs)
+	checkPageTokens(t, resps)
+}
+
+// TestGetTreeOversizeDirectory verifies that GetTree sends a Directory larger
+// than getTreeMaxResponseBytes in a response of its own.
+func TestGetTreeOversizeDirectory(t *testing.T) {
+	// Start a CAS server and upload a tree with a Directory between the budget
+	// and the 4 MiB that the client accepts.
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+	root, dirs := putFanOut(ctx, t, casClient,
+		sizedDir('a', 1),
+		sizedDir('b', getTreeMaxResponseBytes+(1<<19)),
+		sizedDir('c', 1),
+	)
+
+	// Fetch it and check that the big Directory has a response to itself.
+	resps, err := getTreeResponses(ctx, t, casClient, &repb.GetTreeRequest{RootDigest: root})
+	if err != nil {
+		t.Fatalf("GetTree: %v", err)
+	}
+	if got, want := getTreePageLens(resps), []int{2, 1, 1}; !slices.Equal(got, want) {
+		t.Errorf("directories per response = %v, want %v", got, want)
+	}
+	checkTreeDirs(t, getTreeDirs(resps), dirs)
+	checkPageTokens(t, resps)
+}
+
+// TestGetTreeResumeWithPageToken verifies that a client can resume an
+// interrupted GetTree stream by passing the last next_page_token it received
+// as page_token.
+func TestGetTreeResumeWithPageToken(t *testing.T) {
+	// Start a CAS server and upload a small tree.
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+	root, dirs := putSmallTree(ctx, t, casClient)
+
+	// Read the first response, then abandon the stream.
+	firstCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := casClient.GetTree(firstCtx, &repb.GetTreeRequest{RootDigest: root, PageSize: 2})
+	if err != nil {
+		t.Fatalf("GetTree: %v", err)
+	}
+	first, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("GetTree: Recv: %v", err)
+	}
+	cancel()
+	if first.NextPageToken == "" {
+		t.Fatalf("first response has no next_page_token")
+	}
+
+	// Resume from its next_page_token and read the rest.
+	rest, err := getTreeResponses(ctx, t, casClient, &repb.GetTreeRequest{RootDigest: root, PageSize: 2, PageToken: first.NextPageToken})
+	if err != nil {
+		t.Fatalf("GetTree: %v", err)
+	}
+
+	// Check that both streams together delivered the whole tree.
+	checkTreeDirs(t, getTreeDirs(append([]*repb.GetTreeResponse{first}, rest...)), dirs)
+}
+
+// TestGetTreeInvalidPageToken verifies that GetTree rejects a page_token that
+// isn't an index into the tree with InvalidArgument.
+func TestGetTreeInvalidPageToken(t *testing.T) {
+	// Start a CAS server and upload a small tree.
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+	root, dirs := putSmallTree(ctx, t, casClient)
+
+	// Fetch the tree with each page_token and check the error.
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{name: "not_a_number", token: "not-a-number"},
+		{name: "negative", token: "-1"},
+		{name: "end_of_tree", token: strconv.Itoa(len(dirs))},
+		{name: "past_end_of_tree", token: strconv.Itoa(len(dirs) + 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := getTreeResponses(ctx, t, casClient, &repb.GetTreeRequest{RootDigest: root, PageToken: tc.token})
+			if got, want := status.Code(err), codes.InvalidArgument; got != want {
+				t.Errorf("GetTree: status code = %s, want %s (err: %v)", got, want, err)
+			}
+		})
+	}
+}
+
+// TestGetTreeNegativePageSize verifies that GetTree rejects a negative
+// page_size with InvalidArgument.
+func TestGetTreeNegativePageSize(t *testing.T) {
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+	root, _ := putSmallTree(ctx, t, casClient)
+
+	_, err := getTreeResponses(ctx, t, casClient, &repb.GetTreeRequest{RootDigest: root, PageSize: -1})
+	if got, want := status.Code(err), codes.InvalidArgument; got != want {
+		t.Errorf("GetTree: status code = %s, want %s (err: %v)", got, want, err)
 	}
 }

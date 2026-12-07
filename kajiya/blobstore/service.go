@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -802,13 +803,26 @@ func (s *Service) BatchReadBlobs(ctx context.Context, request *repb.BatchReadBlo
 	return response, nil
 }
 
+// getTreeMaxResponseBytes bounds the encoded size of the directories in one
+// GetTreeResponse. It stays below the 4 MiB that gRPC clients accept by
+// default, leaving room for the rest of the response.
+const getTreeMaxResponseBytes = 3 * 1024 * 1024
+
 // GetTree implements the ContentAddressableStorage.GetTree RPC.
 //
+// It streams the root Directory and its descendants in breadth-first order.
 // It fails with NOT_FOUND if the root Directory is missing from the CAS. If
 // any other Directory of the tree is missing, it sends nothing and fails with
 // FAILED_PRECONDITION and a MISSING violation for each one that it can reach.
 // REAPI asks for the part of the tree that is present instead, but a client
 // that doesn't check every DirectoryNode takes that for the whole tree.
+//
+// Each response holds at most page_size directories, if the request sets it,
+// and at most getTreeMaxResponseBytes of them, except that a larger Directory
+// goes out in a response of its own. Every response but the last has a
+// next_page_token. A request with that page_token resumes the stream after
+// that response's directories. A malformed page_token, or one past the end of
+// the tree, fails with INVALID_ARGUMENT.
 func (s *Service) GetTree(request *repb.GetTreeRequest, treeServer repb.ContentAddressableStorage_GetTreeServer) (err error) {
 	defer func() {
 		if err != nil {
@@ -824,6 +838,22 @@ func (s *Service) GetTree(request *repb.GetTreeRequest, treeServer repb.ContentA
 		return err
 	}
 
+	if request.PageSize < 0 {
+		return status.Errorf(codes.InvalidArgument, "page_size %d must not be negative", request.PageSize)
+	}
+
+	// Parse the page_token: the index of the next Directory in the
+	// breadth-first list of the tree. The list of a complete tree depends
+	// only on the root digest, so it is the same in every request that
+	// gets past the check for missing directories.
+	start := 0
+	if request.PageToken != "" {
+		start, err = strconv.Atoi(request.PageToken)
+		if err != nil || start < 0 {
+			return status.Errorf(codes.InvalidArgument, "invalid page_token %q", request.PageToken)
+		}
+	}
+
 	// Flatten the directory tree, and fail if any of it is missing.
 	_, dirs, err := s.cas.FlattenDirectory(fn, d)
 	if mbe, ok := errors.AsType[*MissingBlobsError](err); ok {
@@ -836,13 +866,45 @@ func (s *Service) GetTree(request *repb.GetTreeRequest, treeServer repb.ContentA
 		return err
 	}
 
-	// Prepare a response that we can fill in.
-	response := &repb.GetTreeResponse{
-		Directories: dirs,
+	// Check that the page_token points into the tree.
+	if start >= len(dirs) {
+		return status.Errorf(codes.InvalidArgument, "page_token %q is past the end of the tree (%d directories)", request.PageToken, len(dirs))
 	}
 
-	// Send the tree to the client.
-	return treeServer.Send(response)
+	// Stream the tree from the requested index, one page per response.
+	for start < len(dirs) {
+		end := start + getTreePageLen(dirs[start:], int(request.PageSize))
+		resp := &repb.GetTreeResponse{Directories: dirs[start:end]}
+		if end < len(dirs) {
+			resp.NextPageToken = strconv.Itoa(end)
+		}
+		if err := treeServer.Send(resp); err != nil {
+			return err
+		}
+		start = end
+	}
+	return nil
+}
+
+// getTreePageLen returns how many directories from the front of dirs the next
+// GetTreeResponse holds: as many as fit in getTreeMaxResponseBytes, and at most
+// pageSize if it is positive. It returns at least one if dirs is not empty, so
+// that a Directory larger than the budget still goes out on its own.
+func getTreePageLen(dirs []*repb.Directory, pageSize int) int {
+	n, size := 0, 0
+	for _, dir := range dirs {
+		if pageSize > 0 && n == pageSize {
+			break
+		}
+		// Count the field tag and length prefix that dir gets in a response.
+		dirSize := proto.Size(&repb.GetTreeResponse{Directories: []*repb.Directory{dir}})
+		if n > 0 && size+dirSize > getTreeMaxResponseBytes {
+			break
+		}
+		n++
+		size += dirSize
+	}
+	return n
 }
 
 // SplitBlob implements the ContentAddressableStorage.SplitBlob RPC.
