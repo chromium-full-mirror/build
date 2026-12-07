@@ -44,7 +44,7 @@ func TestNsjailRunsImageOnLockedMount(t *testing.T) {
 	e := &Executor{nsjailPath: nsjailPath}
 	action := &model.Action{Args: []string{"/bin/probe"}, InputRootAbsolutePath: "/build/work"}
 	configPath := filepath.Join(dir, "nsjail.cfg")
-	if err := os.WriteFile(configPath, []byte(strings.Join(e.buildNsjailConfig(&Sandbox{}, imageDir, action), "\n")), 0o644); err != nil {
+	if err := os.WriteFile(configPath, []byte(strings.Join(e.buildNsjailConfig(&Sandbox{}, imageDir, action, ""), "\n")), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	args := append(e.nsjailArgs(configPath), action.Args...)

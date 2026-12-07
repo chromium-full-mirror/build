@@ -142,6 +142,24 @@ Kajiya rejects an action with `INVALID_ARGUMENT` in these cases:
 
 An unknown `output_directory_format` counts as `TREE_ONLY`.
 
+### Program lookup
+
+As REAPI v2.3 asks, Kajiya looks a first argument without a slash up in the
+`PATH` of the `Command`, as the action sees its file system: the container
+image or the host, with the input tree at its input root. Like `execvp`, it
+resolves relative `PATH` entries against the working directory, where an empty
+entry in a non-empty `PATH` names the working directory itself, and executes
+the entry joined with the name so that a script started from a relative entry
+gets a relative `$0`. An explicitly empty `PATH` (`PATH=""`) searches nothing.
+RBE skips relative and empty entries. A `Command` without `PATH` is looked up
+in `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, and under
+nsjail also gets that `PATH` in its environment. On Windows, a bare name
+without `/`, `\`, or `:` is resolved through the action's `PATH` and `PATHEXT`
+(case-insensitive, falling back to the host environment and
+`.com;.exe;.bat;.cmd`). A name that no entry holds as an executable file fails
+the action with `INVALID_ARGUMENT`, as on RBE, but without RBE's result, which
+repeats the error in stdout with exit code 0.
+
 ### Platform properties
 
 Kajiya interprets only `container-image` and `InputRootAbsolutePath`, the
@@ -193,9 +211,6 @@ Kajiya differs from REAPI in these places without a reason:
 - A bad `container-image` value, or a failure to start the container, fails
   the action with `INTERNAL` instead of `INVALID_ARGUMENT` or
   `FAILED_PRECONDITION`.
-- A program name without a slash is resolved against a fixed search path when
-  nsjail runs the action, or against Kajiya's own `PATH` otherwise, instead of
-  the action's `PATH`.
 - The OverlayFS, NestedOverlayFS and FuseFS sandboxes collect outputs from the
   overlay's upper layer. They leave out a declared output that is an unchanged
   input, and NestedOverlayFS leaves out an output directory that is also an

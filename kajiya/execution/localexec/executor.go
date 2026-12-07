@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -241,13 +242,8 @@ func (e *Executor) ActionCgroupTelemetryEnabled() bool {
 	return e.actionCgroups != nil && !e.actionCgroupsBlocked.Load()
 }
 
-// Execute executes the given action locally and returns the result. The
-// ExecutedActionMetadata of the result, and of the partial result of a
-// *model.TimeoutError, names this worker, times each phase, and carries
-// action.QueuedTimestamp unless it is zero. Its error wraps an
-// *model.InvalidActionError if the sandbox can't mount the input root at the
-// action's InputRootAbsolutePath, or if the action's container image has a
-// symlink or another non-directory on the way to a mount point.
+// Execute runs action locally, returning its ActionResult with timing metadata
+// or an error wrapping *model.InvalidActionError or *model.TimeoutError.
 func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	// Start the timing metadata that both complete and timed-out results
 	// carry.
@@ -400,12 +396,11 @@ func (e *Executor) nsjailArgs(configPath string) []string {
 }
 
 // buildNsjailConfig returns nsjail's configuration for running action in sb,
-// one field per line in protobuf text format.
-func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model.Action) []string {
+// one field per line in protobuf text format, with exec_bin program if set.
+func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model.Action, program string) []string {
 	inputRoot := action.EffectiveInputRootAbsolutePath()
 
-	workDir := filepath.Join(inputRoot, action.WorkingDir)
-	searchPath := []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"}
+	workDir := path.Join(inputRoot, action.WorkingDir)
 
 	// If we're not using a container image, it means the action should be executed
 	// on the host, so we need to set the image path to "/". Otherwise, nsjail will
@@ -428,7 +423,7 @@ func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model
 		rootMount,
 		fmt.Sprintf("cwd: %q", workDir),
 		fmt.Sprintf("envar: %q", "HOME="+workDir),
-		fmt.Sprintf("envar: %q", "PATH="+strings.Join(searchPath, ":")),
+		fmt.Sprintf("envar: %q", "PATH="+strings.Join(defaultSearchPath, ":")),
 	}
 
 	// Add any mounts required by the sandbox.
@@ -475,15 +470,9 @@ func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model
 		cfg = append(cfg, "clone_newnet: false")
 	}
 
-	// nsjail doesn't look up argv[0] in PATH, so we need to resolve it ourselves
-	// and pass it to nsjail via exec_bin.
-	if !strings.ContainsAny(action.Args[0], "/") {
-		for _, p := range searchPath {
-			if _, err := os.Stat(filepath.Join(imageDir, p, action.Args[0])); err == nil {
-				cfg = append(cfg, fmt.Sprintf("exec_bin { path: %q }", filepath.Join(p, action.Args[0])))
-				break
-			}
-		}
+	// nsjail would run a name without a slash from the working directory.
+	if program != "" {
+		cfg = append(cfg, fmt.Sprintf("exec_bin { path: %q }", program))
 	}
 
 	return cfg
@@ -504,6 +493,9 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpu
 
 	var args []string
 	var nsjailConfig *os.File
+
+	// program is what resolveProgram found for the action's first argument.
+	var program string
 
 	if e.nsjailPath != "" {
 		// Prepare the container image for the action, if one is specified.
@@ -530,14 +522,38 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpu
 			}
 		}
 
-		// If nsjail is available, we use it to sandbox the command.
+		// Find the program as the action sees its file system.
+		root := imageDir
+		if root == "" {
+			root = "/"
+		}
 		var err error
-		nsjailConfig, err = newNsjailConfigFile(e.buildNsjailConfig(sb, imageDir, action))
+		inputRoot := action.EffectiveInputRootAbsolutePath()
+		if program, err = resolveProgram(action, root, inputRoot, path.Join(inputRoot, action.WorkingDir)); err != nil {
+			return nil, err
+		}
+
+		// If nsjail is available, we use it to sandbox the command.
+		nsjailConfig, err = newNsjailConfigFile(e.buildNsjailConfig(sb, imageDir, action, program))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create nsjail config: %w", err)
 		}
 		defer nsjailConfig.Close()
 		args = e.nsjailArgs("/dev/fd/3")
+	} else {
+		// Without nsjail, find the program on the host, not in Kajiya's PATH.
+		workDir, err := filepath.Abs(filepath.Join(sb.sandboxDir, action.WorkingDir))
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve working directory: %w", err)
+		}
+		if runtime.GOOS == "windows" {
+			program, err = resolveWindowsProgram(action, workDir)
+		} else {
+			program, err = resolveProgram(action, "/", "", filepath.ToSlash(workDir))
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	args = append(args, action.Args...)
@@ -554,7 +570,14 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpu
 	// an exec.Cmd can be started only once.
 	var stdout, stderr bytes.Buffer
 	newCmd := func() *exec.Cmd {
-		c := exec.CommandContext(ctx, args[0], args[1:]...)
+		// exec.Command would look a name without a slash up in Kajiya's
+		// own PATH, so set the path and the arguments directly. Without
+		// nsjail, run the program that resolveProgram found.
+		c := exec.CommandContext(ctx, "/nonexistent")
+		c.Path, c.Args = args[0], args
+		if e.nsjailPath == "" && program != "" {
+			c.Path = program
+		}
 
 		// If we're using nsjail, the working directory doesn't really matter, because nsjail will
 		// change to the correct working directory inside the sandbox anyway. However, if we're not

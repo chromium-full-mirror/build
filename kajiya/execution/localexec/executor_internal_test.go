@@ -164,7 +164,7 @@ func TestBuildNsjailConfig_AllowNetwork(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := &Executor{nsjailPath: "/usr/bin/nsjail", allowNetwork: tc.allowNetwork}
-			cfg := e.buildNsjailConfig(&Sandbox{}, "", &model.Action{Args: []string{"/bin/true"}})
+			cfg := e.buildNsjailConfig(&Sandbox{}, "", &model.Action{Args: []string{"/bin/true"}}, "")
 			if got, want := slices.Contains(cfg, "clone_newnet: false"), tc.allowNetwork; got != want {
 				t.Errorf("config contains clone_newnet: false = %t, want %t; config: %q", got, want, cfg)
 			}

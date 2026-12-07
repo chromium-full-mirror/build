@@ -19,7 +19,7 @@ import (
 func TestBuildNsjailConfigDisablesTimeLimit(t *testing.T) {
 	// Build the nsjail configuration for an action.
 	e := &Executor{nsjailPath: "/usr/bin/nsjail"}
-	cfg := e.buildNsjailConfig(&Sandbox{}, "", &model.Action{Args: []string{"/bin/true"}})
+	cfg := e.buildNsjailConfig(&Sandbox{}, "", &model.Action{Args: []string{"/bin/true"}}, "")
 
 	// Check that it sets a zero time limit.
 	if !slices.Contains(cfg, "time_limit: 0") {
@@ -53,7 +53,7 @@ func TestBuildNsjailConfigMountsRoot(t *testing.T) {
 			// the sandbox bind-mounts.
 			e := &Executor{nsjailPath: "/usr/bin/nsjail"}
 			sb := &Sandbox{imageLayerDir: tc.layerDir, nsjailMounts: []string{inputRootMount}}
-			cfg := e.buildNsjailConfig(sb, tc.imageDir, &model.Action{Args: []string{"/bin/true"}})
+			cfg := e.buildNsjailConfig(sb, tc.imageDir, &model.Action{Args: []string{"/bin/true"}}, "")
 
 			// Check that the root is mounted once as expected, and before
 			// the input root.
@@ -101,7 +101,7 @@ func TestBuildNsjailConfigBindsImageWithWellKnownMountPoints(t *testing.T) {
 		sb.imageLayerDir = layer
 	}
 	e := &Executor{nsjailPath: "/usr/bin/nsjail"}
-	cfg := e.buildNsjailConfig(sb, image, action)
+	cfg := e.buildNsjailConfig(sb, image, action, "")
 
 	// Check that the image is bind-mounted read-only at /, and that no
 	// overlay is.
