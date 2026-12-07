@@ -397,11 +397,9 @@ func (c *ContentAddressableStorage) Adopt(fn digest.Function, d digest.Digest, s
 	return nil
 }
 
-// LinkTo creates a link `path` pointing to the file with digest `d` in the CAS.
-// If the operating system supports cloning files via copy-on-write semantics,
-// the file is cloned instead of hard linked.
+// LinkTo creates a hardlink `path` of the file with digest `d` in the CAS.
 func (c *ContentAddressableStorage) LinkTo(fn digest.Function, d digest.Digest, path string) error {
-	if err := FastCopy(c.Path(fn, d), path); err != nil {
+	if err := os.Link(c.Path(fn, d), path); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return &MissingBlobsError{Fn: fn, Blobs: []digest.Digest{d}}
 		}

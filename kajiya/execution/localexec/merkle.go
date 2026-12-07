@@ -20,10 +20,10 @@ import (
 )
 
 // MaterializeDirectory materializes the *repb.Directory d into the empty directory
-// at the given path. The input files may share their inodes with the CAS, so
-// the caller must keep actions from changing them, as an overlay does.
+// at the given path. The input files are hardlinks of CAS files, so the caller
+// must keep actions from changing them, as an overlay does.
 func MaterializeDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Function, path string, d *model.KajiyaDirectory, withOutputs bool) error {
-	return materializeDirectory(cas, fn, path, d, withOutputs, blobstore.FastCopy)
+	return materializeDirectory(cas, fn, path, d, withOutputs, os.Link)
 }
 
 // copyDirectory is like MaterializeDirectory, but gives every input file its
@@ -95,7 +95,7 @@ func CreateOutputDirectories(path string, d *model.KajiyaDirectory) error {
 
 // MaterializeFile links the file f from the CAS to filePath with f's mode.
 func MaterializeFile(cas *blobstore.ContentAddressableStorage, fn digest.Function, filePath string, f model.KajiyaFile) error {
-	return materializeFile(cas, fn, filePath, f, blobstore.FastCopy)
+	return materializeFile(cas, fn, filePath, f, os.Link)
 }
 
 // materializeFile puts the file f from the CAS at filePath with f's mode. It
