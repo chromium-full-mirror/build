@@ -397,6 +397,46 @@ func TestLoadAction_InvalidDirectoryBlob(t *testing.T) {
 	}
 }
 
+// TestLoadAction_NameInTwoChildLists checks that LoadAction rejects an input
+// Directory that uses one name for two kinds of children, such as a file and
+// a subdirectory, as an invalid action.
+func TestLoadAction_NameInTwoChildLists(t *testing.T) {
+	// Store the children's blobs.
+	cas := newCAS(t)
+	fileDigest, err := cas.Put(digest.SHA256, []byte("contents of x"))
+	if err != nil {
+		t.Fatalf("cas.Put: %v", err)
+	}
+	file := &repb.FileNode{Name: "x", Digest: fileDigest.Proto()}
+	symlink := &repb.SymlinkNode{Name: "x", Target: "y"}
+	subDir := &repb.DirectoryNode{Name: "x", Digest: putProto(t, cas, &repb.Directory{})}
+
+	for _, tc := range []struct {
+		name    string
+		dir     *repb.Directory
+		wantMsg string
+	}{
+		{name: "file_and_directory", dir: &repb.Directory{Files: []*repb.FileNode{file}, Directories: []*repb.DirectoryNode{subDir}}, wantMsg: `"x" is both a file and a directory`},
+		{name: "symlink_and_directory", dir: &repb.Directory{Symlinks: []*repb.SymlinkNode{symlink}, Directories: []*repb.DirectoryNode{subDir}}, wantMsg: `"x" is both a symlink and a directory`},
+		{name: "file_and_symlink", dir: &repb.Directory{Files: []*repb.FileNode{file}, Symlinks: []*repb.SymlinkNode{symlink}}, wantMsg: `"x" is both a file and a symlink`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store an action whose input root holds the directory as src.
+			root := putProto(t, cas, &repb.Directory{Directories: []*repb.DirectoryNode{{Name: "src", Digest: putProto(t, cas, tc.dir)}}})
+			actionDigest := uploadAction(t, cas, &repb.Command{Arguments: []string{"compile"}}, root)
+
+			// Load the action and check the error.
+			_, err := LoadAction(digest.SHA256, actionDigest, cas)
+			if _, ok := errors.AsType[*InvalidActionError](err); !ok {
+				t.Fatalf("LoadAction: err = %v, want an *InvalidActionError", err)
+			}
+			if got := err.Error(); !strings.Contains(got, tc.wantMsg) {
+				t.Errorf("LoadAction: err = %q, want it to contain %q", got, tc.wantMsg)
+			}
+		})
+	}
+}
+
 // TestLoadAction_InvalidActionOrCommandBlob checks that LoadAction rejects
 // malformed Action/Command blobs or digests with *InvalidActionError.
 func TestLoadAction_InvalidActionOrCommandBlob(t *testing.T) {

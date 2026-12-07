@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -546,6 +547,23 @@ func buildKajiyaDirectory(fn digest.Function, dirDigest digest.Digest, dir *repb
 		}
 		kd.Dirs = append(kd.Dirs, subDir.Name)
 		kd.subDirDigests = append(kd.subDirDigests, subDigest)
+	}
+
+	// Reject a name that is in more than one of the sorted lists.
+	fileCmp := func(f KajiyaFile, name string) int { return strings.Compare(f.Name, name) }
+	symlinkCmp := func(s KajiyaSymlink, name string) int { return strings.Compare(s.Name, name) }
+	for _, name := range kd.Dirs {
+		if _, ok := slices.BinarySearchFunc(kd.Files, name, fileCmp); ok {
+			return nil, invalidActionErrorf("%q is both a file and a directory", name)
+		}
+		if _, ok := slices.BinarySearchFunc(kd.Symlinks, name, symlinkCmp); ok {
+			return nil, invalidActionErrorf("%q is both a symlink and a directory", name)
+		}
+	}
+	for _, symlink := range kd.Symlinks {
+		if _, ok := slices.BinarySearchFunc(kd.Files, symlink.Name, fileCmp); ok {
+			return nil, invalidActionErrorf("%q is both a file and a symlink", symlink.Name)
+		}
 	}
 
 	return kd, nil
