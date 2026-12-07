@@ -24,13 +24,9 @@ import (
 	"go.chromium.org/build/kajiya/blobstore"
 )
 
-// digestMemo maps the digest of a blob under the function that the upstream
-// executed the action under to its digest under every configured function. If
-// the local CAS has several digest functions, downloadOutputs fills it while
-// it stores blobs downloaded in batches, so that translating the result
-// doesn't read and hash those blobs again. It needs no locking. With one
-// function, downloadOutputs records nothing, because AllDigests returns the
-// known digest without reading the blob.
+// digestMemo maps an execFn digest to its digests under every configured
+// function for one downloadOutputs call, avoiding re-hashing even if the
+// shared CAS translation cache evicts a blob before finalization.
 type digestMemo map[digest.Digest]map[digest.Function]digest.Digest
 
 // downloadOutputs walks the ActionResult and pulls every referenced blob
@@ -205,7 +201,7 @@ type treeBuilder struct {
 
 // allDigestsMemoized returns the digest under every configured function of
 // the blob whose digest under fn is d. It takes them from memo if it has
-// them, and otherwise hashes the blob in the local CAS and adds the result to
+// them, and otherwise asks the local CAS's AllDigests and adds the result to
 // memo.
 func (e *Executor) allDigestsMemoized(fn digest.Function, memo digestMemo, d digest.Digest) (map[digest.Function]digest.Digest, error) {
 	if m, ok := memo[d]; ok {
@@ -569,15 +565,9 @@ func (e *Executor) storeDirsFromTree(fn digest.Function, treeDigest digest.Diges
 	return rootDigest, fileDigests, nil
 }
 
-// downloadBlobs fetches every blob in digests from upstream into the local
-// CAS, in the requests that forEachBatch picks, and records the digests of
-// those it fetches in batches under every configured function in memo.
-// Already-present blobs in digests are still fetched (the caller is
-// expected to have filtered via cas.Has).
-//
-// shortcut: a blob fetched through ByteStream gets no memo entry, so
-// translating the result reads and hashes it again; record its digests
-// while it streams if large outputs make that show up in profiles.
+// downloadBlobs fetches digests from upstream into the local CAS via batch or
+// ByteStream requests, recording batch-downloaded digests in memo. Callers
+// must filter already-present digests via cas.Has first.
 func (e *Executor) downloadBlobs(ctx context.Context, fn digest.Function, digests []digest.Digest, memo digestMemo) error {
 	return e.forEachBatch(digests,
 		func(batch []digest.Digest) error { return e.downloadBatch(ctx, fn, batch, memo) },

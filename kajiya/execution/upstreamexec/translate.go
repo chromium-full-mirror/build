@@ -146,14 +146,9 @@ func (e *Executor) translateDirectoryVisited(fromFn digest.Function, d digest.Di
 	return td, nil
 }
 
-// collectTranslatedInputDigests returns, under fwd.Fn, the digests of fwd's
-// Action and Command and of every Directory and file of action's input tree,
-// each once. It leaves out the empty digest. fwd is the copy of action
-// translated to fwd.Fn, and it has no input trie of its own.
-//
-// Once prepareUpstreamAction has translated the input root, translateDirectory
-// reads no Directory blobs while its memo has them. TranslateDigest still
-// reads every input file, to hash it under toFn.
+// collectTranslatedInputDigests returns the unique non-empty fwd.Fn digests
+// of fwd's Action, Command, and every Directory and file in action.InputTrie
+// (reusing memoized directory translations and the CAS translation cache).
 func (e *Executor) collectTranslatedInputDigests(action, fwd *model.Action) ([]digest.Digest, error) {
 	// Collect each digest once.
 	toFn := fwd.Fn

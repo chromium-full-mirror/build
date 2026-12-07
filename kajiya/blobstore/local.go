@@ -39,6 +39,11 @@ type ContentAddressableStorage struct {
 	roots      map[digest.Function]string
 	splitRoots map[digest.Function]string
 
+	// translations maps any configured function's digest of a blob to the
+	// blob's digests under all configured functions. It is nil when only one
+	// digest function is configured.
+	translations *translationCache
+
 	// Synchronization mechanism to prevent concurrent puts of the same blob.
 	putSyncer singleflight.Group
 
@@ -115,13 +120,14 @@ func NewWithOpts(ctx context.Context, dataDir string, opts Options) (*ContentAdd
 	}
 
 	cas := &ContentAddressableStorage{
-		dataDir:    dataDir,
-		tmpDir:     tmpDir,
-		sharded:    opts.Sharded,
-		fns:        fns,
-		roots:      roots,
-		splitRoots: splitRoots,
-		canonical:  canonicalFunction(fns),
+		dataDir:      dataDir,
+		tmpDir:       tmpDir,
+		sharded:      opts.Sharded,
+		fns:          fns,
+		roots:        roots,
+		splitRoots:   splitRoots,
+		canonical:    canonicalFunction(fns),
+		translations: newTranslationCache(fns),
 	}
 
 	// Ensure that the "empty blob" is present in the CAS for every configured
@@ -550,7 +556,8 @@ func (c *ContentAddressableStorage) Functions() []digest.Function {
 
 // TranslateDigest returns the digest under toFn of the blob stored under
 // (fromFn, d). It returns d if fromFn == toFn, and otherwise fails unless toFn
-// is configured. It calls AllDigests, which reads the blob once.
+// is configured. It answers from the in-memory translation cache when it can,
+// and otherwise calls AllDigests, which reads the blob once.
 func (c *ContentAddressableStorage) TranslateDigest(fromFn digest.Function, d digest.Digest, toFn digest.Function) (digest.Digest, error) {
 	// Handle the identity translation, and reject unconfigured targets.
 	if fromFn == toFn {
@@ -560,7 +567,12 @@ func (c *ContentAddressableStorage) TranslateDigest(fromFn digest.Function, d di
 		return digest.Digest{}, fmt.Errorf("TranslateDigest: digest function %s is not configured (have %v)", toFn, c.fns)
 	}
 
-	// Hash the blob.
+	// Answer from the cache if possible.
+	if td, ok := c.translations.lookup(fromFn, d, toFn); ok {
+		return td, nil
+	}
+
+	// Otherwise hash the blob, which also records it in the cache.
 	m, err := c.AllDigests(fromFn, d)
 	if err != nil {
 		return digest.Digest{}, err
@@ -588,6 +600,7 @@ func (c *ContentAddressableStorage) Delete(fn digest.Function, d digest.Digest) 
 		return err
 	}
 	_ = os.Remove(c.splitPath(fn, d))
+	c.translations.evict(fn, d)
 
 	return nil
 }

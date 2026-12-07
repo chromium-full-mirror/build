@@ -241,6 +241,62 @@ func TestCrossLink_CollisionUnderWeakFunction(t *testing.T) {
 	}
 }
 
+// TestCrossLink_CollisionDoesNotPoisonTranslationCache checks that uploading a
+// blob colliding under a weak function does not overwrite the weak digest's
+// translation-cache entry (whether cold or already cached).
+func TestCrossLink_CollisionDoesNotPoisonTranslationCache(t *testing.T) {
+	// Plant blob A under blob B's MD5 digest to simulate an MD5 collision.
+	md5Fn := mustFn(t, repb.DigestFunction_MD5)
+	cas := newMultiFnCAS(t, md5Fn, digest.SHA256)
+	blobA, blobB := []byte("xyz"), []byte("abc")
+	md5Digest := md5Fn.FromBytes(blobB)
+	shaA := digest.SHA256.FromBytes(blobA)
+	p := cas.Path(md5Fn, md5Digest)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, blobA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Store blob B under SHA-256 and check that translating the colliding MD5
+	// digest still resolves to blob A's SHA-256 (matching cas.Get).
+	shaB, err := cas.Put(digest.SHA256, blobB)
+	if err != nil {
+		t.Fatalf("Put(blobB): %v", err)
+	}
+	got, err := cas.TranslateDigest(md5Fn, md5Digest, digest.SHA256)
+	if err != nil {
+		t.Fatalf("TranslateDigest(MD5 -> SHA256) cold: %v", err)
+	}
+	if got != shaA {
+		t.Errorf("TranslateDigest(MD5 -> SHA256) cold = %v, want blob A %v (not blob B %v)", got, shaA, shaB)
+	}
+	gotBytes, err := cas.Get(md5Fn, md5Digest)
+	if err != nil {
+		t.Fatalf("Get(MD5): %v", err)
+	}
+	if !bytes.Equal(gotBytes, blobA) {
+		t.Errorf("Get(MD5) = %q, want %q", gotBytes, blobA)
+	}
+
+	// Re-upload blob B now that (MD5, md5Digest) -> shaA is cached, and check
+	// that the cached entry for blob A is still preserved.
+	if err := cas.Delete(digest.SHA256, shaB); err != nil {
+		t.Fatalf("Delete(blobB): %v", err)
+	}
+	if _, err := cas.Put(digest.SHA256, blobB); err != nil {
+		t.Fatalf("second Put(blobB): %v", err)
+	}
+	got, err = cas.TranslateDigest(md5Fn, md5Digest, digest.SHA256)
+	if err != nil {
+		t.Fatalf("TranslateDigest(MD5 -> SHA256) warm: %v", err)
+	}
+	if got != shaA {
+		t.Errorf("TranslateDigest(MD5 -> SHA256) warm = %v, want blob A %v (not blob B %v)", got, shaA, shaB)
+	}
+}
+
 // TestCrossLink_Delete checks that deleting a blob under one function keeps
 // it available under the other.
 func TestCrossLink_Delete(t *testing.T) {

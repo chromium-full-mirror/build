@@ -150,3 +150,83 @@ func BenchmarkMultiDigest(b *testing.B) {
 		})
 	}
 }
+
+// newBenchCAS returns a CAS in a fresh temporary directory with benchFns
+// configured, and those functions.
+func newBenchCAS(b *testing.B) (*ContentAddressableStorage, []digest.Function) {
+	b.Helper()
+	fns := benchFns(b)
+	cas, err := NewWithOpts(b.Context(), b.TempDir(), Options{DigestFunctions: fns})
+	if err != nil {
+		b.Fatalf("NewWithOpts: %v", err)
+	}
+	return cas, fns
+}
+
+// BenchmarkTranslateDigest measures translating the digest of a stored
+// 256 KB blob from SHA-256 to BLAKE3. With cache=hit, the translation cache
+// has the blob; with cache=miss, every iteration starts with an empty cache,
+// so TranslateDigest reads and hashes the blob.
+func BenchmarkTranslateDigest(b *testing.B) {
+	// Store the blob.
+	cas, fns := newBenchCAS(b)
+	d, _, err := cas.PutAll(fns[0], benchData(256<<10))
+	if err != nil {
+		b.Fatalf("PutAll: %v", err)
+	}
+
+	// Translate its digest.
+	b.Run("cache=hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := cas.TranslateDigest(fns[0], d, fns[2]); err != nil {
+				b.Fatalf("TranslateDigest: %v", err)
+			}
+		}
+	})
+	b.Run("cache=miss", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			cas.translations = newTranslationCache(cas.fns)
+			b.StartTimer()
+			if _, err := cas.TranslateDigest(fns[0], d, fns[2]); err != nil {
+				b.Fatalf("TranslateDigest: %v", err)
+			}
+		}
+	})
+}
+
+// BenchmarkAllDigests measures AllDigests on a stored 256 KB blob. With
+// cache=hit, the translation cache has the blob; with cache=miss, every
+// iteration starts with an empty cache, so AllDigests reads and hashes the
+// blob.
+func BenchmarkAllDigests(b *testing.B) {
+	// Store the blob.
+	cas, fns := newBenchCAS(b)
+	d, _, err := cas.PutAll(fns[0], benchData(256<<10))
+	if err != nil {
+		b.Fatalf("PutAll: %v", err)
+	}
+
+	// Look up its digests.
+	b.Run("cache=hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := cas.AllDigests(fns[0], d); err != nil {
+				b.Fatalf("AllDigests: %v", err)
+			}
+		}
+	})
+	b.Run("cache=miss", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			cas.translations = newTranslationCache(cas.fns)
+			b.StartTimer()
+			if _, err := cas.AllDigests(fns[0], d); err != nil {
+				b.Fatalf("AllDigests: %v", err)
+			}
+		}
+	})
+}

@@ -54,8 +54,16 @@ func (c *ContentAddressableStorage) installAll(digests map[digest.Function]diges
 		c.beforeLinkForTest()
 	}
 
-	// Link the canonical file under the other functions.
-	return c.linkAll(digests, canonical)
+	// Link the canonical file under the other functions, and remember the
+	// blob's digests unless a colliding blob already occupied a link.
+	allLinked, err := c.linkAll(digests, canonical)
+	if err != nil {
+		return err
+	}
+	if allLinked {
+		c.translations.record(digests)
+	}
+	return nil
 }
 
 // installStaged moves the staged file at srcPath into the CAS under every
@@ -148,47 +156,93 @@ func hashFileUnder(fns []digest.Function, path string, size int64) (map[digest.F
 }
 
 // linkAll links the canonical file, stored under canonicalFn, under every
-// other function in digests. It keeps files that already exist.
-func (c *ContentAddressableStorage) linkAll(digests map[digest.Function]digest.Digest, canonicalFn digest.Function) error {
+// other function in digests. It keeps files that already exist and reports
+// whether every function points to the canonical inode.
+func (c *ContentAddressableStorage) linkAll(digests map[digest.Function]digest.Digest, canonicalFn digest.Function) (bool, error) {
 	srcPath := c.Path(canonicalFn, digests[canonicalFn])
+	allLinked := true
 	for fn, d := range digests {
 		if fn == canonicalFn {
 			continue
 		}
-		if err := c.ensureLink(fn, d, srcPath); err != nil {
-			return err
+		linked, err := c.ensureLink(fn, d, srcPath)
+		if err != nil {
+			return false, err
+		}
+		if !linked {
+			allLinked = false
 		}
 	}
-	return nil
+	return allLinked, nil
 }
 
-// ensureLink links srcPath into the CAS under (fn, d) unless the blob is
-// already there. Concurrent calls for the same digest share one call, and a
-// file that a racing writer created first counts as success.
-func (c *ContentAddressableStorage) ensureLink(fn digest.Function, d digest.Digest, srcPath string) error {
-	if c.Has(fn, d) {
-		return nil
+// ensureLink links srcPath into the CAS under (fn, d) unless a file is
+// already there. It reports whether (fn, d) points to the same inode as
+// srcPath (false when a distinct colliding blob already occupies the path).
+func (c *ContentAddressableStorage) ensureLink(fn digest.Function, d digest.Digest, srcPath string) (bool, error) {
+	dstPath := c.Path(fn, d)
+	if linked, exists, err := sameExistingFile(srcPath, dstPath); err != nil {
+		return false, err
+	} else if exists {
+		return linked, nil
 	}
-	_, err, _ := c.putSyncer.Do(DigestKey(fn, d), func() (any, error) {
-		if c.Has(fn, d) {
-			return nil, nil
+	res, err, shared := c.putSyncer.Do(DigestKey(fn, d), func() (any, error) {
+		if linked, exists, err := sameExistingFile(srcPath, dstPath); err != nil {
+			return false, err
+		} else if exists {
+			return linked, nil
 		}
-		if err := os.Link(srcPath, c.Path(fn, d)); err != nil && !errors.Is(err, fs.ErrExist) {
-			return nil, err
+		err := os.Link(srcPath, dstPath)
+		if err == nil {
+			return true, nil
 		}
-		return nil, nil
+		if !errors.Is(err, fs.ErrExist) {
+			return false, err
+		}
+		linked, _, err := sameExistingFile(srcPath, dstPath)
+		return linked, err
 	})
-	return err
+	if err != nil {
+		return false, err
+	}
+	// A shared call may have been initiated by a colliding blob with a
+	// different srcPath, so verify that dstPath matches this caller's inode.
+	if shared {
+		linked, _, err := sameExistingFile(srcPath, dstPath)
+		return linked, err
+	}
+	return res.(bool), nil
 }
 
-// AllDigests returns the digest under every configured function of the blob
-// stored under (fn, d), and stores the blob under each function that lacks
-// it. It reads the blob once, unless only one function is configured: then
-// it returns fn's digest alone without reading the blob.
+// sameExistingFile reports whether dstPath exists and, if so, whether it is
+// the same inode as srcPath.
+func sameExistingFile(srcPath, dstPath string) (same, exists bool, err error) {
+	dstFI, err := os.Stat(dstPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	srcFI, err := os.Stat(srcPath)
+	if err != nil {
+		return false, true, err
+	}
+	return os.SameFile(srcFI, dstFI), true, nil
+}
+
+// AllDigests returns the digest of (fn, d) under every configured function,
+// answering from the translation cache when present and otherwise hashing the
+// blob once, cross-linking missing functions, and caching the result.
 func (c *ContentAddressableStorage) AllDigests(fn digest.Function, d digest.Digest) (map[digest.Function]digest.Digest, error) {
 	// Return the known digest if no other function is configured.
 	if len(c.fns) <= 1 {
 		return map[digest.Function]digest.Digest{fn: d}, nil
+	}
+
+	// Answer from the cache if possible.
+	if m, ok := c.translations.lookupAll(fn, d); ok {
+		return m, nil
 	}
 
 	// Verify the blob exists with the expected size before reading it, so a

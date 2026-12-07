@@ -299,17 +299,8 @@ func buildBenchTree(b *testing.B, cas *blobstore.ContentAddressableStorage, dept
 	return build(0), memo
 }
 
-// BenchmarkFinalizeOutputDirectory measures finalizeOutputDirectory
-// translating a tree of 85 directories (depth 3, fanout 4) with 8 distinct
-// files each from SHA-256 to GITSHA1:
-//
-//   - memo=prepopulated: The memo has the digests of every file, as for files
-//     that downloadOutputs downloaded.
-//   - memo=empty: Every file is hashed again, as for files that were in the
-//     local CAS before.
-//
-// The rewritten blobs are the same in every iteration, so from the second one
-// on, storing them finds them present.
+// BenchmarkFinalizeOutputDirectory measures rewriting an 85-directory output
+// tree from SHA-256 to GITSHA1 with prepopulated and empty digest memos.
 func BenchmarkFinalizeOutputDirectory(b *testing.B) {
 	cas := newMultiFnCAS(b)
 	e := &Executor{cas: cas}
@@ -335,16 +326,8 @@ func BenchmarkFinalizeOutputDirectory(b *testing.B) {
 	})
 }
 
-// BenchmarkFinalizeOutputs measures finalizeOutputs translating a result
-// from SHA-256 to GITSHA1 whose 500 output files all refer to one blob:
-//
-//   - memo=prepopulated: The memo has the blob's digests, as downloadOutputs
-//     records them for a downloaded blob, so nothing is hashed.
-//   - memo=empty: The blob was in the local CAS before Execute, so the first
-//     reference reads and hashes it, and the others hit the memo.
-//
-// Each iteration builds a fresh result and memo, because finalizeOutputs
-// rewrites the result's digests.
+// BenchmarkFinalizeOutputs measures translating 500 references to one output
+// blob from SHA-256 to GITSHA1 with prepopulated and empty digest memos.
 func BenchmarkFinalizeOutputs(b *testing.B) {
 	cas := newMultiFnCAS(b)
 	e := &Executor{cas: cas}

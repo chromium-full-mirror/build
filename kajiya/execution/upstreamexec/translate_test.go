@@ -557,18 +557,8 @@ func TestPrepareUpstreamAction_StableAcrossExecutors(t *testing.T) {
 	}
 }
 
-// BenchmarkTranslateDirectory measures translating a tree of 3906
-// directories (depth 5, fanout 5) with 5 distinct files each from SHA-256 to
-// GITSHA1. Translating a file's digest reads and hashes the file, and from
-// the second iteration on the CAS has the translated directories too. The
-// sub-benchmarks differ in what the memo holds:
-//
-//   - memo=empty: Every iteration starts with an empty memo, so it reads and
-//     translates every directory.
-//   - memo=hit: The memo has the root.
-//   - memo=shared_subtree: The benchmark translates a second root that refers
-//     to the same subdirectories, and the memo has every directory but that
-//     root.
+// BenchmarkTranslateDirectory measures translating a 3906-directory tree from
+// SHA-256 to GITSHA1 across empty, hit, and shared-subtree memo states.
 func BenchmarkTranslateDirectory(b *testing.B) {
 	// Build the tree, and a second root with one more file.
 	cas := newMultiFnCAS(b)
