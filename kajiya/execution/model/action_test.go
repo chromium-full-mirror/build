@@ -764,3 +764,109 @@ func TestLoadAction_InputRootAbsolutePath(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadActionMetadata_DefersInputTree checks that LoadActionMetadata
+// leaves InputTrie nil, that LoadInputTree then loads the tree with the
+// outputs in place, and that a second LoadInputTree call keeps that tree.
+func TestLoadActionMetadata_DefersInputTree(t *testing.T) {
+	// Store an action with an output in a subdirectory.
+	cas := newCAS(t)
+	b := &inputRootBuilder{t: t, cas: cas}
+	rootDigest := b.dir(nil, []*repb.DirectoryNode{{Name: "gen", Digest: b.dir(nil, nil)}})
+	actionDigest := uploadAction(t, cas, &repb.Command{
+		Arguments:   []string{"compile"},
+		OutputPaths: []string{"gen/foo.o"},
+	}, rootDigest)
+
+	// Load the action without its input tree.
+	ka, err := LoadActionMetadata(digest.SHA256, actionDigest, cas)
+	if err != nil {
+		t.Fatalf("LoadActionMetadata: %v", err)
+	}
+	if ka.InputTrie != nil {
+		t.Fatal("LoadActionMetadata set InputTrie, want nil")
+	}
+
+	// Load the input tree and check the output's place in it.
+	if err := ka.LoadInputTree(cas); err != nil {
+		t.Fatalf("LoadInputTree: %v", err)
+	}
+	trie := ka.InputTrie
+	outs := findOutputs(t, ka, "gen/")
+	if got, want := len(outs), 1; got != want {
+		t.Fatalf("gen/ has %d outputs, want %d", got, want)
+	}
+	if got, want := outs[0].Name, "foo.o"; got != want {
+		t.Errorf("output name = %q, want %q", got, want)
+	}
+
+	// Load it again, which keeps the loaded tree.
+	if err := ka.LoadInputTree(cas); err != nil {
+		t.Fatalf("second LoadInputTree: %v", err)
+	}
+	if ka.InputTrie != trie {
+		t.Error("second LoadInputTree replaced InputTrie")
+	}
+}
+
+// TestLoadInputTree_Errors checks that LoadActionMetadata accepts an action
+// whose input tree or output paths are invalid, and that every LoadInputTree
+// call rejects it and leaves InputTrie nil: a failed call must not let the
+// next one skip the checks.
+func TestLoadInputTree_Errors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cmd  *repb.Command
+		// missingRoot leaves the input root out of the CAS.
+		missingRoot bool
+		// missingFile adds a file to the input root whose content isn't in
+		// the CAS.
+		missingFile bool
+	}{
+		{name: "working_dir_not_in_input_root", cmd: &repb.Command{Arguments: []string{"compile"}, WorkingDirectory: "src"}},
+		{name: "output_escapes_input_root", cmd: &repb.Command{Arguments: []string{"compile"}, OutputPaths: []string{"../escape.out"}}},
+		{name: "unsorted_outputs", cmd: &repb.Command{Arguments: []string{"compile"}, OutputPaths: []string{"b.o", "a.o"}}},
+		{name: "missing_input_root", cmd: &repb.Command{Arguments: []string{"compile"}}, missingRoot: true},
+		{name: "missing_input_file", cmd: &repb.Command{Arguments: []string{"compile"}}, missingFile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store the action, and its input root unless the test case
+			// leaves it out.
+			cas := newCAS(t)
+			b := &inputRootBuilder{t: t, cas: cas}
+			rootDigest := b.dir([]string{"main.go"}, nil)
+			switch {
+			case tc.missingRoot:
+				d, err := digest.SHA256.FromMessage(&repb.Directory{Directories: []*repb.DirectoryNode{{Name: "sub", Digest: rootDigest}}})
+				if err != nil {
+					t.Fatalf("FromMessage: %v", err)
+				}
+				rootDigest = d.Proto()
+			case tc.missingFile:
+				rootDigest = putProto(t, cas, &repb.Directory{Files: []*repb.FileNode{{Name: "gone.go", Digest: digest.SHA256.FromBytes([]byte("gone")).Proto()}}})
+			}
+			actionDigest := uploadAction(t, cas, tc.cmd, rootDigest)
+
+			// Load the action without its input tree.
+			ka, err := LoadActionMetadata(digest.SHA256, actionDigest, cas)
+			if err != nil {
+				t.Fatalf("LoadActionMetadata: %v", err)
+			}
+
+			// Check that loading the input tree fails every time.
+			for i := range 2 {
+				err := ka.LoadInputTree(cas)
+				if tc.missingRoot || tc.missingFile {
+					if _, ok := errors.AsType[*blobstore.MissingBlobsError](err); !ok {
+						t.Errorf("LoadInputTree call %d: err = %v, want a *blobstore.MissingBlobsError", i+1, err)
+					}
+				} else if _, ok := errors.AsType[*InvalidActionError](err); !ok {
+					t.Errorf("LoadInputTree call %d: err = %v, want an *InvalidActionError", i+1, err)
+				}
+				if ka.InputTrie != nil {
+					t.Errorf("LoadInputTree call %d set InputTrie, want nil", i+1)
+				}
+			}
+		})
+	}
+}

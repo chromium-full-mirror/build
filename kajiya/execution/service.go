@@ -74,21 +74,22 @@ type Service struct {
 	operations sync.WaitGroup
 }
 
-// ExecutorInterface runs the actions of a Service.
-//
-// Execute returns the result of an action, or a *model.TimeoutError with the
-// partial result of an action that exceeded its timeout. A result refers to
-// its stdout, stderr, output files and directories by digest, with their
-// content in the Service's CAS. Stdout and stderr may instead be raw bytes
-// without a digest. The Service stores those in the CAS and drops raw stdout
-// and stderr before it caches the result or shares it between merged
-// requests. It inlines content per request.
+// ExecutorInterface runs actions for a Service after LoadInputTree sets
+// InputTrie. Execute returns an ActionResult (referencing CAS blobs by digest
+// or raw stdout/stderr) or a *model.TimeoutError with a partial result.
 type ExecutorInterface interface {
 	Execute(*model.Action) (*repb.ActionResult, error)
 
 	// MaxParallelism returns the maximum number of Execute calls that may
 	// run at once, or a value <= 0 for no limit. NewService calls it once.
 	MaxParallelism() int
+}
+
+// SlotAcquirer is an optional ExecutorInterface hook for executors that bound a
+// subset of actions with their own slots. The Service acquires a slot before
+// loading the input tree and reporting EXECUTING, and releases it after Execute.
+type SlotAcquirer interface {
+	AcquireSlot(*model.Action) (release func(), err error)
 }
 
 // ServiceOptions holds the optional settings of the execution service. Its
@@ -358,9 +359,9 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 		}
 	}
 
-	// Load the action and report QUEUED. An operation without a cache lookup
-	// started out QUEUED and reports it again, which REAPI allows.
-	action, err := model.LoadAction(fn, actionDigest, s.cas)
+	// Load only action metadata and report QUEUED; the full input tree is loaded
+	// after acquiring an execution slot (and SlotAcquirer slot, if any).
+	action, err := model.LoadActionMetadata(fn, actionDigest, s.cas)
 	if err != nil {
 		finalize(nil, err)
 		return
@@ -393,6 +394,20 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 			return nil, status.Errorf(codes.Unavailable, "server is shutting down: %v", err)
 		}
 		defer s.sem.Release(1)
+
+		// Wait for a slot of the executor's own, if it bounds the action.
+		if a, ok := s.executor.(SlotAcquirer); ok {
+			release, err := a.AcquireSlot(action)
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+		}
+
+		// Load the action's input tree.
+		if err := action.LoadInputTree(s.cas); err != nil {
+			return nil, err
+		}
 
 		// Report EXECUTING to every request merged into this execution.
 		started()

@@ -355,6 +355,146 @@ func TestMergedExecuteReportsStagesTogether(t *testing.T) {
 	}
 }
 
+// TestExecuteLoadsInputTreeInSlot checks that an operation loads its action's
+// input tree only once it holds an execution slot, so that a queued action
+// doesn't hold its input tree.
+func TestExecuteLoadsInputTreeInSlot(t *testing.T) {
+	// Store an action whose input root isn't in the CAS yet.
+	cas := newTestCAS(t)
+	rootBytes, err := proto.Marshal(&repb.Directory{Files: []*repb.FileNode{{Name: "in", Digest: putBlob(t, cas, []byte("in"))}}})
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+	cmdBytes, err := proto.Marshal(&repb.Command{Arguments: []string{"/bin/true"}})
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+	actionBytes, err := proto.Marshal(&repb.Action{
+		CommandDigest:   putBlob(t, cas, cmdBytes),
+		InputRootDigest: digest.SHA256.FromBytes(rootBytes).Proto(),
+	})
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+	req := &repb.ExecuteRequest{ActionDigest: putBlob(t, cas, actionBytes)}
+
+	synctest.Test(t, func(t *testing.T) {
+		// Create a service with a single execution slot, and take the slot.
+		exec := &recordingExecutor{}
+		svc := newTestService(t, exec, nil, cas)
+		svc.sem = semaphore.NewWeighted(1)
+		if err := svc.sem.Acquire(t.Context(), 1); err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+
+		// Start an operation, and let it wait for the slot.
+		errc := make(chan error, 1)
+		go func() { errc <- svc.Execute(req, newFakeOpStream(t.Context())) }()
+		synctest.Wait()
+
+		// Store the input root, free the slot, and check that the executor
+		// runs the action with its input tree.
+		putBlob(t, cas, rootBytes)
+		svc.sem.Release(1)
+		if err := <-errc; err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		actions := exec.calls()
+		if got, want := len(actions), 1; got != want {
+			t.Fatalf("got %d executor calls, want %d", got, want)
+		}
+		if _, ok := actions[0].InputTrie.Get([]byte("")); !ok {
+			t.Error("executed action's InputTrie lacks the input root")
+		}
+	})
+}
+
+// TestExecuteInputTreeErrorDoesNotReportExecuting checks that actions whose
+// input tree is missing or invalid fail without transitioning to EXECUTING.
+func TestExecuteInputTreeErrorDoesNotReportExecuting(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		setup    func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.Digest
+		wantCode codes.Code
+	}{
+		{
+			name: "missing_input_root",
+			setup: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.Digest {
+				rootBytes, err := proto.Marshal(&repb.Directory{Files: []*repb.FileNode{{Name: "in", Digest: putBlob(t, cas, []byte("in"))}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmdBytes, err := proto.Marshal(&repb.Command{Arguments: []string{"/bin/true"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				actionBytes, err := proto.Marshal(&repb.Action{
+					CommandDigest:   putBlob(t, cas, cmdBytes),
+					InputRootDigest: digest.SHA256.FromBytes(rootBytes).Proto(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return putBlob(t, cas, actionBytes)
+			},
+			wantCode: codes.FailedPrecondition,
+		},
+		{
+			name: "missing_working_directory",
+			setup: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.Digest {
+				rootBytes, err := proto.Marshal(&repb.Directory{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmdBytes, err := proto.Marshal(&repb.Command{
+					Arguments:        []string{"/bin/true"},
+					WorkingDirectory: "nonexistent",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				actionBytes, err := proto.Marshal(&repb.Action{
+					CommandDigest:   putBlob(t, cas, cmdBytes),
+					InputRootDigest: putBlob(t, cas, rootBytes),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return putBlob(t, cas, actionBytes)
+			},
+			wantCode: codes.InvalidArgument,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Run Execute and inspect all streamed operations.
+			cas := newTestCAS(t)
+			exec := &recordingExecutor{}
+			svc := newTestService(t, exec, nil, cas)
+			stream := newFakeOpStream(t.Context())
+			if err := svc.Execute(&repb.ExecuteRequest{ActionDigest: tc.setup(t, cas)}, stream); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			// Verify EXECUTING was never reported and final status matches wantCode.
+			ops := receivedOps(stream)
+			if len(ops) == 0 {
+				t.Fatal("received no operations")
+			}
+			for _, op := range ops {
+				if stage := stageOf(t, op); stage == repb.ExecutionStage_EXECUTING {
+					t.Errorf("operation reported EXECUTING before input tree validation failed")
+				}
+			}
+			if got := executeStatus(t, ops[len(ops)-1]).Code(); got != tc.wantCode {
+				t.Errorf("final ExecuteResponse status = %v, want %v", got, tc.wantCode)
+			}
+			if got := len(exec.calls()); got != 0 {
+				t.Errorf("executor received %d calls, want 0", got)
+			}
+		})
+	}
+}
+
 // TestExecutePassesQueuedTimestamp checks that the service hands the executor
 // the time it queued the action, not the later time the action got an
 // execution slot.

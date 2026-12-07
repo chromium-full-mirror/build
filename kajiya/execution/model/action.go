@@ -163,6 +163,12 @@ type Action struct {
 	// Parameters influencing the handling of outputs.
 	CaptureWholeTree      bool
 	OutputDirectoryFormat repb.Command_OutputDirectoryFormat
+
+	// These fields hold the Command's output paths, which LoadInputTree adds
+	// to InputTrie.
+	outputPaths       []string
+	outputDirectories []string
+	outputFiles       []string
 }
 
 // DefaultInputRootAbsolutePath is the path inside the sandbox at which an
@@ -180,8 +186,27 @@ func (ka *Action) EffectiveInputRootAbsolutePath() string {
 	return DefaultInputRootAbsolutePath
 }
 
-// LoadAction loads an Action from the CAS given its digest function and digest.
-func LoadAction(fn digest.Function, actionDigest digest.Digest, cas *blobstore.ContentAddressableStorage) (ka *Action, err error) {
+// LoadAction loads an Action from the CAS given its digest function and
+// digest, including its input tree. It is equivalent to LoadActionMetadata
+// followed by LoadInputTree.
+func LoadAction(fn digest.Function, actionDigest digest.Digest, cas *blobstore.ContentAddressableStorage) (*Action, error) {
+	ka, err := LoadActionMetadata(fn, actionDigest, cas)
+	if err != nil {
+		return nil, err
+	}
+	if err := ka.LoadInputTree(cas); err != nil {
+		return nil, err
+	}
+	return ka, nil
+}
+
+// LoadActionMetadata loads an Action from the CAS like LoadAction, except for
+// its input tree: it leaves InputTrie nil, and it checks neither the output
+// paths nor that the working directory exists in the input root. Those are
+// LoadInputTree's job. The input tree of a large action takes megabytes of
+// memory, so a caller that queues actions should load it only once the
+// action is about to run.
+func LoadActionMetadata(fn digest.Function, actionDigest digest.Digest, cas *blobstore.ContentAddressableStorage) (ka *Action, err error) {
 	// Fetch the Action from the CAS.
 	action, err := cas.Action(fn, actionDigest)
 	if err != nil {
@@ -280,26 +305,15 @@ func LoadAction(fn digest.Function, actionDigest digest.Digest, cas *blobstore.C
 	if err != nil {
 		return nil, invalidActionErrorf("invalid input_root_digest: %v", err)
 	}
-	// Convert the input root to a radix trie.
-	ka.InputTrie, err = treeToTrie(cas, fn, action.InputRootDigest)
-	if err != nil {
-		return nil, err
-	}
 
-	// Validate the working directory.
+	// Validate the working directory. LoadInputTree checks that it exists in
+	// the input root.
 	ka.WorkingDir = cmd.WorkingDirectory
 	if ka.WorkingDir == "" {
 		ka.WorkingDir = "."
 	}
 	if filepath.FromSlash(ka.WorkingDir) != filepath.Clean(ka.WorkingDir) {
 		return nil, invalidActionErrorf("working directory is not a clean path, wanted %q, got %q", filepath.Clean(ka.WorkingDir), filepath.FromSlash(cmd.WorkingDirectory))
-	}
-	wdLookup := ka.WorkingDir + "/"
-	if ka.WorkingDir == "." {
-		wdLookup = ""
-	}
-	if _, ok := ka.InputTrie.Get([]byte(wdLookup)); !ok {
-		return nil, invalidActionErrorf("working directory %q not found in input root", ka.WorkingDir)
 	}
 
 	// Record the output directory format, taking a value that Kajiya doesn't
@@ -311,37 +325,78 @@ func LoadAction(fn digest.Function, actionDigest digest.Digest, cas *blobstore.C
 		ka.OutputDirectoryFormat = repb.Command_TREE_ONLY
 	}
 
+	// Keep the output paths for LoadInputTree.
+	ka.outputPaths = cmd.OutputPaths
+	ka.outputDirectories = cmd.OutputDirectories //nolint:staticcheck // REAPI v2.0 clients set only these.
+	ka.outputFiles = cmd.OutputFiles             //nolint:staticcheck // REAPI v2.0 clients set only these.
+
+	return ka, nil
+}
+
+// LoadInputTree loads the action's input tree into InputTrie and checks the
+// working directory and the output paths against it. It returns a
+// *blobstore.MissingBlobsError if the CAS lacks a Directory or a file of the
+// tree and an *InvalidActionError if a check fails. InputTrie stays nil on
+// error, so a repeated call repeats the checks; a call after a successful one
+// does nothing.
+func (ka *Action) LoadInputTree(cas *blobstore.ContentAddressableStorage) error {
+	// Skip the work if an earlier call succeeded.
+	if ka.InputTrie != nil {
+		return nil
+	}
+
+	// Convert the input root to a radix trie.
+	trie, err := treeToTrie(cas, ka.Fn, ka.InputRootDigest.Proto())
+	if err != nil {
+		return err
+	}
+
+	// Verify that the working directory exists in the input root.
+	wdLookup := ka.WorkingDir + "/"
+	if ka.WorkingDir == "." {
+		wdLookup = ""
+	}
+	if _, ok := trie.Get([]byte(wdLookup)); !ok {
+		return invalidActionErrorf("working directory %q not found in input root", ka.WorkingDir)
+	}
+
 	// Add the output paths to our trie.
-	if len(cmd.OutputPaths) > 0 { // REAPI v2.1+
-		if len(cmd.OutputPaths) == 1 && cmd.OutputPaths[0] == "" {
+	if len(ka.outputPaths) > 0 { // REAPI v2.1+
+		if len(ka.outputPaths) == 1 && ka.outputPaths[0] == "" {
 			ka.CaptureWholeTree = true
 		} else {
-			if err := ka.addOutputsToTrie(cmd.OutputPaths, Unknown); err != nil {
-				return nil, err
+			if err := ka.addOutputsToTrie(trie, ka.outputPaths, Unknown); err != nil {
+				return err
 			}
 		}
 	} else { // REAPI v2.0 (deprecated)
-		if len(cmd.OutputDirectories) == 1 && cmd.OutputDirectories[0] == "" { //nolint:staticcheck
+		if len(ka.outputDirectories) == 1 && ka.outputDirectories[0] == "" {
 			ka.CaptureWholeTree = true
 		} else {
-			if err := ka.addOutputsToTrie(cmd.OutputDirectories, Directory); err != nil { //nolint:staticcheck
-				return nil, err
+			if err := ka.addOutputsToTrie(trie, ka.outputDirectories, Directory); err != nil {
+				return err
 			}
-			if err := ka.addOutputsToTrie(cmd.OutputFiles, File); err != nil { //nolint:staticcheck
-				return nil, err
+			if err := ka.addOutputsToTrie(trie, ka.outputFiles, File); err != nil {
+				return err
 			}
 		}
 	}
 
 	// TODO: not implemented yet
 	if ka.CaptureWholeTree {
-		return nil, invalidActionErrorf("capturing the whole output tree is not supported yet")
+		return invalidActionErrorf("capturing the whole output tree is not supported yet")
 	}
 
-	return ka, nil
+	// Publish the trie. Only a successful call may set InputTrie, because
+	// later calls skip the checks once it is set.
+	ka.InputTrie = trie
+	return nil
 }
 
-func (ka *Action) addOutputsToTrie(outputs []string, ft FileType) error {
+// addOutputsToTrie validates outputs, the action's output paths of type ft,
+// and records each in the Outputs of its parent directory in trie. It
+// returns an *InvalidActionError for an invalid path.
+func (ka *Action) addOutputsToTrie(trie *DirectoryTrie, outputs []string, ft FileType) error {
 	if len(outputs) == 0 {
 		return nil
 	}
@@ -367,7 +422,7 @@ func (ka *Action) addOutputsToTrie(outputs []string, ft FileType) error {
 		if !filepath.IsLocal(path) {
 			return invalidActionErrorf("output path %q is not a valid local path", path)
 		}
-		parentPath, parent, ok := ka.InputTrie.Root().LongestPrefix([]byte(path))
+		parentPath, parent, ok := trie.Root().LongestPrefix([]byte(path))
 		if !ok {
 			return invalidActionErrorf("no parent directory found for output path %q", path)
 		}

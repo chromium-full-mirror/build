@@ -25,6 +25,10 @@ import (
 	"go.chromium.org/build/kajiya/execution/model"
 )
 
+// Executor bounds its local actions with slots that the execution service
+// acquires before it loads their input trees.
+var _ execution.SlotAcquirer = (*Executor)(nil)
+
 // PlatformProperty is a name=value pair that an action's platform must have
 // for the action to run locally.
 type PlatformProperty struct {
@@ -47,22 +51,14 @@ type Executor struct {
 	// actions run locally.
 	localSem *semaphore.Weighted
 
-	// ctx bounds the wait for localSem, because Execute gets no per-request
-	// context.
+	// ctx bounds the wait for localSem, because AcquireSlot gets no
+	// per-request context.
 	ctx context.Context
 }
 
-// New returns an Executor that runs the actions that mnemonics or props select
-// on local and forwards the rest to upstream. An action is selected if its
-// ActionMnemonic is in mnemonics or its platform has any of props; if both are
-// empty, every action goes upstream. At most local.MaxParallelism() selected
-// actions run at once. New returns an error if local or upstream is nil, or if
-// local.MaxParallelism() is not positive.
-//
-// Cancel ctx when the server shuts down. Execute calls that wait for a local
-// slot then, or that start waiting later, fail with UNAVAILABLE, as the
-// execution service fails the operations that wait for one of its own slots.
-// Local actions that already hold a slot run to completion.
+// New returns an Executor that runs actions matching mnemonics or props on
+// local (bounded by local.MaxParallelism()) and forwards the rest to upstream.
+// Canceling ctx fails waiting AcquireSlot calls with UNAVAILABLE.
 func New(ctx context.Context, local, upstream execution.ExecutorInterface, mnemonics []string, props []PlatformProperty) (*Executor, error) {
 	// Check the arguments and take the local limit from the local executor.
 	if ctx == nil {
@@ -96,7 +92,7 @@ func New(ctx context.Context, local, upstream execution.ExecutorInterface, mnemo
 }
 
 // MaxParallelism returns 0, which means no limit: forwarded actions need
-// none, and Execute bounds local actions itself.
+// none, and AcquireSlot bounds local actions.
 func (e *Executor) MaxParallelism() int { return 0 }
 
 // runLocal reports whether the selectors pick the action for local execution.
@@ -109,21 +105,28 @@ func (e *Executor) runLocal(action *model.Action) bool {
 	})
 }
 
+// AcquireSlot waits for a local slot if the selectors pick the action for
+// local execution, and returns the function that releases the slot. A
+// forwarded action needs no slot. AcquireSlot fails with UNAVAILABLE if the
+// ctx given to New is done while it waits.
+func (e *Executor) AcquireSlot(action *model.Action) (release func(), err error) {
+	if !e.runLocal(action) {
+		return func() {}, nil
+	}
+	if err := e.localSem.Acquire(e.ctx, 1); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "aborted while waiting for a local execution slot: %v", err)
+	}
+	return func() { e.localSem.Release(1) }, nil
+}
+
 // Execute runs the action on the local executor if the selectors pick it,
-// after waiting for a local slot, and on the upstream executor otherwise. It
-// fails with UNAVAILABLE, without running the action, if the ctx given to New
-// is done while it waits.
+// and on the upstream executor otherwise. A local action must hold its slot
+// from AcquireSlot, as the execution service does.
 func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	// Forward the actions that the selectors don't pick.
 	if !e.runLocal(action) {
 		return e.upstream.Execute(action)
 	}
-
-	// Wait for a local execution slot.
-	if err := e.localSem.Acquire(e.ctx, 1); err != nil {
-		return nil, status.Errorf(codes.Unavailable, "aborted while waiting for a local execution slot: %v", err)
-	}
-	defer e.localSem.Release(1)
 
 	// Run the action locally.
 	slog.Info("routingexec: running action locally",

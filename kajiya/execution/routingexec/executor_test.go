@@ -47,6 +47,17 @@ func (f *fakeExecutor) Execute(_ *model.Action) (*repb.ActionResult, error) {
 // MaxParallelism returns f.maxParallelism.
 func (f *fakeExecutor) MaxParallelism() int { return f.maxParallelism }
 
+// execute runs action on e as the execution service does: a local action
+// holds its slot from AcquireSlot while Execute runs.
+func execute(e *Executor, action *model.Action) (*repb.ActionResult, error) {
+	release, err := e.AcquireSlot(action)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return e.Execute(action)
+}
+
 // TestNewRejectsNilExecutor checks that New fails unless it gets both a local
 // and an upstream executor.
 func TestNewRejectsNilExecutor(t *testing.T) {
@@ -148,7 +159,7 @@ func TestExecuteRoutes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
-			ar, err := e.Execute(&model.Action{Platform: tc.platform, ActionMnemonic: tc.mnemonic})
+			ar, err := execute(e, &model.Action{Platform: tc.platform, ActionMnemonic: tc.mnemonic})
 			if err != nil {
 				t.Fatalf("Execute: %v", err)
 			}
@@ -190,7 +201,7 @@ func TestLocalExecutorParallelismCap(t *testing.T) {
 		var wg sync.WaitGroup
 		for range n {
 			wg.Go(func() {
-				if _, err := e.Execute(&model.Action{ActionMnemonic: "CppLink"}); err != nil {
+				if _, err := execute(e, &model.Action{ActionMnemonic: "CppLink"}); err != nil {
 					t.Errorf("Execute: %v", err)
 				}
 			})
@@ -204,7 +215,7 @@ func TestLocalExecutorParallelismCap(t *testing.T) {
 		}
 
 		// Check that a forwarded action runs while all local slots are taken.
-		if _, err := e.Execute(&model.Action{ActionMnemonic: "CppCompile"}); err != nil {
+		if _, err := execute(e, &model.Action{ActionMnemonic: "CppCompile"}); err != nil {
 			t.Errorf("Execute: %v", err)
 		}
 		if got, want := upstream.calls.Load(), int32(1); got != want {
@@ -243,7 +254,7 @@ func TestLocalWaitFailsWhenContextDone(t *testing.T) {
 		}
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			if _, err := e.Execute(&model.Action{ActionMnemonic: "CppLink"}); err != nil {
+			if _, err := execute(e, &model.Action{ActionMnemonic: "CppLink"}); err != nil {
 				t.Errorf("Execute of the running action: %v", err)
 			}
 		})
@@ -252,7 +263,7 @@ func TestLocalWaitFailsWhenContextDone(t *testing.T) {
 		// Queue a second action, then cancel the context it waits under.
 		errc := make(chan error, 1)
 		go func() {
-			_, err := e.Execute(&model.Action{ActionMnemonic: "CppLink"})
+			_, err := execute(e, &model.Action{ActionMnemonic: "CppLink"})
 			errc <- err
 		}()
 		synctest.Wait()
@@ -266,7 +277,7 @@ func TestLocalWaitFailsWhenContextDone(t *testing.T) {
 		// that its slot is free.
 		local.gate <- struct{}{}
 		wg.Wait()
-		_, err = e.Execute(&model.Action{ActionMnemonic: "CppLink"})
+		_, err = execute(e, &model.Action{ActionMnemonic: "CppLink"})
 		if got, want := status.Code(err), codes.Unavailable; got != want {
 			t.Errorf("Execute after the cancellation: status code = %s, want %s (err: %v)", got, want, err)
 		}
