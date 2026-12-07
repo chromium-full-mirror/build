@@ -429,7 +429,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 	}
 
 	// CAS service.
-	blobstore.Register(s, cas, cfg)
+	blobstore.Register(s, cas, cfg, blobstore.ServiceOptions{})
 	slog.Info("content-addressable storage service registered")
 
 	// Action cache service.
@@ -444,7 +444,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 			return nil, cleanup, err
 		}
 
-		err = actioncache.Register(s, ac, cas, cfg)
+		err = actioncache.Register(s, ac, cas, cfg, actioncache.ServiceOptions{})
 		if err != nil {
 			return nil, cleanup, err
 		}
@@ -496,7 +496,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 			}
 		}
 
-		svc, err := execution.NewService(ctx, executor, ac, cas, cfg)
+		svc, err := execution.NewService(ctx, executor, ac, cas, cfg, execution.ServiceOptions{})
 		if err != nil {
 			return nil, cleanup, err
 		}

@@ -85,10 +85,14 @@ type ExecutorInterface interface {
 	MaxParallelism() int
 }
 
-// NewService returns a Service backed by executor, ac (optional), and cas.
-// Operations wait for slots under ctx: canceling ctx fails queued operations
-// with UNAVAILABLE while running ones finish before Wait returns.
-func NewService(ctx context.Context, executor ExecutorInterface, ac *actioncache.ActionCache, cas *blobstore.ContentAddressableStorage, cfg server.Config) (*Service, error) {
+// ServiceOptions holds the optional settings of the execution service. Its
+// zero value selects the defaults.
+type ServiceOptions struct{}
+
+// NewService returns a Service backed by executor, ac (optional), and cas with
+// settings from opts. Operations wait for slots under ctx: canceling ctx fails
+// queued operations with UNAVAILABLE while running ones finish before Wait.
+func NewService(ctx context.Context, executor ExecutorInterface, ac *actioncache.ActionCache, cas *blobstore.ContentAddressableStorage, cfg server.Config, opts ServiceOptions) (*Service, error) {
 	if ctx == nil {
 		return nil, errors.New("ctx must be set")
 	}

@@ -1186,7 +1186,7 @@ func TestShutdownFailsQueuedOperations(t *testing.T) {
 		// blocks until released.
 		workCtx, shutdown := context.WithCancel(t.Context())
 		exec := newControlledExecutor()
-		svc, err := NewService(workCtx, exec, nil, cas, server.Config{})
+		svc, err := NewService(workCtx, exec, nil, cas, server.Config{}, ServiceOptions{})
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
@@ -1247,7 +1247,7 @@ func TestWaitWaitsForRunningOperations(t *testing.T) {
 		// blocks until released.
 		workCtx, shutdown := context.WithCancel(t.Context())
 		exec := newControlledExecutor()
-		svc, err := NewService(workCtx, exec, nil, cas, server.Config{})
+		svc, err := NewService(workCtx, exec, nil, cas, server.Config{}, ServiceOptions{})
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
@@ -1399,7 +1399,7 @@ func startTestConn(t *testing.T, exec ExecutorInterface) (*grpc.ClientConn, *blo
 	cas := newTestCAS(t)
 	lis := bufconn.Listen(testBufSize)
 	srv := grpc.NewServer()
-	svc, err := NewService(t.Context(), exec, nil, cas, server.Config{})
+	svc, err := NewService(t.Context(), exec, nil, cas, server.Config{}, ServiceOptions{})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1436,7 +1436,7 @@ func newTestCAS(t *testing.T) *blobstore.ContentAddressableStorage {
 // Its operations wait for an execution slot under t.Context().
 func newTestService(t *testing.T, exec ExecutorInterface, ac *actioncache.ActionCache, cas *blobstore.ContentAddressableStorage) *Service {
 	t.Helper()
-	svc, err := NewService(t.Context(), exec, ac, cas, server.Config{})
+	svc, err := NewService(t.Context(), exec, ac, cas, server.Config{}, ServiceOptions{})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}

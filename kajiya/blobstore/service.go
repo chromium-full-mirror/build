@@ -37,8 +37,13 @@ type Service struct {
 	bufWriterPool sync.Pool
 }
 
-// Register creates and registers a new Service with the given gRPC server.
-func Register(s *grpc.Server, cas *ContentAddressableStorage, cfg server.Config) {
+// ServiceOptions holds the optional settings of the CAS and ByteStream
+// services. Its zero value selects the defaults.
+type ServiceOptions struct{}
+
+// Register creates a Service with the optional settings in opts and registers
+// it with s as the CAS and the ByteStream service.
+func Register(s *grpc.Server, cas *ContentAddressableStorage, cfg server.Config, opts ServiceOptions) {
 	service := &Service{
 		cas:    cas,
 		config: cfg,

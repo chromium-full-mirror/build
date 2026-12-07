@@ -726,7 +726,7 @@ func TestExecuteKeepsPartialResultOfTimeout(t *testing.T) {
 	// Serve the execution service with a proxy in front of the fake.
 	executor, casA := startProxy(t, fake)
 	srv := grpc.NewServer()
-	svc, err := execution.NewService(t.Context(), executor, nil, casA, server.Config{})
+	svc, err := execution.NewService(t.Context(), executor, nil, casA, server.Config{}, execution.ServiceOptions{})
 	if err != nil {
 		t.Fatalf("register execution: %v", err)
 	}
@@ -1473,8 +1473,8 @@ func startLoopback(t *testing.T, fn digest.Function) *loopback {
 	cfg.MaxRecvMsgSize = cfg.RecommendedMaxRecvMsgSize()
 	srvB := grpc.NewServer(grpc.MaxRecvMsgSize(cfg.MaxRecvMsgSize))
 	capabilities.Register(srvB, cfg)
-	blobstore.Register(srvB, lb.casB, cfg)
-	svcB, err := execution.NewService(ctx, lb.upstreamCounter, nil, lb.casB, cfg)
+	blobstore.Register(srvB, lb.casB, cfg, blobstore.ServiceOptions{})
+	svcB, err := execution.NewService(ctx, lb.upstreamCounter, nil, lb.casB, cfg, execution.ServiceOptions{})
 	if err != nil {
 		t.Fatalf("register upstream execution: %v", err)
 	}
@@ -1510,7 +1510,7 @@ func startLoopback(t *testing.T, fn digest.Function) *loopback {
 		t.Fatalf("create frontend executor: %v", err)
 	}
 	srvA := grpc.NewServer(grpc.MaxRecvMsgSize(cfg.MaxRecvMsgSize))
-	svcA, err := execution.NewService(ctx, lb.proxy, acA, lb.casA, cfg)
+	svcA, err := execution.NewService(ctx, lb.proxy, acA, lb.casA, cfg, execution.ServiceOptions{})
 	if err != nil {
 		t.Fatalf("register frontend execution: %v", err)
 	}

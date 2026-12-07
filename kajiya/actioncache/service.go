@@ -37,8 +37,13 @@ type Service struct {
 	config server.Config
 }
 
-// Register creates and registers a new Service with the given gRPC server.
-func Register(s *grpc.Server, ac *ActionCache, cas *blobstore.ContentAddressableStorage, cfg server.Config) error {
+// ServiceOptions holds the optional settings of the action cache service. Its
+// zero value selects the defaults.
+type ServiceOptions struct{}
+
+// Register creates a Service with the optional settings in opts and registers
+// it with s as the ActionCache service.
+func Register(s *grpc.Server, ac *ActionCache, cas *blobstore.ContentAddressableStorage, cfg server.Config, opts ServiceOptions) error {
 	if ac == nil {
 		return fmt.Errorf("ac must be set")
 	}

@@ -87,7 +87,7 @@ func BenchmarkExecuteE2E(b *testing.B) {
 					// Start in-memory gRPC server with Execution service (no action cache).
 					lis := bufconn.Listen(benchBufSize)
 					srv := grpc.NewServer()
-					svc, err := NewService(ctx, executor, nil, cas, server.Config{})
+					svc, err := NewService(ctx, executor, nil, cas, server.Config{}, ServiceOptions{})
 					if err != nil {
 						b.Fatal(err)
 					}
