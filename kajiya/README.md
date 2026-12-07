@@ -13,15 +13,11 @@ $ go build && ./kajiya
 # Build Bazel using kajiya as the backend.
 $ bazel build --remote_executor=grpc://localhost:50051 //src:bazel
 
-# Build Chromium with autoninja + reclient using kajiya as the backend.
+# Build Chromium with autoninja and Siso using kajiya as the backend.
 $ gn gen out/default --args="use_remoteexec=true"
-$ env \
-    RBE_automatic_auth=false \
-    RBE_service="localhost:50051" \
-    RBE_service_no_security=true \
-    RBE_service_no_auth=true \
-    RBE_compression_threshold=-1 \
-    autoninja -C out/default -j $(nproc) chrome
+$ autoninja -C out/default -j $(nproc) \
+    -reapi_address=localhost:50051 -reapi_insecure -reapi_keep_exec_stream \
+    chrome
 ```
 
 ## Features
