@@ -231,17 +231,14 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 	return nil
 }
 
-// buildMerkleTree moves the files under path into the CAS and stores a
-// Directory blob for path and for every directory below it. It returns the
-// Directory of path and the distinct Directories below it, topologically
-// sorted for Tree.children. Symlinks stay in place and become SymlinkNodes
-// with the target stored in the link, whether that target is a file, a
-// directory, or doesn't exist.
-func (sb *Sandbox) buildMerkleTree(path string) (*repb.Directory, []*repb.Directory, error) {
+// buildMerkleTree ingests files under path into the CAS and returns the root
+// Directory and its distinct descendants topologically sorted. Unsupported
+// entries are reported together in a *model.OutputShapeViolationError.
+func (sb *Sandbox) buildMerkleTree(path, pathFromWorkDir string) (*repb.Directory, []*repb.Directory, error) {
 	// Collect the Directories in post-order and reverse it. A parent-first
 	// walk that skips repeated Directories would put a Directory with two
 	// parents before the second one.
-	root, children, err := sb.walkMerkleTree(path, make(map[digest.Digest]bool))
+	root, children, err := sb.walkMerkleTree(path, pathFromWorkDir, make(map[digest.Digest]bool))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -252,9 +249,10 @@ func (sb *Sandbox) buildMerkleTree(path string) (*repb.Directory, []*repb.Direct
 // walkMerkleTree does the work of buildMerkleTree, but returns the
 // Directories below path in post-order, each after those it contains. It
 // skips the Directories in seen and adds the others to it.
-func (sb *Sandbox) walkMerkleTree(path string, seen map[digest.Digest]bool) (*repb.Directory, []*repb.Directory, error) {
+func (sb *Sandbox) walkMerkleTree(path, pathFromWorkDir string, seen map[digest.Digest]bool) (*repb.Directory, []*repb.Directory, error) {
 	dir := &repb.Directory{}
 	var descendants []*repb.Directory
+	var violations []*errpb.PreconditionFailure_Violation
 
 	// List the directory. os.ReadDir sorts the entries by name, so the nodes
 	// of dir need no further sorting.
@@ -265,18 +263,30 @@ func (sb *Sandbox) walkMerkleTree(path string, seen map[digest.Digest]bool) (*re
 
 	// Add each entry to dir.
 	for _, dirEntry := range dirEntries {
+		subject := filepath.ToSlash(filepath.Join(pathFromWorkDir, dirEntry.Name()))
 		switch {
 		case dirEntry.Type()&fs.ModeSymlink != 0:
 			target, err := os.Readlink(filepath.Join(path, dirEntry.Name()))
 			if err != nil {
 				return nil, nil, fmt.Errorf("failed to read symlink: %w", err)
 			}
+			// Report an absolute target, as collectOutputSymlink does.
+			if model.IsAbsSymlinkTarget(target) {
+				violations = append(violations, shapeViolation(subject, "output %q is a symlink to the absolute path %q, which is not allowed", subject, target))
+				continue
+			}
 			dir.Symlinks = append(dir.Symlinks, &repb.SymlinkNode{
 				Name:   dirEntry.Name(),
 				Target: filepath.ToSlash(target),
 			})
 		case dirEntry.IsDir():
-			subRoot, subDescendants, err := sb.walkMerkleTree(filepath.Join(path, dirEntry.Name()), seen)
+			subRoot, subDescendants, err := sb.walkMerkleTree(filepath.Join(path, dirEntry.Name()), subject, seen)
+			if verr, ok := errors.AsType[*model.OutputShapeViolationError](err); ok {
+				// Collect the subtree's violations, and go on looking for
+				// more in the rest of the tree.
+				violations = append(violations, verr.Violations...)
+				continue
+			}
 			if err != nil {
 				return nil, nil, fmt.Errorf("failed to build merkle tree: %w", err)
 			}
@@ -293,6 +303,21 @@ func (sb *Sandbox) walkMerkleTree(path string, seen map[digest.Digest]bool) (*re
 				seen[d] = true
 				descendants = append(descendants, subRoot)
 			}
+		case !dirEntry.Type().IsRegular():
+			// In overlay sandboxes, deleting a lower-layer entry leaves a
+			// 0/0 char-device whiteout in upperdir; skip it as absent.
+			if sb.strategy != Files && dirEntry.Type()&fs.ModeCharDevice != 0 {
+				fi, err := dirEntry.Info()
+				if err != nil {
+					return nil, nil, fmt.Errorf("failed to get file info: %w", err)
+				}
+				if isOverlayWhiteout(fi) {
+					continue
+				}
+			}
+			// Don't hash a special file: reading a FIFO blocks until a
+			// writer opens it.
+			violations = append(violations, shapeViolation(subject, "output %q is a special file (mode: %q), which is not supported", subject, dirEntry.Type().String()))
 		default:
 			d, err := sb.digestFn.FromFile(filepath.Join(path, dirEntry.Name()))
 			if err != nil {
@@ -313,6 +338,12 @@ func (sb *Sandbox) walkMerkleTree(path string, seen map[digest.Digest]bool) (*re
 			}
 			dir.Files = append(dir.Files, fileNode)
 		}
+	}
+
+	// Report the entries that dir can't carry instead of storing dir
+	// without them.
+	if len(violations) > 0 {
+		return nil, nil, &model.OutputShapeViolationError{Violations: violations}
 	}
 
 	// Store dir in the CAS.
@@ -346,8 +377,8 @@ func (sb *Sandbox) outputFullPath(k []byte, dir *model.KajiyaDirectory, name str
 
 // shapeViolation returns a PreconditionFailure violation for the output
 // subject, which the result can't carry: its type contradicts its
-// declaration, or it is a special file. The description is formatted from
-// format and args.
+// declaration, it is a special file, or it is a symlink with an absolute
+// target. The description is formatted from format and args.
 func shapeViolation(subject, format string, args ...any) *errpb.PreconditionFailure_Violation {
 	return &errpb.PreconditionFailure_Violation{
 		Type:        "INVALID_ARGUMENT",
@@ -356,12 +387,11 @@ func shapeViolation(subject, format string, args ...any) *errpb.PreconditionFail
 	}
 }
 
-// UploadOutputs moves all outputs declared in the Command into the CAS and
-// adds them to the output file, directory, and symlink fields of
-// actionResult. It skips an output that doesn't exist. It leaves out of
-// actionResult an output whose type contradicts its declaration, and a
-// special file.
+// UploadOutputs moves declared outputs into the CAS and populates actionResult,
+// skipping missing outputs. Outputs with unsupported shapes or types are omitted
+// and reported together in a *model.OutputShapeViolationError.
 func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.ActionResult) (err error) {
+	// Upload each declared output, collecting shape violations.
 	var violations []*errpb.PreconditionFailure_Violation
 	action.InputTrie.Root().Walk(func(k []byte, dir *model.KajiyaDirectory) bool {
 		for _, outputPath := range dir.Outputs {
@@ -396,13 +426,26 @@ func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.Action
 			var v *errpb.PreconditionFailure_Violation
 			switch {
 			case lfi.Mode()&os.ModeSymlink != 0:
-				err = sb.collectOutputSymlink(fullPath, pathFromWorkDir, outputPath.Type, actionResult)
+				v, err = sb.collectOutputSymlink(fullPath, pathFromWorkDir, outputPath.Type, actionResult)
 			case lfi.IsDir():
 				v, err = sb.collectOutputDirectory(fullPath, pathFromWorkDir, outputPath.Type, action.OutputDirectoryFormat, actionResult)
 			case lfi.Mode().IsRegular():
 				v, err = sb.collectOutputFile(fullPath, pathFromWorkDir, lfi, outputPath.Type, actionResult)
+			case sb.strategy != Files && isOverlayWhiteout(lfi):
+				// Deleting a lower-layer input in an overlay sandbox leaves a
+				// 0/0 char-device whiteout in upperdir; skip it as missing.
+				if filepath.Base(outputPath.Name) != "clang-crashreports" {
+					slog.Warn("ignoring missing output", "path", fullPath)
+				}
+				continue
 			default:
 				v = shapeViolation(pathFromWorkDir, "output %q is a special file (mode: %q), which is not supported", pathFromWorkDir, lfi.Mode().String())
+			}
+			if verr, ok := errors.AsType[*model.OutputShapeViolationError](err); ok {
+				// An output directory reports the violations of its entries
+				// this way. Collect them, and go on with the next output.
+				violations = append(violations, verr.Violations...)
+				err = nil
 			}
 			if err != nil {
 				return true
@@ -413,7 +456,16 @@ func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.Action
 		}
 		return false
 	})
-	return err
+
+	// Report a hard error in preference to the violations, which are
+	// incomplete because the error stopped the walk.
+	if err != nil {
+		return err
+	}
+	if len(violations) > 0 {
+		return &model.OutputShapeViolationError{Violations: violations}
+	}
+	return nil
 }
 
 // collectOutputFile moves the regular file output at fullPath, whose
@@ -445,7 +497,9 @@ func (sb *Sandbox) collectOutputFile(fullPath, pathFromWorkDir string, lfi os.Fi
 
 // collectOutputDirectory moves the directory output at fullPath into the CAS
 // in the given format and adds it to ar.OutputDirectories. If the output was
-// declared as a file, it returns a violation instead.
+// declared as a file, it returns a violation instead. If entries of the
+// directory can't be stored, it returns uploadOutputDirectory's
+// *model.OutputShapeViolationError and leaves the directory out of ar.
 func (sb *Sandbox) collectOutputDirectory(fullPath, pathFromWorkDir string, decl model.FileType, format repb.Command_OutputDirectoryFormat, ar *repb.ActionResult) (*errpb.PreconditionFailure_Violation, error) {
 	// Check the declared type.
 	if decl == model.File {
@@ -463,15 +517,22 @@ func (sb *Sandbox) collectOutputDirectory(fullPath, pathFromWorkDir string, decl
 
 // collectOutputSymlink adds the symlink output at fullPath to the symlink
 // field of ar that matches decl, the Command field that requested it,
-// whatever the link's target is.
-func (sb *Sandbox) collectOutputSymlink(fullPath, pathFromWorkDir string, decl model.FileType, ar *repb.ActionResult) error {
+// whatever the link's target is. It returns a violation for a link with an
+// absolute target.
+func (sb *Sandbox) collectOutputSymlink(fullPath, pathFromWorkDir string, decl model.FileType, ar *repb.ActionResult) (*errpb.PreconditionFailure_Violation, error) {
 	// Read the target stored in the link, with the / separators that REAPI
 	// uses on every platform.
 	target, err := os.Readlink(fullPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	link := &repb.OutputSymlink{Path: pathFromWorkDir, Target: filepath.ToSlash(target)}
+
+	// Reject an absolute target: Kajiya advertises SymlinkAbsolutePathStrategy
+	// DISALLOWED.
+	if model.IsAbsSymlinkTarget(target) {
+		return shapeViolation(pathFromWorkDir, "output %q is a symlink to the absolute path %q, which is not allowed", pathFromWorkDir, target), nil
+	}
 
 	// Report the link with the type expected by the action, without resolving
 	// it, because a link to an input dangles in an overlay sandbox's upper
@@ -484,17 +545,19 @@ func (sb *Sandbox) collectOutputSymlink(fullPath, pathFromWorkDir string, decl m
 	case model.Unknown:
 		ar.OutputSymlinks = append(ar.OutputSymlinks, link)
 	}
-	return nil
+	return nil, nil
 }
 
 // uploadOutputDirectory moves the output directory at fullPath into the CAS
 // and returns its OutputDirectory for pathFromWorkDir in the given format.
 // Every format stores a Directory blob for each directory in the tree. A Tree
-// blob is topologically sorted, and the result says so.
+// blob is topologically sorted, and the result says so. If the tree holds
+// special files or symlinks with an absolute target, it returns
+// buildMerkleTree's *model.OutputShapeViolationError.
 func (sb *Sandbox) uploadOutputDirectory(fullPath, pathFromWorkDir string, format repb.Command_OutputDirectoryFormat) (*repb.OutputDirectory, error) {
 	// Move the files into the CAS and store a Directory blob for each
 	// directory.
-	root, children, err := sb.buildMerkleTree(fullPath)
+	root, children, err := sb.buildMerkleTree(fullPath, pathFromWorkDir)
 	if err != nil {
 		return nil, err
 	}

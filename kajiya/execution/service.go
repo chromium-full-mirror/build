@@ -18,6 +18,7 @@ import (
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"golang.org/x/sync/semaphore"
+	errpb "google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -199,21 +200,11 @@ func (s *Service) newOperation(request *repb.ExecuteRequest) (*opTracker, uuid.U
 	return tr, opName, nil
 }
 
-// runExecution runs the operation that tr tracks and reports its stages to
-// tr:
-//
-//	[CACHE_CHECK ->] QUEUED -> EXECUTING -> COMPLETED
-//
-// Every path, a panic included, finishes the operation, so no subscriber
-// waits for an operation that has no worker. Errors become gRPC statuses:
-// missing blobs become FailedPrecondition with the REAPI missing-blob
-// details, an invalid action InvalidArgument, and any other error that isn't
-// a status already Internal. A *model.TimeoutError completes the operation with
-// the response from executionTimedOut. WaitExecution and GetOperation find the
-// operation until completedOpTTL after it finished. reqMD is the request's
-// RequestMetadata, or nil if it has none. The lines that runExecution logs
-// for the operation carry reqMD's identifying fields along with the action
-// digest. The executor's own log lines don't.
+// runExecution runs the operation tracked by tr through
+// [CACHE_CHECK ->] QUEUED -> EXECUTING -> COMPLETED and keeps tr registered
+// for completedOpTTL after completion so WaitExecution and GetOperation can
+// find it. Every path, including a panic, finishes the operation and maps
+// errors to gRPC statuses; log lines emitted here are tagged with reqMD.
 func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opName uuid.UUID, fn digest.Function, actionDigest digest.Digest, reqMD *repb.RequestMetadata) {
 	start := time.Now()
 	defer s.trackers.markCompleted(tr.name, completedOpTTL)
@@ -268,23 +259,20 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 				tr.advance(doneOp, true, nil)
 				return
 			}
-			var mberr *blobstore.MissingBlobsError
-			var iaerr *model.InvalidActionError
-			switch {
-			case errors.As(err, &mberr):
+			if mberr, ok := errors.AsType[*blobstore.MissingBlobsError](err); ok {
 				err = mberr.Status().Err()
-			case errors.As(err, &iaerr):
+			} else if verr, ok := errors.AsType[*model.OutputShapeViolationError](err); ok {
+				err = formatOutputShapeViolationError(verr)
+			} else if iaerr, ok := errors.AsType[*model.InvalidActionError](err); ok {
 				// Client-supplied Action/Command was malformed or unsupported on
 				// this server. Use InvalidArgument so clients do not retry.
 				err = status.Error(codes.InvalidArgument, iaerr.Error())
-			default:
-				if _, ok := status.FromError(err); !ok {
-					// Any error that reaches this point and is not already a gRPC status is an
-					// unexpected internal error and not due to client input. We wrap it in a
-					// status error with the Internal code to ensure we signal this condition
-					// correctly to the client.
-					err = status.Errorf(codes.Internal, "failed to execute action: %v", err)
-				}
+			} else if _, ok := status.FromError(err); !ok {
+				// Any error that reaches this point and is not already a gRPC status is an
+				// unexpected internal error and not due to client input. We wrap it in a
+				// status error with the Internal code to ensure we signal this condition
+				// correctly to the client.
+				err = status.Errorf(codes.Internal, "failed to execute action: %v", err)
 			}
 			lg.Error("Execute", "duration", duration, "error", err)
 			tr.advance(nil, true, err)
@@ -512,6 +500,20 @@ func dedupKey(fn digest.Function, actionDigest digest.Digest, opName uuid.UUID, 
 		key += "/skip_cache_lookup"
 	}
 	return key
+}
+
+// formatOutputShapeViolationError returns the outputs in e as a
+// FailedPrecondition status error with a PreconditionFailure detail. The
+// message is e's description, which names the outputs, as clients may show the
+// message but not the details.
+func formatOutputShapeViolationError(e *model.OutputShapeViolationError) error {
+	st, err := status.New(codes.FailedPrecondition, e.Error()).WithDetails(&errpb.PreconditionFailure{
+		Violations: e.Violations,
+	})
+	if err != nil {
+		return status.Errorf(codes.Internal, "failed to create status: %v", err)
+	}
+	return st.Err()
 }
 
 // executionStage returns an Operation message with an update on the current state of opName

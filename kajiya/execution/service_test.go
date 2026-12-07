@@ -24,6 +24,7 @@ import (
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"golang.org/x/sync/semaphore"
+	errpb "google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -1292,6 +1293,48 @@ func TestWaitWaitsForRunningOperations(t *testing.T) {
 		exec.releaseOnce(&repb.ActionResult{})
 		<-waited
 	})
+}
+
+// TestExecuteOutputShapeViolationIsFailedPrecondition checks that an executor
+// error wrapping a *model.OutputShapeViolationError completes the operation
+// with a FailedPrecondition status whose message names every output and whose
+// PreconditionFailure detail lists every violation.
+func TestExecuteOutputShapeViolationIsFailedPrecondition(t *testing.T) {
+	// Run an operation whose executor reports two violations.
+	violations := []*errpb.PreconditionFailure_Violation{
+		{Type: "INVALID_ARGUMENT", Subject: "a", Description: `output "a" is a directory`},
+		{Type: "INVALID_ARGUMENT", Subject: "b", Description: `output "b" is a file`},
+	}
+	exec := newControlledExecutor()
+	exec.releaseErr(fmt.Errorf("failed to upload outputs: %w", &model.OutputShapeViolationError{Violations: violations}))
+	client, cas := startTestService(t, exec)
+	stream, err := client.Execute(t.Context(), &repb.ExecuteRequest{
+		ActionDigest:    putTrivialAction(t, cas).Proto(),
+		SkipCacheLookup: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Check the status of the ExecuteResponse.
+	st := executeStatus(t, drainToDone(t, stream))
+	if got, want := st.Code(), codes.FailedPrecondition; got != want {
+		t.Fatalf("ExecuteResponse.status code = %v, want %v (%v)", got, want, st)
+	}
+	for _, v := range violations {
+		if got, want := st.Message(), v.Description; !strings.Contains(got, want) {
+			t.Errorf("ExecuteResponse.status message = %q, want it to contain %q", got, want)
+		}
+	}
+	var got []*errpb.PreconditionFailure_Violation
+	for _, d := range st.Details() {
+		if pf, ok := d.(*errpb.PreconditionFailure); ok {
+			got = append(got, pf.GetViolations()...)
+		}
+	}
+	if !slices.EqualFunc(got, violations, func(a, b *errpb.PreconditionFailure_Violation) bool { return proto.Equal(a, b) }) {
+		t.Errorf("violations = %v, want %v", got, violations)
+	}
 }
 
 // TestFinishedOperationExpires checks that WaitExecution and GetOperation find
