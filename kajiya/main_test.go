@@ -289,3 +289,76 @@ func TestSetActionNUMAScheduling(t *testing.T) {
 		})
 	}
 }
+
+// TestGoMaxProcsFlag checks that -gomaxprocs defaults to 0, which applies
+// defaultGoMaxProcsCap.
+func TestGoMaxProcsFlag(t *testing.T) {
+	f := flag.Lookup("gomaxprocs")
+	if f == nil {
+		t.Fatal("-gomaxprocs is not registered")
+	}
+	if got, want := f.DefValue, "0"; got != want {
+		t.Errorf("-gomaxprocs default = %q, want %q", got, want)
+	}
+}
+
+// TestCheckGoMaxProcsFlag checks that checkGoMaxProcsFlag accepts 0, which
+// applies the default cap, and positive values, and rejects negative ones.
+func TestCheckGoMaxProcsFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		n       int
+		wantErr bool
+	}{
+		{name: "negative", n: -1, wantErr: true},
+		{name: "zero", n: 0, wantErr: false},
+		{name: "positive", n: 8, wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkGoMaxProcsFlag(tc.n)
+			if got, want := err != nil, tc.wantErr; got != want {
+				t.Errorf("checkGoMaxProcsFlag(%d) = %v, want error %t", tc.n, err, want)
+			}
+		})
+	}
+}
+
+// TestConfigureGoMaxProcs checks that configureGoMaxProcs sets a positive
+// GOMAXPROCS as given, lowers a higher one to defaultGoMaxProcsCap for 0
+// unless the GOMAXPROCS environment variable holds a value that the runtime
+// accepts, and returns the previous one.
+func TestConfigureGoMaxProcs(t *testing.T) {
+	original := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() { runtime.GOMAXPROCS(original) })
+	aboveCap := defaultGoMaxProcsCap + 32
+	for _, tc := range []struct {
+		name string
+
+		// start is the GOMAXPROCS before the call, and env the GOMAXPROCS
+		// environment variable, which is empty if unset.
+		start int
+		env   string
+
+		n    int
+		want int
+	}{
+		{name: "default_above_cap", start: aboveCap, n: 0, want: defaultGoMaxProcsCap},
+		{name: "default_below_cap", start: defaultGoMaxProcsCap / 2, n: 0, want: defaultGoMaxProcsCap / 2},
+		{name: "explicit_above_cap", start: defaultGoMaxProcsCap / 2, n: aboveCap, want: aboveCap},
+		{name: "explicit_below_start", start: aboveCap, n: 8, want: 8},
+		{name: "env_above_cap", start: aboveCap, env: strconv.Itoa(aboveCap), n: 0, want: aboveCap},
+		{name: "env_invalid", start: aboveCap, env: "0", n: 0, want: defaultGoMaxProcsCap},
+		{name: "explicit_over_env", start: aboveCap, env: strconv.Itoa(aboveCap), n: 8, want: 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOMAXPROCS", tc.env)
+			runtime.GOMAXPROCS(tc.start)
+			if got, want := configureGoMaxProcs(tc.n), tc.start; got != want {
+				t.Errorf("configureGoMaxProcs(%d) = %d, want %d", tc.n, got, want)
+			}
+			if got, want := runtime.GOMAXPROCS(0), tc.want; got != want {
+				t.Errorf("GOMAXPROCS = %d, want %d", got, want)
+			}
+		})
+	}
+}

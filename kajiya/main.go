@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"runtime/trace"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -49,12 +50,19 @@ import (
 	_ "net/http/pprof" // import to let pprof register its HTTP handlers
 )
 
+// defaultGoMaxProcsCap caps the GOMAXPROCS that Kajiya starts with, to reduce
+// the runtime's competition with the actions for the CPUs. -gomaxprocs or the
+// GOMAXPROCS environment variable overrides it. The cap changes nothing where
+// GOMAXPROCS starts at 64 or less.
+const defaultGoMaxProcsCap = 64
+
 var (
 	dataDir                = flag.String("dir", getDefaultDataDir(), "the directory to store our data in")
 	listen                 = flag.String("listen", "localhost:50051", "the address to listen on (e.g. localhost:50051 or unix:///tmp/kajiya.sock)")
 	enableCache            = flag.Bool("cache", true, "whether to enable the action cache service")
 	enableExecution        = flag.Bool("execution", true, "whether to enable the execution service")
 	pprofAddr              = flag.String("pprof_addr", "", `listen address for "go tool pprof". e.g. "localhost:6060"`)
+	goMaxProcs             = flag.Int("gomaxprocs", 0, "set Kajiya's GOMAXPROCS without changing default action concurrency (0 caps the startup value at 64 unless GOMAXPROCS is set in the environment)")
 	cpuprofile             = flag.String("cpuprofile", "", "write cpu profile to file")
 	memprofile             = flag.String("memprofile", "", "write memory profile to this file")
 	memprofileInterval     = flag.Duration("memprofile_interval", 0, `if non-zero, dump heap profiles at this interval to rolling files derived from -memprofile (e.g. "kajiya-memory.0001.pprof"); the bare -memprofile path is not written.`)
@@ -93,7 +101,7 @@ var (
 	localMnemonics            = flag.String("local_mnemonics", "", `comma-separated list of action mnemonics (e.g. "CppLink") to execute in the local sandbox instead of forwarding upstream (requires -upstream_proxy)`)
 	localPlatformProperties   = flag.String("local_platform_properties", "", "comma-separated list of name=value platform properties; actions whose platform contains any of them run in the local sandbox instead of forwarding upstream (requires -upstream_proxy)")
 	actionNUMAScheduling      = flag.Bool("action_numa_scheduling", runtime.GOOS == "linux", "pin each local action process tree to one NUMA node (Linux only)")
-	localJobs                 = flag.Int("local_jobs", 0, "maximum number of concurrent local executions, including the actions that --local_mnemonics and --local_platform_properties select in --upstream_proxy mode (0 means one per physical CPU core that Kajiya may run on, at most GOMAXPROCS, or GOMAXPROCS if the CPU topology is unknown)")
+	localJobs                 = flag.Int("local_jobs", 0, "maximum concurrent local executions, including locally routed actions in -upstream_proxy mode (0 defaults to min(physical cores, startup GOMAXPROCS))")
 	defaultActionTimeout      = flag.Duration("default_action_timeout", 15*time.Minute, "wall-clock timeout applied to actions that don't set Action.timeout (local execution only)")
 	simulateEmptyCAS          = flag.Bool("simulate_empty_cas", false, "benchmark mode: show each client invocation (tool_invocation_id) an empty CAS until it uploads or receives each blob")
 	simulateIsolatedCAS       = flag.Bool("simulate_isolated_cas", false, "benchmark mode: with -simulate_empty_cas, isolate each REAPI instance name of a client invocation into its own CAS view")
@@ -151,6 +159,12 @@ func run(ctx context.Context) int {
 	// Let child processes, such as nsjail and the actions, open as many files
 	// as the hard limit allows.
 	raiseOpenFileLimit()
+
+	// Check -gomaxprocs, which run applies once the server exists.
+	if err := checkGoMaxProcsFlag(*goMaxProcs); err != nil {
+		slog.Error("invalid flag", "error", err)
+		return 2
+	}
 
 	// Parse the local-routing flags, which only proxy mode uses.
 	localMnemonicsList = splitList(*localMnemonics)
@@ -383,6 +397,16 @@ func run(ctx context.Context) int {
 		return 1
 	}
 
+	// Limit the Go runtime's parallelism for Kajiya's own goroutines. This
+	// comes after createServer, because the executors size their default
+	// action concurrency from GOMAXPROCS, and the actions run in processes
+	// of their own that the cap shouldn't limit.
+	previousGoMaxProcs := configureGoMaxProcs(*goMaxProcs)
+	slog.Info("Go runtime parallelism configured",
+		"gomaxprocs", runtime.GOMAXPROCS(0),
+		"previous", previousGoMaxProcs,
+		"flag", *goMaxProcs)
+
 	// Serve until interrupted or Serve fails, draining RPCs before cleanup.
 	if err := serveAndShutdown(grpcServer, listener, cancel, cleanupServer, HandleInterrupt); err != nil {
 		slog.Error("gRPC failed to serve", "error", err)
@@ -390,6 +414,37 @@ func run(ctx context.Context) int {
 	}
 
 	return 0
+}
+
+// checkGoMaxProcsFlag returns an error if n, the value of -gomaxprocs, is
+// negative.
+func checkGoMaxProcsFlag(n int) error {
+	if n < 0 {
+		return fmt.Errorf("-gomaxprocs must be non-negative, got %d", n)
+	}
+	return nil
+}
+
+// configureGoMaxProcs sets GOMAXPROCS to n if positive, or caps it at
+// defaultGoMaxProcsCap unless GOMAXPROCS is set in the environment, returning
+// the previous value without calling runtime.GOMAXPROCS unnecessarily.
+func configureGoMaxProcs(n int) (previous int) {
+	previous = runtime.GOMAXPROCS(0)
+	switch {
+	case n > 0:
+		runtime.GOMAXPROCS(n)
+	case previous > defaultGoMaxProcsCap && !goMaxProcsFromEnv():
+		runtime.GOMAXPROCS(defaultGoMaxProcsCap)
+	}
+	return previous
+}
+
+// goMaxProcsFromEnv reports whether the GOMAXPROCS environment variable sets
+// the startup GOMAXPROCS. Like the runtime, it accepts only a positive
+// decimal integer that fits in 32 bits.
+func goMaxProcsFromEnv() bool {
+	n, err := strconv.ParseInt(os.Getenv("GOMAXPROCS"), 10, 32)
+	return err == nil && n > 0
 }
 
 // keepPprofAfterShutdown reports whether stdin is a terminal, in which case

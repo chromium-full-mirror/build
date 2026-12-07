@@ -36,10 +36,17 @@ $ ./kajiya -execution=false
 
 Kajiya runs at most `-local_jobs` actions locally at once, also in
 upstream proxy mode (see below). By default, that is one per physical CPU core
-that Kajiya may run on, at most `GOMAXPROCS`: on a host with SMT, two actions
-on one core would compete for its execution units. Where Kajiya can't read the
-CPU topology, such as on platforms other than Linux, the default is
-`GOMAXPROCS`.
+that Kajiya may run on, at most the `GOMAXPROCS` that Kajiya starts with: on a
+host with SMT, two actions on one core would compete for its execution units.
+Where Kajiya can't read the CPU topology, such as on platforms other than
+Linux, the default is that `GOMAXPROCS`.
+
+Kajiya then caps its own `GOMAXPROCS` at 64, because its own work doesn't need
+more parallelism and the Go runtime's overhead grows with `GOMAXPROCS`.
+`-gomaxprocs` sets another value. Neither changes the action concurrency. The
+`GOMAXPROCS` environment variable also bypasses the cap, but it sets the
+`GOMAXPROCS` that Kajiya starts with, so it also bounds the default action
+concurrency.
 
 ## NUMA-aware local execution
 
