@@ -8,11 +8,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1896,6 +1898,30 @@ func TestBatchUpdateBlobs_PerBlobFailure(t *testing.T) {
 			},
 		},
 		{
+			name: "zstd_larger_than_digest",
+			bad: func(t *testing.T) *repb.BatchUpdateBlobsRequest_Request {
+				// Claim the digest of a prefix of the data.
+				data := make([]byte, 1<<20)
+				return &repb.BatchUpdateBlobsRequest_Request{Digest: digest.SHA256.FromBytes(data[:100]).Proto(), Data: encoder.EncodeAll(data, nil), Compressor: repb.Compressor_ZSTD}
+			},
+		},
+		{
+			name: "zstd_larger_than_digest_without_content_size",
+			bad: func(t *testing.T) *repb.BatchUpdateBlobsRequest_Request {
+				data := make([]byte, 1<<20)
+				return &repb.BatchUpdateBlobsRequest_Request{Digest: digest.SHA256.FromBytes(data[:100]).Proto(), Data: zstdStream(t, data), Compressor: repb.Compressor_ZSTD}
+			},
+		},
+		{
+			name: "zstd_size_out_of_reach",
+			bad: func(t *testing.T) *repb.BatchUpdateBlobsRequest_Request {
+				// Claim a size that the server can't allocate.
+				data, d := randomBlob(t, 100)
+				d.SizeBytes = 1 << 60
+				return &repb.BatchUpdateBlobsRequest_Request{Digest: d, Data: encoder.EncodeAll(data, nil), Compressor: repb.Compressor_ZSTD}
+			},
+		},
+		{
 			name: "unsupported_compressor",
 			bad: func(t *testing.T) *repb.BatchUpdateBlobsRequest_Request {
 				data, d := randomBlob(t, 100)
@@ -1997,6 +2023,121 @@ func TestBatchSizeLimitRejectsNegativeAndOverflow(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBatchUpdateBlobsZstdWithoutContentSize checks that BatchUpdateBlobs
+// stores a blob from a zstd frame without a content size.
+func TestBatchUpdateBlobsZstdWithoutContentSize(t *testing.T) {
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+
+	// Upload a compressible blob of several blocks.
+	data := bytes.Repeat([]byte("kajiya "), 1<<18)
+	d := digest.SHA256.FromBytes(data).Proto()
+	resp, err := casClient.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{
+		Requests: []*repb.BatchUpdateBlobsRequest_Request{{Digest: d, Data: zstdStream(t, data), Compressor: repb.Compressor_ZSTD}},
+	})
+	if err != nil {
+		t.Fatalf("BatchUpdateBlobs: %v", err)
+	}
+	if got, want := codes.Code(resp.Responses[0].Status.GetCode()), codes.OK; got != want {
+		t.Fatalf("BatchUpdateBlobs: status = %v, want %v (%s)", got, want, resp.Responses[0].Status.GetMessage())
+	}
+
+	// Check that it reads back.
+	readResp, err := casClient.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{Digests: []*repb.Digest{d}})
+	if err != nil {
+		t.Fatalf("BatchReadBlobs: %v", err)
+	}
+	if !bytes.Equal(readResp.Responses[0].Data, data) {
+		t.Errorf("BatchReadBlobs returned other data than the upload")
+	}
+}
+
+// TestBatchUpdateBlobsBoundsDecompression checks that BatchUpdateBlobs
+// allocates little for zstd data that decompresses past its digest's size.
+func TestBatchUpdateBlobsBoundsDecompression(t *testing.T) {
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		// A frame that claims 1 GiB of content.
+		{name: "content_size", data: rleZstdFrame(1, 1<<30)},
+		// A frame of 64 MiB of zeros in 2 KiB, without a content size.
+		{name: "no_content_size", data: rleZstdFrame(512, -1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Upload the frame as 100 zero bytes, counting allocations.
+			d := digest.SHA256.FromBytes(make([]byte, 100)).Proto()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			resp, err := casClient.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{
+				Requests: []*repb.BatchUpdateBlobsRequest_Request{{Digest: d, Data: tc.data, Compressor: repb.Compressor_ZSTD}},
+			})
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatalf("BatchUpdateBlobs: %v", err)
+			}
+
+			// Check that it failed with little memory.
+			if got, want := codes.Code(resp.Responses[0].Status.GetCode()), codes.InvalidArgument; got != want {
+				t.Errorf("BatchUpdateBlobs: status = %v, want %v", got, want)
+			}
+			if got, limit := after.TotalAlloc-before.TotalAlloc, uint64(16<<20); got > limit {
+				t.Errorf("BatchUpdateBlobs allocated %d bytes, want at most %d", got, limit)
+			}
+		})
+	}
+}
+
+// rleZstdFrame returns a zstd frame of RLE blocks of 128 KiB of zeros,
+// claiming contentSize bytes unless that is negative.
+func rleZstdFrame(blocks int, contentSize int64) []byte {
+	// The magic number, the frame header and a 128 KiB window descriptor.
+	frame := []byte{0x28, 0xb5, 0x2f, 0xfd}
+	if contentSize < 0 {
+		frame = append(frame, 0x00, 0x38)
+	} else {
+		frame = append(frame, 0xc0, 0x38)
+		frame = binary.LittleEndian.AppendUint64(frame, uint64(contentSize))
+	}
+
+	// A 3-byte header with size, type 1 (RLE) and last flag, then the byte.
+	for i := range blocks {
+		header := uint32(128<<10)<<3 | 1<<1
+		if i == blocks-1 {
+			header |= 1
+		}
+		frame = append(frame, byte(header), byte(header>>8), byte(header>>16), 0)
+	}
+	return frame
+}
+
+// zstdStream compresses data into a frame without a content size.
+func zstdStream(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := zstd.NewWriter(&buf)
+	if err != nil {
+		t.Fatalf("zstd.NewWriter: %v", err)
+	}
+	if _, err := w.Write(data); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	header := zstd.Header{}
+	if err := header.Decode(buf.Bytes()); err != nil {
+		t.Fatalf("Header.Decode: %v", err)
+	}
+	if header.HasFCS {
+		t.Fatalf("streaming encoder recorded the content size")
+	}
+	return buf.Bytes()
 }
 
 // TestBatchUpdateBlobs_DigestMismatchNotStored verifies that BatchUpdateBlobs

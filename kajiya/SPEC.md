@@ -203,8 +203,6 @@ upstream server answered from its cache.
 
 Kajiya differs from REAPI in these places without a reason:
 
-- `supported_batch_update_compressors` is empty, although `BatchUpdateBlobs`
-  accepts zstd.
 - `BatchReadBlobs` fails the whole call when one digest is malformed, instead
   of reporting it in that blob's status.
 - `ByteStream.Write` fails a compressed upload that decompresses to more than

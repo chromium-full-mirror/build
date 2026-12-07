@@ -29,10 +29,11 @@ const (
 )
 
 // zstdEncoderOpts and zstdDecoderOpts keep each codec single-threaded (RPC
-// concurrency provides parallelism without per-codec worker buffers).
+// concurrency provides parallelism without per-codec worker buffers) and
+// bound DecodeAll output to the destination buffer capacity.
 var (
 	zstdEncoderOpts = []zstd.EOption{zstd.WithEncoderConcurrency(1)}
-	zstdDecoderOpts = []zstd.DOption{zstd.WithDecoderConcurrency(1)}
+	zstdDecoderOpts = []zstd.DOption{zstd.WithDecoderConcurrency(1), zstd.WithDecodeAllCapLimit(true)}
 )
 
 // Service implements the REAPI ContentAddressableStorage and ByteStream services.

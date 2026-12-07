@@ -7,6 +7,7 @@ package blobstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -151,15 +152,20 @@ func (s *Service) BatchUpdateBlobs(ctx context.Context, request *repb.BatchUpdat
 		r := &repb.BatchUpdateBlobsResponse_Response{Digest: blob.Digest}
 		response.Responses = append(response.Responses, r)
 
+		// Parse the digest with the request's function.
+		fn, expectedDigest, err := s.config.ResolveWith(reqFn, blob.Digest)
+		if err != nil {
+			r.Status = status.Convert(err).Proto()
+			continue
+		}
+
 		// Decompress the data.
 		var data []byte
 		switch blob.Compressor {
 		case repb.Compressor_IDENTITY:
 			data = blob.Data
 		case repb.Compressor_ZSTD:
-			decoder, pooled := s.acquireDecoder(blob.Digest.GetSizeBytes())
-			decoded, err := decoder.DecodeAll(blob.Data, nil)
-			s.releaseDecoder(decoder, pooled)
+			decoded, err := s.decodeBatchBlob(blob.Data, expectedDigest.SizeBytes)
 			if err != nil {
 				r.Status = status.Newf(codes.InvalidArgument, "failed to decompress blob: %v", err).Proto()
 				continue
@@ -167,13 +173,6 @@ func (s *Service) BatchUpdateBlobs(ctx context.Context, request *repb.BatchUpdat
 			data = decoded
 		default:
 			r.Status = status.New(codes.InvalidArgument, "unsupported compression algorithm").Proto()
-			continue
-		}
-
-		// Parse the digest with the request's function.
-		fn, expectedDigest, err := s.config.ResolveWith(reqFn, blob.Digest)
-		if err != nil {
-			r.Status = status.Convert(err).Proto()
 			continue
 		}
 
@@ -212,6 +211,28 @@ func (s *Service) BatchUpdateBlobs(ctx context.Context, request *repb.BatchUpdat
 
 	// Return the response to the client.
 	return response, nil
+}
+
+// maxZstdRatio bounds how far zstd data expands: a 4-byte RLE block
+// decompresses to at most 128 KiB.
+const maxZstdRatio = 128 * 1024 / 4
+
+// decodeBatchBlob decompresses data, the zstd stream of a blob of the given
+// size, and fails once it decompresses to more.
+func (s *Service) decodeBatchBlob(data []byte, size int64) ([]byte, error) {
+	// Reject a size that data can't reach before allocating it.
+	if size > int64(len(data))*maxZstdRatio {
+		return nil, fmt.Errorf("%d bytes of zstd data can't decompress to %d bytes", len(data), size)
+	}
+
+	// The decoders' cap limit stops DecodeAll at the buffer's capacity.
+	decoder, pooled := s.acquireDecoder(size)
+	defer s.releaseDecoder(decoder, pooled)
+	decoded, err := decoder.DecodeAll(data, make([]byte, 0, size))
+	if errors.Is(err, zstd.ErrDecoderSizeExceeded) {
+		return nil, fmt.Errorf("data decompresses to more than %d bytes", size)
+	}
+	return decoded, err
 }
 
 // BatchReadBlobs implements the ContentAddressableStorage.BatchReadBlobs RPC.
