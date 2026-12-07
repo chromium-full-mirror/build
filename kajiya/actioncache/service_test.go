@@ -5,8 +5,12 @@
 package actioncache
 
 import (
+	"fmt"
+	"os"
+	"slices"
 	"testing"
 
+	errpb "google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -227,5 +231,354 @@ func TestUpdateActionResult_RejectsInlineFileContents(t *testing.T) {
 	})
 	if got, want := status.Code(err), codes.InvalidArgument; got != want {
 		t.Errorf("status code = %v, want %v (err: %v)", got, want, err)
+	}
+}
+
+// missingDigest returns a well-formed SHA-256 digest, distinct for each name,
+// of a blob that no test stores in the CAS.
+func missingDigest(name string) *repb.Digest {
+	return digest.SHA256.FromBytes([]byte("not uploaded: " + name)).Proto()
+}
+
+// TestUpdateActionResult_AcceptsPresentBlobs checks that UpdateActionResult
+// stores and returns a result whose referenced blobs are all in the CAS.
+func TestUpdateActionResult_AcceptsPresentBlobs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ar   func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult
+	}{
+		{
+			name: "files_and_logs",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				return &repb.ActionResult{
+					OutputFiles:  []*repb.OutputFile{{Path: "out/result.txt", Digest: putBytes(t, cas, []byte("hello"))}},
+					StdoutDigest: putBytes(t, cas, []byte("stdout")),
+					StderrDigest: putBytes(t, cas, []byte("stderr")),
+				}
+			},
+		},
+		{
+			name: "tree",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				tree := &repb.Tree{
+					Root: &repb.Directory{
+						Files: []*repb.FileNode{{Name: "root.txt", Digest: putBytes(t, cas, []byte("root file"))}},
+					},
+					Children: []*repb.Directory{{
+						Files: []*repb.FileNode{{Name: "child.txt", Digest: putBytes(t, cas, []byte("child file"))}},
+					}},
+				}
+				return &repb.ActionResult{
+					OutputDirectories: []*repb.OutputDirectory{{Path: "out", TreeDigest: putBlob(t, cas, tree)}},
+				}
+			},
+		},
+		{
+			name: "root_directory",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				sub := putBlob(t, cas, &repb.Directory{
+					Files: []*repb.FileNode{{Name: "leaf.txt", Digest: putBytes(t, cas, []byte("leaf file"))}},
+				})
+				root := putBlob(t, cas, &repb.Directory{
+					Directories: []*repb.DirectoryNode{{Name: "sub", Digest: sub}},
+				})
+				return &repb.ActionResult{
+					OutputDirectories: []*repb.OutputDirectory{{Path: "out", RootDirectoryDigest: root}},
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Upload a result whose blobs are in the CAS.
+			svc, cas := newServiceForTest(t)
+			ar := tc.ar(t, cas)
+			got, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+				ActionDigest: putAction(t, cas),
+				ActionResult: ar,
+			})
+			if err != nil {
+				t.Fatalf("UpdateActionResult: %v", err)
+			}
+
+			// Check that it returns the result.
+			if !proto.Equal(got, ar) {
+				t.Errorf("UpdateActionResult returned %v, want %v", got, ar)
+			}
+		})
+	}
+}
+
+// TestUpdateActionResult_RejectsMissingBlobs checks that UpdateActionResult
+// rejects results with missing blobs as FailedPrecondition without caching them.
+func TestUpdateActionResult_RejectsMissingBlobs(t *testing.T) {
+	// outDir returns a result with the output directory d.
+	outDir := func(d *repb.OutputDirectory) *repb.ActionResult {
+		d.Path = "out"
+		return &repb.ActionResult{OutputDirectories: []*repb.OutputDirectory{d}}
+	}
+
+	for _, tc := range []struct {
+		name string
+		// missingAction makes the request name an action that is missing
+		// from the CAS, as missingDigest("action").
+		missingAction bool
+		ar            func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult
+		// wantMissing names the blobs, as passed to missingDigest, that
+		// the status must report, in order.
+		wantMissing []string
+	}{
+		{
+			name:          "missing_action",
+			missingAction: true,
+			ar: func(*testing.T, *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				return &repb.ActionResult{}
+			},
+			wantMissing: []string{"action"},
+		},
+		{
+			name: "missing_output_file",
+			ar: func(*testing.T, *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				return &repb.ActionResult{OutputFiles: []*repb.OutputFile{{Path: "out/missing.txt", Digest: missingDigest("file")}}}
+			},
+			wantMissing: []string{"file"},
+		},
+		{
+			name: "missing_stdout",
+			ar: func(*testing.T, *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				return &repb.ActionResult{StdoutDigest: missingDigest("stdout")}
+			},
+			wantMissing: []string{"stdout"},
+		},
+		{
+			name: "missing_stderr",
+			ar: func(*testing.T, *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				return &repb.ActionResult{StderrDigest: missingDigest("stderr")}
+			},
+			wantMissing: []string{"stderr"},
+		},
+		{
+			name: "missing_tree_blob",
+			ar: func(*testing.T, *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				return outDir(&repb.OutputDirectory{TreeDigest: missingDigest("tree")})
+			},
+			wantMissing: []string{"tree"},
+		},
+		{
+			name: "missing_file_in_tree_root",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				tree := &repb.Tree{Root: &repb.Directory{
+					Files: []*repb.FileNode{{Name: "missing.txt", Digest: missingDigest("file")}},
+				}}
+				return outDir(&repb.OutputDirectory{TreeDigest: putBlob(t, cas, tree)})
+			},
+			wantMissing: []string{"file"},
+		},
+		{
+			name: "missing_file_in_tree_children",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				tree := &repb.Tree{
+					Root: &repb.Directory{},
+					Children: []*repb.Directory{{
+						Files: []*repb.FileNode{{Name: "missing.txt", Digest: missingDigest("file")}},
+					}},
+				}
+				return outDir(&repb.OutputDirectory{TreeDigest: putBlob(t, cas, tree)})
+			},
+			wantMissing: []string{"file"},
+		},
+		{
+			name: "missing_root_directory_blob",
+			ar: func(*testing.T, *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				return outDir(&repb.OutputDirectory{RootDirectoryDigest: missingDigest("root")})
+			},
+			wantMissing: []string{"root"},
+		},
+		{
+			name: "missing_file_in_root_directory",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				root := putBlob(t, cas, &repb.Directory{
+					Files: []*repb.FileNode{{Name: "missing.txt", Digest: missingDigest("file")}},
+				})
+				return outDir(&repb.OutputDirectory{RootDirectoryDigest: root})
+			},
+			wantMissing: []string{"file"},
+		},
+		{
+			name: "missing_nested_directory_blob",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				root := putBlob(t, cas, &repb.Directory{
+					Directories: []*repb.DirectoryNode{{Name: "sub", Digest: missingDigest("sub")}},
+				})
+				return outDir(&repb.OutputDirectory{RootDirectoryDigest: root})
+			},
+			wantMissing: []string{"sub"},
+		},
+		{
+			name: "missing_file_in_nested_directory",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				sub := putBlob(t, cas, &repb.Directory{
+					Files: []*repb.FileNode{{Name: "leaf.txt", Digest: missingDigest("file")}},
+				})
+				root := putBlob(t, cas, &repb.Directory{
+					Directories: []*repb.DirectoryNode{{Name: "sub", Digest: sub}},
+				})
+				return outDir(&repb.OutputDirectory{RootDirectoryDigest: root})
+			},
+			wantMissing: []string{"file"},
+		},
+		{
+			name: "several_missing_blobs_in_root_directory",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				present := putBlob(t, cas, &repb.Directory{
+					Files: []*repb.FileNode{{Name: "leaf.txt", Digest: missingDigest("leaf")}},
+				})
+				root := putBlob(t, cas, &repb.Directory{
+					Files: []*repb.FileNode{{Name: "missing.txt", Digest: missingDigest("file")}},
+					Directories: []*repb.DirectoryNode{
+						{Name: "present", Digest: present},
+						{Name: "sub1", Digest: missingDigest("sub1")},
+						{Name: "sub2", Digest: missingDigest("sub2")},
+					},
+				})
+				return &repb.ActionResult{
+					OutputFiles:       []*repb.OutputFile{{Path: "out/missing.txt", Digest: missingDigest("output")}},
+					OutputDirectories: []*repb.OutputDirectory{{Path: "dir", RootDirectoryDigest: root}},
+				}
+			},
+			wantMissing: []string{"output", "sub1", "sub2", "file", "leaf"},
+		},
+		{
+			name:          "several_missing_blobs",
+			missingAction: true,
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				tree := &repb.Tree{Root: &repb.Directory{
+					Files: []*repb.FileNode{{Name: "again.txt", Digest: missingDigest("file")}},
+				}}
+				return &repb.ActionResult{
+					OutputFiles:       []*repb.OutputFile{{Path: "out/missing.txt", Digest: missingDigest("file")}},
+					StdoutDigest:      missingDigest("stdout"),
+					StderrDigest:      putBytes(t, cas, []byte("stderr")),
+					OutputDirectories: []*repb.OutputDirectory{{Path: "dir", TreeDigest: putBlob(t, cas, tree)}},
+				}
+			},
+			wantMissing: []string{"action", "file", "stdout"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Upload the result.
+			svc, cas := newServiceForTest(t)
+			actionDigest := putAction(t, cas)
+			if tc.missingAction {
+				actionDigest = missingDigest("action")
+			}
+			_, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+				ActionDigest: actionDigest,
+				ActionResult: tc.ar(t, cas),
+			})
+
+			// Check that UpdateActionResult reported the missing blobs.
+			st := status.Convert(err)
+			if got, want := st.Code(), codes.FailedPrecondition; got != want {
+				t.Fatalf("UpdateActionResult: code = %v, want %v (err: %v)", got, want, err)
+			}
+			var got []string
+			for _, detail := range st.Details() {
+				if pf, ok := detail.(*errpb.PreconditionFailure); ok {
+					for _, v := range pf.Violations {
+						got = append(got, v.Type+" "+v.Subject)
+					}
+				}
+			}
+			var want []string
+			for _, name := range tc.wantMissing {
+				d := missingDigest(name)
+				want = append(want, fmt.Sprintf("MISSING blobs/%s/%d", d.Hash, d.SizeBytes))
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("violations = %q, want %q", got, want)
+			}
+
+			// Check that it didn't cache the result.
+			_, err = svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+			if got, want := status.Code(err), codes.NotFound; got != want {
+				t.Errorf("GetActionResult: code = %v, want %v (err: %v)", got, want, err)
+			}
+		})
+	}
+}
+
+// TestUpdateActionResult_RejectsMalformedResult checks that
+// UpdateActionResult rejects a result with a malformed output directory as
+// InvalidArgument and doesn't cache it.
+func TestUpdateActionResult_RejectsMalformedResult(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		outDir func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.OutputDirectory
+	}{
+		{
+			name: "neither_directory_digest",
+			outDir: func(*testing.T, *blobstore.ContentAddressableStorage) *repb.OutputDirectory {
+				return &repb.OutputDirectory{Path: "out"}
+			},
+		},
+		{
+			name: "tree_blob_not_a_tree",
+			outDir: func(t *testing.T, cas *blobstore.ContentAddressableStorage) *repb.OutputDirectory {
+				return &repb.OutputDirectory{Path: "out", TreeDigest: putBytes(t, cas, []byte("not a Tree"))}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Upload a result with the output directory.
+			svc, cas := newServiceForTest(t)
+			actionDigest := putAction(t, cas)
+			_, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+				ActionDigest: actionDigest,
+				ActionResult: &repb.ActionResult{OutputDirectories: []*repb.OutputDirectory{tc.outDir(t, cas)}},
+			})
+
+			// Check that UpdateActionResult rejected it and didn't cache it.
+			if got, want := status.Code(err), codes.InvalidArgument; got != want {
+				t.Errorf("UpdateActionResult: code = %v, want %v (err: %v)", got, want, err)
+			}
+			_, err = svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+			if got, want := status.Code(err), codes.NotFound; got != want {
+				t.Errorf("GetActionResult: code = %v, want %v (err: %v)", got, want, err)
+			}
+		})
+	}
+}
+
+// TestUpdateActionResult_UnreadableBlobIsInternal checks that
+// UpdateActionResult fails with Internal, not InvalidArgument, if it can't
+// read a Directory blob that the result references, and doesn't cache the
+// result.
+func TestUpdateActionResult_UnreadableBlobIsInternal(t *testing.T) {
+	// Put a directory where the CAS keeps the result's root Directory blob,
+	// so that reading the blob fails.
+	svc, cas := newServiceForTest(t)
+	actionDigest := putAction(t, cas)
+	rootDigest := missingDigest("root")
+	d, err := digest.SHA256.FromProto(rootDigest)
+	if err != nil {
+		t.Fatalf("FromProto: %v", err)
+	}
+	if err := os.MkdirAll(cas.Path(digest.SHA256, d), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	// Upload a result with that output directory.
+	_, err = svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+		ActionDigest: actionDigest,
+		ActionResult: &repb.ActionResult{OutputDirectories: []*repb.OutputDirectory{{Path: "out", RootDirectoryDigest: rootDigest}}},
+	})
+
+	// Check that UpdateActionResult failed with Internal and didn't cache it.
+	if got, want := status.Code(err), codes.Internal; got != want {
+		t.Errorf("UpdateActionResult: code = %v, want %v (err: %v)", got, want, err)
+	}
+	_, err = svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+	if got, want := status.Code(err), codes.NotFound; got != want {
+		t.Errorf("GetActionResult: code = %v, want %v (err: %v)", got, want, err)
 	}
 }

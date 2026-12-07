@@ -193,79 +193,110 @@ func (c *ActionCache) validateRoot(ctx context.Context, g *errgroup.Group, blobs
 	return count, err
 }
 
-// validateAction checks that the action with the given digest is present, valid
-// and that the blobs referenced by it exist in the CAS, and returns the blobs it
-// checked.
-func (c *ActionCache) validateAction(fn digest.Function, d digest.Digest) (blobs []digest.Digest, err error) {
+// validateAction checks that the action cache holds a valid ActionResult for
+// the action with digest d and that every blob the result references exists
+// in the CAS, and returns the digests of those blobs.
+func (c *ActionCache) validateAction(fn digest.Function, d digest.Digest) ([]digest.Digest, error) {
 	// Get the ActionResult from the cache.
 	actionResult, err := c.Get(fn, d)
 	if err != nil {
 		return nil, err
 	}
 
+	// Check the blobs that it references.
+	blobs, err := ReferencedBlobs(c.cas, fn, actionResult)
+	if err != nil {
+		return nil, fmt.Errorf("action %s: %w", d, err)
+	}
+	return blobs, nil
+}
+
+// ReferencedBlobs checks that every non-empty blob that ar references exists
+// in cas, and returns their digests: output files, stdout, stderr, and output
+// directories with the files and Directory blobs in them. If blobs are
+// missing, the error is a *blobstore.MissingBlobsError that lists each once,
+// except for the blobs below a missing Tree or Directory blob, which it can't
+// read. Other errors mean that ar or a Tree or Directory blob is malformed, or
+// that reading cas failed. fn is the digest function of ar's digests.
+func ReferencedBlobs(cas *blobstore.ContentAddressableStorage, fn digest.Function, ar *repb.ActionResult) ([]digest.Digest, error) {
 	// Referenced blobs use the same digest function as the action.
 	empty := fn.Empty()
 
-	// Helper function to avoid duplicating error handling code below.
-	addBlob := func(h *repb.Digest) error {
+	// Helper functions to avoid duplicating error handling code below.
+	// addMissing records a missing blob once. addBlob appends the digest of
+	// every blob that it checks to blobs, or records it as missing if the CAS
+	// lacks it, and reports whether the CAS has it.
+	blobs := make([]digest.Digest, 0, len(ar.OutputFiles)+2)
+	var missing []digest.Digest
+	seenMissing := map[digest.Digest]bool{}
+	addMissing := func(d digest.Digest) {
+		if !seenMissing[d] {
+			seenMissing[d] = true
+			missing = append(missing, d)
+		}
+	}
+	addBlob := func(h *repb.Digest) (bool, error) {
 		// Empty digests are guaranteed to be present in the CAS and just waste memory.
 		if h == nil || (h.SizeBytes == 0 && h.Hash == empty.Hash) {
-			return nil
+			return true, nil
 		}
 
 		// Parse the digest.
 		d, err := fn.FromProto(h)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		// Check that all referenced blobs exist in the CAS.
-		if !c.cas.Has(fn, d) {
-			return fmt.Errorf("action result from CAS missing referenced blob %s", d)
+		if !cas.Has(fn, d) {
+			addMissing(d)
+			return false, nil
 		}
 
 		blobs = append(blobs, d)
 
-		return nil
+		return true, nil
 	}
 
 	// Collect all referenced blobs.
-	blobs = make([]digest.Digest, 0, len(actionResult.OutputFiles)+2)
-	for _, file := range actionResult.OutputFiles {
-		if err = addBlob(file.Digest); err != nil {
+	for _, file := range ar.OutputFiles {
+		if _, err := addBlob(file.Digest); err != nil {
 			return nil, err
 		}
 	}
-	if err = addBlob(actionResult.StdoutDigest); err != nil {
+	if _, err := addBlob(ar.StdoutDigest); err != nil {
 		return nil, err
 	}
-	if err = addBlob(actionResult.StderrDigest); err != nil {
+	if _, err := addBlob(ar.StderrDigest); err != nil {
 		return nil, err
 	}
-	for _, dir := range actionResult.OutputDirectories {
+	for _, dir := range ar.OutputDirectories {
 		// Check the TreeDigest, the RootDirectoryDigest, or both, whichever is
 		// set. A Tree carries its Directory messages inline, so the Tree blob
 		// and the files it lists must exist. A RootDirectoryDigest is walked,
 		// so every nested Directory and File blob must exist.
 		if dir.TreeDigest == nil && dir.RootDirectoryDigest == nil {
-			return nil, errors.New("action result from CAS had an output dir with neither TreeDigest nor RootDirectoryDigest")
+			return nil, errors.New("output directory has neither TreeDigest nor RootDirectoryDigest")
 		}
 		if dir.TreeDigest != nil {
-			if err = addBlob(dir.TreeDigest); err != nil {
-				return nil, err
-			}
-			treeDigest, err := fn.FromProto(dir.TreeDigest)
-			if err != nil {
-				return nil, fmt.Errorf("invalid tree digest: %w", err)
-			}
-			tree, err := c.cas.Tree(fn, treeDigest)
+			present, err := addBlob(dir.TreeDigest)
 			if err != nil {
 				return nil, err
 			}
-			for _, treeDir := range append([]*repb.Directory{tree.Root}, tree.Children...) {
-				for _, file := range treeDir.GetFiles() {
-					if err = addBlob(file.Digest); err != nil {
-						return nil, err
+			if present {
+				treeDigest, err := fn.FromProto(dir.TreeDigest)
+				if err != nil {
+					return nil, fmt.Errorf("invalid tree digest: %w", err)
+				}
+				tree, err := cas.Tree(fn, treeDigest)
+				if err != nil {
+					return nil, err
+				}
+				for _, treeDir := range append([]*repb.Directory{tree.Root}, tree.Children...) {
+					for _, file := range treeDir.GetFiles() {
+						if _, err := addBlob(file.Digest); err != nil {
+							return nil, err
+						}
 					}
 				}
 			}
@@ -275,14 +306,22 @@ func (c *ActionCache) validateAction(fn digest.Function, d digest.Digest) (blobs
 			if err != nil {
 				return nil, fmt.Errorf("invalid root directory digest: %w", err)
 			}
-			dirDigests, dirs, err := c.cas.FlattenDirectory(fn, rootDigest)
-			if err != nil {
+
+			// Collect the present Directory blobs and record the missing ones.
+			dirDigests, present, err := cas.FlattenDirectory(fn, rootDigest)
+			if mbe, ok := errors.AsType[*blobstore.MissingBlobsError](err); ok {
+				for _, d := range mbe.Blobs {
+					addMissing(d)
+				}
+			} else if err != nil {
 				return nil, err
 			}
 			blobs = append(blobs, dirDigests...)
-			for _, dir := range dirs {
-				for _, file := range dir.Files {
-					if err = addBlob(file.Digest); err != nil {
+
+			// Check the files of the present directories.
+			for _, d := range present {
+				for _, file := range d.Files {
+					if _, err := addBlob(file.Digest); err != nil {
 						return nil, err
 					}
 				}
@@ -290,6 +329,10 @@ func (c *ActionCache) validateAction(fn digest.Function, d digest.Digest) (blobs
 		}
 	}
 
+	// Report the missing blobs.
+	if len(missing) > 0 {
+		return nil, &blobstore.MissingBlobsError{Fn: fn, Blobs: missing}
+	}
 	return blobs, nil
 }
 

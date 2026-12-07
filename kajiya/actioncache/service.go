@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"slices"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/kajiya/blobstore"
@@ -93,6 +95,10 @@ func (s *Service) GetActionResult(ctx context.Context, request *repb.GetActionRe
 }
 
 // UpdateActionResult stores an ActionResult for a given action digest on disk.
+// If the action or blobs that the result references are missing from the
+// CAS, it fails with FailedPrecondition and a MISSING violation for each
+// missing blob, in the form that REAPI specifies for Execute. It fails with
+// InvalidArgument for a malformed request or result.
 func (s *Service) UpdateActionResult(ctx context.Context, request *repb.UpdateActionResultRequest) (resp *repb.ActionResult, err error) {
 	defer func() {
 		if err != nil {
@@ -128,34 +134,34 @@ func (s *Service) UpdateActionResult(ctx context.Context, request *repb.UpdateAc
 		return nil, err
 	}
 
-	// Check that the action is present in our CAS.
+	// Check that the action and every blob that the result references are in
+	// our CAS, so that GetActionResult never hands out digests that the CAS
+	// can't serve. Report all missing blobs together in a FailedPrecondition
+	// status, with a MISSING violation for each, so that the client can
+	// upload them in one batch.
+	var missing []digest.Digest
 	if !s.cas.Has(fn, actionDigest) {
-		return nil, status.Errorf(codes.NotFound, "action digest %s not found in CAS", actionDigest)
+		missing = append(missing, actionDigest)
 	}
-
-	// If the action result contains a stdout digest, check that it is present in our CAS.
-	if request.ActionResult.StdoutDigest != nil {
-		stdoutDigest, err := fn.FromProto(request.ActionResult.StdoutDigest)
-		if err != nil {
+	if _, err := ReferencedBlobs(s.cas, fn, request.ActionResult); err != nil {
+		mberr, ok := errors.AsType[*blobstore.MissingBlobsError](err)
+		if !ok {
+			// A file system error is Kajiya's failure to read the CAS, not
+			// a malformed result.
+			if _, ok := errors.AsType[*fs.PathError](err); ok {
+				return nil, status.Error(codes.Internal, err.Error())
+			}
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		if !s.cas.Has(fn, stdoutDigest) {
-			return nil, status.Errorf(codes.NotFound, "stdout digest %s not found in CAS", stdoutDigest)
+		for _, b := range mberr.Blobs {
+			if !slices.Contains(missing, b) {
+				missing = append(missing, b)
+			}
 		}
 	}
-
-	// Same for stderr.
-	if request.ActionResult.StderrDigest != nil {
-		stderrDigest, err := fn.FromProto(request.ActionResult.StderrDigest)
-		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-		if !s.cas.Has(fn, stderrDigest) {
-			return nil, status.Errorf(codes.NotFound, "stderr digest %s not found in CAS", stderrDigest)
-		}
+	if len(missing) > 0 {
+		return nil, (&blobstore.MissingBlobsError{Fn: fn, Blobs: missing}).Status().Err()
 	}
-
-	// TODO: Check that all the output files are present in our CAS.
 
 	// Store the action result.
 	if err := s.ac.Put(fn, actionDigest, request.ActionResult); err != nil {
