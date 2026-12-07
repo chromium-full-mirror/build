@@ -39,6 +39,10 @@ type Service struct {
 	// vp, if not nil, is the view of the CAS that each client invocation
 	// sees; see ServiceOptions.Presence.
 	vp *blobstore.VirtualPresence
+
+	// hideHits makes GetActionResult report every action as a cache miss;
+	// see ServiceOptions.HideCacheHits.
+	hideHits bool
 }
 
 // ServiceOptions holds the optional settings of the action cache service. Its
@@ -51,6 +55,13 @@ type ServiceOptions struct {
 	// the CAS itself, not in the view, so it accepts a result whose blobs
 	// the CAS has but the invocation's view lacks.
 	Presence *blobstore.VirtualPresence
+
+	// HideCacheHits makes GetActionResult return NotFound for every action,
+	// cached or not, so that clients send an Execute request for each one.
+	// The action cache itself is unaffected: an Execute request that doesn't
+	// set skip_cache_lookup still gets the cached result without running the
+	// action.
+	HideCacheHits bool
 }
 
 // Register creates a Service with the optional settings in opts and registers
@@ -65,10 +76,11 @@ func Register(s *grpc.Server, ac *ActionCache, cas *blobstore.ContentAddressable
 	}
 
 	service := &Service{
-		ac:     ac,
-		cas:    cas,
-		config: cfg,
-		vp:     opts.Presence,
+		ac:       ac,
+		cas:      cas,
+		config:   cfg,
+		vp:       opts.Presence,
+		hideHits: opts.HideCacheHits,
 	}
 	repb.RegisterActionCacheServer(s, service)
 	return nil
@@ -93,6 +105,11 @@ func (s *Service) GetActionResult(ctx context.Context, request *repb.GetActionRe
 	fn, actionDigest, err := s.config.ResolveDigest(request.DigestFunction, request.ActionDigest)
 	if err != nil {
 		return nil, err
+	}
+
+	// Report a miss without a lookup if asked to hide cache hits.
+	if s.hideHits {
+		return nil, status.Errorf(codes.NotFound, "action digest %s not found in cache", actionDigest)
 	}
 
 	actionResult, err := s.ac.Get(fn, actionDigest)

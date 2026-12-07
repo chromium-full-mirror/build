@@ -81,15 +81,16 @@ var (
 	repMaxCDCMinChunkSizeBytes = flag.Uint64("rep_max_cdc_min_chunk_size_bytes", 256*1024, "minimum chunk size for the RepMaxCDC chunking algorithm")
 	repMaxCDCHorizonSizeBytes  = flag.Uint64("rep_max_cdc_horizon_size_bytes", 8*256*1024, "lookahead window for the finding optimal cutting points for RepMaxCDC chunking algorithm")
 
-	skipCASValidation    = flag.Bool("skip_cas_validation", false, "skip CAS integrity validation on startup (faster startup, but won't detect corrupted blobs)")
-	allowHostFS          = flag.Bool("allow_host_fs", false, "allow actions without a container image to run with access to the host filesystem")
-	traceInputs          = flag.Bool("trace_inputs", false, "trace which input files each action opens and report as auxiliary metadata (FuseFS sandbox only)")
-	upstreamProxy        = flag.Bool("upstream_proxy", false, "if true, proxy Execute requests to an upstream REAPI backend instead of running them locally")
-	upstreamREAPI        = flag.String("upstream_reapi", "remotebuildexecution.googleapis.com:443", "upstream REAPI endpoint to proxy Execute requests to (used when --upstream_proxy is set)")
-	upstreamInstance     = flag.String("upstream_instance", "projects/rbe-chromium-untrusted/instances/default_instance", "upstream REAPI instance name (used when --upstream_proxy is set)")
-	upstreamInsecure     = flag.Bool("upstream_insecure", false, "skip OAuth2/TLS and dial the upstream over plain gRPC, for an upstream on a trusted network")
-	defaultActionTimeout = flag.Duration("default_action_timeout", 15*time.Minute, "wall-clock timeout applied to actions that don't set Action.timeout (local execution only)")
-	simulateEmptyCAS     = flag.Bool("simulate_empty_cas", false, "benchmark mode: show each client invocation (tool_invocation_id) an empty CAS until it uploads or receives each blob")
+	skipCASValidation         = flag.Bool("skip_cas_validation", false, "skip CAS integrity validation on startup (faster startup, but won't detect corrupted blobs)")
+	allowHostFS               = flag.Bool("allow_host_fs", false, "allow actions without a container image to run with access to the host filesystem")
+	traceInputs               = flag.Bool("trace_inputs", false, "trace which input files each action opens and report as auxiliary metadata (FuseFS sandbox only)")
+	upstreamProxy             = flag.Bool("upstream_proxy", false, "if true, proxy Execute requests to an upstream REAPI backend instead of running them locally")
+	upstreamREAPI             = flag.String("upstream_reapi", "remotebuildexecution.googleapis.com:443", "upstream REAPI endpoint to proxy Execute requests to (used when --upstream_proxy is set)")
+	upstreamInstance          = flag.String("upstream_instance", "projects/rbe-chromium-untrusted/instances/default_instance", "upstream REAPI instance name (used when --upstream_proxy is set)")
+	upstreamInsecure          = flag.Bool("upstream_insecure", false, "skip OAuth2/TLS and dial the upstream over plain gRPC, for an upstream on a trusted network")
+	defaultActionTimeout      = flag.Duration("default_action_timeout", 15*time.Minute, "wall-clock timeout applied to actions that don't set Action.timeout (local execution only)")
+	simulateEmptyCAS          = flag.Bool("simulate_empty_cas", false, "benchmark mode: show each client invocation (tool_invocation_id) an empty CAS until it uploads or receives each blob")
+	simulateActionCacheMisses = flag.Bool("simulate_action_cache_misses", false, "benchmark mode: make GetActionResult report every action as a cache miss, so that clients send an Execute request for each one; Execute still answers from the action cache unless the request sets skip_cache_lookup")
 
 	sb localexec.SandboxStrategy
 )
@@ -453,9 +454,15 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 			return nil, cleanup, err
 		}
 
-		err = actioncache.Register(s, ac, cas, cfg, actioncache.ServiceOptions{Presence: vp})
+		err = actioncache.Register(s, ac, cas, cfg, actioncache.ServiceOptions{
+			Presence:      vp,
+			HideCacheHits: *simulateActionCacheMisses,
+		})
 		if err != nil {
 			return nil, cleanup, err
+		}
+		if *simulateActionCacheMisses {
+			slog.Warn("-simulate_action_cache_misses: GetActionResult reports every action as a cache miss")
 		}
 		slog.Info("action cache service registered")
 	} else {

@@ -264,6 +264,39 @@ func TestGetActionResult_MarksReferencedBlobsPresent(t *testing.T) {
 	}
 }
 
+// TestGetActionResult_HideCacheHits checks that, when hiding cache hits,
+// GetActionResult reports a cached action as a miss while the action cache
+// keeps the entry for Execute to find.
+func TestGetActionResult_HideCacheHits(t *testing.T) {
+	// Cache a result on a service that hides cache hits.
+	svc, cas := newServiceForTest(t)
+	svc.hideHits = true
+	actionDigest := putAction(t, cas)
+	ar := &repb.ActionResult{StdoutDigest: putBytes(t, cas, []byte("stdout"))}
+	d, err := digest.SHA256.FromProto(actionDigest)
+	if err != nil {
+		t.Fatalf("digest.SHA256.FromProto: %v", err)
+	}
+	if err := svc.ac.Put(digest.SHA256, d, ar); err != nil {
+		t.Fatalf("ac.Put: %v", err)
+	}
+
+	// Check that GetActionResult reports a miss.
+	_, err = svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+	if got, want := status.Code(err), codes.NotFound; got != want {
+		t.Errorf("GetActionResult: code = %v, want %v", got, want)
+	}
+
+	// Check that the action cache still has the result.
+	got, err := svc.ac.Get(digest.SHA256, d)
+	if err != nil {
+		t.Fatalf("ac.Get: %v", err)
+	}
+	if !proto.Equal(got, ar) {
+		t.Errorf("ac.Get = %v, want %v", got, ar)
+	}
+}
+
 // TestUpdateActionResult_RejectsInlineFileContents checks that
 // UpdateActionResult rejects an output file with inline contents as
 // InvalidArgument, as it rejects inline stdout and stderr.
