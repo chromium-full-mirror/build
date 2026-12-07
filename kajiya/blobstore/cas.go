@@ -157,9 +157,9 @@ func (s *Service) BatchUpdateBlobs(ctx context.Context, request *repb.BatchUpdat
 		case repb.Compressor_IDENTITY:
 			data = blob.Data
 		case repb.Compressor_ZSTD:
-			decoder := s.decoderPool.Get().(*zstd.Decoder)
+			decoder, pooled := s.acquireDecoder(blob.Digest.GetSizeBytes())
 			decoded, err := decoder.DecodeAll(blob.Data, nil)
-			s.decoderPool.Put(decoder)
+			s.releaseDecoder(decoder, pooled)
 			if err != nil {
 				r.Status = status.Newf(codes.InvalidArgument, "failed to decompress blob: %v", err).Proto()
 				continue

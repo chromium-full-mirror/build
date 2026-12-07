@@ -21,6 +21,18 @@ import (
 const (
 	// The maximum chunk size to write back to the client in Send calls.
 	maxChunkSize int = 2 * 1024 * 1024
+
+	// freshDecoderThreshold is the uncompressed size at which acquireDecoder
+	// uses an unpooled decoder, preventing pooled decoders from pinning large
+	// frame history or DecodeAll output buffers (encoders have fixed history).
+	freshDecoderThreshold = 4 * 1024 * 1024
+)
+
+// zstdEncoderOpts and zstdDecoderOpts keep each codec single-threaded (RPC
+// concurrency provides parallelism without per-codec worker buffers).
+var (
+	zstdEncoderOpts = []zstd.EOption{zstd.WithEncoderConcurrency(1)}
+	zstdDecoderOpts = []zstd.DOption{zstd.WithDecoderConcurrency(1)}
 )
 
 // Service implements the REAPI ContentAddressableStorage and ByteStream services.
@@ -67,7 +79,7 @@ func Register(s *grpc.Server, cas *ContentAddressableStorage, cfg server.Config,
 		dc:     opts.Dedupe,
 		encoderPool: sync.Pool{
 			New: func() any {
-				e, err := zstd.NewWriter(nil)
+				e, err := zstd.NewWriter(nil, zstdEncoderOpts...)
 				if err != nil {
 					panic(err)
 				}
@@ -76,7 +88,7 @@ func Register(s *grpc.Server, cas *ContentAddressableStorage, cfg server.Config,
 		},
 		decoderPool: sync.Pool{
 			New: func() any {
-				d, err := zstd.NewReader(nil)
+				d, err := zstd.NewReader(nil, zstdDecoderOpts...)
 				if err != nil {
 					panic(err)
 				}
@@ -92,4 +104,31 @@ func Register(s *grpc.Server, cas *ContentAddressableStorage, cfg server.Config,
 
 	bspb.RegisterByteStreamServer(s, service)
 	repb.RegisterContentAddressableStorageServer(s, service)
+}
+
+// acquireDecoder returns a zstd decoder for a blob of the given uncompressed
+// size, and whether it comes from the pool. The caller passes both to
+// releaseDecoder once it no longer uses the decoder.
+func (s *Service) acquireDecoder(size int64) (dec *zstd.Decoder, pooled bool) {
+	if size >= freshDecoderThreshold {
+		d, err := zstd.NewReader(nil, zstdDecoderOpts...)
+		if err != nil {
+			panic(err)
+		}
+		return d, false
+	}
+	return s.decoderPool.Get().(*zstd.Decoder), true
+}
+
+// releaseDecoder returns dec to the pool if pooled is true, and otherwise
+// closes it.
+func (s *Service) releaseDecoder(dec *zstd.Decoder, pooled bool) {
+	if pooled {
+		// Drop the decoder's reference to its input, which the pool would
+		// otherwise keep alive.
+		_ = dec.Reset(nil)
+		s.decoderPool.Put(dec)
+		return
+	}
+	dec.Close()
 }

@@ -603,6 +603,88 @@ func TestReadWriteZstd(t *testing.T) {
 	}
 }
 
+// TestZstdUploadAroundFreshDecoderThreshold checks that zstd-compressed
+// uploads over ByteStream and BatchUpdateBlobs store the blob for sizes just
+// below and at freshDecoderThreshold, which decode with a pooled and a new
+// decoder respectively.
+func TestZstdUploadAroundFreshDecoderThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{name: "pooled_decoder", size: freshDecoderThreshold - 1},
+		{name: "fresh_decoder", size: freshDecoderThreshold},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Start a server whose batch limit admits one blob of the size.
+			ctx := t.Context()
+			bsClient, casClient := setupTest(ctx, t, server.Config{MaxBatchTotalSizeBytes: freshDecoderThreshold})
+
+			// Upload a blob over ByteStream, compressed in one frame and sent
+			// in chunks that fit in a gRPC message.
+			bsData, bsDigest := randomBlob(t, tc.size)
+			resName := fmt.Sprintf("uploads/%s/compressed-blobs/zstd/%s/%d", uuid.New(), bsDigest.Hash, bsDigest.SizeBytes)
+			compressed := encoder.EncodeAll(bsData, nil)
+			stream, err := bsClient.Write(ctx)
+			if err != nil {
+				t.Fatalf("ByteStream Write: %v", err)
+			}
+			const chunkSize = 1024 * 1024
+			for off := 0; off < len(compressed); off += chunkSize {
+				end := min(off+chunkSize, len(compressed))
+				if err := stream.Send(&bspb.WriteRequest{
+					ResourceName: resName,
+					WriteOffset:  int64(off),
+					FinishWrite:  end == len(compressed),
+					Data:         compressed[off:end],
+				}); err != nil {
+					t.Fatalf("Send: %v", err)
+				}
+			}
+			if _, err := stream.CloseAndRecv(); err != nil {
+				t.Fatalf("ByteStream Write: %v", err)
+			}
+
+			// Upload another compressed blob with BatchUpdateBlobs.
+			batchData, batchDigest := randomBlob(t, tc.size)
+			resp, err := casClient.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{
+				Requests: []*repb.BatchUpdateBlobsRequest_Request{{
+					Digest:     batchDigest,
+					Data:       encoder.EncodeAll(batchData, nil),
+					Compressor: repb.Compressor_ZSTD,
+				}},
+				DigestFunction: repb.DigestFunction_SHA256,
+			})
+			if err != nil {
+				t.Fatalf("BatchUpdateBlobs: %v", err)
+			}
+			if got, want := len(resp.Responses), 1; got != want {
+				t.Fatalf("BatchUpdateBlobs returned %d responses, want %d", got, want)
+			}
+			if got, want := codes.Code(resp.Responses[0].GetStatus().GetCode()), codes.OK; got != want {
+				t.Fatalf("BatchUpdateBlobs status = %v, want %v", resp.Responses[0].GetStatus(), want)
+			}
+
+			// Check that the CAS has both blobs.
+			for _, b := range []struct {
+				data   []byte
+				digest *repb.Digest
+			}{{bsData, bsDigest}, {batchData, batchDigest}} {
+				resp, err := casClient.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{Digests: []*repb.Digest{b.digest}})
+				if err != nil {
+					t.Fatalf("BatchReadBlobs: %v", err)
+				}
+				if got, want := len(resp.Responses), 1; got != want {
+					t.Fatalf("BatchReadBlobs returned %d responses, want %d", got, want)
+				}
+				if got, want := resp.Responses[0].Data, b.data; !bytes.Equal(got, want) {
+					t.Errorf("blob %s: read %d bytes that differ from the %d uploaded", b.digest.Hash, len(got), len(want))
+				}
+			}
+		})
+	}
+}
+
 // TestWriteAlreadyExistingBlob verifies that re-uploading a blob that already
 // exists in the CAS causes the server to close the stream early, both for
 // uncompressed and zstd-compressed uploads. This proves the server avoids

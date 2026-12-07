@@ -758,7 +758,7 @@ func newSimulateService(cas *ContentAddressableStorage, vp *VirtualPresence) *Se
 		vp:  vp,
 		decoderPool: sync.Pool{
 			New: func() any {
-				d, err := zstd.NewReader(nil)
+				d, err := zstd.NewReader(nil, zstdDecoderOpts...)
 				if err != nil {
 					panic(err)
 				}

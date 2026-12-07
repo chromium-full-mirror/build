@@ -330,6 +330,7 @@ func (s *Service) Read(request *bspb.ReadRequest, server bspb.ByteStream_ReadSer
 			if e := encoder.Close(); e != nil && err == nil {
 				err = status.Errorf(codes.Internal, "failed to close encoder: %v", e)
 			}
+			encoder.Reset(nil)
 			s.encoderPool.Put(encoder)
 		}()
 		dst = encoder
@@ -515,14 +516,12 @@ func (s *Service) Write(server bspb.ByteStream_WriteServer) (err error) {
 	// Read the data through a zstd.Decoder if it's compressed.
 	var r io.WriterTo = req
 	if req.compressor == repb.Compressor_ZSTD {
-		decoder := s.decoderPool.Get().(*zstd.Decoder)
+		decoder, pooled := s.acquireDecoder(req.expectedDigest.SizeBytes)
 		if err := decoder.Reset(req); err != nil {
+			s.releaseDecoder(decoder, pooled)
 			return status.Errorf(codes.Internal, "failed to reset decoder: %v", err)
 		}
-		defer func() {
-			_ = decoder.Reset(nil)
-			s.decoderPool.Put(decoder)
-		}()
+		defer s.releaseDecoder(decoder, pooled)
 		r = decoder
 	}
 
@@ -573,14 +572,12 @@ func (s *Service) discardUpload(req *writeRequestReader) error {
 	// Decompress the upload if needed.
 	var src io.Reader = req
 	if req.compressor == repb.Compressor_ZSTD {
-		decoder := s.decoderPool.Get().(*zstd.Decoder)
+		decoder, pooled := s.acquireDecoder(req.expectedDigest.SizeBytes)
 		if err := decoder.Reset(req); err != nil {
+			s.releaseDecoder(decoder, pooled)
 			return status.Errorf(codes.Internal, "failed to reset decoder: %v", err)
 		}
-		defer func() {
-			_ = decoder.Reset(nil)
-			s.decoderPool.Put(decoder)
-		}()
+		defer s.releaseDecoder(decoder, pooled)
 		src = decoder
 	}
 
