@@ -554,13 +554,11 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 				return nil, nil, fmt.Errorf("failed to create upstream executor: %w", err)
 			}
 			executor = ue
-			// Advertise only the negotiated digest functions for execution.
-			cfg.ExecutionDigestFunctions = ue.DigestFunctions()
 			slog.Info("execution proxied upstream",
 				"endpoint", *upstreamREAPI,
 				"instance", *upstreamInstance,
 				"insecure", *upstreamInsecure,
-				"digest_functions", cfg.ExecutionDigestFunctions)
+				"upstream_digest_functions", ue.DigestFunctions())
 
 			// Run the selected actions in the local sandbox and forward the
 			// rest upstream.
@@ -624,9 +622,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 		slog.Warn("execution service disabled")
 	}
 
-	// Register the capabilities service after the execution setup, so that
-	// ExecutionCapabilities lists the digest functions negotiated with an
-	// upstream proxy.
+	// Register the capabilities service.
 	capabilities.Register(s, cfg)
 	slog.Info("capabilities service registered")
 

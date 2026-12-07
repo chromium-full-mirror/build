@@ -94,14 +94,15 @@ $ ./kajiya -upstream_proxy \
   OAuth2 tokens from `luci-auth`, which must be on `PATH` and logged in with
   the scopes above.
 
-At startup, Kajiya fails if it can't reach the upstream or if no digest
-function is supported by both sides. `ExecutionCapabilities.digest_functions`
-lists only the configured functions that the upstream supports for both its
-cache and execution; the cache keeps serving all configured functions. The local
-execution flags `-sandbox`, `-allow_host_fs`, `-allow_network`, `-trace_inputs`
-and `-default_action_timeout` apply only to the actions that Kajiya runs
-locally, as described next. Without `-local_mnemonics` or
-`-local_platform_properties`, Kajiya ignores them.
+At startup, Kajiya fails if it can't reach the upstream or if the upstream
+supports none of the configured digest functions for both its cache and
+execution. Actions under the other configured functions run too: Kajiya
+forwards them translated to the first configured function that the upstream
+supports, and translates their results back. The local execution flags
+`-sandbox`, `-allow_host_fs`, `-allow_network`, `-trace_inputs` and
+`-default_action_timeout` apply only to the actions that Kajiya runs locally,
+as described next. Without `-local_mnemonics` or `-local_platform_properties`,
+Kajiya ignores them.
 
 To run some actions in its local sandbox instead of forwarding them, such as
 large links whose inputs it already has, pass `-local_mnemonics` with a
