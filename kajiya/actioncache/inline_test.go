@@ -6,6 +6,7 @@ package actioncache
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -168,5 +169,63 @@ func TestInlineOutputs_MissingBlobLeavesDigest(t *testing.T) {
 func TestInlineOutputs_NilResult(t *testing.T) {
 	if got, want := InlineOutputs(newTestCAS(t), digest.SHA256, nil, InlineHints{Stdout: true}), (*repb.ActionResult)(nil); got != want {
 		t.Errorf("InlineOutputs(nil) = %v, want %v", got, want)
+	}
+}
+
+// TestStoreInlineOutputs_NilResult checks that StoreInlineOutputs returns nil
+// without error for a nil result, matching InlineOutputs.
+func TestStoreInlineOutputs_NilResult(t *testing.T) {
+	got, err := StoreInlineOutputs(newTestCAS(t), digest.SHA256, nil)
+	if err != nil {
+		t.Fatalf("StoreInlineOutputs(nil): unexpected error: %v", err)
+	}
+	if got != nil {
+		t.Errorf("StoreInlineOutputs(nil) = %v, want nil", got)
+	}
+}
+
+// TestStoreInlineOutputs_NoPartialWritesOnMismatch verifies that a digest
+// mismatch on a later inline field leaves zero earlier inline blobs in the CAS.
+func TestStoreInlineOutputs_NoPartialWritesOnMismatch(t *testing.T) {
+	other := digest.SHA256.FromBytes([]byte("other")).Proto()
+	for _, tc := range []struct {
+		name         string
+		ar           *repb.ActionResult
+		earlierBlobs []string
+	}{
+		{
+			name: "stderr_mismatch_after_stdout",
+			ar: &repb.ActionResult{
+				StdoutRaw:    []byte("stdout-only"),
+				StderrRaw:    []byte("stderr-bad"),
+				StderrDigest: other,
+			},
+			earlierBlobs: []string{"stdout-only"},
+		},
+		{
+			name: "file_mismatch_after_stdout_and_stderr",
+			ar: &repb.ActionResult{
+				StdoutRaw:   []byte("stdout-ok"),
+				StderrRaw:   []byte("stderr-ok"),
+				OutputFiles: []*repb.OutputFile{{Path: "out/a.txt", Digest: other, Contents: []byte("file-bad")}},
+			},
+			earlierBlobs: []string{"stdout-ok", "stderr-ok"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Run StoreInlineOutputs and expect an *InvalidInlineError.
+			cas := newTestCAS(t)
+			_, err := StoreInlineOutputs(cas, digest.SHA256, tc.ar)
+			if _, ok := errors.AsType[*InvalidInlineError](err); !ok {
+				t.Fatalf("StoreInlineOutputs: err = %T (%v), want *InvalidInlineError", err, err)
+			}
+
+			// Verify none of the earlier inline payloads were written to CAS.
+			for _, content := range tc.earlierBlobs {
+				if cas.Has(digest.SHA256, digest.SHA256.FromBytes([]byte(content))) {
+					t.Errorf("CAS unexpectedly contains earlier inline blob %q", content)
+				}
+			}
+		})
 	}
 }

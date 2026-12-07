@@ -5,6 +5,8 @@
 package actioncache
 
 import (
+	"fmt"
+
 	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/hashigo/digest"
@@ -89,4 +91,104 @@ func InlineOutputs(cas *blobstore.ContentAddressableStorage, fn digest.Function,
 		}
 	}
 	return out
+}
+
+// InvalidInlineError reports raw bytes whose digest is malformed or doesn't
+// match them.
+type InvalidInlineError struct {
+	// Field names the raw bytes, such as "stdout_raw".
+	Field string
+	// Err says what is wrong with the digest.
+	Err error
+}
+
+// Error describes the invalid digest.
+func (e *InvalidInlineError) Error() string {
+	return fmt.Sprintf("invalid digest for %s: %v", e.Field, e.Err)
+}
+
+// Unwrap returns e.Err.
+func (e *InvalidInlineError) Unwrap() error { return e.Err }
+
+// inlineBlob holds a validated inline payload ready to store in the CAS.
+type inlineBlob struct {
+	field string
+	raw   []byte
+}
+
+// prepareInlineOutputs validates all inline payloads on ar without writing to
+// the CAS, returning the digest-only result, the deduplicated blobs to store,
+// and the set of digests supplied inline.
+func prepareInlineOutputs(fn digest.Function, ar *repb.ActionResult) (result *repb.ActionResult, blobs []inlineBlob, inlineDigests map[digest.Digest]struct{}, err error) {
+	out := proto.Clone(ar).(*repb.ActionResult)
+
+	// checkField validates raw against pd (if set) and queues it for CAS storage.
+	checkField := func(field string, raw []byte, pd *repb.Digest) (*repb.Digest, error) {
+		if len(raw) == 0 {
+			return pd, nil
+		}
+		actual := fn.FromBytes(raw)
+		if pd != nil {
+			claimed, err := fn.FromProto(pd)
+			if err != nil {
+				return nil, &InvalidInlineError{Field: field, Err: err}
+			}
+			if claimed != actual {
+				return nil, &InvalidInlineError{Field: field, Err: fmt.Errorf("the result claims %s, but the bytes have %s", claimed, actual)}
+			}
+		}
+		if _, seen := inlineDigests[actual]; !seen {
+			if inlineDigests == nil {
+				inlineDigests = make(map[digest.Digest]struct{})
+			}
+			inlineDigests[actual] = struct{}{}
+			blobs = append(blobs, inlineBlob{field: field, raw: raw})
+		}
+		return actual.Proto(), nil
+	}
+
+	// Validate every inline field before any blob is written to the CAS.
+	if out.StdoutDigest, err = checkField("stdout_raw", out.StdoutRaw, out.StdoutDigest); err != nil {
+		return nil, nil, nil, err
+	}
+	if out.StderrDigest, err = checkField("stderr_raw", out.StderrRaw, out.StderrDigest); err != nil {
+		return nil, nil, nil, err
+	}
+	for _, of := range out.OutputFiles {
+		if of.Digest, err = checkField(fmt.Sprintf("the contents of output file %q", of.Path), of.Contents, of.Digest); err != nil {
+			return nil, nil, nil, err
+		}
+		of.Contents = nil
+	}
+	out.StdoutRaw = nil
+	out.StderrRaw = nil
+	return out, blobs, inlineDigests, nil
+}
+
+// putInlineBlobs writes each validated inline payload into cas.
+func putInlineBlobs(cas *blobstore.ContentAddressableStorage, fn digest.Function, blobs []inlineBlob) error {
+	for _, b := range blobs {
+		if _, err := cas.Put(fn, b.raw); err != nil {
+			return fmt.Errorf("failed to store %s in the CAS: %w", b.field, err)
+		}
+	}
+	return nil
+}
+
+// StoreInlineOutputs validates all raw bytes on ar, puts them into cas, and
+// returns a digest-only copy without writing to cas if any digest is invalid.
+// It returns nil for a nil ar.
+func StoreInlineOutputs(cas *blobstore.ContentAddressableStorage, fn digest.Function, ar *repb.ActionResult) (*repb.ActionResult, error) {
+	if ar == nil {
+		return nil, nil
+	}
+
+	out, blobs, _, err := prepareInlineOutputs(fn, ar)
+	if err != nil {
+		return nil, err
+	}
+	if err := putInlineBlobs(cas, fn, blobs); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

@@ -151,37 +151,30 @@ func (s *Service) UpdateActionResult(ctx context.Context, request *repb.UpdateAc
 		return nil, status.Error(codes.InvalidArgument, "action_result is required")
 	}
 
-	// Check that the client didn't send inline stdout, stderr or output file
-	// contents. Cache entries are digest-only, and GetActionResult inlines
-	// content per request.
-	if request.ActionResult.StdoutRaw != nil {
-		return nil, status.Error(codes.InvalidArgument, "client should not populate stdout_raw during upload")
-	}
-	if request.ActionResult.StderrRaw != nil {
-		return nil, status.Error(codes.InvalidArgument, "client should not populate stderr_raw during upload")
-	}
-	for _, of := range request.ActionResult.OutputFiles {
-		if of.Contents != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "client should not populate contents of output file %q during upload", of.Path)
-		}
-	}
-
 	// Check that the action digest is valid.
 	fn, actionDigest, err := s.config.ResolveDigest(request.DigestFunction, request.ActionDigest)
 	if err != nil {
 		return nil, err
 	}
 
-	// Check that the action and every blob that the result references are in
-	// our CAS, so that GetActionResult never hands out digests that the CAS
-	// can't serve. Report all missing blobs together in a FailedPrecondition
-	// status, with a MISSING violation for each, so that the client can
-	// upload them in one batch.
+	// Validate any inlined content and prepare the digest-only result without
+	// writing to the CAS yet, so a rejected request leaves no orphan blobs.
+	result, inlineBlobs, inlineDigests, err := prepareInlineOutputs(fn, request.ActionResult)
+	if err != nil {
+		if _, ok := errors.AsType[*InvalidInlineError](err); ok {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	// Check that the action, every output directory structure, and every
+	// non-inlined leaf blob referenced by the result are in our CAS, reporting
+	// all missing blobs together so the client can upload them in one batch.
 	var missing []digest.Digest
 	if !s.cas.Has(fn, actionDigest) {
 		missing = append(missing, actionDigest)
 	}
-	if _, err := ReferencedBlobs(s.cas, fn, request.ActionResult); err != nil {
+	if _, err := referencedBlobs(s.cas, fn, result, inlineDigests); err != nil {
 		mberr, ok := errors.AsType[*blobstore.MissingBlobsError](err)
 		if !ok {
 			// A file system error is Kajiya's failure to read the CAS, not
@@ -201,13 +194,18 @@ func (s *Service) UpdateActionResult(ctx context.Context, request *repb.UpdateAc
 		return nil, (&blobstore.MissingBlobsError{Fn: fn, Blobs: missing}).Status().Err()
 	}
 
-	// Store the action result.
-	if err := s.ac.Put(fn, actionDigest, request.ActionResult); err != nil {
+	// Store the validated inline blobs now that all checks have passed.
+	if err := putInlineBlobs(s.cas, fn, inlineBlobs); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	// Return the action result.
-	return request.ActionResult, nil
+	// Store the action result.
+	if err := s.ac.Put(fn, actionDigest, result); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	// Return the action result as stored.
+	return result, nil
 }
 
 // AddActionLookup associates a custom lookup key with an action digest so

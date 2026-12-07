@@ -103,9 +103,12 @@ the tree.
   it fails with `FAILED_PRECONDITION` and a `MISSING` violation for each, as
   `Execute` does. REAPI gives only a missing command or action as an example
   of that error.
-- `UpdateActionResult` rejects inlined content (`stdout_raw`, `stderr_raw` and
-  `OutputFile.contents`) with `INVALID_ARGUMENT`. REAPI only says that clients
-  shouldn't send it.
+- `UpdateActionResult` accepts inlined content (`stdout_raw`, `stderr_raw` and
+  `OutputFile.contents`), which REAPI says clients shouldn't send. It stores
+  the content in the CAS, fills in each missing digest, and caches and returns
+  the result without the raw bytes. A digest that doesn't match its raw bytes
+  fails with `INVALID_ARGUMENT`. RBE instead caches a result with only raw
+  bytes as is, and never serves one with both raw bytes and their digest.
 - `AddActionLookup` and `ListActions` keep up to 32 actions per lookup key,
   newest first.
 - `-simulate_action_cache_misses` makes every `GetActionResult` and

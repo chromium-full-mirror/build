@@ -957,23 +957,435 @@ func TestListActions_UnsetDigestFunctionNotOmittable(t *testing.T) {
 	}
 }
 
-// TestUpdateActionResult_RejectsInlineFileContents checks that
-// UpdateActionResult rejects an output file with inline contents as
-// InvalidArgument, as it rejects inline stdout and stderr.
-func TestUpdateActionResult_RejectsInlineFileContents(t *testing.T) {
-	svc, cas := newServiceForTest(t)
-	_, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
-		ActionDigest: putAction(t, cas),
-		ActionResult: &repb.ActionResult{
-			OutputFiles: []*repb.OutputFile{{
-				Path:     "out/result.txt",
-				Digest:   putBytes(t, cas, []byte("hello")),
-				Contents: []byte("hello"),
-			}},
+// TestUpdateActionResult_StoresInlineOutputs checks that UpdateActionResult
+// moves inlined content into the CAS and caches the result without it.
+func TestUpdateActionResult_StoresInlineOutputs(t *testing.T) {
+	sha := func(s string) *repb.Digest { return digest.SHA256.FromBytes([]byte(s)).Proto() }
+	for _, tc := range []struct {
+		name string
+		ar   *repb.ActionResult
+	}{
+		{
+			name: "without_digests",
+			ar: &repb.ActionResult{
+				StdoutRaw:   []byte("stdout"),
+				StderrRaw:   []byte("stderr"),
+				OutputFiles: []*repb.OutputFile{{Path: "out/a.txt", Contents: []byte("file")}},
+			},
 		},
-	})
-	if got, want := status.Code(err), codes.InvalidArgument; got != want {
-		t.Errorf("status code = %v, want %v (err: %v)", got, want, err)
+		{
+			// The CAS lacks the blobs, which the raw bytes provide.
+			name: "with_digests",
+			ar: &repb.ActionResult{
+				StdoutRaw:    []byte("stdout"),
+				StdoutDigest: sha("stdout"),
+				StderrRaw:    []byte("stderr"),
+				StderrDigest: sha("stderr"),
+				OutputFiles:  []*repb.OutputFile{{Path: "out/a.txt", Digest: sha("file"), Contents: []byte("file")}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Upload the result.
+			svc, cas := newServiceForTest(t)
+			actionDigest := putAction(t, cas)
+			resp, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+				ActionDigest: actionDigest,
+				ActionResult: tc.ar,
+			})
+			if err != nil {
+				t.Fatalf("UpdateActionResult: %v", err)
+			}
+
+			// Check the response and the cached result.
+			cached, err := svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+			if err != nil {
+				t.Fatalf("GetActionResult: %v", err)
+			}
+			want := &repb.ActionResult{
+				StdoutDigest: sha("stdout"),
+				StderrDigest: sha("stderr"),
+				OutputFiles:  []*repb.OutputFile{{Path: "out/a.txt", Digest: sha("file")}},
+			}
+			for name, ar := range map[string]*repb.ActionResult{"response": resp, "cached result": cached} {
+				if !proto.Equal(ar, want) {
+					t.Errorf("%s = %v, want %v", name, ar, want)
+				}
+			}
+
+			// Check that the CAS has the content.
+			for _, content := range []string{"stdout", "stderr", "file"} {
+				if !cas.Has(digest.SHA256, digest.SHA256.FromBytes([]byte(content))) {
+					t.Errorf("CAS lacks %q", content)
+				}
+			}
+		})
+	}
+}
+
+// TestUpdateActionResult_SharedInlineDigest checks that UpdateActionResult
+// accepts a result when one field supplies a blob inline and another field
+// references the same digest without repeating the bytes.
+func TestUpdateActionResult_SharedInlineDigest(t *testing.T) {
+	shared := []byte("shared-content")
+	sharedDigest := digest.SHA256.FromBytes(shared)
+
+	for _, tc := range []struct {
+		name string
+		ar   *repb.ActionResult
+		want *repb.ActionResult
+	}{
+		{
+			name: "stdout_raw_and_stderr_digest",
+			ar: &repb.ActionResult{
+				StdoutRaw:    shared,
+				StderrDigest: sharedDigest.Proto(),
+			},
+			want: &repb.ActionResult{
+				StdoutDigest: sharedDigest.Proto(),
+				StderrDigest: sharedDigest.Proto(),
+			},
+		},
+		{
+			name: "two_output_files_one_inline",
+			ar: &repb.ActionResult{
+				OutputFiles: []*repb.OutputFile{
+					{Path: "out/a.txt", Contents: shared},
+					{Path: "out/b.txt", Digest: sharedDigest.Proto()},
+				},
+			},
+			want: &repb.ActionResult{
+				OutputFiles: []*repb.OutputFile{
+					{Path: "out/a.txt", Digest: sharedDigest.Proto()},
+					{Path: "out/b.txt", Digest: sharedDigest.Proto()},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Upload the result when the shared blob is not yet in the CAS.
+			svc, cas := newServiceForTest(t)
+			actionDigest := putAction(t, cas)
+			resp, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+				ActionDigest: actionDigest,
+				ActionResult: tc.ar,
+			})
+			if err != nil {
+				t.Fatalf("UpdateActionResult: %v", err)
+			}
+
+			// Verify the response, cached result, and stored CAS blob.
+			cached, err := svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+			if err != nil {
+				t.Fatalf("GetActionResult: %v", err)
+			}
+			for name, ar := range map[string]*repb.ActionResult{"response": resp, "cached result": cached} {
+				if !proto.Equal(ar, tc.want) {
+					t.Errorf("%s = %v, want %v", name, ar, tc.want)
+				}
+			}
+			got, err := cas.Get(digest.SHA256, sharedDigest)
+			if err != nil {
+				t.Fatalf("cas.Get: %v", err)
+			}
+			if string(got) != string(shared) {
+				t.Errorf("cas.Get = %q, want %q", got, shared)
+			}
+		})
+	}
+}
+
+// TestUpdateActionResult_InlineLeafInOutputDirectory checks that an already
+// cached OutputDirectory whose leaf file shares a digest with an inline field
+// still succeeds and passes ReferencedBlobs afterward.
+func TestUpdateActionResult_InlineLeafInOutputDirectory(t *testing.T) {
+	shared := []byte("shared-leaf-content")
+	sharedDigest := digest.SHA256.FromBytes(shared)
+
+	for _, tc := range []struct {
+		name string
+		ar   func(t *testing.T, cas *blobstore.ContentAddressableStorage) (input, want *repb.ActionResult)
+	}{
+		{
+			name: "tree_leaf_matches_stdout_raw",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) (*repb.ActionResult, *repb.ActionResult) {
+				treeDigest := putBlob(t, cas, &repb.Tree{
+					Root: &repb.Directory{
+						Files: []*repb.FileNode{{Name: "root.txt", Digest: sharedDigest.Proto()}},
+					},
+					Children: []*repb.Directory{{
+						Files: []*repb.FileNode{{Name: "child.txt", Digest: sharedDigest.Proto()}},
+					}},
+				})
+				dirs := []*repb.OutputDirectory{{Path: "out", TreeDigest: treeDigest}}
+				return &repb.ActionResult{
+					StdoutRaw:         shared,
+					OutputDirectories: dirs,
+				}, &repb.ActionResult{
+					StdoutDigest:      sharedDigest.Proto(),
+					OutputDirectories: dirs,
+				}
+			},
+		},
+		{
+			name: "root_directory_leaf_matches_stdout_raw",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) (*repb.ActionResult, *repb.ActionResult) {
+				sub := putBlob(t, cas, &repb.Directory{
+					Files: []*repb.FileNode{{Name: "leaf.txt", Digest: sharedDigest.Proto()}},
+				})
+				root := putBlob(t, cas, &repb.Directory{
+					Directories: []*repb.DirectoryNode{{Name: "sub", Digest: sub}},
+				})
+				dirs := []*repb.OutputDirectory{{Path: "out", RootDirectoryDigest: root}}
+				return &repb.ActionResult{
+					StdoutRaw:         shared,
+					OutputDirectories: dirs,
+				}, &repb.ActionResult{
+					StdoutDigest:      sharedDigest.Proto(),
+					OutputDirectories: dirs,
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Upload a result whose OutputDirectory structure is cached while
+			// its leaf file is supplied inline via StdoutRaw.
+			svc, cas := newServiceForTest(t)
+			actionDigest := putAction(t, cas)
+			input, want := tc.ar(t, cas)
+			resp, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+				ActionDigest: actionDigest,
+				ActionResult: input,
+			})
+			if err != nil {
+				t.Fatalf("UpdateActionResult: %v", err)
+			}
+
+			// Verify the response, cached result, stored CAS blob, and startup validation.
+			cached, err := svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+			if err != nil {
+				t.Fatalf("GetActionResult: %v", err)
+			}
+			for name, ar := range map[string]*repb.ActionResult{"response": resp, "cached result": cached} {
+				if !proto.Equal(ar, want) {
+					t.Errorf("%s = %v, want %v", name, ar, want)
+				}
+			}
+			got, err := cas.Get(digest.SHA256, sharedDigest)
+			if err != nil {
+				t.Fatalf("cas.Get: %v", err)
+			}
+			if string(got) != string(shared) {
+				t.Errorf("cas.Get = %q, want %q", got, shared)
+			}
+			if _, err := ReferencedBlobs(cas, digest.SHA256, cached); err != nil {
+				t.Errorf("ReferencedBlobs after UpdateActionResult: %v", err)
+			}
+		})
+	}
+}
+
+// TestUpdateActionResult_RejectsInlineForOutputDirectoryStructure checks that
+// inline payloads cannot satisfy uncached OutputDirectory structural blobs
+// (TreeDigest, RootDirectoryDigest, or a missing nested child Directory), and
+// that the rejected request writes zero inline blobs to the CAS.
+func TestUpdateActionResult_RejectsInlineForOutputDirectoryStructure(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		ar             func(t *testing.T, cas *blobstore.ContentAddressableStorage) (result *repb.ActionResult, wantMissing digest.Digest)
+		absentPayloads []string
+	}{
+		{
+			name: "uncached_tree_digest_matching_stdout_raw",
+			ar: func(*testing.T, *blobstore.ContentAddressableStorage) (*repb.ActionResult, digest.Digest) {
+				d := digest.SHA256.FromBytes([]byte("not-a-tree"))
+				return &repb.ActionResult{
+					StdoutRaw:         []byte("not-a-tree"),
+					StderrRaw:         []byte("extra-stderr"),
+					OutputDirectories: []*repb.OutputDirectory{{Path: "out", TreeDigest: d.Proto()}},
+				}, d
+			},
+			absentPayloads: []string{"not-a-tree", "extra-stderr"},
+		},
+		{
+			name: "uncached_root_directory_digest_matching_output_file",
+			ar: func(*testing.T, *blobstore.ContentAddressableStorage) (*repb.ActionResult, digest.Digest) {
+				d := digest.SHA256.FromBytes([]byte("not-a-root-dir"))
+				return &repb.ActionResult{
+					StdoutRaw:         []byte("extra-stdout"),
+					OutputFiles:       []*repb.OutputFile{{Path: "out/a.txt", Contents: []byte("not-a-root-dir")}},
+					OutputDirectories: []*repb.OutputDirectory{{Path: "out/dir", RootDirectoryDigest: d.Proto()}},
+				}, d
+			},
+			absentPayloads: []string{"not-a-root-dir", "extra-stdout"},
+		},
+		{
+			name: "uncached_nested_directory_digest_matching_stdout_raw",
+			ar: func(t *testing.T, cas *blobstore.ContentAddressableStorage) (*repb.ActionResult, digest.Digest) {
+				sub := digest.SHA256.FromBytes([]byte("not-a-sub-dir"))
+				root := putBlob(t, cas, &repb.Directory{
+					Directories: []*repb.DirectoryNode{{Name: "sub", Digest: sub.Proto()}},
+				})
+				return &repb.ActionResult{
+					StdoutRaw:         []byte("not-a-sub-dir"),
+					OutputFiles:       []*repb.OutputFile{{Path: "out/a.txt", Contents: []byte("extra-file")}},
+					OutputDirectories: []*repb.OutputDirectory{{Path: "out/dir", RootDirectoryDigest: root}},
+				}, sub
+			},
+			absentPayloads: []string{"not-a-sub-dir", "extra-file"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Send the request whose structural directory digest matches an inline blob.
+			svc, cas := newServiceForTest(t)
+			actionDigest := putAction(t, cas)
+			ar, wantMissing := tc.ar(t, cas)
+			_, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+				ActionDigest: actionDigest,
+				ActionResult: ar,
+			})
+
+			// Verify FailedPrecondition reporting the structural digest as missing.
+			st := status.Convert(err)
+			if got, want := st.Code(), codes.FailedPrecondition; got != want {
+				t.Fatalf("UpdateActionResult: code = %v, want %v (err: %v)", got, want, err)
+			}
+			var gotViolations []string
+			for _, detail := range st.Details() {
+				if pf, ok := detail.(*errpb.PreconditionFailure); ok {
+					for _, v := range pf.Violations {
+						gotViolations = append(gotViolations, v.Type+" "+v.Subject)
+					}
+				}
+			}
+			wantViolations := []string{fmt.Sprintf("MISSING blobs/%s/%d", wantMissing.Hash, wantMissing.SizeBytes)}
+			if !slices.Equal(gotViolations, wantViolations) {
+				t.Errorf("violations = %q, want %q", gotViolations, wantViolations)
+			}
+
+			// Verify neither the result nor any inline blob was written.
+			_, err = svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+			if got, want := status.Code(err), codes.NotFound; got != want {
+				t.Errorf("GetActionResult: code = %v, want %v (err: %v)", got, want, err)
+			}
+			for _, payload := range tc.absentPayloads {
+				if cas.Has(digest.SHA256, digest.SHA256.FromBytes([]byte(payload))) {
+					t.Errorf("CAS unexpectedly contains inline blob %q after rejected UpdateActionResult", payload)
+				}
+			}
+		})
+	}
+}
+
+// TestUpdateActionResult_RejectsInvalidInlineDigests checks that
+// UpdateActionResult rejects raw bytes with a wrong digest and caches nothing.
+func TestUpdateActionResult_RejectsInvalidInlineDigests(t *testing.T) {
+	other := digest.SHA256.FromBytes([]byte("other")).Proto()
+	malformed := &repb.Digest{Hash: "abc", SizeBytes: 5}
+	for _, tc := range []struct {
+		name string
+		ar   *repb.ActionResult
+	}{
+		{name: "stdout_mismatch", ar: &repb.ActionResult{StdoutRaw: []byte("stdout"), StdoutDigest: other}},
+		{name: "stderr_mismatch", ar: &repb.ActionResult{StderrRaw: []byte("stderr"), StderrDigest: other}},
+		{name: "file_mismatch", ar: &repb.ActionResult{OutputFiles: []*repb.OutputFile{{Path: "out/a.txt", Digest: other, Contents: []byte("file")}}}},
+		{name: "malformed", ar: &repb.ActionResult{StdoutRaw: []byte("stdout"), StdoutDigest: malformed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, cas := newServiceForTest(t)
+			actionDigest := putAction(t, cas)
+			_, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+				ActionDigest: actionDigest,
+				ActionResult: tc.ar,
+			})
+			if got, want := status.Code(err), codes.InvalidArgument; got != want {
+				t.Errorf("UpdateActionResult: code %v (%v), want %v", got, err, want)
+			}
+			_, err = svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+			if got, want := status.Code(err), codes.NotFound; got != want {
+				t.Errorf("GetActionResult: code %v (%v), want %v", got, err, want)
+			}
+		})
+	}
+}
+
+// TestUpdateActionResult_RejectedDoesNotWriteInlineBlobs checks that a
+// rejected UpdateActionResult leaves zero inline blobs written in the CAS.
+func TestUpdateActionResult_RejectedDoesNotWriteInlineBlobs(t *testing.T) {
+	other := digest.SHA256.FromBytes([]byte("other")).Proto()
+	for _, tc := range []struct {
+		name          string
+		missingAction bool
+		ar            *repb.ActionResult
+		wantCode      codes.Code
+		absentBlobs   []string
+	}{
+		{
+			name: "later_inline_digest_mismatch",
+			ar: &repb.ActionResult{
+				StdoutRaw:    []byte("stdout-before-bad-stderr"),
+				StderrRaw:    []byte("stderr-bad"),
+				StderrDigest: other,
+			},
+			wantCode:    codes.InvalidArgument,
+			absentBlobs: []string{"stdout-before-bad-stderr", "stderr-bad"},
+		},
+		{
+			name: "output_file_inline_mismatch",
+			ar: &repb.ActionResult{
+				StdoutRaw:   []byte("stdout-before-bad-file"),
+				StderrRaw:   []byte("stderr-before-bad-file"),
+				OutputFiles: []*repb.OutputFile{{Path: "out/a.txt", Digest: other, Contents: []byte("file-bad")}},
+			},
+			wantCode:    codes.InvalidArgument,
+			absentBlobs: []string{"stdout-before-bad-file", "stderr-before-bad-file", "file-bad"},
+		},
+		{
+			name:          "missing_action_digest",
+			missingAction: true,
+			ar: &repb.ActionResult{
+				StdoutRaw:   []byte("stdout-with-missing-action"),
+				OutputFiles: []*repb.OutputFile{{Path: "out/a.txt", Contents: []byte("file-with-missing-action")}},
+			},
+			wantCode:    codes.FailedPrecondition,
+			absentBlobs: []string{"stdout-with-missing-action", "file-with-missing-action"},
+		},
+		{
+			name: "missing_referenced_blob",
+			ar: &repb.ActionResult{
+				StdoutRaw:   []byte("stdout-with-missing-file"),
+				OutputFiles: []*repb.OutputFile{{Path: "out/missing.txt", Digest: missingDigest("file")}},
+			},
+			wantCode:    codes.FailedPrecondition,
+			absentBlobs: []string{"stdout-with-missing-file"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Send the rejected UpdateActionResult request.
+			svc, cas := newServiceForTest(t)
+			actionDigest := putAction(t, cas)
+			if tc.missingAction {
+				actionDigest = missingDigest("action")
+			}
+			_, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+				ActionDigest: actionDigest,
+				ActionResult: tc.ar,
+			})
+			if got := status.Code(err); got != tc.wantCode {
+				t.Errorf("UpdateActionResult: code %v (%v), want %v", got, err, tc.wantCode)
+			}
+
+			// Verify neither the action result nor any inline blob was stored.
+			_, err = svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+			if got, want := status.Code(err), codes.NotFound; got != want {
+				t.Errorf("GetActionResult: code %v (%v), want %v", got, err, want)
+			}
+			for _, content := range tc.absentBlobs {
+				if cas.Has(digest.SHA256, digest.SHA256.FromBytes([]byte(content))) {
+					t.Errorf("CAS unexpectedly contains inline blob %q after rejected UpdateActionResult", content)
+				}
+			}
+		})
 	}
 }
 
