@@ -31,8 +31,11 @@ import (
 type directory struct {
 	// mtime on the local disk when it reads the dir.
 	mtime time.Time
-	// m is a map of file in a directory's basename to *entry.
-	m sync.Map
+	// mu guards small and large, which map the basename of a file in
+	// the directory to its *entry. See dirchildren.go.
+	mu    sync.RWMutex
+	small []dirChild
+	large map[string]*entry
 
 	// isRoot is true if its' the root directory of the hashfs.
 	isRoot bool
@@ -43,7 +46,7 @@ func (d *directory) String() string {
 		return "<nil>"
 	}
 	// better to dump all entries?
-	return fmt.Sprintf("&directory{m:%p}", &d.m)
+	return fmt.Sprintf("&directory{%p}", d)
 }
 
 // path elements of filepath.
@@ -101,11 +104,11 @@ func (d *directory) lookupEntry(ctx context.Context, fname path.Path) (*entry, *
 		s = strings.TrimPrefix(s, "/")
 		elem, rest, ok := strings.Cut(s, "/")
 		if !ok {
-			e, ok := d.m.Load(s)
+			e, ok := d.child(s)
 			if !ok {
 				return nil, d, "", false
 			}
-			return e.(*entry), d, "", true
+			return e, d, "", true
 		}
 		s = rest
 		pe.n++
@@ -297,7 +300,7 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, i
 		s = strings.TrimPrefix(s, "/")
 		elem, rest, ok := strings.Cut(s, "/")
 		if !ok {
-			v, loaded := d.m.LoadOrStore(s, e)
+			ee, loaded := d.loadOrStoreChild(s, e)
 			if !loaded {
 				if log.V(8) {
 					// lv is to reduce the number of memory allocations when variables are escaping to heap.
@@ -310,22 +313,25 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, i
 				}
 				return e, "", nil
 			}
-			ee := v.(*entry)
 			result, keep := shouldKeep(ctx, pe.origFname, ee, e, isProbe)
 			if keep {
 				return result, "", nil
 			}
 
 			// e should be new value for fname.
-			swapped := d.m.CompareAndSwap(s, ee, e)
+			swapped := d.swapChild(s, ee, e)
 			if !swapped {
 				// store race?
-				v, ok := d.m.Load(s)
+				var cur any
+				v, ok := d.child(s)
+				if ok {
+					cur = v
+				}
 				return nil, "", storeRaceError{
 					fname:     path.Path(s),
 					prevEntry: ee,
 					entry:     e,
-					curEntry:  v,
+					curEntry:  cur,
 					exists:    ok,
 				}
 			}
@@ -412,11 +418,10 @@ func resolveNextDir(ctx context.Context, d *directory, next func(context.Context
 
 // next for lookup case.
 func lookupNextDir(ctx context.Context, d *directory, pe pathElements, elem string) (*directory, string, bool) {
-	v, ok := d.m.Load(elem)
+	dent, ok := d.child(elem)
 	if !ok {
 		return nil, "", false
 	}
-	dent := v.(*entry)
 	if dent != nil {
 		err := dent.getErr()
 		if errors.Is(err, fs.ErrNotExist) {
@@ -439,9 +444,7 @@ func lookupNextDir(ctx context.Context, d *directory, pe pathElements, elem stri
 // storeNextDir will create next dir entry if needed.
 // storeNextDir will not create next dir if notExistEntry is true and entry has ErrNotExist.
 func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem string, notExistEntry, isProbe bool) (*directory, string, bool) {
-	v, ok := d.m.Load(elem)
-	if ok {
-		dent := v.(*entry)
+	if dent, ok := d.child(elem); ok {
 		var err error
 		if dent != nil {
 			err = dent.getErr()
@@ -473,7 +476,7 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		if isProbe && dent != nil && errors.Is(err, fs.ErrNotExist) && !dent.isDiskProbe() {
 			return nil, "", true
 		}
-		deleted := d.m.CompareAndDelete(elem, dent)
+		deleted := d.deleteChildIf(elem, dent)
 		if log.V(9) {
 			// lv is to reduce the number of memory allocations when variables are escaping to heap.
 			lv := struct {
@@ -510,11 +513,7 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 				mtime:  mtime,
 				target: target,
 			}
-			dent := newDent
-			v, ok := d.m.LoadOrStore(elem, dent)
-			if ok {
-				dent = v.(*entry)
-			}
+			dent, _ := d.loadOrStoreChild(elem, newDent)
 			if dent.mode != newDent.mode || dent.target != newDent.target {
 				clog.Warningf(ctx, "store %s symlink dir: race? store %s %s / loaded %s %s", pe.origFname, newDent.mode, newDent.target, dent.mode, dent.target)
 			}
@@ -545,12 +544,11 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 	// TODO: store newDent.err=fs.ErrNotExist when notExistEntry and err=fs.ErrNotExist?
 	var dent *entry
 	for {
-		dent = newDent
-		v, loaded := d.m.LoadOrStore(elem, dent)
+		var loaded bool
+		dent, loaded = d.loadOrStoreChild(elem, newDent)
 		if !loaded {
 			break
 		}
-		dent = v.(*entry)
 		if dent == nil {
 			break
 		}
@@ -564,7 +562,7 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 			// 'sysroot', while another concurrently evaluates
 			// 'sysroot/usr/lib'). We need to upgrade it to a
 			// virtual directory to hold nested entries.
-			if d.m.CompareAndSwap(elem, dent, newDent) {
+			if d.swapChild(elem, dent, newDent) {
 				dent = newDent
 				break
 			}
@@ -618,29 +616,27 @@ func (d *directory) deleteNotGenerated(ctx context.Context, fname path.Path) {
 		return
 	}
 	if dir != nil {
-		dir.m.CompareAndDelete(string(fname.Base()), e)
+		dir.deleteChildIf(string(fname.Base()), e)
 	}
 }
 
 func (d *directory) deleteNotGeneratedLeaves(ctx context.Context, dirname path.Path) {
-	d.m.Range(func(k, v any) bool {
-		name := k.(string)
-		e := v.(*entry)
+	for _, c := range d.children() {
+		name, e := c.name, c.e
 		fname := dirname.Join(name)
 		// Recurse into any directory (generated or not) before the generated
 		// check, so stale non-generated descendants under a generated subdir are
 		// still pruned while the directory node stays anchored.
 		if sub := e.getDir(); sub != nil {
 			sub.deleteNotGeneratedLeaves(ctx, fname)
-			return true
+			continue
 		}
 		if e.isGenerated() {
-			return true
+			continue
 		}
 		clog.Infof(ctx, "forget missing %s", fname)
-		d.m.CompareAndDelete(name, e)
-		return true
-	})
+		d.deleteChildIf(name, e)
+	}
 }
 
 // delete forgets the cache entry at fname from its parent directory, but never
@@ -661,18 +657,17 @@ func (d *directory) delete(ctx context.Context, fname path.Path) {
 		return
 	}
 	name := string(fname.Base())
-	v, vok := dir.m.Load(name)
-	if !vok {
+	e, ok := dir.child(name)
+	if !ok {
 		return
 	}
-	e := v.(*entry)
 	if e.getDir() != nil {
 		return // never evict a directory node; deleteForce/RemoveAll do that.
 	}
 	// Non-directory (negative cache / file / symlink): CompareAndDelete so a
 	// concurrent upgrade of a negative entry into a directory, or a re-store
 	// (storeNextDir), is never clobbered.
-	dir.m.CompareAndDelete(name, e)
+	dir.deleteChildIf(name, e)
 }
 
 // deleteForce removes the entry at fname unconditionally, including a directory
@@ -688,5 +683,5 @@ func (d *directory) deleteForce(ctx context.Context, fname path.Path) {
 		// Path isn't cached - nothing to do.
 		return
 	}
-	dir.m.Delete(string(fname.Base()))
+	dir.deleteChild(string(fname.Base()))
 }

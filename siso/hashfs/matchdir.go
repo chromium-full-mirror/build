@@ -49,11 +49,10 @@ func (hfs *HashFS) MatchDir(ctx context.Context, fulldir string, want []DirChild
 		return false
 	}
 	for _, w := range want {
-		v, ok := d.m.Load(w.Name)
+		ce, ok := d.child(w.Name)
 		if !ok {
 			return false
 		}
-		ce := v.(*entry)
 		if ce.isSymlink() {
 			return false
 		}

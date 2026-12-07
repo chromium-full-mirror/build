@@ -1371,17 +1371,16 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 			clog.Infof(ctx, "state dir=%s dirs=%d", dir.name, len(dirs))
 		}
 		// TODO(b/254182269): need mutex here?
-		dir.dir.m.Range(func(k, _ any) bool {
-			name := filepath.ToSlash(filepath.Join(dir.name, k.(string)))
+		for _, c := range dir.dir.children() {
+			name := filepath.ToSlash(filepath.Join(dir.name, c.name))
 			names = append(names, name)
-			return true
-		})
+		}
 		sort.Strings(names)
 		if log.V(1) {
 			clog.Infof(ctx, "state dir=%s -> %q", dir.name, names)
 		}
 		for _, name := range names {
-			v, ok := dir.dir.m.Load(filepath.Base(name))
+			e, ok := dir.dir.child(filepath.Base(name))
 			if !ok {
 				if dir.name == "/" && name == "/" {
 					continue
@@ -1389,7 +1388,6 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 				clog.Errorf(ctx, "dir:%s name:%s entries:%v", dir.name, name, dir.dir)
 				continue
 			}
-			e := v.(*entry)
 			if err := e.getErr(); err != nil {
 				if bool(log.V(1)) || !errors.Is(err, fs.ErrNotExist) {
 					clog.Infof(ctx, "ignore %s: err:%v", name, err)

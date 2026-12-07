@@ -829,21 +829,18 @@ func (hfs *HashFS) ReadDir(ctx context.Context, root string, name path.Path) (de
 		clog.Infof(ctx, "update-dir %s -> %d", dname, len(names))
 	}
 	var ents []DirEntry
-	e.directory.m.Range(func(k, v any) bool {
-		name := k.(string)
-		ee := v.(*entry)
-		if ee.getErr() != nil {
-			return true
+	for _, c := range e.directory.children() {
+		if c.e.getErr() != nil {
+			continue
 		}
 		ents = append(ents, DirEntry{
 			fi: FileInfo{
 				root:  root,
-				fname: dname.Join(name),
-				e:     ee,
+				fname: dname.Join(c.name),
+				e:     c.e,
 			},
 		})
-		return true
-	})
+	}
 	return ents, nil
 }
 
@@ -1239,21 +1236,19 @@ func (hfs *HashFS) dropRemovedChildrenIn(ctx context.Context, dirname path.Path,
 	if d == nil {
 		return
 	}
-	d.m.Range(func(k, v any) bool {
-		base := k.(string)
-		child := v.(*entry)
+	for _, c := range d.children() {
+		base, child := c.name, c.e
 		fname := dirname.Join(base)
 		_, err := hfs.OS.Lstat(ctx, string(fname))
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			// Use CompareAndDelete so a concurrent re-store is never clobbered.
-			d.m.CompareAndDelete(base, child)
+			d.deleteChildIf(base, child)
 			clog.Infof(ctx, "removeAll: drop removed child %q", fname)
 		case err == nil:
 			hfs.dropRemovedChildrenIn(ctx, fname, child.getDir())
 		}
-		return true
-	})
+	}
 }
 
 // ResetDirOutput removes a directory output (disk tree and recorded subtree)
