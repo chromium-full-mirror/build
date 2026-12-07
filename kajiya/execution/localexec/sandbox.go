@@ -69,7 +69,7 @@ type Sandbox struct {
 	overlayLowerDir string
 	overlayUpperDir string
 	overlayWorkDir  string
-	extraNsjailArgs []string
+	nsjailMounts    []string
 
 	// FuseFS-specific machinery. Nil for non-FUSE strategies.
 	fuse          *fuseBackend
@@ -186,14 +186,15 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 					return true
 				}
 
-				sb.extraNsjailArgs = append(
-					sb.extraNsjailArgs,
-					"--mount",
-					fmt.Sprintf("overlay:%s:overlay:lowerdir=%s,upperdir=%s,workdir=%s,userxattr,index=off,xino=off,volatile",
+				sb.nsjailMounts = append(
+					sb.nsjailMounts,
+					fmt.Sprintf(`mount { src: "overlay" dst: %q fstype: "overlay" options: %q rw: true }`,
 						mntTarget,
-						mntLowerDir,
-						mntUpperDir,
-						mntWorkDir,
+						fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,userxattr,index=off,xino=off,volatile",
+							mntLowerDir,
+							mntUpperDir,
+							mntWorkDir,
+						),
 					),
 				)
 			}
@@ -208,19 +209,20 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 
 	switch sb.strategy {
 	case Files:
-		sb.extraNsjailArgs = append(
-			sb.extraNsjailArgs,
-			"--bindmount",
-			fmt.Sprintf("%s:%s", sb.sandboxDir, "/mnt"),
+		sb.nsjailMounts = append(
+			sb.nsjailMounts,
+			fmt.Sprintf(`mount { src: %q dst: %q is_bind: true rw: true }`, sb.sandboxDir, "/mnt"),
 		)
 	case OverlayFS, FuseFS:
-		sb.extraNsjailArgs = append(
-			sb.extraNsjailArgs,
-			"--mount",
-			fmt.Sprintf("overlay:/mnt:overlay:lowerdir=%s,upperdir=%s,workdir=%s,userxattr,index=off,xino=off,volatile",
-				sb.overlayLowerDir,
-				sb.overlayUpperDir,
-				sb.overlayWorkDir,
+		sb.nsjailMounts = append(
+			sb.nsjailMounts,
+			fmt.Sprintf(`mount { src: "overlay" dst: %q fstype: "overlay" options: %q rw: true }`,
+				"/mnt",
+				fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,userxattr,index=off,xino=off,volatile",
+					sb.overlayLowerDir,
+					sb.overlayUpperDir,
+					sb.overlayWorkDir,
+				),
 			),
 		)
 	}

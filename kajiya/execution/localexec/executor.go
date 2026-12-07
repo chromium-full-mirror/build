@@ -236,8 +236,9 @@ func (e *Executor) saveStdOutErr(fn digest.Function, actionResult *repb.ActionRe
 	return nil
 }
 
-// buildNsjailArgs builds the arguments for nsjail.
-func (e *Executor) buildNsjailArgs(sb *Sandbox, imageDir string, action *model.Action) []string {
+// buildNsjailConfig returns nsjail's configuration for running action in sb,
+// one field per line in protobuf text format.
+func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model.Action) []string {
 	// We use /mnt as the input root inside the sandbox. The exact path doesn't matter,
 	// because all paths in REAPI are relative to the input root anyway, so the action
 	// is relocatable and not tied to a specific input root.
@@ -254,60 +255,60 @@ func (e *Executor) buildNsjailArgs(sb *Sandbox, imageDir string, action *model.A
 		imageDir = "/"
 	}
 
-	args := []string{
-		e.nsjailPath,
-		"--quiet",
-		"--chroot", imageDir,
-		"--cwd", workDir,
-		"--env", "HOME=" + workDir,
-		"--env", "PATH=" + strings.Join(searchPath, ":"),
+	cfg := []string{
+		"log_level: WARNING",
+		"mount_proc: true",
+		fmt.Sprintf(`mount { src: %q dst: "/" is_bind: true is_dir: true }`, imageDir),
+		fmt.Sprintf("cwd: %q", workDir),
+		fmt.Sprintf("envar: %q", "HOME="+workDir),
+		fmt.Sprintf("envar: %q", "PATH="+strings.Join(searchPath, ":")),
 	}
 
-	// Add any extra args required by the sandbox.
-	args = append(args, sb.extraNsjailArgs...)
+	// Add any mounts required by the sandbox.
+	cfg = append(cfg, sb.nsjailMounts...)
 
-	// We don't need to set the values of the environment variables here because we
-	// already set them in the environment of the nsjail process.
+	// Pass the values in the configuration, because nsjail's own loader would
+	// act on variables such as LD_PRELOAD in its environment.
 	for _, v := range action.EnvVars {
-		args = append(args, "--env", v.Name)
+		cfg = append(cfg, fmt.Sprintf("envar: %q", v.Name+"="+v.Value))
 	}
 
 	// Provide a minimal /dev environment. We need to explicitly set the mode to 0755,
 	// because otherwise nsjail sets the sticky bit on /dev, which causes "Permission denied"
 	// errors when shells try to write into /dev/null.
 	// See: https://github.com/lucidBrot/kctf-usage?tab=readme-ov-file#mount-devnull
-	args = append(args, "--mount", "none:/dev:tmpfs:mode=0755")
-	args = append(args, "--bindmount", "/dev/null")
-	args = append(args, "--bindmount_ro", "/dev/zero")
+	cfg = append(cfg, `mount { src: "none" dst: "/dev" fstype: "tmpfs" options: "mode=0755" rw: true }`)
+	cfg = append(cfg, `mount { src: "/dev/null" dst: "/dev/null" is_bind: true rw: true }`)
+	cfg = append(cfg, `mount { src: "/dev/zero" dst: "/dev/zero" is_bind: true }`)
 
 	// Python and other tools use /dev/shm for shared memory, so we need to mount it.
 	// Otherwise we get errors like this:
 	// _multiprocessing.SemLock(kind, value, maxvalue)
 	//   OSError: [Errno 38] Function not implemented
-	args = append(args, "--tmpfsmount", "/dev/shm")
+	cfg = append(cfg, `mount { dst: "/dev/shm" fstype: "tmpfs" options: "size=4194304" rw: true is_dir: true }`)
 
 	// Some tools use /tmp for temporary files, so we need to mount it.
 	// Otherwise we get errors like this:
 	//   clang: error: unable to make temporary file: Read-only file system
-	args = append(args, "--mount", "none:/tmp:tmpfs:size=2G")
+	cfg = append(cfg, `mount { src: "none" dst: "/tmp" fstype: "tmpfs" options: "size=2G" rw: true }`)
 
 	// nsjail applies rather strict resource limits by default, which can cause
 	// some tools to fail. We disable them here for now, until we figure out
 	// a set of limits that works for most tools.
-	args = append(args, "--disable_rlimits")
+	cfg = append(cfg, "disable_rl: true")
 
 	// nsjail doesn't look up argv[0] in PATH, so we need to resolve it ourselves
-	// and pass it to nsjail via --exec_file.
+	// and pass it to nsjail via exec_bin.
 	if !strings.ContainsAny(action.Args[0], "/") {
 		for _, p := range searchPath {
 			if _, err := os.Stat(filepath.Join(imageDir, p, action.Args[0])); err == nil {
-				args = append(args, "--exec_file", filepath.Join(p, action.Args[0]))
+				cfg = append(cfg, fmt.Sprintf("exec_bin { path: %q }", filepath.Join(p, action.Args[0])))
 				break
 			}
 		}
 	}
 
-	return append(args, "--")
+	return cfg
 }
 
 // executeCommand runs cmd in the sandboxDir, which must already have been prepared by the caller.
@@ -323,6 +324,7 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action) (*repb.Acti
 	}
 
 	var args []string
+	var nsjailConfig *os.File
 
 	if e.nsjailPath != "" {
 		// Prepare the container image for the action, if one is specified.
@@ -336,7 +338,13 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action) (*repb.Acti
 		}
 
 		// If nsjail is available, we use it to sandbox the command.
-		args = e.buildNsjailArgs(sb, imageDir, action)
+		var err error
+		nsjailConfig, err = newNsjailConfigFile(e.buildNsjailConfig(sb, imageDir, action))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create nsjail config: %w", err)
+		}
+		defer nsjailConfig.Close()
+		args = []string{e.nsjailPath, "--config", "/dev/fd/3", "--"}
 	}
 
 	args = append(args, action.Args...)
@@ -351,8 +359,13 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action) (*repb.Acti
 		c.Dir = filepath.Join(c.Dir, action.WorkingDir)
 	}
 
-	for _, v := range action.EnvVars {
-		c.Env = append(c.Env, fmt.Sprintf("%s=%s", v.Name, v.Value))
+	if e.nsjailPath != "" {
+		c.Env = []string{}
+		c.ExtraFiles = []*os.File{nsjailConfig}
+	} else {
+		for _, v := range action.EnvVars {
+			c.Env = append(c.Env, fmt.Sprintf("%s=%s", v.Name, v.Value))
+		}
 	}
 
 	var stdout, stderr bytes.Buffer
