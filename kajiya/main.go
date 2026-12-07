@@ -458,6 +458,9 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 				"insecure", *upstreamInsecure,
 				"digest_functions", cfg.ExecutionDigestFunctions)
 		} else {
+			if err := fileio.CheckClones(dataDir); err != nil {
+				return nil, cleanup, fmt.Errorf("local execution needs file clones: %w", err)
+			}
 			execDir := filepath.Join(dataDir, "exec")
 			le, err := localexec.New(execDir, cas, sb, *allowHostFS, *traceInputs)
 			if err != nil {

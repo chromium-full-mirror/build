@@ -11,3 +11,11 @@ package fileio
 func Clone(source, destination string) error {
 	return clone(source, destination)
 }
+
+// CheckClones returns an error if Kajiya can't rely on Clone to share data in
+// dir. Only Windows checks: dir must be on a volume that can clone files, such
+// as a Dev Drive, and Windows must be build 26100 or later, whose CopyFileW
+// clones files by itself.
+func CheckClones(dir string) error {
+	return checkClones(dir)
+}

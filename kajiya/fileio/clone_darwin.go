@@ -17,3 +17,8 @@ func clone(source, destination string) error {
 	}
 	return nil
 }
+
+// checkClones implements CheckClones. Only Windows checks.
+func checkClones(dir string) error {
+	return nil
+}

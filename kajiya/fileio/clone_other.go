@@ -44,3 +44,8 @@ func clone(source, destination string) (err error) {
 	}
 	return dst.Close()
 }
+
+// checkClones implements CheckClones. Only Windows checks.
+func checkClones(dir string) error {
+	return nil
+}
