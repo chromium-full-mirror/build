@@ -914,3 +914,32 @@ func TestLoadInputTree_Errors(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadActionMetadata_RejectsEmptyArguments checks that LoadActionMetadata
+// rejects commands with no arguments or an empty first argument.
+func TestLoadActionMetadata_RejectsEmptyArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantMsg string
+	}{
+		{name: "no_arguments", args: nil, wantMsg: "command has no arguments"},
+		{name: "empty_first_argument", args: []string{"", "arg"}, wantMsg: "command first argument must not be empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store an action with the invalid command arguments.
+			cas := newCAS(t)
+			rootDigest := putProto(t, cas, &repb.Directory{})
+			actionDigest := uploadAction(t, cas, &repb.Command{Arguments: tc.args}, rootDigest)
+
+			// Verify LoadActionMetadata rejects it as an invalid action.
+			_, err := LoadActionMetadata(digest.SHA256, actionDigest, cas)
+			if _, ok := errors.AsType[*InvalidActionError](err); !ok {
+				t.Fatalf("LoadActionMetadata: err = %T (%v), want *InvalidActionError", err, err)
+			}
+			if got := err.Error(); !strings.Contains(got, tc.wantMsg) {
+				t.Errorf("LoadActionMetadata: err = %q, want it to contain %q", got, tc.wantMsg)
+			}
+		})
+	}
+}

@@ -255,6 +255,12 @@ func LoadActionMetadata(fn digest.Function, actionDigest digest.Digest, cas *blo
 	if err != nil {
 		return nil, invalidBlobError(err)
 	}
+	if len(cmd.Arguments) == 0 {
+		return nil, invalidActionErrorf("command has no arguments")
+	}
+	if cmd.Arguments[0] == "" {
+		return nil, invalidActionErrorf("command first argument must not be empty")
+	}
 	ka.Args = cmd.Arguments
 
 	// Build a map of environment variables.

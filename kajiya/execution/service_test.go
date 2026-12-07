@@ -1759,11 +1759,8 @@ func TestExecuteInvalidInputDirectoryBlob(t *testing.T) {
 	}
 }
 
-// TestExecuteInvalidActionOrCommandBlob checks that an action fails with
-// INVALID_ARGUMENT, which clients don't retry, if its Action or Command blob
-// doesn't parse, or if the Action has no command_digest. The status message
-// names the message type and the blob, or the missing field. A failure to
-// read either blob from the CAS is the server's fault and stays INTERNAL.
+// TestExecuteInvalidActionOrCommandBlob checks that malformed Action/Command
+// blobs, missing command_digest, or empty args fail with INVALID_ARGUMENT.
 func TestExecuteInvalidActionOrCommandBlob(t *testing.T) {
 	// notAMessage never parses: its first byte, 'n', is a field tag with the
 	// undefined wire type 6.
@@ -1805,6 +1802,14 @@ func TestExecuteInvalidActionOrCommandBlob(t *testing.T) {
 			},
 			wantCode: codes.InvalidArgument,
 			wantMsgs: []string{"invalid command_digest"},
+		},
+		{
+			name: "no_arguments",
+			action: func(put func(proto.Message) *repb.Digest, s stored) *repb.Digest {
+				return put(&repb.Action{CommandDigest: put(&repb.Command{}), InputRootDigest: s.root})
+			},
+			wantCode: codes.InvalidArgument,
+			wantMsgs: []string{"command has no arguments"},
 		},
 		{
 			name:     "action_unreadable",
