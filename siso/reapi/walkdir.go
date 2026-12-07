@@ -11,6 +11,7 @@ import (
 	"io"
 	"iter"
 	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -78,9 +79,10 @@ func (c *Client) WalkDir(ctx context.Context, d digest.Digest, fn func(dname str
 
 	ws := walkStatePool.Get().(*walkState)
 	defer ws.release()
-	dirs := ws.dirs       // dname -> digest
-	waiting := ws.waiting // digest -> dnames
-	waiting[d] = append(waiting[d], "")
+	dirs := ws.dirs                 // dname -> digest
+	waitingOne := ws.waitingOne     // digest -> first waiting dname
+	waitingExtra := ws.waitingExtra // digest -> additional waiting dnames (rare duplicate dirs)
+	waitingOne[d] = ""
 	known := ws.known
 	var stats walkDirStats
 	err := retry.Do(ctx, func() error {
@@ -88,37 +90,54 @@ func (c *Client) WalkDir(ctx context.Context, d digest.Digest, fn func(dname str
 		defer cancel()
 		for {
 			var handleDir func(d digest.Digest, dir *rpb.Directory) error
-			handleDir = func(d digest.Digest, dir *rpb.Directory) error {
-				if len(waiting[d]) == 0 {
-					return nil
+			handleOne := func(d digest.Digest, dir *rpb.Directory, dname string) error {
+				dirs[dname] = d
+				started := time.Now()
+				err := fn(dname, d, dir)
+				stats.cbDur += time.Since(started)
+				stats.ndirs++
+				if err != nil {
+					return err
 				}
-				dnames := waiting[d]
-				delete(waiting, d)
-				for _, dname := range dnames {
-					dirs[dname] = d
-					started := time.Now()
-					err := fn(dname, d, dir)
-					stats.cbDur += time.Since(started)
-					stats.ndirs++
-					if err != nil {
-						return err
+				for _, subdir := range dir.Directories {
+					sd := digest.FromProto(subdir.Digest)
+					subname := joinSubdir(dname, subdir.Name)
+					if _, exists := waitingOne[sd]; !exists {
+						waitingOne[sd] = subname
+					} else {
+						waitingExtra[sd] = append(waitingExtra[sd], subname)
 					}
-					for _, subdir := range dir.Directories {
-						sd := digest.FromProto(subdir.Digest)
-						subname := path.Join(dname, subdir.Name)
-						waiting[sd] = append(waiting[sd], subname)
-						if sdir := known[sd]; sdir != nil {
-							// check loop
-							for pname := dname; pname != "" && pname != "."; pname = path.Dir(pname) {
-								if dirs[pname] == sd {
-									return fmt.Errorf("directory loop %s from %s -> %s", sd, subname, pname)
-								}
-							}
-							err := handleDir(sd, sdir)
-							if err != nil {
-								return err
+					if sdir := known[sd]; sdir != nil {
+						// check loop
+						for pname := dname; pname != "" && pname != "."; pname = path.Dir(pname) {
+							if dirs[pname] == sd {
+								return fmt.Errorf("directory loop %s from %s -> %s", sd, subname, pname)
 							}
 						}
+						err := handleDir(sd, sdir)
+						if err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}
+			handleDir = func(d digest.Digest, dir *rpb.Directory) error {
+				first, ok := waitingOne[d]
+				if !ok {
+					return nil
+				}
+				delete(waitingOne, d)
+				extra := waitingExtra[d]
+				if len(extra) > 0 {
+					delete(waitingExtra, d)
+				}
+				if err := handleOne(d, dir, first); err != nil {
+					return err
+				}
+				for _, dname := range extra {
+					if err := handleOne(d, dir, dname); err != nil {
+						return err
 					}
 				}
 				return nil
@@ -144,8 +163,8 @@ func (c *Client) WalkDir(ctx context.Context, d digest.Digest, fn func(dname str
 
 			// GetTree may succeed without the subtrees that are
 			// missing from the CAS.
-			for sd, dnames := range waiting {
-				return fmt.Errorf("server did not return directory %q (%s)", dnames[0], sd)
+			for sd, dname := range waitingOne {
+				return fmt.Errorf("server did not return directory %q (%s)", dname, sd)
 			}
 			break
 		}
@@ -157,20 +176,36 @@ func (c *Client) WalkDir(ctx context.Context, d digest.Digest, fn func(dname str
 	return err
 }
 
+// joinSubdir joins a clean directory path dname with a child directory name,
+// avoiding path.Join overhead on clean single-component names.
+func joinSubdir(dname, name string) string {
+	if name != "" && name != "." && name != ".." && strings.IndexByte(name, '/') < 0 {
+		if dname == "" {
+			return name
+		}
+		if dname != "." && dname[len(dname)-1] != '/' {
+			return dname + "/" + name
+		}
+	}
+	return path.Join(dname, name)
+}
+
 // walkState holds the maps of one WalkDir call, reused via walkStatePool.
 type walkState struct {
-	dirs    map[string]digest.Digest
-	waiting map[digest.Digest][]string
-	known   map[digest.Digest]*rpb.Directory
+	dirs         map[string]digest.Digest
+	waitingOne   map[digest.Digest]string
+	waitingExtra map[digest.Digest][]string
+	known        map[digest.Digest]*rpb.Directory
 }
 
 // walkStatePool holds cleared walkStates for later WalkDir calls.
 var walkStatePool = sync.Pool{
 	New: func() any {
 		return &walkState{
-			dirs:    make(map[string]digest.Digest),
-			waiting: make(map[digest.Digest][]string),
-			known:   make(map[digest.Digest]*rpb.Directory),
+			dirs:         make(map[string]digest.Digest),
+			waitingOne:   make(map[digest.Digest]string),
+			waitingExtra: make(map[digest.Digest][]string),
+			known:        make(map[digest.Digest]*rpb.Directory),
 		}
 	},
 }
@@ -184,13 +219,71 @@ const maxPooledWalkDirs = 1 << 12
 // release clears ws and puts it back into walkStatePool, unless one of
 // its maps grew above maxPooledWalkDirs entries.
 func (ws *walkState) release() {
-	if len(ws.dirs) > maxPooledWalkDirs || len(ws.waiting) > maxPooledWalkDirs || len(ws.known) > maxPooledWalkDirs {
+	if len(ws.dirs) > maxPooledWalkDirs || len(ws.waitingOne) > maxPooledWalkDirs || len(ws.waitingExtra) > maxPooledWalkDirs || len(ws.known) > maxPooledWalkDirs {
 		return
 	}
 	clear(ws.dirs)
-	clear(ws.waiting)
+	clear(ws.waitingOne)
+	clear(ws.waitingExtra)
 	clear(ws.known)
 	walkStatePool.Put(ws)
+}
+
+type cachedTreeState struct {
+	dirs     []walkDirEntry
+	pendings []digest.Digest
+	seen     map[digest.Digest]struct{}
+}
+
+var cachedTreeStatePool = sync.Pool{
+	New: func() any {
+		return &cachedTreeState{
+			seen: make(map[digest.Digest]struct{}),
+		}
+	},
+}
+
+func (cs *cachedTreeState) release() {
+	if cap(cs.dirs) > maxPooledWalkDirs || cap(cs.pendings) > maxPooledWalkDirs || len(cs.seen) > maxPooledWalkDirs {
+		return
+	}
+	clear(cs.dirs)
+	cs.dirs = cs.dirs[:0]
+	clear(cs.pendings)
+	cs.pendings = cs.pendings[:0]
+	clear(cs.seen)
+	cachedTreeStatePool.Put(cs)
+}
+
+type treePending struct {
+	raw []byte
+	ent walkDirEntry
+}
+
+type getTreeState struct {
+	seen  map[digest.Digest]struct{}
+	waits map[digest.Digest]struct{}
+	dirs  []treePending
+}
+
+var getTreeStatePool = sync.Pool{
+	New: func() any {
+		return &getTreeState{
+			seen:  make(map[digest.Digest]struct{}),
+			waits: make(map[digest.Digest]struct{}),
+		}
+	},
+}
+
+func (gs *getTreeState) release() {
+	if len(gs.seen) > maxPooledWalkDirs || len(gs.waits) > maxPooledWalkDirs || cap(gs.dirs) > maxPooledWalkDirs {
+		return
+	}
+	clear(gs.seen)
+	clear(gs.waits)
+	clear(gs.dirs)
+	gs.dirs = gs.dirs[:0]
+	getTreeStatePool.Put(gs)
 }
 
 type walkDirStats struct {
@@ -228,31 +321,32 @@ func (c *Client) walkDirIter(ctx context.Context, d digest.Digest, stats *walkDi
 	return c.readDirIter(ctx, d, stats)
 }
 
+// cachedTreeIter's iterator can be used only once.
 func (c *Client) cachedTreeIter(ctx context.Context, d digest.Digest, stats *walkDirStats) (iter.Seq2[walkDirEntry, error], error) {
-	var dirs []walkDirEntry
-	pendings := []digest.Digest{d}
-	seen := make(map[digest.Digest]struct{})
-	seen[d] = struct{}{}
-	for len(pendings) > 0 {
-		d := pendings[0]
-		pendings = pendings[1:]
+	cs := cachedTreeStatePool.Get().(*cachedTreeState)
+	cs.pendings = append(cs.pendings, d)
+	cs.seen[d] = struct{}{}
+	for head := 0; head < len(cs.pendings); head++ {
+		d := cs.pendings[head]
 		dir, ok := c.loadWalkdir(ctx, d)
 		if !ok {
+			cs.release()
 			return nil, fmt.Errorf("no directory for %s", d)
 		}
 		stats.nhit++
-		dirs = append(dirs, walkDirEntry{d: d, dir: dir})
+		cs.dirs = append(cs.dirs, walkDirEntry{d: d, dir: dir})
 		for _, subdir := range dir.Directories {
 			sd := digest.FromProto(subdir.Digest)
-			if _, ok := seen[sd]; ok {
+			if _, ok := cs.seen[sd]; ok {
 				continue
 			}
-			pendings = append(pendings, sd)
-			seen[sd] = struct{}{}
+			cs.pendings = append(cs.pendings, sd)
+			cs.seen[sd] = struct{}{}
 		}
 	}
 	return func(yield func(walkDirEntry, error) bool) {
-		for _, ent := range dirs {
+		defer cs.release()
+		for _, ent := range cs.dirs {
 			if !yield(ent, nil) {
 				return
 			}
@@ -263,8 +357,10 @@ func (c *Client) cachedTreeIter(ctx context.Context, d digest.Digest, stats *wal
 func (c *Client) getTreeIter(ctx context.Context, d digest.Digest, stats *walkDirStats) iter.Seq2[walkDirEntry, error] {
 	casClient := rpb.NewContentAddressableStorageClient(c.casConn)
 	return func(yield func(walkDirEntry, error) bool) {
-		seen := make(map[digest.Digest]struct{})
-		waits := make(map[digest.Digest]struct{})
+		gs := getTreeStatePool.Get().(*getTreeState)
+		defer gs.release()
+		seen := gs.seen
+		waits := gs.waits
 		waits[d] = struct{}{}
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -313,17 +409,12 @@ func (c *Client) getTreeIter(ctx context.Context, d digest.Digest, stats *walkDi
 			// So hash the wire bytes first and decode only directories the
 			// walk still waits for. Those taken from walkdirCache below keep
 			// their cache key.
-			type pending struct {
-				raw []byte
-				ent walkDirEntry
-			}
-			dirs := make([]pending, 0, len(resp.dirs))
+			gs.dirs = gs.dirs[:0]
 			for _, raw := range resp.dirs {
-				dirs = append(dirs, pending{raw: raw})
+				gs.dirs = append(gs.dirs, treePending{raw: raw})
 			}
-			for len(dirs) > 0 {
-				p := dirs[0]
-				dirs = dirs[1:]
+			for head := 0; head < len(gs.dirs); head++ {
+				p := gs.dirs[head]
 				dir, dd := p.ent.dir, p.ent.d
 				if dir == nil {
 					dd = c.digestFn.FromBytes(p.raw)
@@ -392,13 +483,15 @@ func (c *Client) getTreeIter(ctx context.Context, d digest.Digest, stats *walkDi
 					if ok {
 						stats.nhit++
 						seen[sd] = struct{}{}
-						dirs = append(dirs, pending{ent: walkDirEntry{d: sd, dir: subdir}})
+						gs.dirs = append(gs.dirs, treePending{ent: walkDirEntry{d: sd, dir: subdir}})
 						continue
 					}
 					waits[sd] = struct{}{}
 				}
 
 			}
+			clear(gs.dirs)
+			gs.dirs = gs.dirs[:0]
 			stats.pageToken = resp.nextPageToken
 			resp.free()
 		}

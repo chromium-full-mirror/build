@@ -353,6 +353,37 @@ func TestWalkDirRepeatedDirectories(t *testing.T) {
 	}
 }
 
+// TestWalkDirRepeatedDirectoryLater checks that WalkDir visits each name
+// of a repeated directory once when the directory is listed again after
+// it was handled: here b, which root lists twice, arrives before c, which
+// lists it once more.
+func TestWalkDirRepeatedDirectoryLater(t *testing.T) {
+	ctx := t.Context()
+	b := &rpb.Directory{Files: fileNodes("file1")}
+	c := &rpb.Directory{Directories: []*rpb.DirectoryNode{dirNode(t, "d", b)}}
+	root := &rpb.Directory{Directories: []*rpb.DirectoryNode{dirNode(t, "b0", b), dirNode(t, "b1", b), dirNode(t, "c", c)}}
+	cas := &treeCAS{trees: map[digest.Digest][]*rpb.GetTreeResponse{
+		dirDigest(t, root): {
+			{Directories: []*rpb.Directory{root, b, c}},
+		},
+	}}
+	cl := newTreeClient(t, cas)
+	want := map[string]string{
+		"":    `files=[] dirs=["b0" "b1" "c"] symlinks=[]`,
+		"b0":  `files=["file1"] dirs=[] symlinks=[]`,
+		"b1":  `files=["file1"] dirs=[] symlinks=[]`,
+		"c":   `files=[] dirs=["d"] symlinks=[]`,
+		"c/d": `files=["file1"] dirs=[] symlinks=[]`,
+	}
+	got, err := walk(ctx, cl, dirDigest(t, root))
+	if err != nil {
+		t.Fatalf("WalkDir=%v; want nil", err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("WalkDir diff -want +got:\n%s", diff)
+	}
+}
+
 // TestWalkDirChildBeforeParent checks that WalkDir handles a GetTree
 // stream that sends directories before the parents that list them.
 func TestWalkDirChildBeforeParent(t *testing.T) {
