@@ -40,6 +40,15 @@ type ContentAddressableStorage struct {
 
 	// Synchronization mechanism to prevent concurrent puts of the same blob.
 	putSyncer singleflight.Group
+
+	// canonical is the digest function whose files the CAS links under the
+	// other functions (see canonicalFunction).
+	canonical digest.Function
+
+	// beforeLinkForTest, if set, is called by installAll after the canonical
+	// file exists and before it is linked under the other functions. Tests
+	// use it to hold concurrent installs in that window.
+	beforeLinkForTest func()
 }
 
 // Options configures a local CAS.
@@ -111,6 +120,7 @@ func NewWithOpts(ctx context.Context, dataDir string, opts Options) (*ContentAdd
 		fns:        fns,
 		roots:      roots,
 		splitRoots: splitRoots,
+		canonical:  canonicalFunction(fns),
 	}
 
 	// Ensure that the "empty blob" is present in the CAS for every configured
@@ -364,15 +374,32 @@ func (c *ContentAddressableStorage) Get(fn digest.Function, d digest.Digest) ([]
 	return io.ReadAll(f)
 }
 
-// Put stores the given data in the CAS using digest function fn and returns its
-// digest.
+// Put stores the given data in the CAS using digest function fn and returns
+// its digest. With several digest functions configured, it also stores the
+// blob under every other configured function, hashing data in memory.
 func (c *ContentAddressableStorage) Put(fn digest.Function, data []byte) (digest.Digest, error) {
 	d := fn.FromBytes(data)
 	return d, c.putVerified(fn, d, data)
 }
 
-// putVerified stores data in the CAS under its already-verified digest d.
+// putVerified stores data in the CAS under its already-verified digest d, and
+// under every other configured digest function.
 func (c *ContentAddressableStorage) putVerified(fn digest.Function, d digest.Digest, data []byte) error {
+	// Store the blob under fn alone if no other function is configured.
+	if len(c.fns) <= 1 {
+		return c.writeBytes(fn, d, data)
+	}
+
+	// Hash the data under the other functions and store it under all of them.
+	digests := c.computeAllDigestsFromData(fn, d, data)
+	return c.installAll(digests, func(dst string) error {
+		return fileio.WriteFile(dst, data, 0o644)
+	})
+}
+
+// writeBytes stores data in the CAS under (fn, d) only. Concurrent calls for
+// the same blob share one write.
+func (c *ContentAddressableStorage) writeBytes(fn digest.Function, d digest.Digest, data []byte) error {
 	_, err, _ := c.putSyncer.Do(DigestKey(fn, d), func() (any, error) {
 		// If the file is already in the CAS, we're done.
 		if c.Has(fn, d) {
@@ -387,7 +414,28 @@ func (c *ContentAddressableStorage) putVerified(fn digest.Function, d digest.Dig
 
 // Adopt moves a file from the given path into the CAS.
 // The digest is assumed to have been validated by the caller.
+//
+// With several digest functions configured, Adopt reads the file to hash it
+// under the other functions and stores the blob under all of them. A caller
+// that doesn't know the file's digest yet should call IngestFile instead,
+// which computes every digest in a single read.
 func (c *ContentAddressableStorage) Adopt(fn digest.Function, d digest.Digest, srcPath string) error {
+	// Store the file under fn alone if no other function is configured.
+	if len(c.fns) <= 1 {
+		return c.adoptOnly(fn, d, srcPath)
+	}
+
+	// Hash the file under the other functions and store it under all of them.
+	digests, err := c.hashOthersFromPath(fn, d, srcPath)
+	if err != nil {
+		return err
+	}
+	return c.installStaged(digests, srcPath)
+}
+
+// adoptOnly moves srcPath into the CAS under (fn, d) only. It treats srcPath
+// like Adopt does.
+func (c *ContentAddressableStorage) adoptOnly(fn digest.Function, d digest.Digest, srcPath string) error {
 	_, err, _ := c.putSyncer.Do(DigestKey(fn, d), func() (any, error) {
 		// If the blob is already in the CAS, there is nothing to do.
 		if c.Has(fn, d) {
@@ -472,7 +520,10 @@ func (c *ContentAddressableStorage) LinkTo(fn digest.Function, d digest.Digest, 
 	return nil
 }
 
-// Delete removes a file with digest d from the CAS.
+// Delete removes a file with digest d from the CAS. It removes only the file
+// for (fn, d): with several digest functions configured, the blob stays
+// available under its digests for the other functions, whose files are
+// hardlinks of it.
 func (c *ContentAddressableStorage) Delete(fn digest.Function, d digest.Digest) error {
 	p := c.Path(fn, d)
 

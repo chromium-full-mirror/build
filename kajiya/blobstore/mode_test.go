@@ -13,10 +13,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"uuid"
 
 	"go.chromium.org/build/hashigo/digest"
+	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 )
 
 // skipWithoutUnixModes skips a test of Unix permission bits on Windows,
@@ -116,6 +118,19 @@ func TestCAS_AtRestMode(t *testing.T) {
 			t.Fatalf("Put: %v", err)
 		}
 		assertBlobMode(t, cas, digest.SHA256, d)
+	})
+
+	t.Run("ingest_file_of_0755_source", func(t *testing.T) {
+		cas := newCAS(t)
+		src := filepath.Join(t.TempDir(), "tool")
+		if err := os.WriteFile(src, []byte("via ingest"), 0o755); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		m, err := cas.IngestFile(src)
+		if err != nil {
+			t.Fatalf("IngestFile: %v", err)
+		}
+		assertBlobMode(t, cas, digest.SHA256, m[digest.SHA256])
 	})
 
 	t.Run("upload_writer", func(t *testing.T) {
@@ -307,6 +322,61 @@ func TestInputPath_Executable(t *testing.T) {
 	// Check that a later use gets the same file.
 	if got := inputPath(t, cas, d, true); got != p {
 		t.Errorf("InputPath = %q, then %q", p, got)
+	}
+}
+
+// TestInputPath_ConcurrentAliases uses a blob that the CAS stores under two
+// digest functions, as hardlinks of one inode, from many goroutines at once
+// under both functions and in both modes. Every use must get a file with its
+// mode, and each file must keep its mode.
+func TestInputPath_ConcurrentAliases(t *testing.T) {
+	skipWithoutUnixModes(t)
+
+	// Store the blob under SHA-256 and GITSHA1.
+	gitFn := mustFn(t, repb.DigestFunction_GITSHA1)
+	cas := newMultiFnCAS(t, digest.SHA256, gitFn)
+	data := []byte("aliased")
+	if _, err := cas.Put(digest.SHA256, data); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	// Use it from many goroutines at once.
+	type use struct {
+		fn         digest.Function
+		executable bool
+		path       string
+		err        error
+	}
+	uses := make([]use, 32)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range uses {
+		uses[i].fn = []digest.Function{digest.SHA256, gitFn}[i%2]
+		uses[i].executable = i/2%2 == 1
+		wg.Go(func() {
+			<-start
+			u := &uses[i]
+			u.path, u.err = cas.InputPath(u.fn, u.fn.FromBytes(data), u.executable)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	// Check every file once all uses are done.
+	for _, u := range uses {
+		if u.err != nil {
+			t.Fatalf("InputPath(%s, executable=%t): %v", u.fn, u.executable, u.err)
+		}
+		if got, want := lstatMode(t, u.path), modeFor(u.executable); got != want {
+			t.Errorf("InputPath(%s, executable=%t) has mode %v, want %v", u.fn, u.executable, got, want)
+		}
+		got, err := os.ReadFile(u.path)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if !bytes.Equal(got, data) {
+			t.Errorf("InputPath(%s, executable=%t) content = %q, want %q", u.fn, u.executable, got, data)
+		}
 	}
 }
 

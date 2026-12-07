@@ -1888,3 +1888,45 @@ func TestBatchUpdateBlobs_DigestMismatchNotStored(t *testing.T) {
 		})
 	}
 }
+
+// TestBatchUpdateCrossFunctionRead checks that a server with several digest
+// functions serves a blob that a client uploaded with BatchUpdateBlobs under
+// SHA-256 to BatchReadBlobs under GITSHA1.
+func TestBatchUpdateCrossFunctionRead(t *testing.T) {
+	ctx := t.Context()
+	gitFn := mustFn(t, repb.DigestFunction_GITSHA1)
+	_, casClient := setupTest(ctx, t, server.Config{
+		DigestFunctions: []digest.Function{digest.SHA256, gitFn},
+	})
+	data := []byte("abc")
+
+	// Upload the blob under SHA-256.
+	upResp, err := casClient.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{
+		DigestFunction: repb.DigestFunction_SHA256,
+		Requests: []*repb.BatchUpdateBlobsRequest_Request{
+			{Digest: digest.SHA256.FromBytes(data).Proto(), Data: data},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BatchUpdateBlobs: %v", err)
+	}
+	if got, want := codes.Code(upResp.Responses[0].Status.GetCode()), codes.OK; got != want {
+		t.Fatalf("BatchUpdateBlobs status = %v, want %v", got, want)
+	}
+
+	// Read it back under GITSHA1.
+	rdResp, err := casClient.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{
+		DigestFunction: repb.DigestFunction_GITSHA1,
+		Digests:        []*repb.Digest{gitFn.FromBytes(data).Proto()},
+	})
+	if err != nil {
+		t.Fatalf("BatchReadBlobs: %v", err)
+	}
+	r := rdResp.Responses[0]
+	if got, want := codes.Code(r.Status.GetCode()), codes.OK; got != want {
+		t.Fatalf("BatchReadBlobs status = %v, want %v", got, want)
+	}
+	if got, want := r.Data, data; !bytes.Equal(got, want) {
+		t.Errorf("BatchReadBlobs data = %q, want %q", got, want)
+	}
+}

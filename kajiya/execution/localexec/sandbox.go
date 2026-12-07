@@ -337,22 +337,24 @@ func (sb *Sandbox) walkMerkleTree(path, pathFromWorkDir string, seen map[digest.
 			// writer opens it.
 			violations = append(violations, shapeViolation(subject, "output %q is a special file (mode: %q), which is not supported", subject, dirEntry.Type().String()))
 		default:
-			d, err := sb.digestFn.FromFile(filepath.Join(path, dirEntry.Name()))
-			if err != nil {
-				return nil, nil, fmt.Errorf("failed to get digest: %w", err)
-			}
+			// Read the file mode before ingesting: IngestFile renames the file
+			// into the CAS, after which dirEntry.Info() would fail.
 			fi, err := dirEntry.Info()
 			if err != nil {
 				return nil, nil, fmt.Errorf("failed to get file info: %w", err)
 			}
-			fileNode := &repb.FileNode{
-				Name:         dirEntry.Name(),
-				Digest:       d.Proto(),
-				IsExecutable: fi.Mode()&0111 != 0,
-			}
-			err = sb.cas.Adopt(sb.digestFn, d, filepath.Join(path, dirEntry.Name()))
+			m, err := sb.cas.IngestFile(filepath.Join(path, dirEntry.Name()))
 			if err != nil {
 				return nil, nil, fmt.Errorf("failed to move file into CAS: %w", err)
+			}
+			fileDigest, ok := m[sb.digestFn]
+			if !ok {
+				return nil, nil, fmt.Errorf("ingested file %q has no %s digest", subject, sb.digestFn)
+			}
+			fileNode := &repb.FileNode{
+				Name:         dirEntry.Name(),
+				Digest:       fileDigest.Proto(),
+				IsExecutable: fi.Mode()&0111 != 0,
 			}
 			dir.Files = append(dir.Files, fileNode)
 		}
@@ -496,18 +498,19 @@ func (sb *Sandbox) collectOutputFile(fullPath, pathFromWorkDir string, lfi os.Fi
 	}
 
 	// Move the file into the CAS.
-	d, err := sb.digestFn.FromFile(fullPath)
+	m, err := sb.cas.IngestFile(fullPath)
 	if err != nil {
 		return nil, err
 	}
-	if err := sb.cas.Adopt(sb.digestFn, d, fullPath); err != nil {
-		return nil, err
+	fileDigest, ok := m[sb.digestFn]
+	if !ok {
+		return nil, fmt.Errorf("ingested output %q has no %s digest", pathFromWorkDir, sb.digestFn)
 	}
 
 	// Record it in the result.
 	ar.OutputFiles = append(ar.OutputFiles, &repb.OutputFile{
 		Path:         pathFromWorkDir,
-		Digest:       d.Proto(),
+		Digest:       fileDigest.Proto(),
 		IsExecutable: lfi.Mode()&0111 != 0,
 	})
 	return nil, nil

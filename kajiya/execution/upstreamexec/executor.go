@@ -89,7 +89,9 @@ type Executor struct {
 // clients; empty defaults to SHA-256 only. From it, New negotiates the
 // digest functions to execute under, which are the locally configured
 // functions that the upstream supports for both cache and execution (see
-// DigestFunctions).
+// DigestFunctions). Only Execute is limited to that set: the local CAS
+// stores the blobs that the proxy downloads under every function it is
+// configured with.
 //
 // New calls GetCapabilities on the upstream and fails if the call fails,
 // unless the upstream does not implement it, so that missing credentials or
