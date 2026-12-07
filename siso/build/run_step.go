@@ -223,7 +223,11 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 		step.cmd.SetOutputResult(b.logOutput(res, step.cmd.Console))
 		return fmt.Errorf("failed to setup rsp: %s: %w", step, err)
 	}
+	rspTornDown := false
 	defer func() {
+		if rspTornDown {
+			return
+		}
 		if retErr != nil && !errors.Is(retErr, context.Canceled) {
 			// force flush to disk
 			ferr := b.hashFS.Flush(ctx, step.cmd.WorkspaceRoot, []path.Path{step.cmd.RSPFile})
@@ -284,6 +288,10 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 	if b.buildLabel != "" {
 		b.hashFS.UpdateBuildLabelMask(ctx, b.path.AbsBase(), b.buildLabel, step.outputPaths)
 	}
+	// Tear down the rsp before releasing dependent steps so a step that
+	// reuses the same rsp path cannot race with Flush/Forget.
+	rspTornDown = true
+	b.teardownRSP(ctx, step)
 
 	b.plan.completeStep(ctx, step)
 	return nil

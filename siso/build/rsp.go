@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	log "github.com/golang/glog"
@@ -69,6 +70,14 @@ func (b *Builder) teardownRSP(ctx context.Context, step *Step) {
 				if !errors.Is(err, context.Canceled) {
 					ui.Default.Warningf("failed to flush %s: %v\n", rsp, err)
 				}
+				return
+			}
+			// The rsp is on disk now. Forget its hashfs entry, which
+			// holds the contents, so they are not kept in memory
+			// for the rest of the build, unless the step also declares
+			// the rsp as an output.
+			if !slices.Contains(step.cmd.Outputs, step.cmd.RSPFile) {
+				b.hashFS.Forget(ctx, step.cmd.WorkspaceRoot, []path.Path{path.Path(rsp)})
 			}
 		}
 		return
