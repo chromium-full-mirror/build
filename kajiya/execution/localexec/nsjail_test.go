@@ -5,6 +5,8 @@
 package localexec
 
 import (
+	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -72,5 +74,41 @@ func TestBuildNsjailConfigMountsRoot(t *testing.T) {
 				t.Errorf("nsjail config mounts the root %d times: %q", roots, cfg)
 			}
 		})
+	}
+}
+
+// TestBuildNsjailConfigBindsImageWithWellKnownMountPoints checks that an
+// action at the default input root needs no layer of mount points on an
+// image that has the well-known mount points, so that nsjail bind-mounts
+// the image itself at / rather than an overlay.
+func TestBuildNsjailConfigBindsImageWithWellKnownMountPoints(t *testing.T) {
+	// Create an image with the well-known mount points.
+	image := t.TempDir()
+	if err := addMountPointsToImage(image, wellKnownMountPoints); err != nil {
+		t.Fatalf("addMountPointsToImage: %v", err)
+	}
+
+	// Create the layer of mount points for an action at the default input
+	// root, as executeCommand does, and build its nsjail configuration.
+	action := &model.Action{Args: []string{"/bin/true"}}
+	sb := &Sandbox{}
+	layer := filepath.Join(t.TempDir(), "layer")
+	created, err := createMountPoints(layer, image, append([]string{action.EffectiveInputRootAbsolutePath()}, systemMountPoints...))
+	if err != nil {
+		t.Fatalf("createMountPoints: %v", err)
+	}
+	if created {
+		sb.imageLayerDir = layer
+	}
+	e := &Executor{nsjailPath: "/usr/bin/nsjail"}
+	cfg := e.buildNsjailConfig(sb, image, action)
+
+	// Check that the image is bind-mounted read-only at /, and that no
+	// overlay is.
+	if want := fmt.Sprintf(`mount { src: %q dst: "/" is_bind: true }`, image); !slices.Contains(cfg, want) {
+		t.Errorf("nsjail config lacks %q: %q", want, cfg)
+	}
+	if slices.ContainsFunc(cfg, func(line string) bool { return strings.Contains(line, `fstype: "overlay"`) }) {
+		t.Errorf("nsjail config mounts an overlay: %q", cfg)
 	}
 }

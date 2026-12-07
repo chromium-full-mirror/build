@@ -15,10 +15,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sync/singleflight"
+
+	"go.chromium.org/build/kajiya/execution/model"
 )
+
+// wellKnownMountPoints lists the directories at which the sandbox mounts
+// file systems in a container image for an action at the default input
+// root. An image that has all of them needs no per-action layer of mount
+// points for such an action.
+var wellKnownMountPoints = append(slices.Clone(systemMountPoints), model.DefaultInputRootAbsolutePath)
 
 // ImageRepository represents a repository for managing container images.
 // It uses Docker to fetch and extract container images for actions.
@@ -137,6 +146,11 @@ func (r *ImageRepository) FetchImage(containerImage string) (string, error) {
 			return "", fmt.Errorf("failed to wait for command: %w", err)
 		}
 
+		// Pre-create well-known mount points before publishing so actions avoid an extra overlay layer.
+		if err := addMountPointsToImage(tmpImagePath, wellKnownMountPoints); err != nil {
+			slog.Warn("failed to add mount points to container image", "image", containerImage, "path", imagePath, "error", err)
+		}
+
 		// If we got here, we successfully extracted the image, so we can move it to its
 		// final location.
 		if err := os.Rename(tmpImagePath, imagePath); err != nil {
@@ -149,6 +163,37 @@ func (r *ImageRepository) FetchImage(containerImage string) (string, error) {
 		return "", err
 	}
 	return imagePath.(string), nil
+}
+
+// addMountPointsToImage creates missing mountPoints directories (mode 0755)
+// in an unpublished imageDir without modifying existing entries or following
+// symlinks or other non-directories.
+func addMountPointsToImage(imageDir string, mountPoints []string) error {
+	for _, mp := range mountPoints {
+		// Follow mp down the image to the first name that the image lacks,
+		// and skip mp if a non-directory is in the way.
+		names := pathNames(mp)
+		n, err := existingDirs(imageDir, names)
+		if _, ok := errors.AsType[*nonDirError](err); ok {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+
+		// Create the missing directories from the top. Chmod overrides the
+		// umask, which Mkdir applies.
+		for i := n; i < len(names); i++ {
+			dir := filepath.Join(imageDir, filepath.Join(names[:i+1]...))
+			if err := os.Mkdir(dir, 0755); err != nil {
+				return err
+			}
+			if err := os.Chmod(dir, 0755); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // extractTar extracts the given tar archive into the given directory.
