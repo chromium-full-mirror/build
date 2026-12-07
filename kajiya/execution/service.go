@@ -20,7 +20,6 @@ import (
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -134,38 +133,12 @@ func (s *Service) Wait() {
 	s.operations.Wait()
 }
 
-func Metadata(ctx context.Context) (*repb.RequestMetadata, error) {
-	// Extract the "build.bazel.remote.execution.v2.requestmetadata-bin" metadata
-	// and convert it to a string slice for logging.
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		// Metadata is optional, so it's not an error if the request doesn't have any.
-		return nil, nil
-	}
-	bmdStrs, ok := md["build.bazel.remote.execution.v2.requestmetadata-bin"]
-	if !ok {
-		return nil, nil
-	}
-	if len(bmdStrs) != 1 {
-		return nil, fmt.Errorf("expected exactly one 'build.bazel.remote.execution.v2.requestmetadata-bin' metadata entry, got %d", len(bmdStrs))
-	}
-
-	// Unmarshal the metadata from the binary string.
-	bmd := &repb.RequestMetadata{}
-	if err := proto.Unmarshal([]byte(bmdStrs[0]), bmd); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal request metadata: %w", err)
-	}
-
-	// Return the unmarshaled metadata.
-	return bmd, nil
-}
-
 // Execute starts an operation that runs the requested action and streams its
 // progress. The operation keeps running if the client goes away, and the
 // client can reconnect with WaitExecution.
 func (s *Service) Execute(request *repb.ExecuteRequest, executeServer repb.Execution_ExecuteServer) error {
 	// Validate the request before creating an operation for it.
-	if _, err := Metadata(executeServer.Context()); err != nil {
+	if _, err := server.RequestMetadata(executeServer.Context()); err != nil {
 		return status.Errorf(codes.InvalidArgument, "request contained invalid metadata: %v", err)
 	}
 	fn, actionDigest, err := s.config.ResolveDigest(request.DigestFunction, request.ActionDigest)
