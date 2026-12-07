@@ -715,18 +715,19 @@ func (s *Service) BatchUpdateBlobs(ctx context.Context, request *repb.BatchUpdat
 			continue
 		}
 
-		actualDigest, err := s.cas.Put(fn, data)
-		if err != nil {
+		// Check the claimed digest before the Put, so that the CAS never
+		// stores a rejected blob.
+		if actualDigest := fn.FromBytes(data); actualDigest != expectedDigest {
+			r.Status = status.Newf(codes.InvalidArgument, "digest does not match data (expected %s, actual %s)", expectedDigest, actualDigest).Proto()
+			continue
+		}
+
+		// Store the blob without hashing it a second time.
+		if err := s.cas.putVerified(fn, expectedDigest, data); err != nil {
 			// Log the failure, which the client sees only in this blob's
 			// status.
 			slog.Error("failed to store blob", "digest", expectedDigest, "error", err)
 			r.Status = status.Newf(codes.Internal, "could not store blob in CAS: %v", err).Proto()
-			continue
-		}
-
-		// Check that the calculated digest matches the data.
-		if actualDigest != expectedDigest {
-			r.Status = status.Newf(codes.InvalidArgument, "digest does not match data (expected %s, actual %s)", expectedDigest, actualDigest).Proto()
 			continue
 		}
 

@@ -368,6 +368,11 @@ func (c *ContentAddressableStorage) Get(fn digest.Function, d digest.Digest) ([]
 // digest.
 func (c *ContentAddressableStorage) Put(fn digest.Function, data []byte) (digest.Digest, error) {
 	d := fn.FromBytes(data)
+	return d, c.putVerified(fn, d, data)
+}
+
+// putVerified stores data in the CAS under its already-verified digest d.
+func (c *ContentAddressableStorage) putVerified(fn digest.Function, d digest.Digest, data []byte) error {
 	_, err, _ := c.putSyncer.Do(DigestKey(fn, d), func() (any, error) {
 		// If the file is already in the CAS, we're done.
 		if c.Has(fn, d) {
@@ -377,7 +382,7 @@ func (c *ContentAddressableStorage) Put(fn digest.Function, data []byte) (digest
 		// Add the file to the CAS.
 		return nil, fileio.WriteFile(c.Path(fn, d), data, 0o644)
 	})
-	return d, err
+	return err
 }
 
 // Adopt moves a file from the given path into the CAS.

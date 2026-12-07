@@ -1768,3 +1768,44 @@ func TestBatchSizeLimitRejectsNegativeAndOverflow(t *testing.T) {
 		})
 	}
 }
+
+// TestBatchUpdateBlobs_DigestMismatchNotStored verifies that BatchUpdateBlobs
+// stores a blob whose data doesn't match its digest under neither the claimed
+// digest nor the digest of its data.
+func TestBatchUpdateBlobs_DigestMismatchNotStored(t *testing.T) {
+	// Start a CAS server.
+	ctx := t.Context()
+	_, casClient := setupTest(ctx, t, server.Config{})
+
+	// Upload data under the digest of other data.
+	data, dataDigest := randomBlob(t, 100)
+	_, claimedDigest := randomBlob(t, 100)
+	resp, err := casClient.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{
+		Requests: []*repb.BatchUpdateBlobsRequest_Request{{Digest: claimedDigest, Data: data}},
+	})
+	if err != nil {
+		t.Fatalf("BatchUpdateBlobs: %v", err)
+	}
+	if got, want := codes.Code(resp.Responses[0].Status.GetCode()), codes.InvalidArgument; got != want {
+		t.Fatalf("BatchUpdateBlobs: status = %v, want %v", got, want)
+	}
+
+	// Check that the CAS has neither digest.
+	for _, tc := range []struct {
+		name   string
+		digest *repb.Digest
+	}{
+		{name: "claimed_digest", digest: claimedDigest},
+		{name: "data_digest", digest: dataDigest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readResp, err := casClient.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{Digests: []*repb.Digest{tc.digest}})
+			if err != nil {
+				t.Fatalf("BatchReadBlobs: %v", err)
+			}
+			if got, want := codes.Code(readResp.Responses[0].Status.GetCode()), codes.NotFound; got != want {
+				t.Errorf("BatchReadBlobs: status = %v, want %v", got, want)
+			}
+		})
+	}
+}
