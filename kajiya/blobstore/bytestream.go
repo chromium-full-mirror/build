@@ -287,7 +287,7 @@ func (s *Service) Read(request *bspb.ReadRequest, server bspb.ByteStream_ReadSer
 	}
 	defer func() {
 		if e := f.Close(); e != nil && err == nil {
-			err = status.Errorf(codes.Internal, "failed to close file: %v", err)
+			err = status.Errorf(codes.Internal, "failed to close file: %v", e)
 		}
 	}()
 
@@ -297,7 +297,7 @@ func (s *Service) Read(request *bspb.ReadRequest, server bspb.ByteStream_ReadSer
 	bufw.Reset(rrw)
 	defer func() {
 		if e := bufw.Flush(); e != nil && err == nil {
-			err = status.Errorf(codes.Internal, "failed to flush buffer: %v", err)
+			err = status.Errorf(codes.Internal, "failed to flush buffer: %v", e)
 		}
 		bufw.Reset(nil)
 		s.bufWriterPool.Put(bufw)
@@ -309,7 +309,7 @@ func (s *Service) Read(request *bspb.ReadRequest, server bspb.ByteStream_ReadSer
 		encoder.Reset(bufw)
 		defer func() {
 			if e := encoder.Close(); e != nil && err == nil {
-				err = status.Errorf(codes.Internal, "failed to close encoder: %v", err)
+				err = status.Errorf(codes.Internal, "failed to close encoder: %v", e)
 			}
 			s.encoderPool.Put(encoder)
 		}()
