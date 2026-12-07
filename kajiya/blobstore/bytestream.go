@@ -284,7 +284,7 @@ func (s *Service) Read(request *bspb.ReadRequest, server bspb.ByteStream_ReadSer
 		return status.Error(codes.OutOfRange, "offset is greater than the size of the file")
 	}
 	if shouldCompress && request.ReadLimit != 0 {
-		return status.Error(codes.OutOfRange, "limit must be zero when reading compressed blob")
+		return status.Error(codes.InvalidArgument, "limit must be zero when reading compressed blob")
 	}
 
 	// Hide a blob that isn't present in the client's view, even if the CAS

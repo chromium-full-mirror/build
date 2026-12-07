@@ -603,6 +603,72 @@ func TestReadWriteZstd(t *testing.T) {
 	}
 }
 
+// TestReadLimit checks how ByteStream.Read applies read_offset and read_limit
+// to plain and compressed reads.
+func TestReadLimit(t *testing.T) {
+	// Store a blob to read.
+	ctx := t.Context()
+	client, casClient := setupTest(ctx, t, server.Config{})
+	blob := []byte("0123456789")
+	d := putBlob(ctx, t, casClient, blob)
+
+	for _, tc := range []struct {
+		name       string
+		compressed bool
+		offset     int64
+		limit      int64
+		wantCode   codes.Code
+		wantData   string
+	}{
+		{name: "within_blob", offset: 2, limit: 3, wantData: "234"},
+		{name: "compressed_with_limit", compressed: true, limit: 3, wantCode: codes.InvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Read the blob.
+			resourceName := fmt.Sprintf("test-instance/blobs/%s/%d", d.Hash, d.SizeBytes)
+			if tc.compressed {
+				resourceName = fmt.Sprintf("test-instance/compressed-blobs/zstd/%s/%d", d.Hash, d.SizeBytes)
+			}
+			stream, err := client.Read(ctx, &bspb.ReadRequest{
+				ResourceName: resourceName,
+				ReadOffset:   tc.offset,
+				ReadLimit:    tc.limit,
+			})
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			var buf bytes.Buffer
+			for {
+				resp, err := stream.Recv()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					if got, want := status.Code(err), tc.wantCode; got != want {
+						t.Fatalf("Read: code = %v, want %v (err: %v)", got, want, err)
+					}
+					return
+				}
+				buf.Write(resp.Data)
+			}
+
+			// Check that it returned the expected bytes.
+			if tc.wantCode != codes.OK {
+				t.Fatalf("Read succeeded, want code %v", tc.wantCode)
+			}
+			data := buf.Bytes()
+			if tc.compressed {
+				if data, err = decoder.DecodeAll(data, nil); err != nil {
+					t.Fatalf("DecodeAll: %v", err)
+				}
+			}
+			if got, want := string(data), tc.wantData; got != want {
+				t.Errorf("Read = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // TestZstdUploadAroundFreshDecoderThreshold checks that zstd-compressed
 // uploads over ByteStream and BatchUpdateBlobs store the blob for sizes just
 // below and at freshDecoderThreshold, which decode with a pooled and a new

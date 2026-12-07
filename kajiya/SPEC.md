@@ -182,10 +182,8 @@ Kajiya differs from REAPI in these places without a reason:
 
 - `supported_batch_update_compressors` is empty, although `BatchUpdateBlobs`
   accepts zstd.
-- `ByteStream.Read` of a compressed blob with a non-zero `read_limit` fails
-  with `OUT_OF_RANGE` instead of `INVALID_ARGUMENT`. An uncompressed read whose
-  `read_limit` exceeds the rest of the blob fails with `INTERNAL` instead of
-  returning the rest.
+- An uncompressed `ByteStream.Read` whose `read_limit` exceeds the rest of the
+  blob fails with `INTERNAL` instead of returning the rest.
 - `BatchReadBlobs` fails the whole call when one digest is malformed, instead
   of reporting it in that blob's status.
 - `ByteStream.Write` fails a compressed upload that decompresses to more than
