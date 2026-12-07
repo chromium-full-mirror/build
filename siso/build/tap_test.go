@@ -1145,7 +1145,7 @@ func TestTapCanonicalizeCmd_ClearsTreeInputs(t *testing.T) {
 		t.Fatalf("matchInputRoot(initial) = %v; want nil", err)
 	}
 	slices.Sort(inputs)
-	wantInputs := []string{
+	wantInputs := []path.Path{
 		"out/siso",
 		"src/foo.cc",
 		"sysroot/include/extra.inc",

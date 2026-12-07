@@ -38,7 +38,7 @@ type dirSpecKey struct {
 type dirSpec struct {
 	// names is the slash-separated path of every entry: the files, then
 	// the directories, then the symlinks, each in Directory order.
-	names []string
+	names []path.Path
 
 	// nfiles is the number of files; names[:nfiles] are their paths.
 	nfiles int
@@ -54,18 +54,18 @@ type dirSpec struct {
 
 func newDirSpec(root, dname string, dir *rpb.Directory) *dirSpec {
 	s := &dirSpec{
-		names:   make([]string, 0, len(dir.Files)+len(dir.Directories)+len(dir.Symlinks)),
+		names:   make([]path.Path, 0, len(dir.Files)+len(dir.Directories)+len(dir.Symlinks)),
 		nfiles:  len(dir.Files),
 		fulldir: string(path.JoinRoot(root, path.Path(dname))),
 	}
 	for _, file := range dir.Files {
-		s.names = append(s.names, filepath.ToSlash(filepath.Join(dname, file.Name)))
+		s.names = append(s.names, path.Path(filepath.ToSlash(filepath.Join(dname, file.Name))))
 	}
 	for _, subdir := range dir.Directories {
-		s.names = append(s.names, filepath.ToSlash(filepath.Join(dname, subdir.Name)))
+		s.names = append(s.names, path.Path(filepath.ToSlash(filepath.Join(dname, subdir.Name))))
 	}
 	for _, symlink := range dir.Symlinks {
-		s.names = append(s.names, filepath.ToSlash(filepath.Join(dname, symlink.Name)))
+		s.names = append(s.names, path.Path(filepath.ToSlash(filepath.Join(dname, symlink.Name))))
 	}
 	if len(dir.Symlinks) == 0 {
 		s.children = make([]hashfs.DirChild, 0, len(dir.Files)+len(dir.Directories))

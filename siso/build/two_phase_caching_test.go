@@ -36,7 +36,7 @@ func TestMatchInputRoot(t *testing.T) {
 		name       string
 		setup      func(*testing.T, string) []merkletree.Entry
 		wantErr    bool
-		wantInputs []string
+		wantInputs []path.Path
 	}{
 		{
 			// Symlink pointing to a directory when directory is expected (b/527756492 fix).
@@ -69,7 +69,7 @@ func TestMatchInputRoot(t *testing.T) {
 					},
 				}
 			},
-			wantInputs: []string{
+			wantInputs: []path.Path{
 				"prebuilts/clang-tools/linux-x86/clang-headers/stddef.h",
 			},
 		},
@@ -126,7 +126,7 @@ func TestMatchInputRoot(t *testing.T) {
 					},
 				}
 			},
-			wantInputs: []string{
+			wantInputs: []path.Path{
 				"prebuilts/clang-tools/linux-x86/clang-headers/stddef.h",
 			},
 		},
@@ -196,7 +196,7 @@ func TestMatchInputRoot(t *testing.T) {
 					},
 				}
 			},
-			wantInputs: []string{
+			wantInputs: []path.Path{
 				"bin/toybox",
 				"lib64",
 			},
@@ -226,7 +226,7 @@ func TestMatchInputRoot(t *testing.T) {
 					},
 				}
 			},
-			wantInputs: []string{
+			wantInputs: []path.Path{
 				"a/c/f",
 				"a/b/empty",
 				"a/empty",
@@ -490,7 +490,7 @@ func TestMatchInputRootAfterChange(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s matchInputRoot: %v; want nil", walk, err)
 				}
-				if diff := cmp.Diff([]string{"a/f", "a/b/g"}, inputs); diff != "" {
+				if diff := cmp.Diff([]path.Path{"a/f", "a/b/g"}, inputs); diff != "" {
 					t.Errorf("%s matchInputRoot: inputs -want +got:\n%s", walk, diff)
 				}
 			}

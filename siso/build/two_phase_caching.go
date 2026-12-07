@@ -205,7 +205,7 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 			step.cmd.SetActionDigest(actionMsg.Digest())
 		}
 		// use the same inputs, outputs as action.
-		step.cmd.Inputs = path.Paths(inputs)
+		step.cmd.Inputs = inputs
 		// if outputs returned matchAction is nil, it means
 		// it matches by digest, so no need to modify step.cmd outputs
 		if outputs != nil {
@@ -239,7 +239,7 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 }
 
 // matchAction checks whether action matches step.
-func (rt reapiTwoPhaseCaching) matchAction(ctx context.Context, step *Step, action *rpb.Action, localDigest digest.Digest) (inputs []string, outputs *matchedOutputs, retErr error) {
+func (rt reapiTwoPhaseCaching) matchAction(ctx context.Context, step *Step, action *rpb.Action, localDigest digest.Digest) (inputs []path.Path, outputs *matchedOutputs, retErr error) {
 	ctx, span := trace.NewSpan(ctx, "twophasecaching-match-action")
 	defer span.Close(nil)
 	if !slices.Equal(action.GetSalt(), step.cmd.ActionSalt) {
@@ -344,12 +344,12 @@ func matchOutputs(cmd *execute.Cmd, cmdFiles, cmdDirs []string) (*matchedOutputs
 	return m, nil
 }
 
-func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDigest digest.Digest) ([]string, error) {
+func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDigest digest.Digest) ([]path.Path, error) {
 	ctx, span := trace.NewSpan(ctx, "twophasecaching-match-input-root")
 	defer span.Close(nil)
 	// Collect the inputs per directory and flatten them once at the end.
-	var segs [][]string
-	var loose, emptyDirs []string
+	var segs [][]path.Path
+	var loose, emptyDirs []path.Path
 	err := rt.b.reapiclient.WalkDir(ctx, inputRootDigest, func(dname string, dd digest.Digest, dir *rpb.Directory) error {
 		if log.V(2) {
 			clog.Infof(ctx, "walkdir dir %q: %v", dname, dir)
@@ -360,7 +360,7 @@ func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDige
 			// and that callback verified that it exists locally as a
 			// directory. The root has no parent and is not an input.
 			if dname != "" {
-				emptyDirs = append(emptyDirs, dname)
+				emptyDirs = append(emptyDirs, path.Path(dname))
 			}
 			return nil
 		}
@@ -373,11 +373,11 @@ func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDige
 			return nil
 		}
 		names := spec.names
-		m := make(map[string]merkletree.Entry, len(names))
+		m := make(map[path.Path]merkletree.Entry, len(names))
 		i := 0
 		for _, file := range dir.Files {
 			m[names[i]] = merkletree.Entry{
-				Name:         path.Path(names[i]),
+				Name:         names[i],
 				Data:         blob.NewData(nil, digest.FromProto(file.Digest)),
 				IsExecutable: file.IsExecutable,
 			}
@@ -385,13 +385,13 @@ func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDige
 		}
 		for range dir.Directories {
 			m[names[i]] = merkletree.Entry{
-				Name: path.Path(names[i]),
+				Name: names[i],
 			}
 			i++
 		}
 		for _, symlink := range dir.Symlinks {
 			m[names[i]] = merkletree.Entry{
-				Name:   path.Path(names[i]),
+				Name:   names[i],
 				Target: symlink.Target,
 			}
 			i++
@@ -400,7 +400,7 @@ func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDige
 			clog.Infof(ctx, "walkdir check %q", names)
 		}
 		// entries from workspace root to get symlink correctly.
-		ents, err := rt.b.hashFS.Entries(ctx, rt.b.path.WorkspaceRoot, path.Paths(names))
+		ents, err := rt.b.hashFS.Entries(ctx, rt.b.path.WorkspaceRoot, names)
 		if err != nil {
 			return fmt.Errorf("entries: %w", err)
 		}
@@ -412,7 +412,7 @@ func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDige
 		}
 		lo := len(loose)
 		for _, ent := range ents {
-			e, ok := m[string(ent.Name)]
+			e, ok := m[ent.Name]
 			if !ok {
 				return fmt.Errorf("missing %q in %q", ent.Name, dname)
 			}
@@ -424,7 +424,7 @@ func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDige
 				if ent.IsExecutable != e.IsExecutable {
 					return fmt.Errorf("mismatch %q in %q: is_executable local:%t != want:%t", ent.Name, dname, ent.IsExecutable, e.IsExecutable)
 				}
-				loose = append(loose, string(e.Name))
+				loose = append(loose, e.Name)
 				continue
 			}
 			if e.Target != "" {
@@ -432,7 +432,7 @@ func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDige
 				if ent.Target != e.Target {
 					return fmt.Errorf("mismatch %q in %q: target local:%q != want:%q", ent.Name, dname, ent.Target, e.Target)
 				}
-				loose = append(loose, string(e.Name))
+				loose = append(loose, e.Name)
 				continue
 			}
 			// want dir

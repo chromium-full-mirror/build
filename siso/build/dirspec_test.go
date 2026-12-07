@@ -16,6 +16,7 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/hashfs"
+	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/sync/clockcache"
 )
 
@@ -29,7 +30,7 @@ func TestDirSpec(t *testing.T) {
 	b := &Builder{path: NewPath("/ws", "out")}
 
 	spec := b.dirSpec("a/b", dd, dir)
-	want := []string{"a/b/f", "a/b/g", "a/b/d", "a/b/s"}
+	want := []path.Path{"a/b/f", "a/b/g", "a/b/d", "a/b/s"}
 	if diff := cmp.Diff(want, spec.names); diff != "" {
 		t.Errorf("dirSpec(%q).names diff -want +got:\n%s", "a/b", diff)
 	}
@@ -41,7 +42,7 @@ func TestDirSpec(t *testing.T) {
 	}
 
 	root := b.dirSpec("", dd, dir)
-	if diff := cmp.Diff([]string{"f", "g", "d", "s"}, root.names); diff != "" {
+	if diff := cmp.Diff([]path.Path{"f", "g", "d", "s"}, root.names); diff != "" {
 		t.Errorf("dirSpec(%q).names diff -want +got:\n%s", "", diff)
 	}
 
@@ -73,7 +74,7 @@ func TestNewDirSpecMatchDir(t *testing.T) {
 				Symlinks:    []*rpb.SymlinkNode{{Name: "s", Target: "f"}},
 			},
 			want: &dirSpec{
-				names:   []string{"a/b/f", "a/b/d", "a/b/s"},
+				names:   []path.Path{"a/b/f", "a/b/d", "a/b/s"},
 				nfiles:  1,
 				fulldir: "/ws/a/b",
 			},
@@ -86,7 +87,7 @@ func TestNewDirSpecMatchDir(t *testing.T) {
 				Directories: []*rpb.DirectoryNode{{Name: "d"}},
 			},
 			want: &dirSpec{
-				names:   []string{"f", "d"},
+				names:   []path.Path{"f", "d"},
 				nfiles:  1,
 				fulldir: "/ws",
 				children: []hashfs.DirChild{
