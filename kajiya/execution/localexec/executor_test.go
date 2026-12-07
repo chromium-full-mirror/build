@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -262,6 +263,51 @@ func TestExecuteRecordsResourceUsage(t *testing.T) {
 				t.Errorf("MaxRSSBytes = %d, want > 0", got)
 			}
 		})
+	}
+}
+
+// TestExecuteDropsInheritedCapabilities checks that an action runs with empty
+// inheritable, permitted, effective, and ambient capability sets and no_new_privs.
+func TestExecuteDropsInheritedCapabilities(t *testing.T) {
+	localexec.SkipUnlessNsjailWorks(t)
+
+	// Run an action that prints its process status.
+	cas := newTestCAS(t)
+	executor := newTestExecutor(t, cas, time.Hour)
+	action := loadAction(t, cas, putCommandAction(t, cas, []string{"/bin/cat", "/proc/self/status"}, nil))
+	ar, err := executor.Execute(action)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	d, err := digest.SHA256.FromProto(ar.GetStdoutDigest())
+	if err != nil {
+		t.Fatalf("stdout digest %v: %v", ar.GetStdoutDigest(), err)
+	}
+	status, err := cas.Get(digest.SHA256, d)
+	if err != nil {
+		t.Fatalf("cas.Get: %v", err)
+	}
+
+	// Check its capability sets and no_new_privs.
+	// CapBnd is omitted: older nsjail builds only clear compile-time bounding bits,
+	// and NoNewPrivs=1 with empty Inh/Prm/Eff/Amb prevents gaining capabilities.
+	want := map[string]string{
+		"CapInh":     "0000000000000000",
+		"CapPrm":     "0000000000000000",
+		"CapEff":     "0000000000000000",
+		"CapAmb":     "0000000000000000",
+		"NoNewPrivs": "1",
+	}
+	got := make(map[string]string)
+	for line := range strings.Lines(string(status)) {
+		if name, value, ok := strings.Cut(line, ":"); ok {
+			if _, ok := want[name]; ok {
+				got[name] = strings.TrimSpace(value)
+			}
+		}
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("action's /proc/self/status mismatch (-want +got):\n%s", diff)
 	}
 }
 

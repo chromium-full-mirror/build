@@ -57,6 +57,27 @@ To disable NUMA-aware action scheduling:
 ./kajiya -action_numa_scheduling=false
 ```
 
+## Privileges
+
+Kajiya needs no capabilities. With the `fuse` sandbox strategy, it mounts its
+CAS filesystem through the setuid `fusermount3` helper, which fails if Kajiya
+runs with `no_new_privs`. A systemd service that runs Kajiya must thus not set
+`NoNewPrivileges=` or any setting that implies it, such as `DynamicUser=`. The
+kernel accepts a seccomp filter only from a process that has `no_new_privs` or
+`CAP_SYS_ADMIN`, and the user's service manager lacks `CAP_SYS_ADMIN`. In a
+user service, settings that make systemd install a seccomp filter, such as
+`SystemCallFilter=`, `RestrictAddressFamilies=`, `RestrictSUIDSGID=`, or
+`LockPersonality=`, thus imply `no_new_privs` too.
+
+Don't grant Kajiya `CAP_SYS_ADMIN` instead. Kajiya would then call `mount(2)`
+itself, which only saves starting the helper once, and an ambient capability
+would pass on to the processes that Kajiya starts outside of nsjail.
+
+Actions get no capabilities from Kajiya. nsjail runs each action in a new user
+namespace, and as Kajiya passes neither `--keep_caps` nor `--cap`, nsjail
+clears the action's inheritable, permitted, effective, and ambient capability
+sets and sets `no_new_privs` before the action's command starts.
+
 ## Network emulation
 
 As part of evaluating the performance of remote execution, it's important
