@@ -115,6 +115,10 @@ type fakeUpstream struct {
 	// without mu held, and may block.
 	executeOps func(call int64, req *repb.ExecuteRequest) []*longrunningpb.Operation
 
+	// executeErr, if non-nil, returns the error that fails the call-th
+	// Execute call before it sends any operation, or nil to go on.
+	executeErr func(call int64) error
+
 	// holdExecuteStream makes Execute keep the stream open after its last
 	// operation, until the client cancels it.
 	holdExecuteStream bool
@@ -486,10 +490,10 @@ func (f *fakeUpstream) Write(stream bspb.ByteStream_WriteServer) error {
 	return stream.SendAndClose(&bspb.WriteResponse{CommittedSize: d.SizeBytes})
 }
 
-// Execute implements repb.ExecutionServer. It sends the operations that
-// executeOps returns, by default a single Done operation whose result
-// references outputDigest, and keeps the stream open afterwards if
-// holdExecuteStream is set.
+// Execute implements repb.ExecutionServer. Unless executeErr fails the call, it
+// streams the operations that executeOps returns, or by default a single Done
+// operation whose result references outputDigest. It keeps the stream open
+// afterwards if holdExecuteStream is set.
 func (f *fakeUpstream) Execute(req *repb.ExecuteRequest, stream repb.Execution_ExecuteServer) error {
 	call := f.executeCalls.Add(1)
 	if err := checkInstance(req.InstanceName); err != nil {
@@ -501,7 +505,15 @@ func (f *fakeUpstream) Execute(req *repb.ExecuteRequest, stream repb.Execution_E
 	f.lastExecuteSkipCacheLookup = req.SkipCacheLookup
 	f.lastExecuteFn = req.DigestFunction
 	executeOps := f.executeOps
+	executeErr := f.executeErr
 	f.mu.Unlock()
+
+	// Fail the call if asked to.
+	if executeErr != nil {
+		if err := executeErr(call); err != nil {
+			return err
+		}
+	}
 
 	// Pick the operations.
 	var ops []*longrunningpb.Operation

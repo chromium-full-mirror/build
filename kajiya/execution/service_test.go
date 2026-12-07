@@ -12,21 +12,27 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 	"uuid"
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
+	"go.chromium.org/build/kajiya/actioncache"
 	"go.chromium.org/build/kajiya/blobstore"
 	"go.chromium.org/build/kajiya/execution/model"
 	"go.chromium.org/build/kajiya/server"
@@ -190,59 +196,531 @@ func TestExecuteSkipCacheLookupDoesNotMerge(t *testing.T) {
 	}
 }
 
-// TestExecuteRespectsMaxParallelism checks that the service runs at most as
-// many actions at once as the executor's MaxParallelism allows, and runs the
-// queued ones once the running ones finish.
-func TestExecuteRespectsMaxParallelism(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		// Start a service whose executor allows two executions at once and
-		// blocks every execution until released.
-		const numActions = 5
-		exec := &gatedExecutor{
-			entered: make(chan *model.Action, numActions),
-			release: make(chan struct{}),
-		}
-		client, cas := startTestService(t, exec)
-		release := sync.OnceFunc(func() { close(exec.release) })
-		t.Cleanup(release)
+// TestNewOperationStage checks that an operation starts in CACHE_CHECK only
+// if the service looks the action up in the action cache, and that
+// GetOperation finds it right away. It checks the operation before it runs,
+// because a stream's first message may already show a later stage.
+func TestNewOperationStage(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		actionCache     bool
+		skipCacheLookup bool
+		want            repb.ExecutionStage_Value
+	}{
+		{name: "no_action_cache", want: repb.ExecutionStage_QUEUED},
+		{name: "cache_lookup", actionCache: true, want: repb.ExecutionStage_CACHE_CHECK},
+		{name: "skip_cache_lookup", actionCache: true, skipCacheLookup: true, want: repb.ExecutionStage_QUEUED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Create a service with or without an action cache.
+			cas := newTestCAS(t)
+			var ac *actioncache.ActionCache
+			if tc.actionCache {
+				var err error
+				ac, err = actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+				if err != nil {
+					t.Fatalf("actioncache.New: %v", err)
+				}
+			}
+			svc := newTestService(t, &recordingExecutor{}, ac, cas)
 
-		// Start distinct actions, which the service doesn't merge, and wait
-		// until each one runs or waits for a slot.
-		var streams []repb.Execution_ExecuteClient
-		for i := range numActions {
-			stream, err := client.Execute(t.Context(), &repb.ExecuteRequest{
-				ActionDigest: putTrivialAction(t, cas, fmt.Sprint(i)).Proto(),
+			// Create an operation and check its stage.
+			tr, _, err := svc.newOperation(&repb.ExecuteRequest{
+				ActionDigest:    putTrivialAction(t, cas).Proto(),
+				SkipCacheLookup: tc.skipCacheLookup,
 			})
 			if err != nil {
-				t.Fatalf("Execute: %v", err)
+				t.Fatalf("newOperation: %v", err)
 			}
-			streams = append(streams, stream)
+			op, _, _, _ := tr.snapshot()
+			if got, want := stageOf(t, op), tc.want; got != want {
+				t.Errorf("first stage = %v, want %v", got, want)
+			}
+
+			// Check that GetOperation finds it.
+			got, err := svc.GetOperation(t.Context(), &longrunningpb.GetOperationRequest{Name: op.GetName()})
+			if err != nil {
+				t.Fatalf("GetOperation: %v", err)
+			}
+			if got != op {
+				t.Errorf("GetOperation returned %v, want the operation's first message %v", got, op)
+			}
+		})
+	}
+}
+
+// TestExecuteRespectsMaxParallelism checks that the service runs at most as
+// many actions at once as the executor's MaxParallelism allows, and starts a
+// queued action when a running one finishes.
+func TestExecuteRespectsMaxParallelism(t *testing.T) {
+	// Upload distinct actions, which the service doesn't merge.
+	const numActions = 5
+	cas := newTestCAS(t)
+	var reqs []*repb.ExecuteRequest
+	for i := range numActions {
+		reqs = append(reqs, &repb.ExecuteRequest{ActionDigest: putTrivialAction(t, cas, fmt.Sprint(i)).Proto()})
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		// Start every action on a service whose executor allows two at once,
+		// and wait until each operation runs or waits for a slot.
+		exec := newControlledExecutor()
+		exec.maxParallelism = 2
+		svc := newTestService(t, exec, nil, cas)
+		errc := make(chan error, numActions)
+		for _, req := range reqs {
+			go func() { errc <- svc.Execute(req, newFakeOpStream(t.Context())) }()
 		}
 		synctest.Wait()
-		if got, want := len(exec.entered), 2; got != want {
+		if got, want := exec.started.Load(), int32(2); got != want {
 			t.Fatalf("got %d running executor calls, want %d", got, want)
 		}
 
-		// Release the executions, and check that every request completes.
-		release()
-		for _, stream := range streams {
-			var last *longrunningpb.Operation
-			for {
-				op, err := stream.Recv()
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				if err != nil {
-					t.Fatalf("Recv: %v", err)
-				}
-				last = op
-			}
-			if got, want := last.GetDone(), true; got != want {
-				t.Errorf("last operation Done = %t, want %t", got, want)
+		// Finish one action, and check that a queued one takes its slot.
+		exec.releaseOnce(&repb.ActionResult{})
+		synctest.Wait()
+		if got, want := exec.started.Load(), int32(3); got != want {
+			t.Fatalf("got %d executor calls after one finished, want %d", got, want)
+		}
+
+		// Finish the remaining actions.
+		for range numActions - 1 {
+			exec.releaseOnce(&repb.ActionResult{})
+		}
+		for range numActions {
+			if err := <-errc; err != nil {
+				t.Errorf("Execute: %v", err)
 			}
 		}
-		if got, want := len(exec.entered), numActions; got != want {
+		if got, want := exec.started.Load(), int32(numActions); got != want {
 			t.Errorf("got %d executor calls, want %d", got, want)
+		}
+	})
+}
+
+// TestExecuteCancelThenWaitExecution checks that an operation keeps running
+// after its client cancels the Execute stream, and that WaitExecution with the
+// operation name from the stream's first message delivers the result.
+func TestExecuteCancelThenWaitExecution(t *testing.T) {
+	// Start an operation whose action blocks in the executor.
+	exec := newControlledExecutor()
+	client, cas := startTestService(t, exec)
+	actionDigest := putTrivialAction(t, cas)
+	execCtx, execCancel := context.WithCancel(t.Context())
+	stream, err := client.Execute(execCtx, &repb.ExecuteRequest{
+		ActionDigest:    actionDigest.Proto(),
+		SkipCacheLookup: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Read the operation name from the first message, then cancel the stream
+	// and wait for it to end.
+	op, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("first Recv: %v", err)
+	}
+	opName := op.GetName()
+	if opName == "" {
+		t.Fatal("first message has an empty operation name")
+	}
+	execCancel()
+	for {
+		if _, err := stream.Recv(); err != nil {
+			break
+		}
+	}
+
+	// Reconnect with WaitExecution, let the action finish, and check that the
+	// new stream delivers its result.
+	waitStream, err := client.WaitExecution(t.Context(), &repb.WaitExecutionRequest{Name: opName})
+	if err != nil {
+		t.Fatalf("WaitExecution: %v", err)
+	}
+	exec.releaseOnce(&repb.ActionResult{ExitCode: 42, StdoutRaw: []byte("hello")})
+	final := drainToDone(t, waitStream)
+	if got, want := final.GetName(), opName; got != want {
+		t.Errorf("final operation name = %q, want %q", got, want)
+	}
+	result := unwrapResponse(t, final).GetResult()
+	if got, want := result.GetExitCode(), int32(42); got != want {
+		t.Errorf("ExitCode = %d, want %d", got, want)
+	}
+	if got, want := string(result.GetStdoutRaw()), "hello"; got != want {
+		t.Errorf("StdoutRaw = %q, want %q", got, want)
+	}
+}
+
+// TestWaitExecutionUnknownReturnsNotFound checks that WaitExecution reports
+// NotFound for an operation name that the service doesn't know, which tells
+// the client to start over with Execute.
+func TestWaitExecutionUnknownReturnsNotFound(t *testing.T) {
+	// Start a service that knows no operations.
+	client, _ := startTestService(t, newControlledExecutor())
+
+	// Wait for an unknown operation and check the error.
+	stream, err := client.WaitExecution(t.Context(), &repb.WaitExecutionRequest{
+		Name: "operations/does-not-exist",
+	})
+	if err != nil {
+		t.Fatalf("WaitExecution: %v", err)
+	}
+	_, err = stream.Recv()
+	if got, want := status.Code(err), codes.NotFound; got != want {
+		t.Errorf("Recv: code = %v, want %v (err = %v)", got, want, err)
+	}
+}
+
+// TestWaitExecutionConcurrent checks that a WaitExecution stream that attaches
+// while the Execute stream is still open receives the same result.
+func TestWaitExecutionConcurrent(t *testing.T) {
+	// Start an operation whose action blocks in the executor, and read its
+	// name from the first message.
+	exec := newControlledExecutor()
+	client, cas := startTestService(t, exec)
+	actionDigest := putTrivialAction(t, cas)
+	stream1, err := client.Execute(t.Context(), &repb.ExecuteRequest{
+		ActionDigest:    actionDigest.Proto(),
+		SkipCacheLookup: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	op, err := stream1.Recv()
+	if err != nil {
+		t.Fatalf("first Recv: %v", err)
+	}
+
+	// Attach a second stream, and wait until it has received the unfinished
+	// operation.
+	stream2, err := client.WaitExecution(t.Context(), &repb.WaitExecutionRequest{Name: op.GetName()})
+	if err != nil {
+		t.Fatalf("WaitExecution: %v", err)
+	}
+	if op, err := stream2.Recv(); err != nil {
+		t.Fatalf("first WaitExecution Recv: %v", err)
+	} else if op.GetDone() {
+		t.Fatal("WaitExecution's first message is done, want the running operation")
+	}
+
+	// Let the action finish, and check that both streams deliver its result.
+	exec.releaseOnce(&repb.ActionResult{ExitCode: 7})
+	for i, stream := range []opStream{stream1, stream2} {
+		if got, want := unwrapResponse(t, drainToDone(t, stream)).GetResult().GetExitCode(), int32(7); got != want {
+			t.Errorf("stream %d: ExitCode = %d, want %d", i+1, got, want)
+		}
+	}
+}
+
+// TestGetOperationUnknownReturnsNotFound checks that the server serves
+// GetOperation and that it reports NotFound for an operation name that the
+// service doesn't know.
+func TestGetOperationUnknownReturnsNotFound(t *testing.T) {
+	// Start a service that knows no operations.
+	conn, _ := startTestConn(t, newControlledExecutor())
+	ops := longrunningpb.NewOperationsClient(conn)
+
+	// Get an unknown operation and check the error.
+	_, err := ops.GetOperation(t.Context(), &longrunningpb.GetOperationRequest{
+		Name: "operations/does-not-exist",
+	})
+	if got, want := status.Code(err), codes.NotFound; got != want {
+		t.Errorf("GetOperation: code = %v, want %v (err = %v)", got, want, err)
+	}
+}
+
+// TestGetOperationReturnsLatestSnapshot checks that GetOperation returns an
+// unfinished Operation while the action runs, and the finished Operation with
+// the ExecuteResponse once it completed.
+func TestGetOperationReturnsLatestSnapshot(t *testing.T) {
+	// Start an operation whose action blocks in the executor, and read its
+	// name from the first message.
+	exec := newControlledExecutor()
+	conn, cas := startTestConn(t, exec)
+	actionDigest := putTrivialAction(t, cas)
+	execClient := repb.NewExecutionClient(conn)
+	ops := longrunningpb.NewOperationsClient(conn)
+	stream, err := execClient.Execute(t.Context(), &repb.ExecuteRequest{
+		ActionDigest:    actionDigest.Proto(),
+		SkipCacheLookup: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	op, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("first Recv: %v", err)
+	}
+	opName := op.GetName()
+
+	// Check that GetOperation reports the running operation as unfinished.
+	got, err := ops.GetOperation(t.Context(), &longrunningpb.GetOperationRequest{Name: opName})
+	if err != nil {
+		t.Fatalf("GetOperation while running: %v", err)
+	}
+	if got, want := got.GetName(), opName; got != want {
+		t.Errorf("GetOperation while running: name = %q, want %q", got, want)
+	}
+	if got, want := got.GetDone(), false; got != want {
+		t.Errorf("GetOperation while running: Done = %t, want %t", got, want)
+	}
+
+	// Let the action finish, and check that GetOperation reports its result.
+	exec.releaseOnce(&repb.ActionResult{ExitCode: 9})
+	drainToDone(t, stream)
+	got, err = ops.GetOperation(t.Context(), &longrunningpb.GetOperationRequest{Name: opName})
+	if err != nil {
+		t.Fatalf("GetOperation after completion: %v", err)
+	}
+	if got, want := got.GetDone(), true; got != want {
+		t.Errorf("GetOperation after completion: Done = %t, want %t", got, want)
+	}
+	if got, want := unwrapResponse(t, got).GetResult().GetExitCode(), int32(9); got != want {
+		t.Errorf("ExitCode = %d, want %d", got, want)
+	}
+}
+
+// TestGetOperationReportsFailure checks that GetOperation returns the final
+// message of a failed operation that its Execute stream ended with.
+func TestGetOperationReportsFailure(t *testing.T) {
+	// Run an operation whose executor fails, and take the stream's last
+	// message.
+	exec := newControlledExecutor()
+	exec.releaseErr(errors.New("executor failed"))
+	cas := newTestCAS(t)
+	svc := newTestService(t, exec, nil, cas)
+	stream := newFakeOpStream(t.Context())
+	if err := svc.Execute(&repb.ExecuteRequest{ActionDigest: putTrivialAction(t, cas).Proto()}, stream); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var final *longrunningpb.Operation
+	for len(stream.ops) > 0 {
+		final = <-stream.ops
+	}
+	if got, want := executeStatus(t, final).Code(), codes.Internal; got != want {
+		t.Fatalf("stream: ExecuteResponse.status code = %v, want %v", got, want)
+	}
+
+	// Check that GetOperation reports the same message.
+	op, err := svc.GetOperation(t.Context(), &longrunningpb.GetOperationRequest{Name: final.GetName()})
+	if err != nil {
+		t.Fatalf("GetOperation: %v", err)
+	}
+	if !proto.Equal(op, final) {
+		t.Errorf("GetOperation = %v, want the stream's last message %v", op, final)
+	}
+	if got, want := stageOf(t, op), repb.ExecutionStage_COMPLETED; got != want {
+		t.Errorf("stage = %v, want %v", got, want)
+	}
+	if op.GetError() != nil {
+		t.Errorf("Operation.error = %v, want none", op.GetError())
+	}
+}
+
+// TestWaitExecutionAfterFailure checks that the Execute stream of a failed
+// operation, and a later WaitExecution stream, end without an error after a
+// final message whose ExecuteResponse carries the error.
+func TestWaitExecutionAfterFailure(t *testing.T) {
+	// Run an operation whose executor fails.
+	exec := newControlledExecutor()
+	exec.releaseErr(errors.New("executor failed"))
+	client, cas := startTestService(t, exec)
+	stream, err := client.Execute(t.Context(), &repb.ExecuteRequest{
+		ActionDigest:    putTrivialAction(t, cas).Proto(),
+		SkipCacheLookup: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Check how the Execute stream ends, then reconnect with WaitExecution
+	// and check how that stream ends.
+	final := drainToDone(t, stream)
+	waitStream, err := client.WaitExecution(t.Context(), &repb.WaitExecutionRequest{Name: final.GetName()})
+	if err != nil {
+		t.Fatalf("WaitExecution: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		stream opStream
+		final  *longrunningpb.Operation
+	}{
+		{name: "execute", stream: stream, final: final},
+		{name: "wait_execution", stream: waitStream, final: drainToDone(t, waitStream)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := executeStatus(t, tc.final)
+			if got, want := st.Code(), codes.Internal; got != want {
+				t.Errorf("ExecuteResponse.status code = %v, want %v", got, want)
+			}
+			if got, want := st.Message(), "executor failed"; !strings.Contains(got, want) {
+				t.Errorf("ExecuteResponse.status message = %q, want it to contain %q", got, want)
+			}
+			if _, err := tc.stream.Recv(); !errors.Is(err, io.EOF) {
+				t.Errorf("Recv after the done Operation: err = %v, want %v", err, io.EOF)
+			}
+		})
+	}
+}
+
+// TestShutdownFailsQueuedOperations checks that canceling the service's
+// context fails a queued operation with UNAVAILABLE, while an operation that
+// holds an execution slot runs to completion.
+func TestShutdownFailsQueuedOperations(t *testing.T) {
+	// Create a CAS that holds two actions that don't merge.
+	cas := newTestCAS(t)
+	runningAction := putTrivialAction(t, cas, "running")
+	queuedAction := putTrivialAction(t, cas, "queued")
+	synctest.Test(t, func(t *testing.T) {
+		// Create a service with a single execution slot, whose executor
+		// blocks until released.
+		workCtx, shutdown := context.WithCancel(t.Context())
+		exec := newControlledExecutor()
+		svc, err := NewService(workCtx, exec, nil, cas, server.Config{})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		svc.sem = semaphore.NewWeighted(1)
+
+		// Start an operation that takes the slot, then one that waits for
+		// it.
+		runningStream, queuedStream := newFakeOpStream(t.Context()), newFakeOpStream(t.Context())
+		runningErr, queuedErr := make(chan error, 1), make(chan error, 1)
+		go func() {
+			runningErr <- svc.Execute(&repb.ExecuteRequest{ActionDigest: runningAction.Proto()}, runningStream)
+		}()
+		synctest.Wait()
+		go func() {
+			queuedErr <- svc.Execute(&repb.ExecuteRequest{ActionDigest: queuedAction.Proto()}, queuedStream)
+		}()
+		synctest.Wait()
+
+		// Shut down, and check that the waiting operation fails.
+		shutdown()
+		if err := <-queuedErr; err != nil {
+			t.Fatalf("waiting operation: %v", err)
+		}
+		var queuedFinal *longrunningpb.Operation
+		for len(queuedStream.ops) > 0 {
+			queuedFinal = <-queuedStream.ops
+		}
+		if got, want := executeStatus(t, queuedFinal).Code(), codes.Unavailable; got != want {
+			t.Errorf("waiting operation: ExecuteResponse.status code = %v, want %v", got, want)
+		}
+
+		// Let the action that holds the slot finish, and check that its
+		// operation completes with the action's result.
+		exec.releaseOnce(&repb.ActionResult{ExitCode: 5})
+		if err := <-runningErr; err != nil {
+			t.Fatalf("running operation: %v", err)
+		}
+		var final *longrunningpb.Operation
+		for len(runningStream.ops) > 0 {
+			final = <-runningStream.ops
+		}
+		if got, want := unwrapResponse(t, final).GetResult().GetExitCode(), int32(5); got != want {
+			t.Errorf("running operation: ExitCode = %d, want %d", got, want)
+		}
+	})
+}
+
+// TestWaitWaitsForRunningOperations checks that after the service's context
+// is canceled, Wait returns only once a running operation whose client went
+// away has finished, while a queued operation fails right away.
+func TestWaitWaitsForRunningOperations(t *testing.T) {
+	// Create a CAS that holds two actions that don't merge.
+	cas := newTestCAS(t)
+	runningAction := putTrivialAction(t, cas, "running")
+	queuedAction := putTrivialAction(t, cas, "queued")
+	synctest.Test(t, func(t *testing.T) {
+		// Create a service with a single execution slot, whose executor
+		// blocks until released.
+		workCtx, shutdown := context.WithCancel(t.Context())
+		exec := newControlledExecutor()
+		svc, err := NewService(workCtx, exec, nil, cas, server.Config{})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		svc.sem = semaphore.NewWeighted(1)
+
+		// Start an operation that takes the slot and whose client goes away,
+		// then one that waits for the slot.
+		clientCtx, disconnect := context.WithCancel(t.Context())
+		runningErr := make(chan error, 1)
+		go func() {
+			runningErr <- svc.Execute(&repb.ExecuteRequest{ActionDigest: runningAction.Proto()}, newFakeOpStream(clientCtx))
+		}()
+		synctest.Wait()
+		disconnect()
+		if got, want := status.Code(<-runningErr), codes.Canceled; got != want {
+			t.Fatalf("Execute of the running operation: code = %v, want %v", got, want)
+		}
+		queuedErr := make(chan error, 1)
+		go func() {
+			queuedErr <- svc.Execute(&repb.ExecuteRequest{ActionDigest: queuedAction.Proto()}, newFakeOpStream(t.Context()))
+		}()
+		synctest.Wait()
+
+		// Shut down and wait, and check that the waiting operation finished
+		// while Wait still waits for the running one.
+		shutdown()
+		waited := make(chan struct{})
+		go func() {
+			svc.Wait()
+			close(waited)
+		}()
+		synctest.Wait()
+		if err := <-queuedErr; err != nil {
+			t.Errorf("Execute of the waiting operation: %v", err)
+		}
+		select {
+		case <-waited:
+			t.Fatal("Wait returned while an action was running")
+		default:
+		}
+
+		// Let the running action finish, and check that Wait returns.
+		exec.releaseOnce(&repb.ActionResult{})
+		<-waited
+	})
+}
+
+// TestFinishedOperationExpires checks that WaitExecution and GetOperation find
+// a finished operation until completedOpTTL after it finished, and report
+// NotFound afterwards.
+func TestFinishedOperationExpires(t *testing.T) {
+	// Create a CAS that holds the action.
+	cas := newTestCAS(t)
+	actionDigest := putTrivialAction(t, cas)
+	synctest.Test(t, func(t *testing.T) {
+		// Run an operation to completion and wait for its worker to exit.
+		svc := newTestService(t, &recordingExecutor{}, nil, cas)
+		stream := newFakeOpStream(t.Context())
+		if err := svc.Execute(&repb.ExecuteRequest{ActionDigest: actionDigest.Proto()}, stream); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		name := (<-stream.ops).GetName()
+		synctest.Wait()
+
+		// Check that the operation is still found just before completedOpTTL
+		// has passed.
+		time.Sleep(completedOpTTL - time.Nanosecond)
+		synctest.Wait()
+		if _, err := svc.GetOperation(t.Context(), &longrunningpb.GetOperationRequest{Name: name}); err != nil {
+			t.Fatalf("GetOperation before expiry: %v", err)
+		}
+
+		// Check that it is gone once completedOpTTL has passed.
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		_, err := svc.GetOperation(t.Context(), &longrunningpb.GetOperationRequest{Name: name})
+		if got, want := status.Code(err), codes.NotFound; got != want {
+			t.Errorf("GetOperation after expiry: code = %v, want %v (err = %v)", got, want, err)
+		}
+		err = svc.WaitExecution(&repb.WaitExecutionRequest{Name: name}, newFakeOpStream(t.Context()))
+		if got, want := status.Code(err), codes.NotFound; got != want {
+			t.Errorf("WaitExecution after expiry: code = %v, want %v (err = %v)", got, want, err)
 		}
 	})
 }
@@ -257,19 +735,24 @@ const testBufSize = 4 * 1024 * 1024
 // ends.
 func startTestService(t *testing.T, exec ExecutorInterface) (repb.ExecutionClient, *blobstore.ContentAddressableStorage) {
 	t.Helper()
+	conn, cas := startTestConn(t, exec)
+	return repb.NewExecutionClient(conn), cas
+}
 
-	// Create the CAS.
-	cas, err := blobstore.New(t.Context(), filepath.Join(t.TempDir(), "cas"))
-	if err != nil {
-		t.Fatalf("blobstore.New: %v", err)
-	}
+// startTestConn is like startTestService but returns the client connection,
+// for tests that also need a client of the Operations service.
+func startTestConn(t *testing.T, exec ExecutorInterface) (*grpc.ClientConn, *blobstore.ContentAddressableStorage) {
+	t.Helper()
 
-	// Serve the Execution service on an in-memory listener.
+	// Serve the services on an in-memory listener.
+	cas := newTestCAS(t)
 	lis := bufconn.Listen(testBufSize)
 	srv := grpc.NewServer()
-	if err := Register(srv, exec, nil, cas, server.Config{}); err != nil {
-		t.Fatalf("Register: %v", err)
+	svc, err := NewService(t.Context(), exec, nil, cas, server.Config{})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
 	}
+	svc.Register(srv)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(func() { srv.Stop(); _ = lis.Close() })
 
@@ -285,7 +768,54 @@ func startTestService(t *testing.T, exec ExecutorInterface) (repb.ExecutionClien
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 
-	return repb.NewExecutionClient(conn), cas
+	return conn, cas
+}
+
+// newTestCAS returns an empty CAS in a temporary directory.
+func newTestCAS(t *testing.T) *blobstore.ContentAddressableStorage {
+	t.Helper()
+	cas, err := blobstore.New(t.Context(), filepath.Join(t.TempDir(), "cas"))
+	if err != nil {
+		t.Fatalf("blobstore.New: %v", err)
+	}
+	return cas
+}
+
+// newTestService returns a Service for exec, ac and cas, without serving it.
+// Its operations wait for an execution slot under t.Context().
+func newTestService(t *testing.T, exec ExecutorInterface, ac *actioncache.ActionCache, cas *blobstore.ContentAddressableStorage) *Service {
+	t.Helper()
+	svc, err := NewService(t.Context(), exec, ac, cas, server.Config{})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	return svc
+}
+
+// fakeOpStream is the server side of an Execute or WaitExecution stream. It
+// delivers every Operation message sent on it to ops. Of the grpc.ServerStream
+// methods, only Context is implemented.
+type fakeOpStream struct {
+	grpc.ServerStream
+	ctx context.Context
+	ops chan *longrunningpb.Operation
+}
+
+// newFakeOpStream returns a fakeOpStream with context ctx. Its ops channel
+// buffers more messages than one operation sends.
+func newFakeOpStream(ctx context.Context) *fakeOpStream {
+	return &fakeOpStream{ctx: ctx, ops: make(chan *longrunningpb.Operation, 16)}
+}
+
+// Context returns the stream's context.
+func (f *fakeOpStream) Context() context.Context {
+	return f.ctx
+}
+
+// Send delivers op to f.ops.
+func (f *fakeOpStream) Send(op *longrunningpb.Operation) error {
+	f.ops <- op
+	return nil
 }
 
 // putTrivialAction uploads the smallest Action that model.LoadAction accepts,
@@ -376,4 +906,112 @@ func (g *gatedExecutor) waitEntered(t *testing.T) *model.Action {
 		t.Fatal("no Execute call started within 10 seconds")
 		return nil
 	}
+}
+
+// controlledExecutor is an ExecutorInterface whose Execute calls block until
+// the test releases them, one call per releaseOnce or releaseErr.
+type controlledExecutor struct {
+	releases chan execResult
+
+	// maxParallelism is what MaxParallelism returns. The zero value means no
+	// limit.
+	maxParallelism int
+
+	// started counts the Execute calls so far, including blocked ones.
+	started atomic.Int32
+}
+
+// execResult is the result that a released Execute call returns.
+type execResult struct {
+	ar  *repb.ActionResult
+	err error
+}
+
+// newControlledExecutor returns a controlledExecutor that buffers one
+// release, so a test can release a call before it starts.
+func newControlledExecutor() *controlledExecutor {
+	return &controlledExecutor{releases: make(chan execResult, 1)}
+}
+
+// MaxParallelism returns c.maxParallelism.
+func (c *controlledExecutor) MaxParallelism() int {
+	return c.maxParallelism
+}
+
+// Execute blocks until the next release and returns its result.
+func (c *controlledExecutor) Execute(*model.Action) (*repb.ActionResult, error) {
+	c.started.Add(1)
+	r := <-c.releases
+	return r.ar, r.err
+}
+
+// releaseOnce lets one Execute call return ar.
+func (c *controlledExecutor) releaseOnce(ar *repb.ActionResult) {
+	c.releases <- execResult{ar: ar}
+}
+
+// releaseErr lets one Execute call fail with err.
+func (c *controlledExecutor) releaseErr(err error) {
+	c.releases <- execResult{err: err}
+}
+
+// opStream is the client side of an Execute or WaitExecution stream.
+type opStream interface {
+	Recv() (*longrunningpb.Operation, error)
+}
+
+// drainToDone receives from stream until it gets a finished Operation and
+// returns it. It fails the test if the stream ends first.
+func drainToDone(t *testing.T, stream opStream) *longrunningpb.Operation {
+	t.Helper()
+	for {
+		op, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("stream ended before the operation finished: %v", err)
+		}
+		if op.GetDone() {
+			return op
+		}
+	}
+}
+
+// unwrapResponse returns the ExecuteResponse of a finished Operation. It fails
+// the test unless the response has a result.
+func unwrapResponse(t *testing.T, op *longrunningpb.Operation) *repb.ExecuteResponse {
+	t.Helper()
+	if op.GetResponse() == nil {
+		t.Fatalf("finished Operation has no response (error = %v)", op.GetError())
+	}
+	var resp repb.ExecuteResponse
+	if err := op.GetResponse().UnmarshalTo(&resp); err != nil {
+		t.Fatalf("unmarshal ExecuteResponse: %v", err)
+	}
+	if resp.GetResult() == nil {
+		t.Fatal("ExecuteResponse has no result")
+	}
+	return &resp
+}
+
+// stageOf returns the execution stage in op's metadata.
+func stageOf(t *testing.T, op *longrunningpb.Operation) repb.ExecutionStage_Value {
+	t.Helper()
+	var md repb.ExecuteOperationMetadata
+	if err := op.GetMetadata().UnmarshalTo(&md); err != nil {
+		t.Fatalf("unmarshal ExecuteOperationMetadata: %v", err)
+	}
+	return md.GetStage()
+}
+
+// executeStatus returns the status of the ExecuteResponse of op, and fails
+// the test unless op is done and carries an ExecuteResponse.
+func executeStatus(t *testing.T, op *longrunningpb.Operation) *status.Status {
+	t.Helper()
+	if !op.GetDone() {
+		t.Fatalf("Operation %q is not done", op.GetName())
+	}
+	var resp repb.ExecuteResponse
+	if err := op.GetResponse().UnmarshalTo(&resp); err != nil {
+		t.Fatalf("unmarshal ExecuteResponse: %v (error = %v)", err, op.GetError())
+	}
+	return status.FromProto(resp.GetStatus())
 }

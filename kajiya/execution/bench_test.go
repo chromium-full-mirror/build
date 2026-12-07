@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
@@ -85,9 +86,11 @@ func BenchmarkExecuteE2E(b *testing.B) {
 					// Start in-memory gRPC server with Execution service (no action cache).
 					lis := bufconn.Listen(benchBufSize)
 					srv := grpc.NewServer()
-					if err := Register(srv, executor, nil, cas, server.Config{}); err != nil {
+					svc, err := NewService(ctx, executor, nil, cas, server.Config{})
+					if err != nil {
 						b.Fatal(err)
 					}
+					svc.Register(srv)
 					go func() { _ = srv.Serve(lis) }()
 					b.Cleanup(func() { srv.Stop(); lis.Close() })
 
@@ -159,6 +162,9 @@ func executeOne(b *testing.B, ctx context.Context, cas *blobstore.ContentAddress
 		}
 		resp := &repb.ExecuteResponse{}
 		if err := op.GetResponse().UnmarshalTo(resp); err != nil {
+			b.Fatal(err)
+		}
+		if err := status.FromProto(resp.GetStatus()).Err(); err != nil {
 			b.Fatal(err)
 		}
 		if resp.Result.ExitCode != 0 {

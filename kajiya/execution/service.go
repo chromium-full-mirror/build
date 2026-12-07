@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"sync"
 	"time"
 	"uuid"
 
@@ -33,9 +34,17 @@ import (
 	"go.chromium.org/build/kajiya/server"
 )
 
-// Service implements the REAPI Execution service.
+// completedOpTTL is how long WaitExecution and GetOperation find an operation
+// after it finished. Clients reconnect within a minute, Siso's default stream
+// timeout, so this leaves room for several failed reconnects.
+const completedOpTTL = 15 * time.Minute
+
+// Service implements the REAPI Execution service and the GetOperation method
+// of google.longrunning.Operations. Operations run detached from the RPCs
+// that start them, so a client can reconnect with WaitExecution.
 type Service struct {
 	repb.UnimplementedExecutionServer
+	longrunningpb.UnimplementedOperationsServer
 
 	executor    ExecutorInterface
 	actionCache *actioncache.ActionCache
@@ -45,6 +54,18 @@ type Service struct {
 
 	// actionDigestDeduper merges multiple parallel requests for the same action.
 	actionDigestDeduper singleflight.Group
+
+	// trackers maps the names ("operations/<uuid>") of running operations and
+	// up to maxCompletedOps recently completed ones to their *opTracker.
+	trackers trackerStore
+
+	// workRoot is the context under which operations wait for an execution
+	// slot; see NewService.
+	workRoot context.Context
+
+	// operations counts the operations whose worker hasn't returned yet; see
+	// Wait.
+	operations sync.WaitGroup
 }
 
 // ExecutorInterface is an interface of Executor.
@@ -52,18 +73,23 @@ type ExecutorInterface interface {
 	Execute(*model.Action) (*repb.ActionResult, error)
 
 	// MaxParallelism returns the maximum number of Execute calls that may
-	// run at once, or a value <= 0 for no limit. Register calls it once.
+	// run at once, or a value <= 0 for no limit. NewService calls it once.
 	MaxParallelism() int
 }
 
-// Register creates and registers a new Service with the given gRPC server.
-func Register(s *grpc.Server, executor ExecutorInterface, ac *actioncache.ActionCache, cas *blobstore.ContentAddressableStorage, cfg server.Config) error {
+// NewService returns a Service backed by executor, ac (optional), and cas.
+// Operations wait for slots under ctx: canceling ctx fails queued operations
+// with UNAVAILABLE while running ones finish before Wait returns.
+func NewService(ctx context.Context, executor ExecutorInterface, ac *actioncache.ActionCache, cas *blobstore.ContentAddressableStorage, cfg server.Config) (*Service, error) {
+	if ctx == nil {
+		return nil, errors.New("ctx must be set")
+	}
 	if executor == nil {
-		return fmt.Errorf("executor must be set")
+		return nil, fmt.Errorf("executor must be set")
 	}
 
 	if cas == nil {
-		return fmt.Errorf("cas must be set")
+		return nil, fmt.Errorf("cas must be set")
 	}
 
 	// Limit concurrent Execute calls as the executor asks. A limit far above
@@ -74,17 +100,30 @@ func Register(s *grpc.Server, executor ExecutorInterface, ac *actioncache.Action
 	}
 	slog.Info("execution service parallelism", "max", parallelism)
 
-	// Create and register the service.
-	service := &Service{
+	// Create the service.
+	return &Service{
 		executor:    executor,
 		actionCache: ac,
 		cas:         cas,
 		sem:         semaphore.NewWeighted(int64(parallelism)),
 		config:      cfg,
-	}
+		workRoot:    ctx,
+	}, nil
+}
 
-	repb.RegisterExecutionServer(s, service)
-	return nil
+// Register registers s with r as the Execution and the Operations service.
+func (s *Service) Register(r grpc.ServiceRegistrar) {
+	repb.RegisterExecutionServer(r, s)
+	longrunningpb.RegisterOperationsServer(r, s)
+}
+
+// Wait blocks until every operation has finished, including those that no
+// client follows anymore. Cancel the context passed to NewService first, or
+// Wait also waits for the queued operations to get a slot. Call Wait only once
+// no new Execute call can start, such as after grpc.Server.GracefulStop
+// returned.
+func (s *Service) Wait() {
+	s.operations.Wait()
 }
 
 func Metadata(ctx context.Context) (*repb.RequestMetadata, error) {
@@ -113,13 +152,81 @@ func Metadata(ctx context.Context) (*repb.RequestMetadata, error) {
 	return bmd, nil
 }
 
-// Execute executes the given action and returns the result.
-func (s *Service) Execute(request *repb.ExecuteRequest, executeServer repb.Execution_ExecuteServer) (err error) {
-	// Just for fun, measure how long the execution takes and log it.
-	start := time.Now()
+// Execute starts an operation that runs the requested action and streams its
+// progress. The operation keeps running if the client goes away, and the
+// client can reconnect with WaitExecution.
+func (s *Service) Execute(request *repb.ExecuteRequest, executeServer repb.Execution_ExecuteServer) error {
+	// Validate the request before creating an operation for it.
+	if _, err := Metadata(executeServer.Context()); err != nil {
+		return status.Errorf(codes.InvalidArgument, "request contained invalid metadata: %v", err)
+	}
+	fn, actionDigest, err := s.config.ResolveDigest(request.DigestFunction, request.ActionDigest)
+	if err != nil {
+		return err
+	}
 
-	// Error post-processing & logging.
+	// Create the operation, run it, and stream its progress to the client.
+	tr, opName, err := s.newOperation(request)
+	if err != nil {
+		return err
+	}
+	s.operations.Go(func() { s.runExecution(tr, request, opName, fn, actionDigest) })
+	return tr.streamTo(executeServer.Context(), executeServer.Send)
+}
+
+// newOperation creates and registers the tracker of a new operation for
+// request. The operation starts in CACHE_CHECK if runExecution will look the
+// action up in the action cache, and in QUEUED otherwise. The caller must
+// then call runExecution with the tracker, or the operation never finishes.
+func (s *Service) newOperation(request *repb.ExecuteRequest) (*opTracker, uuid.UUID, error) {
+	// Build the operation's first message.
+	opName := uuid.NewV7()
+	firstStage := repb.ExecutionStage_QUEUED
+	if s.actionCache != nil && !request.SkipCacheLookup {
+		firstStage = repb.ExecutionStage_CACHE_CHECK
+	}
+	initialOp, err := executionStage(request.ActionDigest, opName, firstStage)
+	if err != nil {
+		return nil, uuid.Nil(), err
+	}
+
+	// Create and register its tracker.
+	tr := newOpTracker(initialOp.GetName(), initialOp)
+	s.trackers.add(tr)
+	return tr, opName, nil
+}
+
+// runExecution runs the operation that tr tracks and reports its stages to
+// tr:
+//
+//	[CACHE_CHECK ->] QUEUED -> EXECUTING -> COMPLETED
+//
+// Every path, a panic included, finishes the operation, so no subscriber
+// waits for an operation that has no worker. Errors become gRPC statuses:
+// missing blobs become FailedPrecondition with the REAPI missing-blob
+// details, an invalid action InvalidArgument, and any other error that isn't
+// a status already Internal. WaitExecution and GetOperation find the
+// operation until completedOpTTL after it finished.
+func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opName uuid.UUID, fn digest.Function, actionDigest digest.Digest) {
+	start := time.Now()
+	defer s.trackers.markCompleted(tr.name, completedOpTTL)
+
+	// Fail the operation if a panic or a code path without finalize would
+	// leave it unfinished.
 	defer func() {
+		if r := recover(); r != nil {
+			tr.advance(nil, true, status.Errorf(codes.Internal, "execution panicked: %v", r))
+			slog.Error("Execute", "action", request.ActionDigest, "panic", r)
+			return
+		}
+		if _, done, _, _ := tr.snapshot(); !done {
+			tr.advance(nil, true, status.Error(codes.Internal, "execution aborted without completion"))
+		}
+	}()
+
+	// finalize finishes the operation with op, or with err converted to a
+	// gRPC status, and logs the outcome.
+	finalize := func(op *longrunningpb.Operation, err error) {
 		duration := time.Since(start)
 		if err != nil {
 			var mberr *blobstore.MissingBlobsError
@@ -141,85 +248,66 @@ func (s *Service) Execute(request *repb.ExecuteRequest, executeServer repb.Execu
 				}
 			}
 			slog.Error("Execute", "action", request.ActionDigest, "duration", duration, "error", err)
-		} else {
-			slog.Info("Execute", "action", request.ActionDigest, "duration", duration)
+			tr.advance(nil, true, err)
+			return
 		}
-	}()
-
-	// TODO: use the metadata for something useful, for now we're just validating it.
-	_, err = Metadata(executeServer.Context())
-	if err != nil {
-		return status.Errorf(codes.InvalidArgument, "request contained invalid metadata: %v", err)
+		slog.Info("Execute", "action", request.ActionDigest, "duration", duration)
+		tr.advance(op, true, nil)
 	}
 
-	// Generate a unique identifier for this operation.
-	opName := uuid.NewV7()
-
-	fn, actionDigest, err := s.config.ResolveDigest(request.DigestFunction, request.ActionDigest)
-	if err != nil {
-		return err
-	}
-
-	// If we have an action cache, check if the action is already cached.
+	// Look the action up in the action cache, and finish with the cached
+	// result on a hit.
 	if s.actionCache != nil && !request.SkipCacheLookup {
-		// Tell the client that we're in CACHE_CHECK stage now.
-		reply, err := executionStage(request.ActionDigest, opName, repb.ExecutionStage_CACHE_CHECK)
-		if err != nil {
-			return err
-		}
-		if err = executeServer.Send(reply); err != nil {
-			return err
-		}
-
-		// Check the action cache and if we get a hit, send the result back.
 		ar, err := s.actionCache.Get(fn, actionDigest)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("failed to get action from cache: %w", err)
+			finalize(nil, fmt.Errorf("failed to get action from cache: %w", err))
+			return
 		}
 		if ar != nil {
-			reply, err := executionComplete(request.ActionDigest, opName, ar, true)
+			doneOp, err := executionComplete(request.ActionDigest, opName, ar, true)
 			if err != nil {
-				return err
+				finalize(nil, err)
+				return
 			}
-			return executeServer.Send(reply)
+			finalize(doneOp, nil)
+			return
 		}
 	}
 
-	// Cache miss, so we have to load & parse the action proto, then execute the action.
+	// Load the action and report QUEUED. An operation without a cache lookup
+	// started out QUEUED and reports it again, which REAPI allows.
 	action, err := model.LoadAction(fn, actionDigest, s.cas)
 	if err != nil {
-		return err
+		finalize(nil, err)
+		return
 	}
 	action.SkipCacheLookup = request.SkipCacheLookup
 
-	// Tell the client that we're in QUEUED stage now.
-	reply, err := executionStage(request.ActionDigest, opName, repb.ExecutionStage_QUEUED)
+	queuedOp, err := executionStage(request.ActionDigest, opName, repb.ExecutionStage_QUEUED)
 	if err != nil {
-		return err
+		finalize(nil, err)
+		return
 	}
-	if err = executeServer.Send(reply); err != nil {
-		return err
-	}
+	tr.advance(queuedOp, false, nil)
 
-	// According to the REAPI specification, in-flight requests for the same `Action` may be
-	// merged unless the `DoNotCache` bit is set. This improves efficiency and performance by
-	// avoiding duplicate work.
-	ar, err, _ := s.actionDigestDeduper.Do(dedupKey(fn, actionDigest, opName, action.DoNotCache, action.SkipCacheLookup), func() (any, error) {
-		// Acquire a semaphore to limit the number of concurrent executions.
-		err = s.sem.Acquire(executeServer.Context(), 1)
-		if err != nil {
-			return nil, err
+	// Run the action. Requests for the same action merge into one executor
+	// call unless DoNotCache is set; each request keeps its own operation.
+	result, err, _ := s.actionDigestDeduper.Do(dedupKey(fn, actionDigest, opName, action.DoNotCache, action.SkipCacheLookup), func() (any, error) {
+		// Wait for an execution slot under workRoot, not the RPC's context:
+		// the operation keeps running after its client disconnects. Acquire
+		// fails only once workRoot is done, at shutdown.
+		if err := s.sem.Acquire(s.workRoot, 1); err != nil {
+			return nil, status.Errorf(codes.Unavailable, "server is shutting down: %v", err)
 		}
 		defer s.sem.Release(1)
 
-		// Tell the client that we're in EXECUTING stage now.
-		reply, err := executionStage(request.ActionDigest, opName, repb.ExecutionStage_EXECUTING)
+		// Report EXECUTING. Only the request that runs the action gets here,
+		// so requests merged into it stay QUEUED until they complete.
+		executingOp, err := executionStage(request.ActionDigest, opName, repb.ExecutionStage_EXECUTING)
 		if err != nil {
 			return nil, err
 		}
-		if err = executeServer.Send(reply); err != nil {
-			return nil, err
-		}
+		tr.advance(executingOp, false, nil)
 
 		// Execute the action.
 		ar, err := s.executor.Execute(action)
@@ -227,29 +315,26 @@ func (s *Service) Execute(request *repb.ExecuteRequest, executeServer repb.Execu
 			return nil, err
 		}
 
-		// Store the result in the action cache if possible. We only cache successful
-		// results, as it's always possible that a failed action is due to a transient
-		// issue that will be resolved on the next execution.
+		// Cache only successful results: a non-zero exit may be transient.
 		if !action.DoNotCache && s.actionCache != nil && ar.ExitCode == 0 {
-			if err = s.actionCache.Put(fn, action.ActionDigest, ar); err != nil {
-				slog.Error("failed to put action into cache", "error", err)
+			if perr := s.actionCache.Put(fn, action.ActionDigest, ar); perr != nil {
+				slog.Error("failed to put action into cache", "error", perr)
 			}
 		}
-
 		return ar, nil
 	})
 	if err != nil {
-		return err
+		finalize(nil, err)
+		return
 	}
 
-	reply, err = executionComplete(request.ActionDigest, opName, ar.(*repb.ActionResult), false)
+	// Finish the operation with the action's result.
+	doneOp, err := executionComplete(request.ActionDigest, opName, result.(*repb.ActionResult), false)
 	if err != nil {
-		return err
+		finalize(nil, err)
+		return
 	}
-	if err = executeServer.Send(reply); err != nil {
-		return fmt.Errorf("failed to send result to client: %w", err)
-	}
-	return nil
+	finalize(doneOp, nil)
 }
 
 // dedupKey returns the singleflight key for an in-flight Execute request.
@@ -310,7 +395,65 @@ func executionComplete(actionDigest *repb.Digest, opName uuid.UUID, r *repb.Acti
 	return op, nil
 }
 
-// WaitExecution waits for the specified execution to complete.
+// WaitExecution streams the progress of the named operation, as Execute does.
+// It returns NotFound for an operation that finished more than completedOpTTL
+// ago.
 func (s *Service) WaitExecution(request *repb.WaitExecutionRequest, executionServer repb.Execution_WaitExecutionServer) error {
-	return status.Error(codes.Unimplemented, "WaitExecution is not implemented")
+	// Look up the operation.
+	tr, ok := s.trackers.get(request.GetName())
+	if !ok {
+		return status.Errorf(codes.NotFound, "operation %q not found", request.GetName())
+	}
+
+	// Stream its progress.
+	return tr.streamTo(executionServer.Context(), executionServer.Send)
+}
+
+// GetOperation returns the latest Operation message of the named operation.
+// The other Operations methods return Unimplemented.
+func (s *Service) GetOperation(_ context.Context, request *longrunningpb.GetOperationRequest) (*longrunningpb.Operation, error) {
+	// Look up the operation.
+	tr, ok := s.trackers.get(request.GetName())
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "operation %q not found", request.GetName())
+	}
+
+	// Return its latest Operation message, or a finished one that reports
+	// the error it failed with.
+	op, done, _, err := tr.snapshot()
+	if done && err != nil {
+		return executionFailed(op, err)
+	}
+	return op, nil
+}
+
+// executionFailed returns the final message of an operation that failed with
+// err, given op, the operation's latest message. The result has op's name and
+// metadata with the stage set to COMPLETED, is done, and carries an
+// ExecuteResponse with err as its status.
+func executionFailed(op *longrunningpb.Operation, err error) (*longrunningpb.Operation, error) {
+	// Report the COMPLETED stage for the action in op's metadata.
+	var md repb.ExecuteOperationMetadata
+	if uerr := op.GetMetadata().UnmarshalTo(&md); uerr != nil {
+		return nil, status.Errorf(codes.Internal, "failed to unmarshal metadata: %v", uerr)
+	}
+	md.Stage = repb.ExecutionStage_COMPLETED
+	mdAny, merr := anypb.New(&md)
+	if merr != nil {
+		return nil, status.Errorf(codes.Internal, "failed to marshal metadata: %v", merr)
+	}
+
+	// Put the error into an Any-wrapped ExecuteResponse.
+	resp, merr := anypb.New(&repb.ExecuteResponse{Status: status.Convert(err).Proto()})
+	if merr != nil {
+		return nil, status.Errorf(codes.Internal, "failed to marshal response: %v", merr)
+	}
+
+	// Finish the Operation with the response.
+	return &longrunningpb.Operation{
+		Name:     op.GetName(),
+		Metadata: mdAny,
+		Done:     true,
+		Result:   &longrunningpb.Operation_Response{Response: resp},
+	}, nil
 }

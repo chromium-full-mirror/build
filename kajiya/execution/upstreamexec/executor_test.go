@@ -390,6 +390,10 @@ func TestExecuteRecoversMissingBlobs(t *testing.T) {
 		// of the action's Command.
 		fabricated bool
 
+		// atCall reports the blob as the error of the Execute call, as RBE
+		// does, instead of in the ExecuteResponse.
+		atCall bool
+
 		// missingOn lists the Execute calls that report the blob missing.
 		// Call 1 primes the presence cache.
 		missingOn []int64
@@ -407,6 +411,15 @@ func TestExecuteRecoversMissingBlobs(t *testing.T) {
 			// retries.
 			name:             "evicted_blob",
 			evict:            true,
+			missingOn:        []int64{2},
+			wantCode:         codes.OK,
+			wantExecuteCalls: 2,
+			wantBatchUpdates: 1,
+		},
+		{
+			name:             "evicted_blob_reported_at_call",
+			evict:            true,
+			atCall:           true,
 			missingOn:        []int64{2},
 			wantCode:         codes.OK,
 			wantExecuteCalls: 2,
@@ -454,7 +467,17 @@ func TestExecuteRecoversMissingBlobs(t *testing.T) {
 				delete(fake.blobs, reported)
 				fake.mu.Unlock()
 			}
-			fake.executeOps = missingOnCalls(t, digest.SHA256, []digest.Digest{reported}, tc.missingOn...)
+			if tc.atCall {
+				err := status.ErrorProto(missingBlobsStatus(t, digest.SHA256, reported))
+				fake.executeErr = func(call int64) error {
+					if slices.Contains(tc.missingOn, call) {
+						return err
+					}
+					return nil
+				}
+			} else {
+				fake.executeOps = missingOnCalls(t, digest.SHA256, []digest.Digest{reported}, tc.missingOn...)
+			}
 
 			// Execute again and check the outcome and the upstream RPCs.
 			_, err := executor.Execute(action)
@@ -1326,9 +1349,11 @@ func startLoopback(t *testing.T, fn digest.Function) *loopback {
 	srvB := grpc.NewServer(grpc.MaxRecvMsgSize(cfg.MaxRecvMsgSize))
 	capabilities.Register(srvB, cfg)
 	blobstore.Register(srvB, lb.casB, cfg)
-	if err := execution.Register(srvB, lb.upstreamCounter, nil, lb.casB, cfg); err != nil {
+	svcB, err := execution.NewService(ctx, lb.upstreamCounter, nil, lb.casB, cfg)
+	if err != nil {
 		t.Fatalf("register upstream execution: %v", err)
 	}
+	svcB.Register(srvB)
 	lisB := bufconn.Listen(bufSize)
 	go func() { _ = srvB.Serve(lisB) }()
 	t.Cleanup(func() { srvB.Stop(); _ = lisB.Close() })
@@ -1360,9 +1385,11 @@ func startLoopback(t *testing.T, fn digest.Function) *loopback {
 		t.Fatalf("create frontend executor: %v", err)
 	}
 	srvA := grpc.NewServer(grpc.MaxRecvMsgSize(cfg.MaxRecvMsgSize))
-	if err := execution.Register(srvA, lb.proxy, acA, lb.casA, cfg); err != nil {
+	svcA, err := execution.NewService(ctx, lb.proxy, acA, lb.casA, cfg)
+	if err != nil {
 		t.Fatalf("register frontend execution: %v", err)
 	}
+	svcA.Register(srvA)
 	lisA := bufconn.Listen(bufSize)
 	go func() { _ = srvA.Serve(lisA) }()
 	t.Cleanup(func() { srvA.Stop(); _ = lisA.Close() })
@@ -1449,10 +1476,10 @@ func TestExecuteThroughKajiyaUpstream(t *testing.T) {
 }
 
 // TestExecuteRestoresInputsKajiyaReportsMissing verifies recovery from a
-// Kajiya upstream, which reports missing inputs as the error of the Execute
-// call, one level of the input tree per call. After the upstream lost every
-// input, whose presence the proxy had memoized, one retry suffices: the proxy
-// restores all of the inputs, not only the reported Action.
+// Kajiya upstream, which reports missing inputs one level of the input tree
+// per call. After the upstream lost every input, whose presence the proxy had
+// memoized, one retry suffices: the proxy restores all of the inputs, not
+// only the reported Action.
 func TestExecuteRestoresInputsKajiyaReportsMissing(t *testing.T) {
 	// Run an action with an input file once through a proxy in front of a
 	// Kajiya upstream.
@@ -1476,9 +1503,8 @@ func TestExecuteRestoresInputsKajiyaReportsMissing(t *testing.T) {
 	if _, err := lb.proxy.Execute(action); err != nil {
 		t.Fatalf("second Execute: %v", err)
 	}
-	want := []codes.Code{codes.OK, codes.FailedPrecondition, codes.OK}
-	if got := lb.upstreamStats.ends(executeMethod); !slices.Equal(got, want) {
-		t.Errorf("upstream Execute calls ended with %v, want %v (first run, failed attempt, one retry)", got, want)
+	if got, want := len(lb.upstreamStats.ends(executeMethod)), 3; got != want {
+		t.Errorf("upstream Execute calls = %d, want %d (first run, failed attempt, one retry)", got, want)
 	}
 }
 

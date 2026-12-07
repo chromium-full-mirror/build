@@ -309,21 +309,18 @@ func run(ctx context.Context) int {
 	}
 	slog.Info("gRPC listening", "address", listener.Addr())
 
-	// Create the gRPC server and register the services.
+	// Create the gRPC server and register the services. Canceling ctx makes
+	// the execution service fail the queued operations.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	grpcServer, cleanupServer, err := createServer(ctx, *dataDir)
 	if err != nil {
 		slog.Error("failed to create server", "error", err)
 		return 1
 	}
-	defer cleanupServer()
 
-	// Handle interrupts gracefully.
-	HandleInterrupt(func() {
-		grpcServer.GracefulStop()
-	})
-
-	// Start serving.
-	if err := grpcServer.Serve(listener); err != nil {
+	// Serve until interrupted or Serve fails, draining RPCs before cleanup.
+	if err := serveAndShutdown(grpcServer, listener, cancel, cleanupServer, HandleInterrupt); err != nil {
 		slog.Error("gRPC failed to serve", "error", err)
 		return 1
 	}
@@ -343,7 +340,9 @@ func parseAddress(addr string) (string, string) {
 }
 
 // createServer creates a new gRPC server and registers the services.
-// The returned cleanup function must be called on shutdown to release resources.
+// The returned cleanup function releases resources after waiting for the
+// execution service's operations, so it should be called on shutdown once the
+// server has stopped and ctx is canceled.
 func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), error) {
 	cleanup := func() {}
 
@@ -474,9 +473,17 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 			}
 		}
 
-		err = execution.Register(s, executor, ac, cas, cfg)
+		svc, err := execution.NewService(ctx, executor, ac, cas, cfg)
 		if err != nil {
 			return nil, cleanup, err
+		}
+		svc.Register(s)
+		closeExecutor := cleanup
+		cleanup = func() {
+			// Let the operations finish before closing the executor that
+			// runs them.
+			svc.Wait()
+			closeExecutor()
 		}
 		slog.Info("execution service registered")
 	} else {
@@ -585,4 +592,59 @@ func HandleInterrupt(fn func()) (stopper func()) {
 		signal.Stop(ch)
 		close(ch)
 	}
+}
+
+// grpcServable is the subset of *grpc.Server used by serveAndShutdown.
+type grpcServable interface {
+	Serve(net.Listener) error
+	GracefulStop()
+	Stop()
+}
+
+// serveAndShutdown serves on listener until Serve returns or an interrupt
+// triggers GracefulStop, then cancels ctx and runs cleanupServer after all RPCs
+// finish draining.
+func serveAndShutdown(
+	srv grpcServable,
+	listener net.Listener,
+	cancel context.CancelFunc,
+	cleanupServer func(),
+	registerInterrupt func(func()) func(),
+) error {
+	const (
+		stateRunning int32 = iota
+		stateGraceful
+		stateStopped
+	)
+	var state atomic.Int32
+	gracefulDone := make(chan struct{})
+
+	// On an interrupt, fail queued operations and drain in-flight RPCs.
+	stopInterrupt := registerInterrupt(func() {
+		if !state.CompareAndSwap(stateRunning, stateGraceful) {
+			return
+		}
+		defer close(gracefulDone)
+		cancel()
+		srv.GracefulStop()
+	})
+	defer stopInterrupt()
+
+	// Wait for GracefulStop if interrupted, or force-stop otherwise, before cleanup.
+	defer func() {
+		if state.CompareAndSwap(stateRunning, stateStopped) {
+			srv.Stop()
+		} else {
+			<-gracefulDone
+		}
+		cancel()
+		cleanupServer()
+	}()
+
+	// Start serving.
+	err := srv.Serve(listener)
+	if state.Load() == stateGraceful && errors.Is(err, grpc.ErrServerStopped) {
+		return nil
+	}
+	return err
 }
