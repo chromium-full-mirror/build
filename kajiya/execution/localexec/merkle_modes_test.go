@@ -159,7 +159,7 @@ func TestMaterializeDirectory_DefaultDirModeIsSet(t *testing.T) {
 
 	// Materialize it with the default mode and check its mode.
 	dir := &model.KajiyaDirectory{}
-	if err := MaterializeDirectory(cas, digest.SHA256, root, dir, false); err != nil {
+	if err := MaterializeDirectory(cas, digest.SHA256, root, dir, nil); err != nil {
 		t.Fatalf("MaterializeDirectory: %v", err)
 	}
 	if got, want := lstatMode(t, root), fs.FileMode(0o755); got != want {

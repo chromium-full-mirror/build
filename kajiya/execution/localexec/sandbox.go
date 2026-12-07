@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -145,24 +146,15 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 		// Create output parent directories in the overlayfs upper layer.
 		// The FUSE lower layer only serves immutable CAS content; output
 		// directory structure is per-action and belongs in the upper layer.
-		action.InputTrie.Root().Walk(func(k []byte, dir *model.KajiyaDirectory) bool {
-			if len(dir.Outputs) == 0 {
-				return false
-			}
-			dirPath := filepath.Join(sb.overlayUpperDir, string(k))
+		for k, outputs := range action.Outputs {
+			dirPath := filepath.Join(sb.overlayUpperDir, k)
 			if err = os.MkdirAll(dirPath, 0755); err != nil {
-				err = fmt.Errorf("failed to create output parent in upper layer: %w", err)
-				return true
+				return fmt.Errorf("failed to create output parent in upper layer: %w", err)
 			}
-			if err = CreateOutputDirectories(dirPath, dir); err != nil {
-				return true
+			if err = CreateOutputDirectories(dirPath, outputs); err != nil {
+				return err
 			}
-			return false
-		})
-		if err != nil {
-			return err
 		}
-
 	}
 
 	// Mount the input tree at the path where the action expects its input
@@ -174,16 +166,18 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 	// the materialization walk.
 	if sb.strategy != FuseFS {
 		action.InputTrie.Root().Walk(func(k []byte, dir *model.KajiyaDirectory) bool {
+			outputs := action.Outputs[string(k)]
+
 			// Create the directory in the sandbox.
 			switch sb.strategy {
 			case Files:
 				dirPath := filepath.Join(sb.sandboxDir, string(k))
-				if err = copyDirectory(sb.cas, sb.digestFn, dirPath, dir, true); err != nil {
+				if err = copyDirectory(sb.cas, sb.digestFn, dirPath, dir, outputs); err != nil {
 					return true
 				}
 			case OverlayFS:
 				dirPath := filepath.Join(sb.overlayLowerDir, string(k))
-				if err = MaterializeDirectory(sb.cas, sb.digestFn, dirPath, dir, true); err != nil {
+				if err = MaterializeDirectory(sb.cas, sb.digestFn, dirPath, dir, outputs); err != nil {
 					return true
 				}
 			case NestedOverlayFS:
@@ -201,7 +195,7 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 				// Create the parent directories of the declared outputs in
 				// this directory's upper layer. The lower layer is a shared
 				// tree that actions must not change.
-				if err = CreateOutputDirectories(mntUpperDir, dir); err != nil {
+				if err = CreateOutputDirectories(mntUpperDir, outputs); err != nil {
 					return true
 				}
 
@@ -383,12 +377,12 @@ func (sb *Sandbox) walkMerkleTree(path, pathFromWorkDir string, seen map[digest.
 // in a different place: Files in the sandbox directory, OverlayFS and FuseFS
 // in the shared overlay upper directory, and NestedOverlayFS in the upper
 // directory of the overlay mounted for dir.
-func (sb *Sandbox) outputFullPath(k []byte, dir *model.KajiyaDirectory, name string) string {
+func (sb *Sandbox) outputFullPath(k string, dir *model.KajiyaDirectory, name string) string {
 	switch sb.strategy {
 	case Files:
-		return filepath.Join(sb.sandboxDir, string(k), name)
+		return filepath.Join(sb.sandboxDir, k, name)
 	case OverlayFS, FuseFS:
-		return filepath.Join(sb.overlayUpperDir, string(k), name)
+		return filepath.Join(sb.overlayUpperDir, k, name)
 	case NestedOverlayFS:
 		return filepath.Join(sb.overlayUpperDir, mountID(dir), name)
 	}
@@ -410,25 +404,26 @@ func shapeViolation(subject, format string, args ...any) *errpb.PreconditionFail
 // UploadOutputs moves declared outputs into the CAS and populates actionResult,
 // skipping missing outputs. Outputs with unsupported shapes or types are omitted
 // and reported together in a *model.OutputShapeViolationError.
-func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.ActionResult) (err error) {
-	// Upload each declared output, collecting shape violations.
+func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.ActionResult) error {
+	// Upload each declared output, collecting shape violations. Visit the
+	// directories in sorted order so that the result lists the outputs in
+	// the same order every time.
 	var violations []*errpb.PreconditionFailure_Violation
-	action.InputTrie.Root().Walk(func(k []byte, dir *model.KajiyaDirectory) bool {
-		for _, outputPath := range dir.Outputs {
+	for _, k := range slices.Sorted(maps.Keys(action.Outputs)) {
+		dir, _ := action.InputTrie.Get([]byte(k))
+		for _, outputPath := range action.Outputs[k] {
 			// Locate the output on disk and relative to the working
 			// directory.
 			fullPath := sb.outputFullPath(k, dir, outputPath.Name)
-			var pathFromWorkDir string
-			pathFromWorkDir, err = filepath.Rel(action.WorkingDir, filepath.Join(string(k), outputPath.Name))
+			pathFromWorkDir, err := filepath.Rel(action.WorkingDir, filepath.Join(k, outputPath.Name))
 			if err != nil {
 				slog.Error("failed to get relative path", "error", err)
-				return true
+				return err
 			}
 			pathFromWorkDir = filepath.ToSlash(pathFromWorkDir)
 
 			// Skip outputs that the action didn't create.
-			var lfi os.FileInfo
-			lfi, err = os.Lstat(fullPath)
+			lfi, err := os.Lstat(fullPath)
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					// Suppress the log for clang-crashreports, which is
@@ -436,10 +431,9 @@ func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.Action
 					if filepath.Base(outputPath.Name) != "clang-crashreports" {
 						slog.Warn("ignoring missing output", "path", fullPath)
 					}
-					err = nil
 					continue
 				}
-				return true
+				return err
 			}
 
 			// Upload or record the output according to its type on disk.
@@ -468,20 +462,15 @@ func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.Action
 				err = nil
 			}
 			if err != nil {
-				return true
+				return err
 			}
 			if v != nil {
 				violations = append(violations, v)
 			}
 		}
-		return false
-	})
-
-	// Report a hard error in preference to the violations, which are
-	// incomplete because the error stopped the walk.
-	if err != nil {
-		return err
 	}
+
+	// Report the violations.
 	if len(violations) > 0 {
 		return &model.OutputShapeViolationError{Violations: violations}
 	}

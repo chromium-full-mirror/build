@@ -19,22 +19,24 @@ import (
 	"go.chromium.org/build/kajiya/fileio"
 )
 
-// MaterializeDirectory materializes the *repb.Directory d into the empty directory
-// at the given path. The input files are hardlinks of CAS files, so the caller
-// must keep actions from changing them, as an overlay does.
-func MaterializeDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Function, path string, d *model.KajiyaDirectory, withOutputs bool) error {
-	return materializeDirectory(cas, fn, path, d, withOutputs, os.Link)
+// MaterializeDirectory materializes the input directory d into the empty
+// directory at the given path, and creates the parent directories of outputs,
+// which are named relative to path. The input files are hardlinks of CAS
+// files, so the caller must keep actions from changing them, as an overlay
+// does.
+func MaterializeDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Function, path string, d *model.KajiyaDirectory, outputs []model.KajiyaOutput) error {
+	return materializeDirectory(cas, fn, path, d, outputs, os.Link)
 }
 
 // copyDirectory is like MaterializeDirectory, but gives every input file its
 // own inode, so that an action can change its inputs without changing the CAS.
-func copyDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Function, path string, d *model.KajiyaDirectory, withOutputs bool) error {
-	return materializeDirectory(cas, fn, path, d, withOutputs, fileio.Clone)
+func copyDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Function, path string, d *model.KajiyaDirectory, outputs []model.KajiyaOutput) error {
+	return materializeDirectory(cas, fn, path, d, outputs, fileio.Clone)
 }
 
 // materializeDirectory implements MaterializeDirectory and copyDirectory. It
 // calls place to put each input file into the directory.
-func materializeDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Function, path string, d *model.KajiyaDirectory, withOutputs bool, place func(source, destination string) error) error {
+func materializeDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Function, path string, d *model.KajiyaDirectory, outputs []model.KajiyaOutput, place func(source, destination string) error) error {
 	// Materialize all regular input files into the directory.
 	for _, f := range d.Files {
 		filePath := filepath.Join(path, f.Name)
@@ -58,9 +60,9 @@ func materializeDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Fu
 		}
 	}
 
-	// Create all outputs, if requested.
-	if withOutputs {
-		if err := CreateOutputDirectories(path, d); err != nil {
+	// Create the parent directories of the outputs, if any.
+	if len(outputs) > 0 {
+		if err := CreateOutputDirectories(path, outputs); err != nil {
 			return err
 		}
 	}
@@ -74,10 +76,11 @@ func materializeDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Fu
 	return nil
 }
 
-// CreateOutputDirectories creates the parent directories of all outputs under directory `d`.
-func CreateOutputDirectories(path string, d *model.KajiyaDirectory) error {
+// CreateOutputDirectories creates the parent directories of outputs under
+// path. The outputs are named relative to path.
+func CreateOutputDirectories(path string, outputs []model.KajiyaOutput) error {
 	seen := map[string]bool{".": true}
-	for _, output := range d.Outputs {
+	for _, output := range outputs {
 		outputDir := filepath.Dir(output.Name)
 		if _, ok := seen[outputDir]; ok {
 			continue

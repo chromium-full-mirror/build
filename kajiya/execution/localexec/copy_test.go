@@ -57,7 +57,7 @@ func TestCopyDirectory_PrivateInputs(t *testing.T) {
 	}}
 	roots := []string{t.TempDir(), t.TempDir()}
 	for _, root := range roots {
-		if err := copyDirectory(cas, digest.SHA256, root, dir, false); err != nil {
+		if err := copyDirectory(cas, digest.SHA256, root, dir, nil); err != nil {
 			t.Fatalf("copyDirectory: %v", err)
 		}
 	}

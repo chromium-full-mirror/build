@@ -36,14 +36,14 @@ func newFilesSandboxForTest(t *testing.T) *Sandbox {
 	}
 }
 
-// actionWithOutputs returns a model.Action whose input root declares
-// outputs, in that order. Its working directory is the input root, so each
+// actionWithOutputs returns a model.Action that declares outputs, in that
+// order, in its input root. Its working directory is the input root, so each
 // output's path relative to the working directory is its name.
 func actionWithOutputs(outputs []model.KajiyaOutput) *model.Action {
-	root := &model.KajiyaDirectory{Outputs: outputs}
 	return &model.Action{
 		WorkingDir: ".",
-		InputTrie:  makeTrie(map[string]*model.KajiyaDirectory{"": root}),
+		InputTrie:  makeTrie(map[string]*model.KajiyaDirectory{"": {}}),
+		Outputs:    map[string][]model.KajiyaOutput{"": outputs},
 	}
 }
 
@@ -263,8 +263,7 @@ func TestUploadOutputsDirectoryViolations(t *testing.T) {
 // only the first.
 func TestUploadOutputsMixedBatch(t *testing.T) {
 	// Declare the bad output before the good one. UploadOutputs visits a
-	// directory's outputs in the order of KajiyaDirectory.Outputs, and
-	// makeTrie keeps that order.
+	// directory's outputs in their order in Action.Outputs.
 	sb := newFilesSandboxForTest(t)
 	action := actionWithOutputs([]model.KajiyaOutput{
 		{Name: "wrong_kind", Type: model.Directory},
@@ -296,5 +295,59 @@ func TestUploadOutputsMixedBatch(t *testing.T) {
 	}
 	if got, want := ar.OutputFiles[0].Path, "good.txt"; got != want {
 		t.Errorf("output file Path = %q, want %q", got, want)
+	}
+}
+
+// TestUploadOutputsOrder checks that UploadOutputs lists outputs by directory,
+// in sorted order of the trie keys, and within a directory in declaration
+// order, so that runs of the same action list them in the same order.
+func TestUploadOutputsOrder(t *testing.T) {
+	// Declare two outputs, out of sorted order, in each of six directories.
+	// Fill the map in reverse order: a range over a small map starts at a
+	// random entry but otherwise tends to follow insertion order, so it then
+	// hardly ever visits the directories in sorted order.
+	sb := newFilesSandboxForTest(t)
+	keys := []string{"", "a/", "b/", "c/", "d/", "e/"}
+	trieDirs := make(map[string]*model.KajiyaDirectory)
+	outputs := make(map[string][]model.KajiyaOutput)
+	for _, k := range slices.Backward(keys) {
+		trieDirs[k] = &model.KajiyaDirectory{}
+		outputs[k] = []model.KajiyaOutput{
+			{Name: "z.out", Type: model.File},
+			{Name: "y.out", Type: model.File},
+		}
+	}
+	action := &model.Action{
+		WorkingDir: ".",
+		InputTrie:  makeTrie(trieDirs),
+		Outputs:    outputs,
+	}
+
+	// Make the action produce every output, and compute the expected order.
+	var want []string
+	for _, k := range keys {
+		for _, o := range outputs[k] {
+			p := filepath.Join(k, o.Name)
+			if err := os.MkdirAll(filepath.Join(sb.sandboxDir, k), 0o755); err != nil {
+				t.Fatalf("MkdirAll: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(sb.sandboxDir, p), []byte(p), 0o644); err != nil {
+				t.Fatalf("WriteFile %s: %v", p, err)
+			}
+			want = append(want, filepath.ToSlash(p))
+		}
+	}
+
+	// Upload the outputs and check their order.
+	ar := &repb.ActionResult{}
+	if err := sb.UploadOutputs(action, ar); err != nil {
+		t.Fatalf("UploadOutputs: %v", err)
+	}
+	var got []string
+	for _, f := range ar.OutputFiles {
+		got = append(got, f.Path)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("output file paths = %v, want %v", got, want)
 	}
 }

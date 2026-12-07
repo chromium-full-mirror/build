@@ -15,12 +15,11 @@ import (
 	"go.chromium.org/build/kajiya/execution/localexec"
 )
 
-// TestExecuteCreatesOutputParentDirs checks that every sandbox strategy that
-// builds the input root on disk creates the parent directories of a declared
-// output before the action runs, also where the input tree has no such
-// directories. A link, for example, declares an output such as
-// "base/test/libfoo.so" in a directory without inputs, and the linker
-// doesn't create the directory itself.
+// TestExecuteCreatesOutputParentDirs checks that every sandbox strategy
+// creates the parent directories of a declared output before the action
+// runs, also where the input tree has no such directories. A link, for
+// example, declares an output such as "base/test/libfoo.so" in a directory
+// without inputs, and the linker doesn't create the directory itself.
 func TestExecuteCreatesOutputParentDirs(t *testing.T) {
 	localexec.SkipUnlessNsjailWorks(t)
 	const outputPath = "out/deep/result.txt"
@@ -32,8 +31,13 @@ func TestExecuteCreatesOutputParentDirs(t *testing.T) {
 		{name: "files", strategy: localexec.Files},
 		{name: "overlayfs", strategy: localexec.OverlayFS},
 		{name: "nested_overlayfs", strategy: localexec.NestedOverlayFS},
+		{name: "fusefs", strategy: localexec.FuseFS},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.strategy == localexec.FuseFS {
+				localexec.SkipUnlessFuseWorks(t)
+			}
+
 			// Run an action with an empty input root that writes its output
 			// without creating the output's directory.
 			cas := newTestCAS(t)

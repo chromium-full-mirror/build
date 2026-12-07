@@ -86,13 +86,16 @@ type KajiyaOutput struct {
 	Type FileType
 }
 
-// KajiyaDirectory represents a directory in the input root of an Action.
+// KajiyaDirectory represents a directory in the input root of an Action. It
+// describes only the Directory blob with the given Digest, so it is the same
+// for every action whose input tree contains that blob. Nothing modifies it
+// once the trie that holds it is built; Action.Outputs holds the outputs
+// that an action declares in it.
 type KajiyaDirectory struct {
 	Digest   digest.Digest
 	Files    []KajiyaFile
 	Symlinks []KajiyaSymlink
 	Dirs     []string
-	Outputs  []KajiyaOutput
 }
 
 // DirectoryTrie is an immutable Radix Trie that contains a KajiyaDirectory for each input present
@@ -164,8 +167,14 @@ type Action struct {
 	CaptureWholeTree      bool
 	OutputDirectoryFormat repb.Command_OutputDirectoryFormat
 
-	// These fields hold the Command's output paths, which LoadInputTree adds
-	// to InputTrie.
+	// Outputs maps the trie key of a directory in InputTrie, such as "" for
+	// the input root or "src/" for a subdirectory, to the outputs that the
+	// Command declares in it, each named relative to that directory.
+	// LoadInputTree sets it.
+	Outputs map[string][]KajiyaOutput
+
+	// These fields hold the Command's output paths, which LoadInputTree
+	// records in Outputs.
 	outputPaths       []string
 	outputDirectories []string
 	outputFiles       []string
@@ -333,12 +342,12 @@ func LoadActionMetadata(fn digest.Function, actionDigest digest.Digest, cas *blo
 	return ka, nil
 }
 
-// LoadInputTree loads the action's input tree into InputTrie and checks the
-// working directory and the output paths against it. It returns a
-// *blobstore.MissingBlobsError if the CAS lacks a Directory or a file of the
-// tree and an *InvalidActionError if a check fails. InputTrie stays nil on
-// error, so a repeated call repeats the checks; a call after a successful one
-// does nothing.
+// LoadInputTree loads the action's input tree into InputTrie, checks the
+// working directory and the output paths against it, and records the
+// outputs in Outputs. It returns a *blobstore.MissingBlobsError if the CAS
+// lacks a Directory or a file of the tree and an *InvalidActionError if a
+// check fails. InputTrie and Outputs stay nil on error, so a repeated call
+// repeats the checks; a call after a successful one does nothing.
 func (ka *Action) LoadInputTree(cas *blobstore.ContentAddressableStorage) error {
 	// Skip the work if an earlier call succeeded.
 	if ka.InputTrie != nil {
@@ -360,12 +369,13 @@ func (ka *Action) LoadInputTree(cas *blobstore.ContentAddressableStorage) error 
 		return invalidActionErrorf("working directory %q not found in input root", ka.WorkingDir)
 	}
 
-	// Add the output paths to our trie.
+	// Assign each output path to its parent directory in the trie.
+	outputs := make(map[string][]KajiyaOutput)
 	if len(ka.outputPaths) > 0 { // REAPI v2.1+
 		if len(ka.outputPaths) == 1 && ka.outputPaths[0] == "" {
 			ka.CaptureWholeTree = true
 		} else {
-			if err := ka.addOutputsToTrie(trie, ka.outputPaths, Unknown); err != nil {
+			if err := ka.addOutputs(trie, outputs, ka.outputPaths, Unknown); err != nil {
 				return err
 			}
 		}
@@ -373,10 +383,10 @@ func (ka *Action) LoadInputTree(cas *blobstore.ContentAddressableStorage) error 
 		if len(ka.outputDirectories) == 1 && ka.outputDirectories[0] == "" {
 			ka.CaptureWholeTree = true
 		} else {
-			if err := ka.addOutputsToTrie(trie, ka.outputDirectories, Directory); err != nil {
+			if err := ka.addOutputs(trie, outputs, ka.outputDirectories, Directory); err != nil {
 				return err
 			}
-			if err := ka.addOutputsToTrie(trie, ka.outputFiles, File); err != nil {
+			if err := ka.addOutputs(trie, outputs, ka.outputFiles, File); err != nil {
 				return err
 			}
 		}
@@ -387,16 +397,18 @@ func (ka *Action) LoadInputTree(cas *blobstore.ContentAddressableStorage) error 
 		return invalidActionErrorf("capturing the whole output tree is not supported yet")
 	}
 
-	// Publish the trie. Only a successful call may set InputTrie, because
-	// later calls skip the checks once it is set.
+	// Publish the trie and the outputs. Only a successful call may set
+	// InputTrie, because later calls skip the checks once it is set.
 	ka.InputTrie = trie
+	ka.Outputs = outputs
 	return nil
 }
 
-// addOutputsToTrie validates outputs, the action's output paths of type ft,
-// and records each in the Outputs of its parent directory in trie. It
-// returns an *InvalidActionError for an invalid path.
-func (ka *Action) addOutputsToTrie(trie *DirectoryTrie, outputs []string, ft FileType) error {
+// addOutputs validates outputs, the action's output paths of type ft, and
+// appends each to the entry of byDir for its parent directory in trie,
+// named relative to that directory. It returns an *InvalidActionError for an
+// invalid path. It doesn't modify trie.
+func (ka *Action) addOutputs(trie *DirectoryTrie, byDir map[string][]KajiyaOutput, outputs []string, ft FileType) error {
 	if len(outputs) == 0 {
 		return nil
 	}
@@ -422,15 +434,15 @@ func (ka *Action) addOutputsToTrie(trie *DirectoryTrie, outputs []string, ft Fil
 		if !filepath.IsLocal(path) {
 			return invalidActionErrorf("output path %q is not a valid local path", path)
 		}
-		parentPath, parent, ok := trie.Root().LongestPrefix([]byte(path))
+		parentPath, _, ok := trie.Root().LongestPrefix([]byte(path))
 		if !ok {
 			return invalidActionErrorf("no parent directory found for output path %q", path)
 		}
 		if len(parentPath) > 0 && !bytes.HasSuffix(parentPath, []byte("/")) {
 			return invalidActionErrorf("parent path %q does not end with a slash", parentPath)
 		}
-		pathInParent := strings.TrimPrefix(path, string(parentPath))
-		parent.Outputs = append(parent.Outputs, KajiyaOutput{Name: pathInParent, Type: ft})
+		key := string(parentPath)
+		byDir[key] = append(byDir[key], KajiyaOutput{Name: strings.TrimPrefix(path, key), Type: ft})
 	}
 	return nil
 }

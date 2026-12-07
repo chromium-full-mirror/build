@@ -88,15 +88,15 @@ func uploadAction(t *testing.T, cas *blobstore.ContentAddressableStorage, cmd *r
 	return d
 }
 
-// findOutputs returns the recorded outputs at the given trie key (e.g. "" for
-// root, "src/" for a subdir).
+// findOutputs returns the outputs that ka records in the directory with the
+// given trie key (e.g. "" for root, "src/" for a subdir). It fails the test
+// if the directory is not in ka's input trie.
 func findOutputs(t *testing.T, ka *Action, key string) []KajiyaOutput {
 	t.Helper()
-	dir, ok := ka.InputTrie.Get([]byte(key))
-	if !ok {
+	if _, ok := ka.InputTrie.Get([]byte(key)); !ok {
 		t.Fatalf("trie key %q not present", key)
 	}
-	return dir.Outputs
+	return ka.Outputs[key]
 }
 
 // TestLoadAction_DefaultWorkingDir verifies that an empty WorkingDirectory
@@ -125,7 +125,7 @@ func TestLoadAction_DefaultWorkingDir(t *testing.T) {
 }
 
 // TestLoadAction_RootLevelOutput verifies that an output file named at the
-// root of the input tree is attached to the root KajiyaDirectory.
+// root of the input tree is recorded under Action.Outputs[""].
 func TestLoadAction_RootLevelOutput(t *testing.T) {
 	cas := newCAS(t)
 	b := &inputRootBuilder{t: t, cas: cas}
@@ -154,7 +154,8 @@ func TestLoadAction_RootLevelOutput(t *testing.T) {
 }
 
 // TestLoadAction_NestedOutputUnderRoot verifies that an output path whose
-// parent is a subdirectory of the root attaches to that subdirectory.
+// parent is a subdirectory of the root is recorded under that subdirectory's
+// key in Action.Outputs.
 func TestLoadAction_NestedOutputUnderRoot(t *testing.T) {
 	cas := newCAS(t)
 	b := &inputRootBuilder{t: t, cas: cas}
@@ -187,7 +188,7 @@ func TestLoadAction_NestedOutputUnderRoot(t *testing.T) {
 
 // TestLoadAction_OutputUnderWorkingDir verifies that outputs are joined with
 // WorkingDir before parent lookup, so an output named "foo.o" under
-// WorkingDirectory="src" attaches to the "src/" trie entry.
+// WorkingDirectory="src" is recorded under Action.Outputs["src/"].
 func TestLoadAction_OutputUnderWorkingDir(t *testing.T) {
 	cas := newCAS(t)
 	b := &inputRootBuilder{t: t, cas: cas}
@@ -216,11 +217,11 @@ func TestLoadAction_OutputUnderWorkingDir(t *testing.T) {
 	}
 }
 
-// TestLoadAction_OutputErrorPropagates verifies that errors from
-// addOutputsToTrie surface from LoadAction as *InvalidActionError, so the
-// gRPC layer can map them to codes.InvalidArgument rather than retriable
-// codes.Internal. We use an output path that escapes the input root, which
-// is rejected by the IsLocal check on every OS.
+// TestLoadAction_OutputErrorPropagates verifies that errors from addOutputs
+// surface from LoadAction as *InvalidActionError, so the gRPC layer can map
+// them to codes.InvalidArgument rather than retriable codes.Internal. We use
+// an output path that escapes the input root, which is rejected by the
+// IsLocal check on every OS.
 func TestLoadAction_OutputErrorPropagates(t *testing.T) {
 	cas := newCAS(t)
 	b := &inputRootBuilder{t: t, cas: cas}
@@ -766,8 +767,8 @@ func TestLoadAction_InputRootAbsolutePath(t *testing.T) {
 }
 
 // TestLoadActionMetadata_DefersInputTree checks that LoadActionMetadata
-// leaves InputTrie nil, that LoadInputTree then loads the tree with the
-// outputs in place, and that a second LoadInputTree call keeps that tree.
+// leaves InputTrie nil, that LoadInputTree then loads the tree and populates
+// Action.Outputs, and that a second LoadInputTree call keeps that tree.
 func TestLoadActionMetadata_DefersInputTree(t *testing.T) {
 	// Store an action with an output in a subdirectory.
 	cas := newCAS(t)
@@ -787,7 +788,7 @@ func TestLoadActionMetadata_DefersInputTree(t *testing.T) {
 		t.Fatal("LoadActionMetadata set InputTrie, want nil")
 	}
 
-	// Load the input tree and check the output's place in it.
+	// Load the input tree and check that the output is recorded in Action.Outputs.
 	if err := ka.LoadInputTree(cas); err != nil {
 		t.Fatalf("LoadInputTree: %v", err)
 	}
@@ -811,8 +812,8 @@ func TestLoadActionMetadata_DefersInputTree(t *testing.T) {
 
 // TestLoadInputTree_Errors checks that LoadActionMetadata accepts an action
 // whose input tree or output paths are invalid, and that every LoadInputTree
-// call rejects it and leaves InputTrie nil: a failed call must not let the
-// next one skip the checks.
+// call rejects it and leaves InputTrie and Outputs nil: a failed call must
+// not let the next one skip the checks.
 func TestLoadInputTree_Errors(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -865,6 +866,9 @@ func TestLoadInputTree_Errors(t *testing.T) {
 				}
 				if ka.InputTrie != nil {
 					t.Errorf("LoadInputTree call %d set InputTrie, want nil", i+1)
+				}
+				if ka.Outputs != nil {
+					t.Errorf("LoadInputTree call %d set Outputs to %v, want nil", i+1, ka.Outputs)
 				}
 			}
 		})

@@ -86,7 +86,7 @@ func (t *TreeRepository) EnsureDirectory(fn digest.Function, dirTrie *model.Dire
 			}
 
 			// Materialize the directory itself.
-			if err = MaterializeDirectory(t.cas, fn, tmpPath, kd, false); err != nil {
+			if err = MaterializeDirectory(t.cas, fn, tmpPath, kd, nil); err != nil {
 				return nil, fmt.Errorf("failed to materialize directory: %w", err)
 			}
 

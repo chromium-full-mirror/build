@@ -4,6 +4,10 @@
 
 package localexec
 
+// SkipUnlessFuseWorks lets the external tests of this package skip a test
+// unless this process can mount FUSE filesystems; see skipUnlessFuseWorks.
+var SkipUnlessFuseWorks = skipUnlessFuseWorks
+
 // SkipUnlessNsjailWorks lets the external tests of this package skip a test
 // unless nsjail can run sandboxed commands; see skipUnlessNsjailWorks.
 var SkipUnlessNsjailWorks = skipUnlessNsjailWorks

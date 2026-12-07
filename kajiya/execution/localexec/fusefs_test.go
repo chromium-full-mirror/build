@@ -36,7 +36,7 @@ import (
 //	""                     (root trie key)
 //	src/                   (input directory with one source file)
 //	src/hello.cc           (input file)
-//	out/obj/               (output directory, declared output: hello.o)
+//	out/obj/               (empty directory, where tests write hello.o)
 func buildTestTrie(t *testing.T, cas *blobstore.ContentAddressableStorage) *model.DirectoryTrie {
 	t.Helper()
 
@@ -51,7 +51,7 @@ func buildTestTrie(t *testing.T, cas *blobstore.ContentAddressableStorage) *mode
 	// children are "name/".
 	txn := iradix.New[*model.KajiyaDirectory]().Txn()
 
-	// Root directory: lists subdirs "src" and "out", declares no outputs.
+	// Root directory: lists subdirs "src" and "out".
 	txn.Insert([]byte(""), &model.KajiyaDirectory{
 		Dirs: []string{"src", "out"},
 	})
@@ -68,12 +68,8 @@ func buildTestTrie(t *testing.T, cas *blobstore.ContentAddressableStorage) *mode
 		Dirs: []string{"obj"},
 	})
 
-	// out/obj/ directory: declares hello.o as an output.
-	txn.Insert([]byte("out/obj/"), &model.KajiyaDirectory{
-		Outputs: []model.KajiyaOutput{
-			{Name: "hello.o", Type: model.File},
-		},
-	})
+	// out/obj/ directory: empty.
+	txn.Insert([]byte("out/obj/"), &model.KajiyaDirectory{})
 
 	trie := txn.Commit()
 	return trie
@@ -486,10 +482,12 @@ func TestFuseSandboxDirLayout(t *testing.T) {
 	t.Logf("source file digest: %s/%d", wantDigest.Hash, wantDigest.SizeBytes)
 }
 
-// TestFuseOutputInodeLeak verifies that output directories from one sandbox
-// do not show up in another sandbox that has the same input directory (same
-// digest), and that RegisterSandbox doesn't create them in the FUSE layer.
-func TestFuseOutputInodeLeak(t *testing.T) {
+// TestFuseSharedDirectoryListsOnlyItsEntries checks that two sandboxes
+// whose input trees contain the same directory (same digest) both list only
+// that directory's own entries in the FUSE layer. Output directories belong
+// in each sandbox's overlayfs upper layer, never in the FUSE layer, where
+// another sandbox could see them.
+func TestFuseSharedDirectoryListsOnlyItsEntries(t *testing.T) {
 	if _, err := exec.LookPath("fusermount3"); err != nil {
 		t.Skip("fusermount3 not found in PATH")
 	}
@@ -521,9 +519,8 @@ func TestFuseOutputInodeLeak(t *testing.T) {
 	// both tries reference.
 	sharedDigest := digest.Digest{Hash: "shared-dir-digest-for-test", SizeBytes: 42}
 
-	// buildTrie creates a trie with a "shared/" directory (using sharedDigest)
-	// that declares a single output under outputSubdir (e.g. "gen_a/result.o").
-	buildTrie := func(outputSubdir string) *model.DirectoryTrie {
+	// buildTrie creates a trie with a "shared/" directory using sharedDigest.
+	buildTrie := func() *model.DirectoryTrie {
 		txn := iradix.New[*model.KajiyaDirectory]().Txn()
 		txn.Insert([]byte(""), &model.KajiyaDirectory{
 			Dirs: []string{"shared"},
@@ -533,49 +530,26 @@ func TestFuseOutputInodeLeak(t *testing.T) {
 			Files: []model.KajiyaFile{
 				{Name: "input.cc", Digest: srcDigest},
 			},
-			Outputs: []model.KajiyaOutput{
-				{Name: outputSubdir + "/result.o", Type: model.File},
-			},
 		})
 		return txn.Commit()
 	}
 
-	trieA := buildTrie("gen_a")
-	trieB := buildTrie("gen_b")
-
-	// Register sandbox A, which declares an output under "gen_a/".
-	lowerA, err := root.RegisterSandbox("sandbox-a", trieA, digest.SHA256, cas, fuseMountpoint, nil)
+	// Register sandbox A.
+	lowerA, err := root.RegisterSandbox("sandbox-a", buildTrie(), digest.SHA256, cas, fuseMountpoint, nil)
 	if err != nil {
 		t.Fatalf("RegisterSandbox(a): %v", err)
 	}
 	t.Cleanup(func() { root.UnregisterSandbox("sandbox-a") })
 
-	// Register sandbox B, which declares an output under "gen_b/".
-	lowerB, err := root.RegisterSandbox("sandbox-b", trieB, digest.SHA256, cas, fuseMountpoint, nil)
+	// Register sandbox B, with the same input tree.
+	lowerB, err := root.RegisterSandbox("sandbox-b", buildTrie(), digest.SHA256, cas, fuseMountpoint, nil)
 	if err != nil {
 		t.Fatalf("RegisterSandbox(b): %v", err)
 	}
 	t.Cleanup(func() { root.UnregisterSandbox("sandbox-b") })
 
-	// Output directories should NOT exist in the FUSE layer at all. They
-	// belong in the overlayfs upper layer, which is created by the sandbox
-	// setup code, not by RegisterSandbox.
-	for _, tc := range []struct {
-		name   string
-		lower  string
-		subdir string
-	}{
-		{"sandbox A / gen_a", lowerA, "gen_a"},
-		{"sandbox A / gen_b", lowerA, "gen_b"},
-		{"sandbox B / gen_a", lowerB, "gen_a"},
-		{"sandbox B / gen_b", lowerB, "gen_b"},
-	} {
-		if _, err := os.Stat(filepath.Join(tc.lower, "shared", tc.subdir)); err == nil {
-			t.Errorf("%s: output dir %s/ should not exist in FUSE layer", tc.name, tc.subdir)
-		}
-	}
-
-	// Input files should still be accessible in both sandboxes.
+	// Check that both sandboxes list only the input file in the shared
+	// directory and can read it.
 	for _, tc := range []struct {
 		name  string
 		lower string
@@ -583,6 +557,18 @@ func TestFuseOutputInodeLeak(t *testing.T) {
 		{"sandbox A", lowerA},
 		{"sandbox B", lowerB},
 	} {
+		entries, err := os.ReadDir(filepath.Join(tc.lower, "shared"))
+		if err != nil {
+			t.Fatalf("%s: ReadDir: %v", tc.name, err)
+		}
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		if got, want := names, []string{"input.cc"}; !slices.Equal(got, want) {
+			t.Errorf("%s: shared/ entries = %v, want %v", tc.name, got, want)
+		}
+
 		data, err := os.ReadFile(filepath.Join(tc.lower, "shared", "input.cc"))
 		if err != nil {
 			t.Errorf("%s: reading input file: %v", tc.name, err)

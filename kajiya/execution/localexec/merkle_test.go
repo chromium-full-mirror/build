@@ -63,7 +63,7 @@ func TestMaterializeDirectory_FilesAndSubdirs(t *testing.T) {
 		},
 		Dirs: []string{"empty", "also-empty"},
 	}
-	if err := MaterializeDirectory(cas, digest.SHA256, root, dir, false); err != nil {
+	if err := MaterializeDirectory(cas, digest.SHA256, root, dir, nil); err != nil {
 		t.Fatalf("MaterializeDirectory: %v", err)
 	}
 
@@ -104,7 +104,7 @@ func TestMaterializeDirectory_Symlinks(t *testing.T) {
 			{Name: "rel-link", Target: "./payload.txt"},
 		},
 	}
-	if err := MaterializeDirectory(cas, digest.SHA256, root, dir, false); err != nil {
+	if err := MaterializeDirectory(cas, digest.SHA256, root, dir, nil); err != nil {
 		t.Fatalf("MaterializeDirectory: %v", err)
 	}
 
@@ -122,18 +122,16 @@ func TestMaterializeDirectory_Symlinks(t *testing.T) {
 	}
 }
 
-// TestMaterializeDirectory_WithOutputs checks that withOutputs creates the
-// parent directories of declared outputs but not the outputs themselves.
+// TestMaterializeDirectory_WithOutputs checks that MaterializeDirectory
+// creates the parent directories of the given outputs but not the outputs
+// themselves.
 func TestMaterializeDirectory_WithOutputs(t *testing.T) {
 	// Materialize a directory with an output in a subdirectory.
 	cas := newCASForTest(t)
 	root := t.TempDir()
-	dir := &model.KajiyaDirectory{
-		Outputs: []model.KajiyaOutput{
-			{Name: "out/result.txt", Type: model.File},
-		},
-	}
-	if err := MaterializeDirectory(cas, digest.SHA256, root, dir, true); err != nil {
+	dir := &model.KajiyaDirectory{}
+	outputs := []model.KajiyaOutput{{Name: "out/result.txt", Type: model.File}}
+	if err := MaterializeDirectory(cas, digest.SHA256, root, dir, outputs); err != nil {
 		t.Fatalf("MaterializeDirectory: %v", err)
 	}
 
@@ -152,14 +150,12 @@ func TestMaterializeDirectory_WithOutputs(t *testing.T) {
 func TestCreateOutputDirectories_NestedOutputs(t *testing.T) {
 	// Create the directories of nested outputs and one in the root.
 	root := t.TempDir()
-	dir := &model.KajiyaDirectory{
-		Outputs: []model.KajiyaOutput{
-			{Name: "a/b/c.out", Type: model.File},
-			{Name: "a/d/e.out", Type: model.File},
-			{Name: "top-level.out", Type: model.File},
-		},
+	outputs := []model.KajiyaOutput{
+		{Name: "a/b/c.out", Type: model.File},
+		{Name: "a/d/e.out", Type: model.File},
+		{Name: "top-level.out", Type: model.File},
 	}
-	if err := CreateOutputDirectories(root, dir); err != nil {
+	if err := CreateOutputDirectories(root, outputs); err != nil {
 		t.Fatalf("CreateOutputDirectories: %v", err)
 	}
 
@@ -182,14 +178,12 @@ func TestCreateOutputDirectories_NestedOutputs(t *testing.T) {
 func TestCreateOutputDirectories_DedupesParents(t *testing.T) {
 	// Create the directories of three outputs in one parent.
 	root := t.TempDir()
-	dir := &model.KajiyaDirectory{
-		Outputs: []model.KajiyaOutput{
-			{Name: "shared/a.out", Type: model.File},
-			{Name: "shared/b.out", Type: model.File},
-			{Name: "shared/c.out", Type: model.File},
-		},
+	outputs := []model.KajiyaOutput{
+		{Name: "shared/a.out", Type: model.File},
+		{Name: "shared/b.out", Type: model.File},
+		{Name: "shared/c.out", Type: model.File},
 	}
-	if err := CreateOutputDirectories(root, dir); err != nil {
+	if err := CreateOutputDirectories(root, outputs); err != nil {
 		t.Fatalf("CreateOutputDirectories: %v", err)
 	}
 

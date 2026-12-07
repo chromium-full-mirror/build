@@ -203,8 +203,8 @@ func readTree(t *testing.T, cas *blobstore.ContentAddressableStorage, d *repb.Di
 // Directory, and that every Directory and file reachable from
 // RootDirectoryDigest is in the CAS.
 func TestUploadOutputsSetsRootDirectoryDigest(t *testing.T) {
-	// Create a Files-strategy sandbox whose root declares one output
-	// directory, for an action that asks for both forms.
+	// Create a Files-strategy sandbox, and an action that declares one
+	// output directory in its input root and asks for both forms.
 	cas := newCASForTest(t)
 	fn := digest.SHA256
 	sb := &Sandbox{
@@ -213,12 +213,12 @@ func TestUploadOutputsSetsRootDirectoryDigest(t *testing.T) {
 		sandboxDir: t.TempDir(),
 		strategy:   Files,
 	}
-	root := &model.KajiyaDirectory{Outputs: []model.KajiyaOutput{{Name: "out", Type: model.Directory}}}
 	tx := iradix.New[*model.KajiyaDirectory]().Txn()
-	tx.Insert(nil, root)
+	tx.Insert(nil, &model.KajiyaDirectory{})
 	action := &model.Action{
 		WorkingDir:            ".",
 		InputTrie:             tx.Commit(),
+		Outputs:               map[string][]model.KajiyaOutput{"": {{Name: "out", Type: model.Directory}}},
 		OutputDirectoryFormat: repb.Command_TREE_AND_DIRECTORY,
 	}
 

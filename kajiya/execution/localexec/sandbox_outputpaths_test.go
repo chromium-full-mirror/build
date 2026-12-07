@@ -22,7 +22,8 @@ import (
 // of a nested output file, and that the result reports the file with a
 // slash-separated path on every OS.
 func TestNestedOutputFile(t *testing.T) {
-	// Prepare a Files-strategy sandbox whose root declares a nested output.
+	// Prepare a Files-strategy sandbox for an action that declares a nested
+	// output in its input root.
 	cas, err := blobstore.New(t.Context(), filepath.Join(t.TempDir(), "cas"))
 	if err != nil {
 		t.Fatalf("blobstore.New: %v", err)
@@ -33,12 +34,13 @@ func TestNestedOutputFile(t *testing.T) {
 		sandboxDir: t.TempDir(),
 		strategy:   Files,
 	}
-	root := &model.KajiyaDirectory{
-		Outputs: []model.KajiyaOutput{{Name: "out/sub/a.txt", Type: model.File}},
-	}
 	tx := iradix.New[*model.KajiyaDirectory]().Txn()
-	tx.Insert(nil, root)
-	action := &model.Action{WorkingDir: ".", InputTrie: tx.Commit()}
+	tx.Insert(nil, &model.KajiyaDirectory{})
+	action := &model.Action{
+		WorkingDir: ".",
+		InputTrie:  tx.Commit(),
+		Outputs:    map[string][]model.KajiyaOutput{"": {{Name: "out/sub/a.txt", Type: model.File}}},
+	}
 	if err := sb.Prepare(action); err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}

@@ -77,7 +77,8 @@ func TestUploadOutputsReportsSymlinkTarget(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Create a Files-strategy sandbox whose root declares one output.
+			// Create a Files-strategy sandbox, and an action that declares
+			// one output in its input root.
 			cas, err := blobstore.New(t.Context(), filepath.Join(t.TempDir(), "cas"))
 			if err != nil {
 				t.Fatalf("blobstore.New: %v", err)
@@ -88,10 +89,13 @@ func TestUploadOutputsReportsSymlinkTarget(t *testing.T) {
 				sandboxDir: t.TempDir(),
 				strategy:   Files,
 			}
-			root := &model.KajiyaDirectory{Outputs: []model.KajiyaOutput{{Name: "link", Type: tc.decl}}}
 			tx := iradix.New[*model.KajiyaDirectory]().Txn()
-			tx.Insert(nil, root)
-			action := &model.Action{WorkingDir: ".", InputTrie: tx.Commit()}
+			tx.Insert(nil, &model.KajiyaDirectory{})
+			action := &model.Action{
+				WorkingDir: ".",
+				InputTrie:  tx.Commit(),
+				Outputs:    map[string][]model.KajiyaOutput{"": {{Name: "link", Type: tc.decl}}},
+			}
 
 			// Make the output a relative symlink, and create its target
 			// unless the case leaves it missing.
@@ -217,8 +221,8 @@ func TestUploadOutputsRecordsSymlinksInOutputDirectory(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Create a Files-strategy sandbox whose root declares the
-			// output directory "out".
+			// Create a Files-strategy sandbox, and an action that declares
+			// the output directory "out" in its input root.
 			cas, err := blobstore.New(t.Context(), filepath.Join(t.TempDir(), "cas"))
 			if err != nil {
 				t.Fatalf("blobstore.New: %v", err)
@@ -229,10 +233,13 @@ func TestUploadOutputsRecordsSymlinksInOutputDirectory(t *testing.T) {
 				sandboxDir: t.TempDir(),
 				strategy:   Files,
 			}
-			root := &model.KajiyaDirectory{Outputs: []model.KajiyaOutput{{Name: "out", Type: model.Directory}}}
 			tx := iradix.New[*model.KajiyaDirectory]().Txn()
-			tx.Insert(nil, root)
-			action := &model.Action{WorkingDir: ".", InputTrie: tx.Commit()}
+			tx.Insert(nil, &model.KajiyaDirectory{})
+			action := &model.Action{
+				WorkingDir: ".",
+				InputTrie:  tx.Commit(),
+				Outputs:    map[string][]model.KajiyaOutput{"": {{Name: "out", Type: model.Directory}}},
+			}
 
 			// Create a private file outside the output directory, then
 			// populate the output directory.
