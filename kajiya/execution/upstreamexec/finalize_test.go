@@ -6,6 +6,7 @@ package upstreamexec
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
 	"testing"
 
@@ -296,6 +297,42 @@ func buildBenchTree(b *testing.B, cas *blobstore.ContentAddressableStorage, dept
 		return putDir(b, cas, dir)
 	}
 	return build(0), memo
+}
+
+// BenchmarkFinalizeOutputDirectory measures finalizeOutputDirectory
+// translating a tree of 85 directories (depth 3, fanout 4) with 8 distinct
+// files each from SHA-256 to GITSHA1:
+//
+//   - memo=prepopulated: The memo has the digests of every file, as for files
+//     that downloadOutputs downloaded.
+//   - memo=empty: Every file is hashed again, as for files that were in the
+//     local CAS before.
+//
+// The rewritten blobs are the same in every iteration, so from the second one
+// on, storing them finds them present.
+func BenchmarkFinalizeOutputDirectory(b *testing.B) {
+	cas := newMultiFnCAS(b)
+	e := &Executor{cas: cas}
+	toFn := gitFn(b)
+	root, memo := buildBenchTree(b, cas, 3, 4, 8)
+
+	b.Run("memo=prepopulated", func(b *testing.B) {
+		for b.Loop() {
+			od := &repb.OutputDirectory{Path: "outdir", RootDirectoryDigest: root.Proto()}
+			if err := e.finalizeOutputDirectory(digest.SHA256, toFn, od, maps.Clone(memo)); err != nil {
+				b.Fatalf("finalizeOutputDirectory: %v", err)
+			}
+		}
+	})
+
+	b.Run("memo=empty", func(b *testing.B) {
+		for b.Loop() {
+			od := &repb.OutputDirectory{Path: "outdir", RootDirectoryDigest: root.Proto()}
+			if err := e.finalizeOutputDirectory(digest.SHA256, toFn, od, make(digestMemo)); err != nil {
+				b.Fatalf("finalizeOutputDirectory: %v", err)
+			}
+		}
+	})
 }
 
 // BenchmarkFinalizeOutputs measures finalizeOutputs translating a result
