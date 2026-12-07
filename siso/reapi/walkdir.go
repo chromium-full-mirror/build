@@ -39,11 +39,11 @@ import (
 // of its serialization.
 type walkDirEntry struct {
 	d   digest.Digest
-	dir *rpb.Directory
+	dir *Dir
 }
 
 // loadWalkdir returns the directory d from walkdirCache or LocalCache.
-func (c *Client) loadWalkdir(ctx context.Context, d digest.Digest) (*rpb.Directory, bool) {
+func (c *Client) loadWalkdir(ctx context.Context, d digest.Digest) (*Dir, bool) {
 	dir, ok := c.walkdirCache.Load(d)
 	if ok {
 		return dir, true
@@ -51,26 +51,36 @@ func (c *Client) loadWalkdir(ctx context.Context, d digest.Digest) (*rpb.Directo
 	if c.opt.LocalCache == nil {
 		return nil, false
 	}
-	dir = &rpb.Directory{}
-	err := c.opt.LocalCache.Proto(ctx, d, dir)
+	b, err := c.opt.LocalCache.GetContent(ctx, d, d.String())
 	if err != nil {
 		return nil, false
 	}
+	dir, err = ParseDir(b)
+	if err != nil {
+		return nil, false
+	}
+	// d may point into the Dir of a parent; don't let the cache key
+	// keep that alive.
+	d.Hash = strings.Clone(d.Hash)
 	return c.walkdirCache.LoadOrStore(d, dir), true
 }
 
-func (c *Client) storeWalkdir(ctx context.Context, d digest.Digest, dir *rpb.Directory) *rpb.Directory {
+// storeWalkdir stores dir, whose wire bytes are raw, as directory d in
+// walkdirCache and LocalCache, and returns the cached directory.
+func (c *Client) storeWalkdir(ctx context.Context, d digest.Digest, dir *Dir, raw []byte) *Dir {
 	dir = c.walkdirCache.LoadOrStore(d, dir)
 	if c.opt.LocalCache != nil {
-		_ = c.opt.LocalCache.SetProto(ctx, d, dir)
+		_ = c.opt.LocalCache.SetContent(ctx, d, d.String(), raw)
 	}
 	return dir
 }
 
 // WalkDir walks the directory tree rooted identified by d,
 // calling fn for each directory in the tree, including root.
-// dir is shared with other walks and must not be modified.
-func (c *Client) WalkDir(ctx context.Context, d digest.Digest, fn func(dname string, dd digest.Digest, dir *rpb.Directory) error) error {
+// dir is shared with other walks. dd and the strings of dir point into
+// dir's bytes (or a parent's): a caller that keeps them keeps those
+// bytes alive.
+func (c *Client) WalkDir(ctx context.Context, d digest.Digest, fn func(dname string, dd digest.Digest, dir *Dir) error) error {
 	if c == nil {
 		return fmt.Errorf("reapi is not configured")
 	}
@@ -89,8 +99,8 @@ func (c *Client) WalkDir(ctx context.Context, d digest.Digest, fn func(dname str
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		for {
-			var handleDir func(d digest.Digest, dir *rpb.Directory) error
-			handleOne := func(d digest.Digest, dir *rpb.Directory, dname string) error {
+			var handleDir func(d digest.Digest, dir *Dir) error
+			handleOne := func(d digest.Digest, dir *Dir, dname string) error {
 				dirs[dname] = d
 				started := time.Now()
 				err := fn(dname, d, dir)
@@ -99,9 +109,9 @@ func (c *Client) WalkDir(ctx context.Context, d digest.Digest, fn func(dname str
 				if err != nil {
 					return err
 				}
-				for _, subdir := range dir.Directories {
-					sd := digest.FromProto(subdir.Digest)
-					subname := joinSubdir(dname, subdir.Name)
+				for i := range dir.NumDirectories() {
+					name, sd := dir.Directory(i)
+					subname := joinSubdir(dname, name)
 					if _, exists := waitingOne[sd]; !exists {
 						waitingOne[sd] = subname
 					} else {
@@ -122,7 +132,7 @@ func (c *Client) WalkDir(ctx context.Context, d digest.Digest, fn func(dname str
 				}
 				return nil
 			}
-			handleDir = func(d digest.Digest, dir *rpb.Directory) error {
+			handleDir = func(d digest.Digest, dir *Dir) error {
 				first, ok := waitingOne[d]
 				if !ok {
 					return nil
@@ -195,7 +205,7 @@ type walkState struct {
 	dirs         map[string]digest.Digest
 	waitingOne   map[digest.Digest]string
 	waitingExtra map[digest.Digest][]string
-	known        map[digest.Digest]*rpb.Directory
+	known        map[digest.Digest]*Dir
 }
 
 // walkStatePool holds cleared walkStates for later WalkDir calls.
@@ -205,7 +215,7 @@ var walkStatePool = sync.Pool{
 			dirs:         make(map[string]digest.Digest),
 			waitingOne:   make(map[digest.Digest]string),
 			waitingExtra: make(map[digest.Digest][]string),
-			known:        make(map[digest.Digest]*rpb.Directory),
+			known:        make(map[digest.Digest]*Dir),
 		}
 	},
 }
@@ -335,8 +345,8 @@ func (c *Client) cachedTreeIter(ctx context.Context, d digest.Digest, stats *wal
 		}
 		stats.nhit++
 		cs.dirs = append(cs.dirs, walkDirEntry{d: d, dir: dir})
-		for _, subdir := range dir.Directories {
-			sd := digest.FromProto(subdir.Digest)
+		for i := range dir.NumDirectories() {
+			_, sd := dir.Directory(i)
 			if _, ok := cs.seen[sd]; ok {
 				continue
 			}
@@ -380,8 +390,8 @@ func (c *Client) getTreeIter(ctx context.Context, d digest.Digest, stats *walkDi
 		}
 		// resp.dirs point into a grpc buffer that resp.free returns
 		// to grpc's pool for reuse. Anything kept after free must be
-		// copied out of it: proto.Unmarshal copies, and so does parse
-		// for nextPageToken.
+		// copied out of it: proto.Unmarshal and ParseDir copy, and so
+		// does parse for nextPageToken.
 		var resp *rawTreeResponse
 		defer func() { resp.free() }()
 		for len(waits) > 0 {
@@ -436,22 +446,23 @@ func (c *Client) getTreeIter(ctx context.Context, d digest.Digest, stats *walkDi
 						}
 					}
 					if dir == nil {
-						dir = &rpb.Directory{}
-						if err := proto.Unmarshal(p.raw, dir); err != nil {
-							// Internal, as grpc reports a message it
-							// cannot decode, so that WalkDir retries.
-							yield(walkDirEntry{}, status.Errorf(codes.Internal, "bad directory in GetTreeResponse: %v", err))
-							return
-						}
+						raw := p.raw
 						if !listed {
 							// No parent listed the hash of the wire
 							// bytes: the directory came before its
 							// parent, or the server encodes it
 							// differently. Digest our own
 							// serialization, as parents' digests are.
-							data, err := proto.Marshal(dir)
+							pdir := &rpb.Directory{}
+							if err := proto.Unmarshal(raw, pdir); err != nil {
+								// Internal, as grpc reports a message it
+								// cannot decode, so that WalkDir retries.
+								yield(walkDirEntry{}, status.Errorf(codes.Internal, "bad directory in GetTreeResponse: %v", err))
+								return
+							}
+							data, err := proto.Marshal(pdir)
 							if err != nil {
-								yield(walkDirEntry{dir: dir}, err)
+								yield(walkDirEntry{}, err)
 								return
 							}
 							dd = c.digestFn.FromBytes(data)
@@ -459,8 +470,17 @@ func (c *Client) getTreeIter(ctx context.Context, d digest.Digest, stats *walkDi
 								delete(waits, dd)
 								continue
 							}
+							raw = data
 						}
-						dir = c.storeWalkdir(ctx, dd, dir)
+						var err error
+						dir, err = ParseDir(raw)
+						if err != nil {
+							// Internal, as grpc reports a message it
+							// cannot decode, so that WalkDir retries.
+							yield(walkDirEntry{}, status.Errorf(codes.Internal, "bad directory in GetTreeResponse: %v", err))
+							return
+						}
+						dir = c.storeWalkdir(ctx, dd, dir, raw)
 					}
 					stats.ncached++
 					seen[dd] = struct{}{}
@@ -469,8 +489,8 @@ func (c *Client) getTreeIter(ctx context.Context, d digest.Digest, stats *walkDi
 				if !yield(walkDirEntry{d: dd, dir: dir}, nil) {
 					return
 				}
-				for _, sdn := range dir.Directories {
-					sd := digest.FromProto(sdn.GetDigest())
+				for i := range dir.NumDirectories() {
+					_, sd := dir.Directory(i)
 					if _, ok := waits[sd]; ok {
 						stats.nhit++
 						continue
@@ -617,8 +637,8 @@ func (c *Client) readDirIter(ctx context.Context, d digest.Digest, stats *walkDi
 			if !yield(ent, nil) {
 				return false
 			}
-			for _, subdir := range ent.dir.Directories {
-				sd := digest.FromProto(subdir.Digest)
+			for i := range ent.dir.NumDirectories() {
+				_, sd := ent.dir.Directory(i)
 				if _, ok := seen[sd]; ok {
 					continue
 				}
@@ -678,14 +698,13 @@ func (c *Client) readDirIter(ctx context.Context, d digest.Digest, stats *walkDi
 					yield(walkDirEntry{}, fmt.Errorf("blob %s digest mismatch: got %s", dd, got))
 					return
 				}
-				dir := &rpb.Directory{}
-				err = proto.Unmarshal(data, dir)
+				dir, err := ParseDir(data)
 				if err != nil {
 					yield(walkDirEntry{}, fmt.Errorf("blob %s unmarshal: %w", dd, err))
 					return
 				}
 				stats.ncached++
-				dir = c.storeWalkdir(ctx, dd, dir)
+				dir = c.storeWalkdir(ctx, dd, dir, data)
 				if !visit(walkDirEntry{d: dd, dir: dir}) {
 					return
 				}

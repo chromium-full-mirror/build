@@ -73,14 +73,14 @@ func TestWalkStateRelease(t *testing.T) {
 			dirs:         make(map[string]digest.Digest),
 			waitingOne:   make(map[digest.Digest]string),
 			waitingExtra: make(map[digest.Digest][]string),
-			known:        make(map[digest.Digest]*rpb.Directory),
+			known:        make(map[digest.Digest]*Dir),
 		}
 		for i := range n {
 			d := digest.SHA256.FromBytes(fmt.Appendf(nil, "%d", i))
 			ws.dirs[fmt.Sprintf("d%d", i)] = d
 			ws.waitingOne[d] = "x"
 			ws.waitingExtra[d] = []string{"y"}
-			ws.known[d] = &rpb.Directory{}
+			ws.known[d] = &Dir{}
 		}
 		return ws
 	}

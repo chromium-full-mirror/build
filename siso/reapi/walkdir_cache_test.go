@@ -51,10 +51,10 @@ func testWalkDirSharesCachedDirectories(t *testing.T, stream bool, cacheBytes in
 		WalkDirStream:     stream,
 		WalkDirCacheBytes: cacheBytes,
 	})
-	walk := func() map[string]*rpb.Directory {
+	walk := func() map[string]*reapi.Dir {
 		t.Helper()
-		dirs := make(map[string]*rpb.Directory)
-		err := cl.WalkDir(ctx, d, func(dname string, _ digest.Digest, dir *rpb.Directory) error {
+		dirs := make(map[string]*reapi.Dir)
+		err := cl.WalkDir(ctx, d, func(dname string, _ digest.Digest, dir *reapi.Dir) error {
 			dirs[dname] = dir
 			return nil
 		})
@@ -66,7 +66,7 @@ func testWalkDirSharesCachedDirectories(t *testing.T, stream bool, cacheBytes in
 	first := walk()
 	orig := make(map[string]*rpb.Directory)
 	for dname, dir := range first {
-		orig[dname] = proto.Clone(dir).(*rpb.Directory)
+		orig[dname] = dir.Proto()
 	}
 	for range 2 {
 		got := walk()
@@ -77,7 +77,7 @@ func testWalkDirSharesCachedDirectories(t *testing.T, stream bool, cacheBytes in
 			if dir != first[dname] {
 				t.Errorf("%q: cached walk returned a different message", dname)
 			}
-			if !proto.Equal(dir, orig[dname]) {
+			if !proto.Equal(dir.Proto(), orig[dname]) {
 				t.Errorf("%q: directory modified by walk: %v; want %v", dname, dir, orig[dname])
 			}
 		}
@@ -262,7 +262,7 @@ func TestWalkDirCacheStats(t *testing.T) {
 func TestWalkDirOversizedSubtree(t *testing.T) {
 	ctx := t.Context()
 	var names []string
-	for i := range 30 {
+	for i := range 60 {
 		names = append(names, fmt.Sprintf("file%02d", i))
 	}
 	sub21 := &rpb.Directory{Files: fileNodes("file1")}
@@ -272,7 +272,7 @@ func TestWalkDirOversizedSubtree(t *testing.T) {
 	cas := &treeCAS{trees: map[digest.Digest][]*rpb.GetTreeResponse{
 		dirDigest(t, root): {{Directories: []*rpb.Directory{root, sub1, sub2, sub21}}},
 	}}
-	// subdir2 has 30 files, so it is larger than 4096 bytes in the
+	// subdir2 has 60 files, so it is larger than 4096 bytes in the
 	// cache; the other directories fit.
 	cl := newTreeClientWithOption(t, cas, reapi.Option{WalkDirStream: true, WalkDirCacheBytes: 4096})
 

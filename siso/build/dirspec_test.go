@@ -17,6 +17,7 @@ import (
 
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/sync/clockcache"
 )
 
@@ -29,26 +30,26 @@ func TestDirSpec(t *testing.T) {
 	dd := digest.Digest{Hash: "0123", SizeBytes: 4}
 	b := &Builder{path: NewPath("/ws", "out")}
 
-	spec := b.dirSpec("a/b", dd, dir)
+	spec := b.dirSpec("a/b", dd, reapi.NewDir(dir))
 	want := []path.Path{"a/b/f", "a/b/g", "a/b/d", "a/b/s"}
 	if diff := cmp.Diff(want, spec.names); diff != "" {
 		t.Errorf("dirSpec(%q).names diff -want +got:\n%s", "a/b", diff)
 	}
-	if got := b.dirSpec("a/b", dd, dir); got != spec {
+	if got := b.dirSpec("a/b", dd, reapi.NewDir(dir)); got != spec {
 		t.Errorf("dirSpec(%q, %v) was not shared", "a/b", dd)
 	}
-	if got := b.dirSpec("a/c", dd, dir); got == spec {
+	if got := b.dirSpec("a/c", dd, reapi.NewDir(dir)); got == spec {
 		t.Errorf("dirSpec(%q, %v) shared with %q", "a/c", dd, "a/b")
 	}
 
-	root := b.dirSpec("", dd, dir)
+	root := b.dirSpec("", dd, reapi.NewDir(dir))
 	if diff := cmp.Diff([]path.Path{"f", "g", "d", "s"}, root.names); diff != "" {
 		t.Errorf("dirSpec(%q).names diff -want +got:\n%s", "", diff)
 	}
 
 	// Without a digest there is no key, so nothing is shared.
-	s1 := b.dirSpec("a/b", digest.Digest{}, dir)
-	s2 := b.dirSpec("a/b", digest.Digest{}, dir)
+	s1 := b.dirSpec("a/b", digest.Digest{}, reapi.NewDir(dir))
+	s2 := b.dirSpec("a/b", digest.Digest{}, reapi.NewDir(dir))
 	if s1 == s2 {
 		t.Errorf("dirSpec with zero digest was shared")
 	}
@@ -98,7 +99,7 @@ func TestNewDirSpecMatchDir(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := newDirSpec("/ws", tc.dname, tc.dir)
+			got := newDirSpec("/ws", tc.dname, reapi.NewDir(tc.dir))
 			if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(dirSpec{})); diff != "" {
 				t.Errorf("newDirSpec(%q) diff -want +got:\n%s", tc.dname, diff)
 			}
@@ -116,14 +117,14 @@ func TestDirSpecBounded(t *testing.T) {
 		Directories: []*rpb.DirectoryNode{{Name: "d"}},
 	}
 	dd := digest.Digest{Hash: "0123", SizeBytes: 4}
-	first := b.dirSpec("a/b", dd, dir)
+	first := b.dirSpec("a/b", dd, reapi.NewDir(dir))
 	for i := range 20 {
-		b.dirSpec(fmt.Sprintf("x/%d", i), dd, dir)
+		b.dirSpec(fmt.Sprintf("x/%d", i), dd, reapi.NewDir(dir))
 	}
 	if st := b.DirSpecCacheStats(); st.Evictions == 0 || st.Bytes > 1024 {
 		t.Fatalf("DirSpecCacheStats()=%+v; want Evictions > 0, Bytes <= 1024", st)
 	}
-	got := b.dirSpec("a/b", dd, dir)
+	got := b.dirSpec("a/b", dd, reapi.NewDir(dir))
 	if got == first {
 		t.Errorf("dirSpec(%q) was not evicted", "a/b")
 	}
@@ -157,8 +158,8 @@ func TestDirSpecBytesHeap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		decoded := &rpb.Directory{}
-		if err := proto.Unmarshal(b, decoded); err != nil {
+		decoded, err := reapi.ParseDir(b)
+		if err != nil {
 			t.Fatal(err)
 		}
 		dname := fmt.Sprintf("prebuilts/clang/host/linux-x86/clang-r1/include/c++/v1/d%06d", i)

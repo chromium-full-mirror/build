@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"go.chromium.org/build/hashigo/digest"
-	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/path"
@@ -56,7 +55,7 @@ func BenchmarkWalkDirCached(b *testing.B) {
 	d := buildBenchTree(b, cl, 20, 10, 5) // ~223 directories, 1000 files
 	// Warm the cache.
 	var count int
-	if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *rpb.Directory) error {
+	if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *reapi.Dir) error {
 		count++
 		return nil
 	}); err != nil {
@@ -65,7 +64,7 @@ func BenchmarkWalkDirCached(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		n := 0
-		if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *rpb.Directory) error {
+		if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *reapi.Dir) error {
 			n++
 			return nil
 		}); err != nil {
@@ -89,7 +88,7 @@ func BenchmarkWalkDirStreamCold(b *testing.B) {
 	})
 	d := buildBenchTree(b, cl, 10, 10, 5) // ~113 directories, 500 files
 	var count int
-	if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *rpb.Directory) error {
+	if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *reapi.Dir) error {
 		count++
 		return nil
 	}); err != nil {
@@ -98,7 +97,7 @@ func BenchmarkWalkDirStreamCold(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		n := 0
-		if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *rpb.Directory) error {
+		if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *reapi.Dir) error {
 			n++
 			return nil
 		}); err != nil {

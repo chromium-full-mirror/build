@@ -6,7 +6,6 @@ package reapi
 
 import (
 	"go.chromium.org/build/hashigo/digest"
-	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 )
 
 // walkdirCacheMemLimitDivisor makes the default walkdirCache cap 1/20 of
@@ -14,16 +13,11 @@ import (
 const walkdirCacheMemLimitDivisor = 20
 
 // walkdirEntryBytes estimates the heap retained by caching dir.
-func walkdirEntryBytes(d digest.Digest, dir *rpb.Directory) int64 {
-	// rpb.Directory, digest key and cache entry.
-	n := int64(320)
-	if d.SizeBytes > 0 {
-		// Names, symlink targets and hashes.
-		n += d.SizeBytes
-	}
+func walkdirEntryBytes(d digest.Digest, dir *Dir) int64 {
+	// Cache entry, sync.Map node, boxed digest key and its hash.
+	n := int64(240) + int64(len(d.Hash))
 	if dir != nil {
-		// Go structs and pointer slices beyond the wire size.
-		n += int64(len(dir.Files))*200 + int64(len(dir.Directories))*168 + int64(len(dir.Symlinks))*96
+		n += dir.Bytes()
 	}
 	return n
 }

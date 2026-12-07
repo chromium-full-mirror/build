@@ -68,12 +68,12 @@ func walk(ctx context.Context, cl *reapi.Client, d digest.Digest) (map[string]st
 }
 
 // walkHook is walk, but also calls hook, if not nil, for each directory.
-func walkHook(ctx context.Context, cl *reapi.Client, d digest.Digest, hook func(dname string, dir *rpb.Directory) error) (map[string]string, error) {
+func walkHook(ctx context.Context, cl *reapi.Client, d digest.Digest, hook func(dname string, dir *reapi.Dir) error) (map[string]string, error) {
 	got := make(map[string]string)
 	// refs maps each directory name to the digest its parent refers to
 	// it by. WalkDir visits a parent before its subdirectories.
 	refs := map[string]digest.Digest{"": d}
-	err := cl.WalkDir(ctx, d, func(dname string, dd digest.Digest, dir *rpb.Directory) error {
+	err := cl.WalkDir(ctx, d, func(dname string, dd digest.Digest, rdir *reapi.Dir) error {
 		// dd must be the digest dir is referred to by (d for the root),
 		// which is not necessarily the digest of re-marshalling dir.
 		if want, ok := refs[dname]; !ok || dd != want {
@@ -83,10 +83,11 @@ func walkHook(ctx context.Context, cl *reapi.Client, d digest.Digest, hook func(
 			return fmt.Errorf("dir %q visited twice", dname)
 		}
 		if hook != nil {
-			if err := hook(dname, dir); err != nil {
+			if err := hook(dname, rdir); err != nil {
 				return err
 			}
 		}
+		dir := rdir.Proto()
 		var files, dirs, symlinks []string
 		for _, file := range dir.Files {
 			files = append(files, file.GetName())
@@ -327,11 +328,11 @@ func TestWalkDirRepeatedDirectories(t *testing.T) {
 	// While WalkDir handles a0, after root listed b0 as not cached,
 	// another walk caches b. WalkDir then passes that walk's copy for b0
 	// rather than decoding its own.
-	var cachedB, gotB0 *rpb.Directory
-	got, err := walkHook(ctx, cl, dirDigest(t, root), func(dname string, dir *rpb.Directory) error {
+	var cachedB, gotB0 *reapi.Dir
+	got, err := walkHook(ctx, cl, dirDigest(t, root), func(dname string, dir *reapi.Dir) error {
 		switch dname {
 		case "a0":
-			return cl.WalkDir(ctx, dirDigest(t, b), func(dname string, _ digest.Digest, dir *rpb.Directory) error {
+			return cl.WalkDir(ctx, dirDigest(t, b), func(dname string, _ digest.Digest, dir *reapi.Dir) error {
 				if dname == "" {
 					cachedB = dir
 				}
@@ -381,6 +382,48 @@ func TestWalkDirRepeatedDirectoryLater(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("WalkDir diff -want +got:\n%s", diff)
+	}
+}
+
+// TestWalkDirLocalCache checks that a walk can read the directories that
+// another Client stored in their shared LocalCache, without the CAS.
+func TestWalkDirLocalCache(t *testing.T) {
+	ctx := t.Context()
+	lc, err := reapi.NewLocalCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := &rpb.Directory{Files: fileNodes("file1"), Symlinks: []*rpb.SymlinkNode{{Name: "link", Target: "file1"}}}
+	root := &rpb.Directory{Files: fileNodes("file1"), Directories: []*rpb.DirectoryNode{dirNode(t, "sub", sub)}}
+	want := map[string]string{
+		"":    `files=["file1"] dirs=["sub"] symlinks=[]`,
+		"sub": `files=["file1"] dirs=[] symlinks=["link"]`,
+	}
+	cas := &treeCAS{trees: map[digest.Digest][]*rpb.GetTreeResponse{
+		dirDigest(t, root): {
+			{Directories: []*rpb.Directory{root, sub}},
+		},
+	}}
+	got, err := walk(ctx, newTreeClientWithOption(t, cas, reapi.Option{WalkDirStream: true, LocalCache: lc}), dirDigest(t, root))
+	if err != nil {
+		t.Fatalf("WalkDir=%v; want nil", err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("WalkDir diff -want +got:\n%s", diff)
+	}
+
+	// The second Client has its own walkdirCache, and a CAS without
+	// the tree.
+	empty := &treeCAS{}
+	got, err = walk(ctx, newTreeClientWithOption(t, empty, reapi.Option{WalkDirStream: true, LocalCache: lc}), dirDigest(t, root))
+	if err != nil {
+		t.Fatalf("WalkDir from LocalCache=%v; want nil", err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("WalkDir from LocalCache diff -want +got:\n%s", diff)
+	}
+	if n := empty.calls.Load(); n != 0 {
+		t.Errorf("WalkDir from LocalCache called GetTree %d times; want 0", n)
 	}
 }
 
@@ -502,7 +545,7 @@ func TestWalkDirAfterAbortedWalk(t *testing.T) {
 		// c in the second tree has the same digest as b in the first.
 		d1 := uploadTree(ctx, t, cl, fmt.Sprintf("a/x%d", i), "b/"+y)
 		d2 := uploadTree(ctx, t, cl, "c/"+y)
-		err := cl.WalkDir(ctx, d1, func(dname string, _ digest.Digest, _ *rpb.Directory) error {
+		err := cl.WalkDir(ctx, d1, func(dname string, _ digest.Digest, _ *reapi.Dir) error {
 			if dname == "a" {
 				return errAbort
 			}

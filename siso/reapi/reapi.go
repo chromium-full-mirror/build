@@ -387,7 +387,7 @@ type Client struct {
 
 	m *iometrics.IOMetrics
 
-	walkdirCache clockcache.Cache[digest.Digest, *rpb.Directory] // shared; must not be modified
+	walkdirCache clockcache.Cache[digest.Digest, *Dir]
 }
 
 // serviceConfig is gRPC service config for RE API.

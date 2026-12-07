@@ -24,6 +24,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/merkletree"
 )
 
@@ -350,11 +351,11 @@ func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDige
 	// Collect the inputs per directory and flatten them once at the end.
 	var segs [][]path.Path
 	var loose, emptyDirs []path.Path
-	err := rt.b.reapiclient.WalkDir(ctx, inputRootDigest, func(dname string, dd digest.Digest, dir *rpb.Directory) error {
+	err := rt.b.reapiclient.WalkDir(ctx, inputRootDigest, func(dname string, dd digest.Digest, dir *reapi.Dir) error {
 		if log.V(2) {
 			clog.Infof(ctx, "walkdir dir %q: %v", dname, dir)
 		}
-		if len(dir.Files) == 0 && len(dir.Directories) == 0 && len(dir.Symlinks) == 0 {
+		if dir.IsEmpty() {
 			// An empty directory is an input by itself. WalkDir visits
 			// a directory only after its parent's callback succeeded,
 			// and that callback verified that it exists locally as a
@@ -375,24 +376,26 @@ func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDige
 		names := spec.names
 		m := make(map[path.Path]merkletree.Entry, len(names))
 		i := 0
-		for _, file := range dir.Files {
+		for j := range dir.NumFiles() {
+			_, dg, isExecutable := dir.File(j)
 			m[names[i]] = merkletree.Entry{
 				Name:         names[i],
-				Data:         blob.NewData(nil, digest.FromProto(file.Digest)),
-				IsExecutable: file.IsExecutable,
+				Data:         blob.NewData(nil, dg),
+				IsExecutable: isExecutable,
 			}
 			i++
 		}
-		for range dir.Directories {
+		for range dir.NumDirectories() {
 			m[names[i]] = merkletree.Entry{
 				Name: names[i],
 			}
 			i++
 		}
-		for _, symlink := range dir.Symlinks {
+		for j := range dir.NumSymlinks() {
+			_, target := dir.Symlink(j)
 			m[names[i]] = merkletree.Entry{
 				Name:   names[i],
-				Target: symlink.Target,
+				Target: target,
 			}
 			i++
 		}

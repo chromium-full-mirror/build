@@ -6,13 +6,14 @@ package build
 
 import (
 	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"go.chromium.org/build/hashigo/digest"
-	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/sync/clockcache"
 )
 
@@ -52,39 +53,45 @@ type dirSpec struct {
 	children []hashfs.DirChild
 }
 
-func newDirSpec(root, dname string, dir *rpb.Directory) *dirSpec {
+func newDirSpec(root, dname string, dir *reapi.Dir) *dirSpec {
+	nfiles, ndirs, nsymlinks := dir.NumFiles(), dir.NumDirectories(), dir.NumSymlinks()
 	s := &dirSpec{
-		names:   make([]path.Path, 0, len(dir.Files)+len(dir.Directories)+len(dir.Symlinks)),
-		nfiles:  len(dir.Files),
+		names:   make([]path.Path, 0, nfiles+ndirs+nsymlinks),
+		nfiles:  nfiles,
 		fulldir: string(path.JoinRoot(root, path.Path(dname))),
 	}
-	for _, file := range dir.Files {
-		s.names = append(s.names, path.Path(filepath.ToSlash(filepath.Join(dname, file.Name))))
+	for i := range nfiles {
+		name, _, _ := dir.File(i)
+		s.names = append(s.names, path.Path(filepath.ToSlash(filepath.Join(dname, name))))
 	}
-	for _, subdir := range dir.Directories {
-		s.names = append(s.names, path.Path(filepath.ToSlash(filepath.Join(dname, subdir.Name))))
+	for i := range ndirs {
+		name, _ := dir.Directory(i)
+		s.names = append(s.names, path.Path(filepath.ToSlash(filepath.Join(dname, name))))
 	}
-	for _, symlink := range dir.Symlinks {
-		s.names = append(s.names, path.Path(filepath.ToSlash(filepath.Join(dname, symlink.Name))))
+	for i := range nsymlinks {
+		name, _ := dir.Symlink(i)
+		s.names = append(s.names, path.Path(filepath.ToSlash(filepath.Join(dname, name))))
 	}
-	if len(dir.Symlinks) == 0 {
-		s.children = make([]hashfs.DirChild, 0, len(dir.Files)+len(dir.Directories))
-		for _, file := range dir.Files {
+	if nsymlinks == 0 {
+		s.children = make([]hashfs.DirChild, 0, nfiles+ndirs)
+		for i := range nfiles {
+			name, dg, isExecutable := dir.File(i)
 			s.children = append(s.children, hashfs.DirChild{
-				Name:         file.Name,
-				Digest:       digest.FromProto(file.Digest),
-				IsExecutable: file.IsExecutable,
+				Name:         name,
+				Digest:       dg,
+				IsExecutable: isExecutable,
 			})
 		}
-		for _, subdir := range dir.Directories {
-			s.children = append(s.children, hashfs.DirChild{Name: subdir.Name})
+		for i := range ndirs {
+			name, _ := dir.Directory(i)
+			s.children = append(s.children, hashfs.DirChild{Name: name})
 		}
 	}
 	return s
 }
 
 // dirSpecBytes estimates the heap retained by caching s at key,
-// including the names and hashes it shares with the Directory.
+// including the bytes of the reapi.Dir that its children point into.
 func dirSpecBytes(key dirSpecKey, s *dirSpec) int64 {
 	// dirSpec (80), and the cache entry, sync.Map nodes and boxed key.
 	n := 310 + allocBytes(len(key.dname)) + allocBytes(len(key.dd.Hash)) + allocBytes(len(s.fulldir))
@@ -93,9 +100,14 @@ func dirSpecBytes(key dirSpecKey, s *dirSpec) int64 {
 		n += allocBytes(len(name))
 	}
 	n += allocBytes(int(unsafe.Sizeof(hashfs.DirChild{})) * cap(s.children))
+	// The names and hashes of the children point into the bytes of the
+	// reapi.Dir, which hold nothing else when there are children, so
+	// the dirSpec keeps that one allocation alive.
+	shared := 0
 	for _, c := range s.children {
-		n += allocBytes(len(c.Name)) + allocBytes(len(c.Digest.Hash))
+		shared += len(c.Name) + len(c.Digest.Hash)
 	}
+	n += allocBytes(shared)
 	return n
 }
 
@@ -118,7 +130,7 @@ func allocBytes(n int) int64 {
 
 // dirSpec returns the dirSpec of dir at dname, whose digest is dd.
 // A bounded dirSpecs may have evicted it; it is then derived again.
-func (b *Builder) dirSpec(dname string, dd digest.Digest, dir *rpb.Directory) *dirSpec {
+func (b *Builder) dirSpec(dname string, dd digest.Digest, dir *reapi.Dir) *dirSpec {
 	root := b.path.WorkspaceRoot
 	if dd.IsZero() {
 		// No key; never share.
@@ -128,6 +140,9 @@ func (b *Builder) dirSpec(dname string, dd digest.Digest, dir *rpb.Directory) *d
 	if s, ok := b.dirSpecs.Load(key); ok {
 		return s
 	}
+	// dd points into the reapi.Dir of the parent directory; don't let
+	// the cache key keep that alive.
+	key.dd.Hash = strings.Clone(key.dd.Hash)
 	return b.dirSpecs.LoadOrStore(key, newDirSpec(root, dname, dir))
 }
 
