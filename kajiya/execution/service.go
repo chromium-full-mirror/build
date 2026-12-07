@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 	"uuid"
@@ -67,7 +68,15 @@ type Service struct {
 	operations sync.WaitGroup
 }
 
-// ExecutorInterface is an interface of Executor.
+// ExecutorInterface runs the actions of a Service.
+//
+// Execute returns the result of an action, or a *model.TimeoutError with the
+// partial result of an action that exceeded its timeout. A result refers to
+// its stdout, stderr, output files and directories by digest, with their
+// content in the Service's CAS. Stdout and stderr may instead be raw bytes
+// without a digest. The Service stores those in the CAS and drops raw stdout
+// and stderr before it caches the result or shares it between merged
+// requests. It inlines content per request.
 type ExecutorInterface interface {
 	Execute(*model.Action) (*repb.ActionResult, error)
 
@@ -224,13 +233,24 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 		}
 	}()
 
+	// Inline requested outputs lazily on read so retained trackers never hold
+	// inlined blob bytes for completedOpTTL.
+	if prepare := s.inlineOperation(fn, request); prepare != nil {
+		tr.setPrepareFinal(prepare)
+	}
+
 	// finalize finishes the operation with op, or with err converted to a
 	// gRPC status, and logs the outcome.
 	finalize := func(op *longrunningpb.Operation, err error) {
 		duration := time.Since(start)
 		if err != nil {
 			if toErr, ok := errors.AsType[*model.TimeoutError](err); ok {
-				doneOp, oerr := executionTimedOut(request.ActionDigest, opName, toErr)
+				// Keep the stored Operation digest-only; prepareFinal inlines on read.
+				digestOnly := &model.TimeoutError{
+					Result:  stripInlineOutputs(toErr.Result),
+					Timeout: toErr.Timeout,
+				}
+				doneOp, oerr := executionTimedOut(request.ActionDigest, opName, digestOnly)
 				if oerr != nil {
 					oerr = status.Errorf(codes.Internal, "failed to build timeout response: %v", oerr)
 					slog.Error("Execute", "action", request.ActionDigest, "duration", duration, "error", oerr)
@@ -273,8 +293,9 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 		tr.advance(op, true, nil)
 	}
 
-	// Look the action up in the action cache, and finish with the cached
-	// result on a hit.
+	// Look the action up in the action cache, and on a hit finish with the
+	// cached result and the content that this request asked to receive
+	// inline.
 	if s.actionCache != nil && !request.SkipCacheLookup {
 		ar, err := s.actionCache.Get(fn, actionDigest)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -282,6 +303,7 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 			return
 		}
 		if ar != nil {
+			ar = stripInlineOutputs(ar)
 			doneOp, err := executionComplete(request.ActionDigest, opName, ar, true)
 			if err != nil {
 				finalize(nil, err)
@@ -330,9 +352,20 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 		// Report EXECUTING to every request merged into this execution.
 		started()
 
-		// Execute the action.
+		// Execute the action, and move raw stdout and stderr of its result
+		// into the CAS.
 		ar, err := s.executor.Execute(action)
+		if toErr, ok := errors.AsType[*model.TimeoutError](err); ok {
+			partial, serr := s.storeStdOutErr(fn, toErr.Result)
+			if serr != nil {
+				return nil, serr
+			}
+			return nil, &model.TimeoutError{Result: partial, Timeout: toErr.Timeout}
+		}
 		if err != nil {
+			return nil, err
+		}
+		if ar, err = s.storeStdOutErr(fn, ar); err != nil {
 			return nil, err
 		}
 
@@ -349,13 +382,116 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 		return
 	}
 
-	// Finish the operation with the action's result.
-	doneOp, err := executionComplete(request.ActionDigest, opName, result, false)
+	// Finish the operation with a digest-only result; prepareFinal inlines
+	// requested outputs per caller on read.
+	ar := stripInlineOutputs(result)
+	doneOp, err := executionComplete(request.ActionDigest, opName, ar, false)
 	if err != nil {
 		finalize(nil, err)
 		return
 	}
 	finalize(doneOp, nil)
+}
+
+// storeStdOutErr returns ar without raw stdout and stderr. It stores raw
+// bytes that have no digest in the CAS and sets their digest, and it drops
+// raw bytes that have one. It doesn't modify ar. If ar carries no raw bytes,
+// it returns ar itself, and otherwise a copy.
+func (s *Service) storeStdOutErr(fn digest.Function, ar *repb.ActionResult) (*repb.ActionResult, error) {
+	// Leave a result without raw bytes alone.
+	if ar.GetStdoutRaw() == nil && ar.GetStderrRaw() == nil {
+		return ar, nil
+	}
+
+	// Store the raw bytes that have no digest in a copy of ar.
+	store := func(raw []byte, d *repb.Digest) (*repb.Digest, error) {
+		if raw == nil || d != nil {
+			return d, nil
+		}
+		stored, err := s.cas.Put(fn, raw)
+		if err != nil {
+			return nil, err
+		}
+		return stored.Proto(), nil
+	}
+	out := proto.Clone(ar).(*repb.ActionResult)
+	var err error
+	if out.StdoutDigest, err = store(out.StdoutRaw, out.StdoutDigest); err != nil {
+		return nil, fmt.Errorf("failed to store stdout: %w", err)
+	}
+	if out.StderrDigest, err = store(out.StderrRaw, out.StderrDigest); err != nil {
+		return nil, fmt.Errorf("failed to store stderr: %w", err)
+	}
+
+	// Drop the raw bytes.
+	out.StdoutRaw = nil
+	out.StderrRaw = nil
+	return out, nil
+}
+
+// inlineOperation returns a prepareFinal callback that lazily populates the
+// inline outputs requested by request from CAS on read, or nil if no inline
+// outputs were requested.
+func (s *Service) inlineOperation(fn digest.Function, request *repb.ExecuteRequest) func(*longrunningpb.Operation) (*longrunningpb.Operation, error) {
+	hints := actioncache.InlineHints{
+		Stdout:      request.InlineStdout,
+		Stderr:      request.InlineStderr,
+		OutputFiles: slices.Clone(request.InlineOutputFiles),
+	}
+	if !hints.Stdout && !hints.Stderr && len(hints.OutputFiles) == 0 {
+		return nil
+	}
+	return func(op *longrunningpb.Operation) (*longrunningpb.Operation, error) {
+		// Unmarshal the digest-only ExecuteResponse stored in op.
+		var resp repb.ExecuteResponse
+		if err := op.GetResponse().UnmarshalTo(&resp); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to unmarshal response: %v", err)
+		}
+		if resp.Result == nil {
+			return op, nil
+		}
+
+		// Inline requested outputs from CAS into a fresh Operation copy so the
+		// retained digest-only Operation stays untouched.
+		resp.Result = actioncache.InlineOutputs(s.cas, fn, resp.Result, hints)
+		respAny, err := anypb.New(&resp)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to marshal response: %v", err)
+		}
+		return &longrunningpb.Operation{
+			Name:     op.GetName(),
+			Metadata: op.GetMetadata(),
+			Done:     op.GetDone(),
+			Result:   &longrunningpb.Operation_Response{Response: respAny},
+		}, nil
+	}
+}
+
+// stripInlineOutputs returns ar without raw inline bytes (StdoutRaw, StderrRaw,
+// or OutputFiles[i].Contents), cloning only when raw bytes are present.
+func stripInlineOutputs(ar *repb.ActionResult) *repb.ActionResult {
+	if ar == nil {
+		return nil
+	}
+	hasRaw := ar.StdoutRaw != nil || ar.StderrRaw != nil
+	if !hasRaw {
+		for _, of := range ar.OutputFiles {
+			if of.Contents != nil {
+				hasRaw = true
+				break
+			}
+		}
+	}
+	if !hasRaw {
+		return ar
+	}
+	out := proto.Clone(ar).(*repb.ActionResult)
+	out.StdoutRaw = nil
+	out.StderrRaw = nil
+	for _, of := range out.OutputFiles {
+		of.Contents = nil
+	}
+	return out
 }
 
 // dedupKey returns the key under which Service.executions merges an Execute
@@ -476,13 +612,9 @@ func (s *Service) GetOperation(_ context.Context, request *longrunningpb.GetOper
 		return nil, status.Errorf(codes.NotFound, "operation %q not found", request.GetName())
 	}
 
-	// Return its latest Operation message, or a finished one that reports
-	// the error it failed with.
-	op, done, _, err := tr.snapshot()
-	if done && err != nil {
-		return executionFailed(op, err)
-	}
-	return op, nil
+	// Return its latest Operation message, formatting failures and lazily
+	// inlining outputs on completed operations.
+	return tr.currentOperation()
 }
 
 // executionFailed returns the final message of an operation that failed with

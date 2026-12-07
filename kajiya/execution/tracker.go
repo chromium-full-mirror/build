@@ -117,6 +117,9 @@ type opTracker struct {
 	mu sync.Mutex
 	// op is the latest Operation message. It is never nil.
 	op *longrunningpb.Operation
+	// prepareFinal, if non-nil, produces the final Operation delivered to a
+	// caller from op (e.g. lazily inlining outputs from CAS on read).
+	prepareFinal func(*longrunningpb.Operation) (*longrunningpb.Operation, error)
 	// err is the error the operation failed with, if any.
 	err error
 	// done reports whether the operation has finished, successfully or not.
@@ -159,12 +162,41 @@ func (t *opTracker) advance(op *longrunningpb.Operation, done bool, err error) {
 	close(prev)
 }
 
+// setPrepareFinal installs a callback invoked on read to build the final
+// completed Operation from the stored digest-only Operation.
+func (t *opTracker) setPrepareFinal(fn func(*longrunningpb.Operation) (*longrunningpb.Operation, error)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.prepareFinal = fn
+}
+
 // snapshot returns the operation's current state and a channel that the next
 // advance closes.
 func (t *opTracker) snapshot() (op *longrunningpb.Operation, done bool, next <-chan struct{}, err error) {
+	op, done, next, _, err = t.snapshotState()
+	return op, done, next, err
+}
+
+// snapshotState returns the operation's current state along with its optional
+// final-operation transformer.
+func (t *opTracker) snapshotState() (op *longrunningpb.Operation, done bool, next <-chan struct{}, prepare func(*longrunningpb.Operation) (*longrunningpb.Operation, error), err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.op, t.done, t.waiters, t.err
+	return t.op, t.done, t.waiters, t.prepareFinal, t.err
+}
+
+// currentOperation returns the latest Operation for unary callers such as
+// GetOperation, formatting failures via executionFailed and applying
+// prepareFinal once completed.
+func (t *opTracker) currentOperation() (*longrunningpb.Operation, error) {
+	op, done, _, prepare, opErr := t.snapshotState()
+	if done && opErr != nil {
+		return executionFailed(op, opErr)
+	}
+	if done && prepare != nil {
+		return prepare(op)
+	}
+	return op, nil
 }
 
 // streamTo streams state updates to send until the operation finishes or ctx
@@ -174,7 +206,7 @@ func (t *opTracker) streamTo(ctx context.Context, send func(*longrunningpb.Opera
 	var lastSent *longrunningpb.Operation
 	for {
 		// Take the operation's current state.
-		op, done, next, opErr := t.snapshot()
+		op, done, next, prepare, opErr := t.snapshotState()
 
 		// Report a failure in the final message, not as the call's status,
 		// which a client would retry with WaitExecution and get again until
@@ -190,7 +222,15 @@ func (t *opTracker) streamTo(ctx context.Context, send func(*longrunningpb.Opera
 		// Send the current Operation message unless it was already sent, and
 		// stop once the operation has finished.
 		if op != lastSent {
-			if err := send(op); err != nil {
+			toSend := op
+			if done && prepare != nil {
+				var err error
+				toSend, err = prepare(op)
+				if err != nil {
+					return err
+				}
+			}
+			if err := send(toSend); err != nil {
 				return err
 			}
 			lastSent = op

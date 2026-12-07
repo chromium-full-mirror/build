@@ -280,7 +280,10 @@ func attachExecutionMetadata(ar *repb.ActionResult, md *repb.ExecutedActionMetad
 	ar.ExecutionMetadata = md
 }
 
-// saveStdOutErr saves stdout and stderr to the CAS and returns the updated action result.
+// saveStdOutErr stores the raw stdout and stderr of actionResult in the CAS,
+// sets its stdout and stderr digests, and clears the raw bytes. The result is
+// digest-only, so that it can be cached and shared between merged requests as
+// is; the execution service inlines content per request.
 func (e *Executor) saveStdOutErr(fn digest.Function, actionResult *repb.ActionResult) error {
 	d, err := e.cas.Put(fn, actionResult.StdoutRaw)
 	if err != nil {
@@ -294,8 +297,6 @@ func (e *Executor) saveStdOutErr(fn digest.Function, actionResult *repb.ActionRe
 	}
 	actionResult.StderrDigest = d.Proto()
 
-	// Servers are not required to inline stdout and stderr, so we just set them to nil.
-	// The client can just fetch them from the CAS if it needs them.
 	actionResult.StdoutRaw = nil
 	actionResult.StderrRaw = nil
 

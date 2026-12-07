@@ -5,6 +5,7 @@
 package execution
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -482,41 +483,42 @@ func TestExecuteCancelThenWaitExecution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WaitExecution: %v", err)
 	}
-	exec.releaseOnce(&repb.ActionResult{ExitCode: 42, StdoutRaw: []byte("hello")})
+	exec.releaseOnce(&repb.ActionResult{ExitCode: 42})
 	final := drainToDone(t, waitStream)
 	if got, want := final.GetName(), opName; got != want {
 		t.Errorf("final operation name = %q, want %q", got, want)
 	}
-	result := unwrapResponse(t, final).GetResult()
-	if got, want := result.GetExitCode(), int32(42); got != want {
+	if got, want := unwrapResponse(t, final).GetResult().GetExitCode(), int32(42); got != want {
 		t.Errorf("ExitCode = %d, want %d", got, want)
-	}
-	if got, want := string(result.GetStdoutRaw()), "hello"; got != want {
-		t.Errorf("StdoutRaw = %q, want %q", got, want)
 	}
 }
 
 // TestExecuteTimeoutBecomesDeadlineExceeded checks that an action timeout
 // completes the operation with a DEADLINE_EXCEEDED status that Siso recognizes
 // as a timeout. The ExecuteResponse carries the partial ActionResult, and its
-// message names the timeout.
+// message names the timeout. The partial result inlines the stdout and stderr
+// that the request asked for, so the client sees what the action wrote before
+// it was killed.
 func TestExecuteTimeoutBecomesDeadlineExceeded(t *testing.T) {
-	// Execute an action whose executor reports a timeout.
+	// Execute an action whose executor reports a timeout, with a partial
+	// result whose stdout and stderr are in the CAS.
 	exec := newControlledExecutor()
 	client, cas := startTestService(t, exec)
 	actionDigest := putTrivialAction(t, cas)
 	stream, err := client.Execute(t.Context(), &repb.ExecuteRequest{
 		ActionDigest:    actionDigest.Proto(),
 		SkipCacheLookup: true,
+		InlineStdout:    true,
+		InlineStderr:    true,
 	})
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
 	exec.releaseErr(&model.TimeoutError{
 		Result: &repb.ActionResult{
-			ExitCode:  -1,
-			StdoutRaw: []byte("partial-out"),
-			StderrRaw: []byte("partial-err"),
+			ExitCode:     -1,
+			StdoutDigest: putBlob(t, cas, []byte("partial-out")),
+			StderrDigest: putBlob(t, cas, []byte("partial-err")),
 		},
 		Timeout: 250 * time.Millisecond,
 	})
@@ -540,6 +542,366 @@ func TestExecuteTimeoutBecomesDeadlineExceeded(t *testing.T) {
 	}
 	if got, want := string(resp.GetResult().GetStderrRaw()), "partial-err"; got != want {
 		t.Errorf("StderrRaw = %q, want %q", got, want)
+	}
+}
+
+// TestExecuteInlinesPerRequest checks that two requests merged into one
+// execution each get the inline content that they asked for.
+func TestExecuteInlinesPerRequest(t *testing.T) {
+	// Store an action and the stdout that its result refers to.
+	cas := newTestCAS(t)
+	actionDigest := putTrivialAction(t, cas).Proto()
+	stdoutDigest := putBlob(t, cas, []byte("stdout-content"))
+
+	// Run the requests in a bubble, where synctest.Wait tells when the
+	// first one blocks in the executor.
+	synctest.Test(t, func(t *testing.T) {
+		// Start an operation that asks for inline stdout, whose action blocks
+		// in the executor, and merge a second one that asks for nothing
+		// inline into it. A second executor call would block forever, as the
+		// executor gets only one release.
+		exec := newControlledExecutor()
+		svc := newTestService(t, exec, nil, cas)
+		reqs := []*repb.ExecuteRequest{
+			{ActionDigest: actionDigest, InlineStdout: true},
+			{ActionDigest: actionDigest},
+		}
+		streams := []*fakeOpStream{newFakeOpStream(t.Context()), newFakeOpStream(t.Context())}
+		errc := make(chan error, len(reqs))
+		for i := range reqs {
+			go func() { errc <- svc.Execute(reqs[i], streams[i]) }()
+			synctest.Wait()
+		}
+
+		// Let the executor call finish with a result that refers to stdout by
+		// digest only.
+		exec.releaseOnce(&repb.ActionResult{StdoutDigest: stdoutDigest})
+		for range reqs {
+			if err := <-errc; err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+		}
+
+		// Check that only the first response inlines stdout, and that both
+		// keep its digest.
+		for i, wantStdout := range []string{"stdout-content", ""} {
+			var final *longrunningpb.Operation
+			for len(streams[i].ops) > 0 {
+				final = <-streams[i].ops
+			}
+			result := unwrapResponse(t, final).GetResult()
+			if got, want := string(result.GetStdoutRaw()), wantStdout; got != want {
+				t.Errorf("operation %d: StdoutRaw = %q, want %q", i+1, got, want)
+			}
+			if result.GetStdoutDigest() == nil {
+				t.Errorf("operation %d: StdoutDigest is unset", i+1)
+			}
+		}
+	})
+}
+
+// TestExecuteInlinesOnCacheHit checks that a request served from the action
+// cache gets the cached result with the inline content that it asked for.
+func TestExecuteInlinesOnCacheHit(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		inlineStdout bool
+		wantStdout   string
+	}{
+		{name: "inline", inlineStdout: true, wantStdout: "cached-stdout"},
+		{name: "digest_only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Cache a result whose stdout is in the CAS.
+			cas := newTestCAS(t)
+			ac, err := actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+			if err != nil {
+				t.Fatalf("actioncache.New: %v", err)
+			}
+			actionDigest := putTrivialAction(t, cas)
+			if err := ac.Put(digest.SHA256, actionDigest, &repb.ActionResult{StdoutDigest: putBlob(t, cas, []byte("cached-stdout"))}); err != nil {
+				t.Fatalf("ActionCache.Put: %v", err)
+			}
+
+			// Execute the action.
+			exec := &recordingExecutor{}
+			svc := newTestService(t, exec, ac, cas)
+			stream := newFakeOpStream(t.Context())
+			if err := svc.Execute(&repb.ExecuteRequest{ActionDigest: actionDigest.Proto(), InlineStdout: tc.inlineStdout}, stream); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			// Check that the cached result answered the request, with the
+			// requested inline stdout next to its digest.
+			if got, want := len(exec.calls()), 0; got != want {
+				t.Errorf("got %d executor calls, want %d", got, want)
+			}
+			ops := receivedOps(stream)
+			if len(ops) == 0 {
+				t.Fatal("Execute sent no operations")
+			}
+			resp := unwrapResponse(t, ops[len(ops)-1])
+			if !resp.GetCachedResult() {
+				t.Error("CachedResult = false, want true")
+			}
+			if got, want := string(resp.GetResult().GetStdoutRaw()), tc.wantStdout; got != want {
+				t.Errorf("StdoutRaw = %q, want %q", got, want)
+			}
+			if resp.GetResult().GetStdoutDigest() == nil {
+				t.Error("StdoutDigest is unset")
+			}
+		})
+	}
+}
+
+// TestExecuteInlineRespectsMessageSizeLimit checks that inlining counts the
+// whole serialized result against its budget, not just the inlined content.
+// The result has over 2 MiB of output file metadata, and the client asks to
+// inline its 2.5 MiB stdout. The result still reaches the client through the
+// default 4 MiB gRPC message size limit.
+func TestExecuteInlineRespectsMessageSizeLimit(t *testing.T) {
+	// Execute an action and ask for its stdout inline.
+	exec := newControlledExecutor()
+	client, cas := startTestService(t, exec)
+	stream, err := client.Execute(t.Context(), &repb.ExecuteRequest{
+		ActionDigest: putTrivialAction(t, cas).Proto(),
+		InlineStdout: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Let the action finish with 2.5 MiB of stdout and 2048 output files with
+	// 1 KiB paths.
+	fileDigest := putBlob(t, cas, []byte("tiny"))
+	dir := strings.Repeat("p", 1024)
+	files := make([]*repb.OutputFile, 0, 2048)
+	for i := range 2048 {
+		files = append(files, &repb.OutputFile{Path: fmt.Sprintf("%s/%d", dir, i), Digest: fileDigest})
+	}
+	exec.releaseOnce(&repb.ActionResult{
+		OutputFiles:  files,
+		StdoutDigest: putBlob(t, cas, bytes.Repeat([]byte{'s'}, 2560*1024)),
+	})
+
+	// Check that the whole result arrived, with stdout left in the CAS.
+	result := unwrapResponse(t, drainToDone(t, stream)).GetResult()
+	if got, want := len(result.GetOutputFiles()), 2048; got != want {
+		t.Errorf("len(OutputFiles) = %d, want %d", got, want)
+	}
+	if got, want := len(result.GetStdoutRaw()), 0; got != want {
+		t.Errorf("len(StdoutRaw) = %d, want %d", got, want)
+	}
+	if result.GetStdoutDigest() == nil {
+		t.Error("StdoutDigest is unset")
+	}
+}
+
+// TestExecuteStoresRawStdout checks how the service handles stdout that an
+// executor returns as raw bytes without a digest. The client gets it by a
+// digest that the CAS serves. The client also gets it inline if the request
+// asked for it. The cache entry refers to it by digest only.
+func TestExecuteStoresRawStdout(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		inlineStdout bool
+		timedOut     bool
+		wantStdout   string
+	}{
+		{name: "inline", inlineStdout: true, wantStdout: "raw-stdout"},
+		{name: "digest_only"},
+		{name: "timed_out", inlineStdout: true, timedOut: true, wantStdout: "raw-stdout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Create a service with an action cache, whose executor returns
+			// stdout as raw bytes only.
+			cas := newTestCAS(t)
+			ac, err := actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+			if err != nil {
+				t.Fatalf("actioncache.New: %v", err)
+			}
+			exec := newControlledExecutor()
+			ar := &repb.ActionResult{StdoutRaw: []byte("raw-stdout")}
+			if tc.timedOut {
+				exec.releaseErr(&model.TimeoutError{Result: ar, Timeout: time.Second})
+			} else {
+				exec.releaseOnce(ar)
+			}
+			svc := newTestService(t, exec, ac, cas)
+
+			// Execute the action.
+			actionDigest := putTrivialAction(t, cas)
+			stream := newFakeOpStream(t.Context())
+			if err := svc.Execute(&repb.ExecuteRequest{ActionDigest: actionDigest.Proto(), InlineStdout: tc.inlineStdout}, stream); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			// Check that the response inlines stdout as asked, and refers to
+			// it by a digest that the CAS serves.
+			ops := receivedOps(stream)
+			if len(ops) == 0 {
+				t.Fatal("Execute sent no operations")
+			}
+			result := unwrapResponse(t, ops[len(ops)-1]).GetResult()
+			if got, want := string(result.GetStdoutRaw()), tc.wantStdout; got != want {
+				t.Errorf("StdoutRaw = %q, want %q", got, want)
+			}
+			d, err := digest.SHA256.FromProto(result.GetStdoutDigest())
+			if err != nil {
+				t.Fatalf("StdoutDigest: %v", err)
+			}
+			b, err := cas.Get(digest.SHA256, d)
+			if err != nil {
+				t.Fatalf("cas.Get(StdoutDigest): %v", err)
+			}
+			if got, want := string(b), "raw-stdout"; got != want {
+				t.Errorf("stdout in the CAS = %q, want %q", got, want)
+			}
+
+			// Check that the cache entry of a completed action has the same
+			// digest and no raw bytes.
+			if tc.timedOut {
+				return
+			}
+			cached, err := ac.Get(digest.SHA256, actionDigest)
+			if err != nil {
+				t.Fatalf("ActionCache.Get: %v", err)
+			}
+			if got, want := cached.GetStdoutDigest(), result.GetStdoutDigest(); !proto.Equal(got, want) {
+				t.Errorf("cached StdoutDigest = %v, want %v", got, want)
+			}
+			if got, want := len(cached.GetStdoutRaw()), 0; got != want {
+				t.Errorf("len(cached StdoutRaw) = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+// TestExecuteLazyInlinesWithoutRetainingBytes checks that completed opTrackers
+// store only digest-only Operations while Execute, WaitExecution, and
+// GetOperation still return the requested inline outputs lazily from CAS.
+func TestExecuteLazyInlinesWithoutRetainingBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cacheHit bool
+		timedOut bool
+	}{
+		{name: "executed"},
+		{name: "cache_hit", cacheHit: true},
+		{name: "timed_out", timedOut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Prepare a CAS with stdout, stderr, and an output file, plus an
+			// action cache populated for the cache_hit case.
+			cas := newTestCAS(t)
+			ac, err := actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+			if err != nil {
+				t.Fatalf("actioncache.New: %v", err)
+			}
+			actionDigest := putTrivialAction(t, cas)
+			wantStdout := "lazy-stdout-bytes"
+			wantStderr := "lazy-stderr-bytes"
+			wantFile := "lazy-file-bytes"
+			ar := &repb.ActionResult{
+				StdoutDigest: putBlob(t, cas, []byte(wantStdout)),
+				StderrDigest: putBlob(t, cas, []byte(wantStderr)),
+				OutputFiles: []*repb.OutputFile{
+					{Path: "out.txt", Digest: putBlob(t, cas, []byte(wantFile))},
+				},
+			}
+			exec := newControlledExecutor()
+			switch {
+			case tc.cacheHit:
+				if err := ac.Put(digest.SHA256, actionDigest, ar); err != nil {
+					t.Fatalf("ActionCache.Put: %v", err)
+				}
+			case tc.timedOut:
+				exec.releaseErr(&model.TimeoutError{Result: ar, Timeout: time.Second})
+			default:
+				exec.releaseOnce(ar)
+			}
+			svc := newTestService(t, exec, ac, cas)
+
+			// Execute the action requesting all outputs inline.
+			execStream := newFakeOpStream(t.Context())
+			if err := svc.Execute(&repb.ExecuteRequest{
+				ActionDigest:      actionDigest.Proto(),
+				InlineStdout:      true,
+				InlineStderr:      true,
+				InlineOutputFiles: []string{"out.txt"},
+			}, execStream); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			ops := receivedOps(execStream)
+			if len(ops) == 0 {
+				t.Fatal("Execute sent no operations")
+			}
+			finalOp := ops[len(ops)-1]
+			opName := finalOp.GetName()
+
+			checkInlined := func(label string, op *longrunningpb.Operation) {
+				t.Helper()
+				res := unwrapResponse(t, op).GetResult()
+				if got := string(res.GetStdoutRaw()); got != wantStdout {
+					t.Errorf("%s: StdoutRaw = %q, want %q", label, got, wantStdout)
+				}
+				if got := string(res.GetStderrRaw()); got != wantStderr {
+					t.Errorf("%s: StderrRaw = %q, want %q", label, got, wantStderr)
+				}
+				if len(res.GetOutputFiles()) != 1 || string(res.GetOutputFiles()[0].GetContents()) != wantFile {
+					t.Errorf("%s: OutputFiles = %v, want out.txt=%q", label, res.GetOutputFiles(), wantFile)
+				}
+			}
+
+			// Verify Execute received the inlined outputs.
+			checkInlined("Execute", finalOp)
+
+			// Verify the retained opTracker stores a digest-only Operation.
+			tr, ok := svc.trackers.get(opName)
+			if !ok {
+				t.Fatalf("tracker %q not retained", opName)
+			}
+			checkStoredDigestOnly := func(when string) {
+				t.Helper()
+				storedOp, done, _, _ := tr.snapshot()
+				if !done {
+					t.Fatalf("%s: stored op is not done", when)
+				}
+				storedRes := unwrapResponse(t, storedOp).GetResult()
+				if got := len(storedRes.GetStdoutRaw()); got != 0 {
+					t.Errorf("%s: retained tracker holds %d bytes of StdoutRaw, want 0", when, got)
+				}
+				if got := len(storedRes.GetStderrRaw()); got != 0 {
+					t.Errorf("%s: retained tracker holds %d bytes of StderrRaw, want 0", when, got)
+				}
+				if len(storedRes.GetOutputFiles()) != 1 || len(storedRes.GetOutputFiles()[0].GetContents()) != 0 {
+					t.Errorf("%s: retained tracker holds inline output file bytes: %v", when, storedRes.GetOutputFiles())
+				}
+			}
+			checkStoredDigestOnly("after Execute")
+
+			// Verify WaitExecution still returns inlined outputs lazily.
+			waitStream := newFakeOpStream(t.Context())
+			if err := svc.WaitExecution(&repb.WaitExecutionRequest{Name: opName}, waitStream); err != nil {
+				t.Fatalf("WaitExecution: %v", err)
+			}
+			waitOps := receivedOps(waitStream)
+			if len(waitOps) == 0 {
+				t.Fatal("WaitExecution sent no operations")
+			}
+			checkInlined("WaitExecution", waitOps[len(waitOps)-1])
+
+			// Verify GetOperation still returns inlined outputs lazily.
+			gotOp, err := svc.GetOperation(t.Context(), &longrunningpb.GetOperationRequest{Name: opName})
+			if err != nil {
+				t.Fatalf("GetOperation: %v", err)
+			}
+			checkInlined("GetOperation", gotOp)
+
+			// Verify reading via WaitExecution and GetOperation did not mutate
+			// the retained digest-only Operation.
+			checkStoredDigestOnly("after WaitExecution and GetOperation")
+		})
 	}
 }
 
@@ -1089,6 +1451,16 @@ func putTrivialAction(t *testing.T, cas *blobstore.ContentAddressableStorage, ex
 		t.Fatalf("action digest: %v", err)
 	}
 	return d
+}
+
+// putBlob stores b in cas and returns its SHA-256 digest.
+func putBlob(t *testing.T, cas *blobstore.ContentAddressableStorage, b []byte) *repb.Digest {
+	t.Helper()
+	d, err := cas.Put(digest.SHA256, b)
+	if err != nil {
+		t.Fatalf("cas.Put: %v", err)
+	}
+	return d.Proto()
 }
 
 // recordingExecutor is an ExecutorInterface that records the Action of every

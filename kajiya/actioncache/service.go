@@ -54,7 +54,9 @@ func Register(s *grpc.Server, ac *ActionCache, cas *blobstore.ContentAddressable
 	return nil
 }
 
-// GetActionResult returns the ActionResult for a given action digest.
+// GetActionResult returns the ActionResult for a given action digest, with
+// the content that the request asks to receive inline, as InlineOutputs fills
+// it in.
 func (s *Service) GetActionResult(ctx context.Context, request *repb.GetActionResultRequest) (resp *repb.ActionResult, err error) {
 	defer func() {
 		if err != nil {
@@ -81,7 +83,13 @@ func (s *Service) GetActionResult(ctx context.Context, request *repb.GetActionRe
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	return actionResult, nil
+	// Return the result with the content that the client asked to receive
+	// inline, and no other raw bytes.
+	return InlineOutputs(s.cas, fn, actionResult, InlineHints{
+		Stdout:      request.InlineStdout,
+		Stderr:      request.InlineStderr,
+		OutputFiles: request.InlineOutputFiles,
+	}), nil
 }
 
 // UpdateActionResult stores an ActionResult for a given action digest on disk.
@@ -99,12 +107,19 @@ func (s *Service) UpdateActionResult(ctx context.Context, request *repb.UpdateAc
 		return nil, status.Error(codes.InvalidArgument, "action_result is required")
 	}
 
-	// Check that the client didn't send inline stdout / stderr data.
+	// Check that the client didn't send inline stdout, stderr or output file
+	// contents. Cache entries are digest-only, and GetActionResult inlines
+	// content per request.
 	if request.ActionResult.StdoutRaw != nil {
 		return nil, status.Error(codes.InvalidArgument, "client should not populate stdout_raw during upload")
 	}
 	if request.ActionResult.StderrRaw != nil {
 		return nil, status.Error(codes.InvalidArgument, "client should not populate stderr_raw during upload")
+	}
+	for _, of := range request.ActionResult.OutputFiles {
+		if of.Contents != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "client should not populate contents of output file %q during upload", of.Path)
+		}
 	}
 
 	// Check that the action digest is valid.
