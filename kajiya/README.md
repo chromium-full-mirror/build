@@ -22,6 +22,9 @@ $ autoninja -C out/default -j $(nproc) \
 
 ## Features
 
+[SPEC.md](SPEC.md) lists the parts of REAPI that Kajiya implements and where
+it differs from the spec.
+
 Kajiya can act as an REAPI remote cache and/or remote executor. By default, both
 services are provided, but you can also run an executor without a cache, or a
 cache without an executor:
