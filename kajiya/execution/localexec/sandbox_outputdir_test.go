@@ -37,7 +37,7 @@ func TestExecuteCreatesOutputParentDirs(t *testing.T) {
 			// Run an action with an empty input root that writes its output
 			// without creating the output's directory.
 			cas := newTestCAS(t)
-			executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, tc.strategy, true, false, false, time.Minute)
+			executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, tc.strategy, true, false, false, time.Minute, 0)
 			if err != nil {
 				t.Fatalf("localexec.New: %v", err)
 			}

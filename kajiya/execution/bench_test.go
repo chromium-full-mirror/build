@@ -79,7 +79,7 @@ func BenchmarkExecuteE2E(b *testing.B) {
 					}
 
 					// Create executor.
-					executor, err := localexec.New(filepath.Join(baseDir, "exec"), cas, strategy.s, true, false, false, 15*time.Minute)
+					executor, err := localexec.New(filepath.Join(baseDir, "exec"), cas, strategy.s, true, false, false, 15*time.Minute, 0)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -352,7 +352,7 @@ func BenchmarkExecuteNetNS(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			executor, err := localexec.New(filepath.Join(baseDir, "exec"), cas, localexec.OverlayFS, true, netns.allowNetwork, false, 15*time.Minute)
+			executor, err := localexec.New(filepath.Join(baseDir, "exec"), cas, localexec.OverlayFS, true, netns.allowNetwork, false, 15*time.Minute, 0)
 			if err != nil {
 				b.Fatal(err)
 			}

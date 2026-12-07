@@ -48,6 +48,9 @@ type Executor struct {
 	// defaultTimeout applies to actions without a positive Action.timeout.
 	defaultTimeout time.Duration
 
+	// maxConcurrency, if positive, is what MaxParallelism returns.
+	maxConcurrency int
+
 	// workerName is the ExecutedActionMetadata.worker of every result: the
 	// hostname, or "kajiya" if the hostname is unknown.
 	workerName string
@@ -64,8 +67,9 @@ type Executor struct {
 
 // New creates a new Executor. allowNetwork makes nsjail run actions in the
 // host's network namespace instead of a new one, giving them access to the host
-// network.
-func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStrategy, allowHostFS, allowNetwork, traceInputs bool, defaultTimeout time.Duration) (*Executor, error) {
+// network. maxConcurrency, if positive, replaces GOMAXPROCS as the number of
+// actions that MaxParallelism lets run at once.
+func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStrategy, allowHostFS, allowNetwork, traceInputs bool, defaultTimeout time.Duration, maxConcurrency int) (*Executor, error) {
 	if baseDir == "" {
 		return nil, fmt.Errorf("baseDir must be set")
 	}
@@ -171,6 +175,7 @@ func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStr
 		allowHostFS:     allowHostFS,
 		allowNetwork:    allowNetwork,
 		defaultTimeout:  defaultTimeout,
+		maxConcurrency:  maxConcurrency,
 		workerName:      hostname,
 		fuse:            fuseBE,
 	}, nil
@@ -190,8 +195,12 @@ func (e *Executor) Close() error {
 	return e.fuse.Close()
 }
 
-// MaxParallelism returns GOMAXPROCS, because local actions are CPU-bound.
+// MaxParallelism returns the maxConcurrency passed to New if it is positive,
+// and otherwise GOMAXPROCS, which suits CPU-bound actions.
 func (e *Executor) MaxParallelism() int {
+	if e.maxConcurrency > 0 {
+		return e.maxConcurrency
+	}
 	return runtime.GOMAXPROCS(0)
 }
 

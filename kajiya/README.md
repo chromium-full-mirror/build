@@ -123,18 +123,19 @@ execution. Actions under the other configured functions run too: Kajiya
 forwards them translated to the first configured function that the upstream
 supports, and translates their results back. The local execution flags
 `-sandbox`, `-allow_host_fs`, `-allow_network`, `-trace_inputs`,
-`-action_numa_scheduling` and `-default_action_timeout` apply only to the
-actions that Kajiya runs locally, as described next. Without
-`-local_mnemonics` or `-local_platform_properties`, Kajiya ignores them.
+`-action_numa_scheduling`, `-default_action_timeout` and `-local_jobs`
+apply only to the actions that Kajiya runs locally, as described next.
+Without `-local_mnemonics` or `-local_platform_properties`, Kajiya ignores
+them.
 
 To run some actions in its local sandbox instead of forwarding them, such as
 large links whose inputs it already has, pass `-local_mnemonics` with a
 comma-separated list of action mnemonics, such as `CppLink`, or
 `-local_platform_properties` with a list of `name=value` platform properties.
 An action runs locally if the client's `RequestMetadata` names one of the
-mnemonics, or if its platform has one of the properties. At most `GOMAXPROCS`
-of these actions run at once, the same limit as without `-upstream_proxy`.
-Forwarded actions have no such cap.
+mnemonics, or if its platform has one of the properties. `-local_jobs`
+caps how many of these actions run at once, with the same default as without
+`-upstream_proxy`. Forwarded actions have no such cap.
 
 ### Testing
 

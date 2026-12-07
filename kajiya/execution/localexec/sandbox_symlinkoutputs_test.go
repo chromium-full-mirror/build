@@ -155,7 +155,7 @@ func TestExecuteReportsSymlinkOutputsAsRequested(t *testing.T) {
 					if err != nil {
 						t.Fatalf("blobstore.New: %v", err)
 					}
-					executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, strategy.s, true, false, false, time.Minute)
+					executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, strategy.s, true, false, false, time.Minute, 0)
 					if err != nil {
 						t.Fatalf("New: %v", err)
 					}

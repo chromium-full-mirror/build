@@ -93,6 +93,7 @@ var (
 	localMnemonics            = flag.String("local_mnemonics", "", `comma-separated list of action mnemonics (e.g. "CppLink") to execute in the local sandbox instead of forwarding upstream (requires -upstream_proxy)`)
 	localPlatformProperties   = flag.String("local_platform_properties", "", "comma-separated list of name=value platform properties; actions whose platform contains any of them run in the local sandbox instead of forwarding upstream (requires -upstream_proxy)")
 	actionNUMAScheduling      = flag.Bool("action_numa_scheduling", runtime.GOOS == "linux", "pin each local action process tree to one NUMA node (Linux only)")
+	localJobs                 = flag.Int("local_jobs", 0, "maximum number of concurrent local executions, including the actions that --local_mnemonics and --local_platform_properties select in --upstream_proxy mode (0 means GOMAXPROCS)")
 	defaultActionTimeout      = flag.Duration("default_action_timeout", 15*time.Minute, "wall-clock timeout applied to actions that don't set Action.timeout (local execution only)")
 	simulateEmptyCAS          = flag.Bool("simulate_empty_cas", false, "benchmark mode: show each client invocation (tool_invocation_id) an empty CAS until it uploads or receives each blob")
 	simulateIsolatedCAS       = flag.Bool("simulate_isolated_cas", false, "benchmark mode: with -simulate_empty_cas, isolate each REAPI instance name of a client invocation into its own CAS view")
@@ -161,6 +162,12 @@ func run(ctx context.Context) int {
 		slog.Warn("ignoring -local_mnemonics/-local_platform_properties without -upstream_proxy")
 	}
 
+	// Validate -local_jobs.
+	if err := checkLocalJobsFlag(*localJobs); err != nil {
+		slog.Error("invalid flag", "error", err)
+		return 2
+	}
+
 	// Validate the sandbox strategy flag wherever actions run locally: in
 	// local mode, and in proxy mode with local routing.
 	if !*upstreamProxy || localRouting {
@@ -184,7 +191,7 @@ func run(ctx context.Context) int {
 		// unless it runs some actions locally.
 		if !localRouting {
 			var ignored []string
-			for _, name := range []string{"sandbox", "allow_host_fs", "allow_network", "trace_inputs", "action_numa_scheduling", "default_action_timeout"} {
+			for _, name := range []string{"local_jobs", "sandbox", "allow_host_fs", "allow_network", "trace_inputs", "action_numa_scheduling", "default_action_timeout"} {
 				if isFlagSet(name) {
 					ignored = append(ignored, "-"+name)
 				}
@@ -568,7 +575,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 					return nil, nil, fmt.Errorf("local execution needs file clones: %w", err)
 				}
 				execDir := filepath.Join(dataDir, "exec")
-				le, err := localexec.New(execDir, cas, sb, *allowHostFS, *allowNetwork, *traceInputs, *defaultActionTimeout)
+				le, err := localexec.New(execDir, cas, sb, *allowHostFS, *allowNetwork, *traceInputs, *defaultActionTimeout, *localJobs)
 				if err != nil {
 					return nil, nil, fmt.Errorf("failed to create local executor: %w", err)
 				}
@@ -589,7 +596,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 				slog.Info("hybrid execution enabled: selected actions run locally",
 					"local_mnemonics", localMnemonicsList,
 					"local_platform_properties", localProps,
-					"max_parallelism", le.MaxParallelism(),
+					"local_jobs", le.MaxParallelism(),
 					"action_numa_scheduling", numaEnabled,
 					"sandbox", *sandboxStrategy)
 			}
@@ -598,7 +605,7 @@ func createServer(ctx context.Context, dataDir string) (*grpc.Server, func(), er
 				return nil, nil, fmt.Errorf("local execution needs file clones: %w", err)
 			}
 			execDir := filepath.Join(dataDir, "exec")
-			le, err := localexec.New(execDir, cas, sb, *allowHostFS, *allowNetwork, *traceInputs, *defaultActionTimeout)
+			le, err := localexec.New(execDir, cas, sb, *allowHostFS, *allowNetwork, *traceInputs, *defaultActionTimeout, *localJobs)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -735,6 +742,15 @@ func setActionNUMAScheduling(le interface{ SetActionNUMAScheduling(bool) (bool, 
 	slog.Warn("running local actions without NUMA scheduling", "error", err)
 	_, err = le.SetActionNUMAScheduling(false)
 	return false, err
+}
+
+// checkLocalJobsFlag returns an error if n, the value of -local_jobs, is
+// negative.
+func checkLocalJobsFlag(n int) error {
+	if n < 0 {
+		return fmt.Errorf("-local_jobs must be non-negative, got %d", n)
+	}
+	return nil
 }
 
 // isFlagSet reports whether the flag with the given name was set on the

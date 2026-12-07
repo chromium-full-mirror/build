@@ -200,6 +200,27 @@ func TestParsePlatformProperties(t *testing.T) {
 	}
 }
 
+// TestCheckLocalJobsFlag checks that checkLocalJobsFlag accepts 0 (default)
+// and positive values, and rejects negative ones.
+func TestCheckLocalJobsFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		n       int
+		wantErr bool
+	}{
+		{name: "negative", n: -1, wantErr: true},
+		{name: "zero", n: 0, wantErr: false},
+		{name: "positive", n: 8, wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkLocalJobsFlag(tc.n)
+			if got, want := err != nil, tc.wantErr; got != want {
+				t.Errorf("checkLocalJobsFlag(%d) = %v, want error %t", tc.n, err, want)
+			}
+		})
+	}
+}
+
 // TestActionNUMASchedulingFlag checks that NUMA scheduling of local actions
 // is on by default exactly on Linux, the only platform that supports it.
 func TestActionNUMASchedulingFlag(t *testing.T) {

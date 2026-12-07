@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -380,12 +381,42 @@ func TestNewRejectsNonPositiveDefaultTimeout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// New fails for other reasons too, for example without nsjail, so
 			// check that the error is about defaultTimeout.
-			_, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, false, tc.timeout)
+			_, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, false, tc.timeout, 0)
 			if err == nil {
 				t.Fatalf("New(defaultTimeout=%v) succeeded, want an error", tc.timeout)
 			}
 			if got, want := err.Error(), "defaultTimeout"; !strings.Contains(got, want) {
 				t.Errorf("New(defaultTimeout=%v): err = %q, want it to name %q", tc.timeout, got, want)
+			}
+		})
+	}
+}
+
+// TestMaxParallelism checks that MaxParallelism returns the maxConcurrency
+// passed to New if it is positive, also above GOMAXPROCS, and GOMAXPROCS
+// otherwise.
+func TestMaxParallelism(t *testing.T) {
+	localexec.SkipUnlessNsjailWorks(t)
+	cas := newTestCAS(t)
+	procs := runtime.GOMAXPROCS(0)
+	for _, tc := range []struct {
+		name           string
+		maxConcurrency int
+		want           int
+	}{
+		{name: "zero", maxConcurrency: 0, want: procs},
+		{name: "negative", maxConcurrency: -1, want: procs},
+		{name: "one", maxConcurrency: 1, want: 1},
+		{name: "above_gomaxprocs", maxConcurrency: 4 * procs, want: 4 * procs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, false, time.Minute, tc.maxConcurrency)
+			if err != nil {
+				t.Fatalf("localexec.New: %v", err)
+			}
+			t.Cleanup(func() { _ = executor.Close() })
+			if got, want := executor.MaxParallelism(), tc.want; got != want {
+				t.Errorf("MaxParallelism() = %d, want %d", got, want)
 			}
 		})
 	}
@@ -406,7 +437,7 @@ func newTestCAS(t *testing.T) *blobstore.ContentAddressableStorage {
 // default timeout. The executor is closed when the test ends.
 func newTestExecutor(t *testing.T, cas *blobstore.ContentAddressableStorage, defaultTimeout time.Duration) *localexec.Executor {
 	t.Helper()
-	executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, false, defaultTimeout)
+	executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, false, defaultTimeout, 0)
 	if err != nil {
 		t.Fatalf("localexec.New: %v", err)
 	}
