@@ -133,12 +133,34 @@ func (s *Service) Wait() {
 	s.operations.Wait()
 }
 
+// metadataAttrs returns slog key/value pairs for the non-empty fields of md
+// that identify the client's invocation, action, target, and configuration.
+// It returns nil if md is nil or has none of them.
+func metadataAttrs(md *repb.RequestMetadata) []any {
+	var attrs []any
+	for _, f := range []struct{ key, value string }{
+		{"tool_invocation_id", md.GetToolInvocationId()},
+		{"action_mnemonic", md.GetActionMnemonic()},
+		{"target_id", md.GetTargetId()},
+		{"configuration_id", md.GetConfigurationId()},
+		{"correlated_invocations_id", md.GetCorrelatedInvocationsId()},
+		{"tool_name", md.GetToolDetails().GetToolName()},
+		{"tool_version", md.GetToolDetails().GetToolVersion()},
+	} {
+		if f.value != "" {
+			attrs = append(attrs, f.key, f.value)
+		}
+	}
+	return attrs
+}
+
 // Execute starts an operation that runs the requested action and streams its
 // progress. The operation keeps running if the client goes away, and the
 // client can reconnect with WaitExecution.
 func (s *Service) Execute(request *repb.ExecuteRequest, executeServer repb.Execution_ExecuteServer) error {
 	// Validate the request before creating an operation for it.
-	if _, err := server.RequestMetadata(executeServer.Context()); err != nil {
+	reqMD, err := server.RequestMetadata(executeServer.Context())
+	if err != nil {
 		return status.Errorf(codes.InvalidArgument, "request contained invalid metadata: %v", err)
 	}
 	fn, actionDigest, err := s.config.ResolveDigest(request.DigestFunction, request.ActionDigest)
@@ -151,7 +173,7 @@ func (s *Service) Execute(request *repb.ExecuteRequest, executeServer repb.Execu
 	if err != nil {
 		return err
 	}
-	s.operations.Go(func() { s.runExecution(tr, request, opName, fn, actionDigest) })
+	s.operations.Go(func() { s.runExecution(tr, request, opName, fn, actionDigest, reqMD) })
 	return tr.streamTo(executeServer.Context(), executeServer.Send)
 }
 
@@ -186,19 +208,25 @@ func (s *Service) newOperation(request *repb.ExecuteRequest) (*opTracker, uuid.U
 // waits for an operation that has no worker. Errors become gRPC statuses:
 // missing blobs become FailedPrecondition with the REAPI missing-blob
 // details, an invalid action InvalidArgument, and any other error that isn't
-// a status already Internal. A *model.TimeoutError completes the operation
-// with the response from executionTimedOut. WaitExecution and GetOperation
-// find the operation until completedOpTTL after it finished.
-func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opName uuid.UUID, fn digest.Function, actionDigest digest.Digest) {
+// a status already Internal. A *model.TimeoutError completes the operation with
+// the response from executionTimedOut. WaitExecution and GetOperation find the
+// operation until completedOpTTL after it finished. reqMD is the request's
+// RequestMetadata, or nil if it has none. The lines that runExecution logs
+// for the operation carry reqMD's identifying fields along with the action
+// digest. The executor's own log lines don't.
+func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opName uuid.UUID, fn digest.Function, actionDigest digest.Digest, reqMD *repb.RequestMetadata) {
 	start := time.Now()
 	defer s.trackers.markCompleted(tr.name, completedOpTTL)
+
+	// Log with the action digest and the request's RequestMetadata.
+	lg := slog.With("action", request.ActionDigest).With(metadataAttrs(reqMD)...)
 
 	// Fail the operation if a panic or a code path without finalize would
 	// leave it unfinished.
 	defer func() {
 		if r := recover(); r != nil {
 			tr.advance(nil, true, status.Errorf(codes.Internal, "execution panicked: %v", r))
-			slog.Error("Execute", "action", request.ActionDigest, "panic", r)
+			lg.Error("Execute", "panic", r)
 			return
 		}
 		if _, done, _, _ := tr.snapshot(); !done {
@@ -226,17 +254,17 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 				doneOp, oerr := executionTimedOut(request.ActionDigest, opName, digestOnly)
 				if oerr != nil {
 					oerr = status.Errorf(codes.Internal, "failed to build timeout response: %v", oerr)
-					slog.Error("Execute", "action", request.ActionDigest, "duration", duration, "error", oerr)
+					lg.Error("Execute", "duration", duration, "error", oerr)
 					tr.advance(nil, true, oerr)
 					return
 				}
 				// Tag the timeout, and include the limit when the executor
 				// knows it (an upstream server doesn't report it).
-				attrs := []any{"action", request.ActionDigest, "duration", duration, "timed_out", true}
+				attrs := []any{"duration", duration, "timed_out", true}
 				if toErr.Timeout > 0 {
 					attrs = append(attrs, "timeout", toErr.Timeout)
 				}
-				slog.Info("Execute", attrs...)
+				lg.Info("Execute", attrs...)
 				tr.advance(doneOp, true, nil)
 				return
 			}
@@ -258,11 +286,11 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 					err = status.Errorf(codes.Internal, "failed to execute action: %v", err)
 				}
 			}
-			slog.Error("Execute", "action", request.ActionDigest, "duration", duration, "error", err)
+			lg.Error("Execute", "duration", duration, "error", err)
 			tr.advance(nil, true, err)
 			return
 		}
-		slog.Info("Execute", "action", request.ActionDigest, "duration", duration)
+		lg.Info("Execute", "duration", duration)
 		tr.advance(op, true, nil)
 	}
 
@@ -345,7 +373,7 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 		// Cache only successful results: a non-zero exit may be transient.
 		if !action.DoNotCache && s.actionCache != nil && ar.ExitCode == 0 {
 			if perr := s.actionCache.Put(fn, action.ActionDigest, ar); perr != nil {
-				slog.Error("failed to put action into cache", "error", perr)
+				lg.Error("failed to put action into cache", "error", perr)
 			}
 		}
 		return ar, nil
