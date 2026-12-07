@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -31,11 +32,13 @@ import (
 type directory struct {
 	// mtime on the local disk when it reads the dir.
 	mtime time.Time
-	// mu guards small and large, which map the basename of a file in
-	// the directory to its *entry. See dirchildren.go.
-	mu    sync.RWMutex
-	small []dirChild
-	large map[string]*entry
+	// inline, mid and large map the basename of a file in the directory
+	// to its *entry. mu serializes their changes; reads take no lock.
+	// See dirchildren.go.
+	mu     sync.Mutex
+	inline [inlineChildren]dirSlot
+	mid    atomic.Pointer[[midChildren]dirSlot]
+	large  atomic.Pointer[dirTable]
 
 	// isRoot is true if its' the root directory of the hashfs.
 	isRoot bool

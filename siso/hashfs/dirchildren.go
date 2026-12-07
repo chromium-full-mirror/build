@@ -4,11 +4,61 @@
 
 package hashfs
 
-import "slices"
+import (
+	"hash/maphash"
+	"math/bits"
+	"sync/atomic"
+)
 
-// maxSmallDir is the number of children up to which a directory keeps
-// them in a slice rather than a map.
-const maxSmallDir = 8
+// The children of a directory map the basename of each child to its
+// *entry. They are read far more often than changed, by every lookup that
+// passes through the directory, from all threads at once and mostly
+// through the same top directories. So reads take no lock and write no
+// shared memory; changes are serialized by d.mu, a leaf lock.
+//
+// A directory keeps its first inlineChildren children in d.inline, the
+// next midChildren in *d.mid, and once these are full, all its children in
+// an open-addressing hash table *d.large. Small directories, the common
+// case in deep package trees, so need no heap object besides the directory
+// itself, or one more, and no directory needs one per child.
+//
+// Each child is in a dirSlot. A slot is published by storing its entry
+// pointer, after its name is written; the name never changes afterwards,
+// and the pointer is never nil again. Readers load the pointer first and
+// read the name only if the pointer is not nil, so the store that
+// published the slot is synchronized before the read of its name: no read
+// of a name races with its write. Replacing a child stores a new pointer
+// into its slot; deleting it stores deletedChild. A deleted slot is only
+// reused for the same name, so its name stays valid for readers that
+// loaded its old pointer.
+//
+// Slots are filled in order within d.inline and *d.mid, and the table
+// never empties a slot, so a reader that loads a nil pointer knows that no
+// later slot holds the name it looks for (in the table: on its probe
+// sequence) at the time of that load.
+//
+// Moving to a table publishes the table first, then clears d.mid. After
+// that, writers only change the table: d.inline and the old *d.mid stay as
+// they were. A reader loads d.mid before d.large. If it sees no table, it
+// either got the *d.mid that existed before the table, or loaded nil after
+// d.large was set, and would then have seen the table; it scans slots that
+// are current or were current at some point during its call. Growing the
+// table likewise publishes a new table and leaves the old one unchanged.
+//
+// All operations are linearizable: a read returns a child that its
+// directory had at some point during the read.
+
+const (
+	// inlineChildren is the number of children kept in the directory.
+	inlineChildren = 2
+	// midChildren is the number of further children kept in *d.mid.
+	midChildren = 6
+	// maxSmallDir is the number of children up to which a directory
+	// keeps them in d.inline and *d.mid rather than in a table.
+	maxSmallDir = inlineChildren + midChildren
+	// minTableSize is the smallest number of slots of a table.
+	minTableSize = 16
+)
 
 // dirChild is a child of a directory: an entry and its name.
 type dirChild struct {
@@ -16,85 +66,211 @@ type dirChild struct {
 	e    *entry
 }
 
-// The methods below access the children of a directory, a map from name
-// to *entry, under d.mu. They have the semantics of the sync.Map methods
-// of the same kind, but keep the children in a slice, or in a map once
-// there are more than maxSmallDir, so that a directory holds a couple of
-// heap objects rather than a few per child for the GC to mark.
-// d.mu is a leaf lock: nothing else is locked while it is held.
-
-func (d *directory) childLocked(name string) (*entry, bool) {
-	if d.large != nil {
-		e, ok := d.large[name]
-		return e, ok
-	}
-	for i := range d.small {
-		if d.small[i].name == name {
-			return d.small[i].e, true
-		}
-	}
-	return nil, false
+// dirSlot is a slot of a child: see the comment at the top of this file.
+type dirSlot struct {
+	name string
+	e    atomic.Pointer[entry]
 }
 
-func (d *directory) storeChildLocked(name string, e *entry) {
-	if d.large != nil {
-		d.large[name] = e
-		return
+// deletedChild marks the slot of a deleted child.
+var deletedChild = &entry{}
+
+// dirHashSeed seeds the hash of child names in tables.
+var dirHashSeed = maphash.MakeSeed()
+
+// dirTable is an open-addressing hash table of children with linear
+// probing. Readers only read slots; used and live are guarded by d.mu.
+type dirTable struct {
+	// slots has a power of two length, and always some unused slots.
+	slots []dirSlot
+	// used is the number of slots with a non-nil pointer.
+	used int
+	// live is the number of children: used minus the deleted ones.
+	live int
+}
+
+// find returns the slot of name in t, and the pointer it holds, or nils
+// if name has no slot.
+func (t *dirTable) find(name string) (*dirSlot, *entry) {
+	mask := uint64(len(t.slots) - 1)
+	for i := maphash.String(dirHashSeed, name) & mask; ; i = (i + 1) & mask {
+		s := &t.slots[i]
+		e := s.e.Load()
+		if e == nil {
+			return nil, nil
+		}
+		if s.name == name {
+			return s, e
+		}
 	}
-	for i := range d.small {
-		if d.small[i].name == name {
-			d.small[i].e = e
+}
+
+// newDirTable returns an empty table with room for n children.
+func newDirTable(n int) *dirTable {
+	// Keep at most 3/4 of the slots used.
+	size := max(minTableSize, 1<<bits.Len(uint(n*4/3)))
+	return &dirTable{slots: make([]dirSlot, size)}
+}
+
+// hasRoom reports whether t can take one more child without growing.
+func (t *dirTable) hasRoom() bool {
+	return (t.used+1)*4 <= len(t.slots)*3
+}
+
+// add adds a child name, which must have no slot in t, while t is not
+// shared or under d.mu. t must have room for it.
+func (t *dirTable) add(name string, e *entry) {
+	mask := uint64(len(t.slots) - 1)
+	for i := maphash.String(dirHashSeed, name) & mask; ; i = (i + 1) & mask {
+		s := &t.slots[i]
+		if s.e.Load() == nil {
+			s.name = name
+			s.e.Store(e)
+			t.used++
+			t.live++
 			return
 		}
 	}
-	if len(d.small) < maxSmallDir {
-		d.small = append(d.small, dirChild{name: name, e: e})
-		return
-	}
-	d.large = make(map[string]*entry, 2*maxSmallDir)
-	for _, c := range d.small {
-		d.large[c.name] = c.e
-	}
-	d.large[name] = e
-	d.small = nil
 }
 
-func (d *directory) deleteChildLocked(name string) {
-	if d.large != nil {
-		delete(d.large, name)
+// findIn returns the slot of name in slots, filled in order, and the
+// pointer it holds. end reports whether the scan reached an unused slot.
+func findIn(slots []dirSlot, name string) (s *dirSlot, e *entry, end bool) {
+	for i := range slots {
+		s := &slots[i]
+		e := s.e.Load()
+		if e == nil {
+			return nil, nil, true
+		}
+		if s.name == name {
+			return s, e, false
+		}
+	}
+	return nil, nil, false
+}
+
+// find returns the slot of name, and the pointer it holds, which is
+// deletedChild for a deleted child, or nils if name has no slot.
+func (d *directory) find(name string) (*dirSlot, *entry) {
+	// Load mid before large; see the comment at the top of this file.
+	mid := d.mid.Load()
+	if t := d.large.Load(); t != nil {
+		return t.find(name)
+	}
+	s, e, end := findIn(d.inline[:], name)
+	if s != nil || end || mid == nil {
+		return s, e
+	}
+	s, e, _ = findIn(mid[:], name)
+	return s, e
+}
+
+// addLocked adds a child name, which must have no slot.
+func (d *directory) addLocked(name string, e *entry) {
+	if t := d.large.Load(); t != nil {
+		if !t.hasRoom() {
+			t = d.copyToTable(t.live + 1)
+			d.large.Store(t)
+		}
+		t.add(name, e)
 		return
 	}
-	for i := range d.small {
-		if d.small[i].name == name {
-			d.small = slices.Delete(d.small, i, i+1)
+	for i := range d.inline {
+		s := &d.inline[i]
+		if s.e.Load() == nil {
+			s.name = name
+			s.e.Store(e)
 			return
 		}
+	}
+	mid := d.mid.Load()
+	if mid == nil {
+		mid = new([midChildren]dirSlot)
+		mid[0].name = name
+		mid[0].e.Store(e)
+		d.mid.Store(mid)
+		return
+	}
+	for i := range mid {
+		s := &mid[i]
+		if s.e.Load() == nil {
+			s.name = name
+			s.e.Store(e)
+			return
+		}
+	}
+	t := d.copyToTable(maxSmallDir + 1)
+	t.add(name, e)
+	d.large.Store(t)
+	d.mid.Store(nil)
+}
+
+// copyToTable returns a new table with the children of d and room for at
+// least n children.
+func (d *directory) copyToTable(n int) *dirTable {
+	var nt *dirTable
+	copySlots := func(slots []dirSlot) {
+		for i := range slots {
+			s := &slots[i]
+			if e := s.e.Load(); e != nil && e != deletedChild {
+				nt.add(s.name, e)
+			}
+		}
+	}
+	if t := d.large.Load(); t != nil {
+		nt = newDirTable(max(n, t.live+1))
+		copySlots(t.slots)
+		return nt
+	}
+	nt = newDirTable(n)
+	copySlots(d.inline[:])
+	if mid := d.mid.Load(); mid != nil {
+		copySlots(mid[:])
+	}
+	return nt
+}
+
+// setLocked stores e into the slot s of a child of d.
+func (d *directory) setLocked(s *dirSlot, old, e *entry) {
+	s.e.Store(e)
+	t := d.large.Load()
+	if t == nil {
+		return
+	}
+	switch {
+	case old == deletedChild && e != deletedChild:
+		t.live++
+	case old != deletedChild && e == deletedChild:
+		t.live--
 	}
 }
 
 // child returns the child entry name, if any.
 func (d *directory) child(name string) (*entry, bool) {
-	d.mu.RLock()
-	e, ok := d.childLocked(name)
-	d.mu.RUnlock()
-	return e, ok
+	_, e := d.find(name)
+	if e == nil || e == deletedChild {
+		return nil, false
+	}
+	return e, true
 }
 
 // loadOrStoreChild returns the child entry name if present, with loaded
 // true. Otherwise it stores and returns e, with loaded false.
 func (d *directory) loadOrStoreChild(name string, e *entry) (actual *entry, loaded bool) {
-	d.mu.RLock()
-	actual, loaded = d.childLocked(name)
-	d.mu.RUnlock()
-	if loaded {
+	if actual, loaded = d.child(name); loaded {
 		return actual, true
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if actual, loaded = d.childLocked(name); loaded {
-		return actual, true
+	s, cur := d.find(name)
+	switch {
+	case s == nil:
+		d.addLocked(name, e)
+	case cur == deletedChild:
+		d.setLocked(s, cur, e)
+	default:
+		return cur, true
 	}
-	d.storeChildLocked(name, e)
 	return e, false
 }
 
@@ -103,10 +279,11 @@ func (d *directory) loadOrStoreChild(name string, e *entry) (actual *entry, load
 func (d *directory) swapChild(name string, old, newEntry *entry) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if cur, ok := d.childLocked(name); !ok || cur != old {
+	s, cur := d.find(name)
+	if s == nil || cur == deletedChild || cur != old {
 		return false
 	}
-	d.storeChildLocked(name, newEntry)
+	d.setLocked(s, cur, newEntry)
 	return true
 }
 
@@ -115,10 +292,11 @@ func (d *directory) swapChild(name string, old, newEntry *entry) bool {
 func (d *directory) deleteChildIf(name string, old *entry) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if cur, ok := d.childLocked(name); !ok || cur != old {
+	s, cur := d.find(name)
+	if s == nil || cur == deletedChild || cur != old {
 		return false
 	}
-	d.deleteChildLocked(name)
+	d.setLocked(s, cur, deletedChild)
 	return true
 }
 
@@ -126,20 +304,41 @@ func (d *directory) deleteChildIf(name string, old *entry) bool {
 func (d *directory) deleteChild(name string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.deleteChildLocked(name)
+	s, cur := d.find(name)
+	if s == nil || cur == deletedChild {
+		return
+	}
+	d.setLocked(s, cur, deletedChild)
 }
 
 // children returns a snapshot of the children, in no particular order.
 // Each was a child at some point during the call.
 func (d *directory) children() []dirChild {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if d.large == nil {
-		return slices.Clone(d.small)
+	var cs []dirChild
+	appendSlots := func(slots []dirSlot, inOrder bool) bool {
+		for i := range slots {
+			s := &slots[i]
+			e := s.e.Load()
+			if e == nil {
+				if inOrder {
+					return false
+				}
+				continue
+			}
+			if e != deletedChild {
+				cs = append(cs, dirChild{name: s.name, e: e})
+			}
+		}
+		return true
 	}
-	cs := make([]dirChild, 0, len(d.large))
-	for name, e := range d.large {
-		cs = append(cs, dirChild{name: name, e: e})
+	mid := d.mid.Load()
+	if t := d.large.Load(); t != nil {
+		cs = make([]dirChild, 0, len(t.slots)/2)
+		appendSlots(t.slots, false)
+		return cs
+	}
+	if appendSlots(d.inline[:], true) && mid != nil {
+		appendSlots(mid[:], true)
 	}
 	return cs
 }

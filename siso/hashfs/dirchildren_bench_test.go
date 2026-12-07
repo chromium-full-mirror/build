@@ -96,3 +96,30 @@ func BenchmarkDirectoryLookupParallel(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkDirectoryChildParallel looks up children of one directory from
+// many goroutines, as all lookups do in the top directories.
+func BenchmarkDirectoryChildParallel(b *testing.B) {
+	for _, n := range []int{4, 1000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			var d directory
+			names := make([]string, n)
+			for i := range names {
+				names[i] = fmt.Sprintf("child%d", i)
+				d.loadOrStoreChild(names[i], &entry{})
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				i := 0
+				for pb.Next() {
+					if _, ok := d.child(names[i%n]); !ok {
+						b.Errorf("child(%q) failed", names[i%n])
+						return
+					}
+					i += 7
+				}
+			})
+		})
+	}
+}
