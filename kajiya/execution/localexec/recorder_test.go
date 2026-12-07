@@ -130,3 +130,32 @@ func TestAttachObservedInputsEmpty(t *testing.T) {
 		t.Errorf("ExecutionMetadata should be nil for empty recorder, got %v", ar.ExecutionMetadata)
 	}
 }
+
+// TestAttachExecutionMetadataPreservesAuxiliary checks that the timing
+// metadata that Execute attaches last keeps the observed inputs that
+// attachObservedInputs attached before.
+func TestAttachExecutionMetadataPreservesAuxiliary(t *testing.T) {
+	// Attach an observed input to a result.
+	r := NewAccessRecorder()
+	r.Record("src/main.cc")
+	ar := &repb.ActionResult{}
+	if err := attachObservedInputs(ar, r); err != nil {
+		t.Fatalf("attachObservedInputs: %v", err)
+	}
+	if got, want := len(ar.ExecutionMetadata.AuxiliaryMetadata), 1; got != want {
+		t.Fatalf("setup: AuxiliaryMetadata has %d entries, want %d", got, want)
+	}
+
+	// Attach timing metadata, and check that it kept the observed input.
+	md := &repb.ExecutedActionMetadata{Worker: "test-worker"}
+	attachExecutionMetadata(ar, md)
+	if ar.ExecutionMetadata == nil {
+		t.Fatal("ExecutionMetadata is nil after attach")
+	}
+	if got, want := ar.ExecutionMetadata.Worker, "test-worker"; got != want {
+		t.Errorf("Worker = %q, want %q", got, want)
+	}
+	if got, want := len(ar.ExecutionMetadata.AuxiliaryMetadata), 1; got != want {
+		t.Errorf("AuxiliaryMetadata has %d entries after attach, want %d", got, want)
+	}
+}

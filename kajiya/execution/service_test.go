@@ -350,6 +350,49 @@ func TestMergedExecuteReportsStagesTogether(t *testing.T) {
 	}
 }
 
+// TestExecutePassesQueuedTimestamp checks that the service hands the executor
+// the time it queued the action, not the later time the action got an
+// execution slot.
+func TestExecutePassesQueuedTimestamp(t *testing.T) {
+	// Store an action and build a request for it.
+	cas := newTestCAS(t)
+	req := &repb.ExecuteRequest{ActionDigest: putTrivialAction(t, cas).Proto()}
+
+	// Run the request in a bubble, whose fake clock makes the queued time
+	// exact.
+	synctest.Test(t, func(t *testing.T) {
+		// Create a service with a single execution slot, and take the slot.
+		exec := &recordingExecutor{}
+		svc := newTestService(t, exec, nil, cas)
+		svc.sem = semaphore.NewWeighted(1)
+		if err := svc.sem.Acquire(t.Context(), 1); err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+
+		// Start an operation, let it queue, and free the slot a minute later.
+		// The bubble's clock stands still until every goroutine blocks, so
+		// the operation queued at the time that synctest.Wait returns.
+		errc := make(chan error, 1)
+		go func() { errc <- svc.Execute(req, newFakeOpStream(t.Context())) }()
+		synctest.Wait()
+		queuedAt := time.Now()
+		time.Sleep(time.Minute)
+		svc.sem.Release(1)
+		if err := <-errc; err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+
+		// Check that the executor got the time the operation queued.
+		calls := exec.calls()
+		if got, want := len(calls), 1; got != want {
+			t.Fatalf("got %d executor calls, want %d", got, want)
+		}
+		if got, want := calls[0].QueuedTimestamp, queuedAt; !got.Equal(want) {
+			t.Errorf("Action.QueuedTimestamp = %v, want %v", got, want)
+		}
+	})
+}
+
 // TestExecuteRespectsMaxParallelism checks that the service runs at most as
 // many actions at once as the executor's MaxParallelism allows, and starts a
 // queued action when a running one finishes.

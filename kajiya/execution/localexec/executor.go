@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -45,6 +46,10 @@ type Executor struct {
 
 	// defaultTimeout applies to actions without a positive Action.timeout.
 	defaultTimeout time.Duration
+
+	// workerName is the ExecutedActionMetadata.worker of every result: the
+	// hostname, or "kajiya" if the hostname is unknown.
+	workerName string
 
 	// FuseFS-specific machinery. Only set when sandboxStrategy == FuseFS.
 	// Lifecycle (mount + register/unregister + unmount) is owned entirely
@@ -138,6 +143,12 @@ func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStr
 		traceInputs = false
 	}
 
+	// Name the worker in ExecutedActionMetadata after the host.
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		hostname = "kajiya"
+	}
+
 	return &Executor{
 		cas:             cas,
 		images:          images,
@@ -148,6 +159,7 @@ func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStr
 		trees:           trees,
 		allowHostFS:     allowHostFS,
 		defaultTimeout:  defaultTimeout,
+		workerName:      hostname,
 		fuse:            fuseBE,
 	}, nil
 }
@@ -162,8 +174,21 @@ func (e *Executor) MaxParallelism() int {
 	return runtime.GOMAXPROCS(0)
 }
 
-// Execute executes the given action and returns the result.
+// Execute executes the given action locally and returns the result. The
+// ExecutedActionMetadata of the result, and of the partial result of a
+// *model.TimeoutError, names this worker, times each phase, and carries
+// action.QueuedTimestamp unless it is zero.
 func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
+	// Start the timing metadata that both complete and timed-out results
+	// carry.
+	md := &repb.ExecutedActionMetadata{
+		Worker:               e.workerName,
+		WorkerStartTimestamp: timestamppb.Now(),
+	}
+	if !action.QueuedTimestamp.IsZero() {
+		md.QueuedTimestamp = timestamppb.New(action.QueuedTimestamp)
+	}
+
 	// Build a sandbox directory for the action.
 	sandboxDir, err := os.MkdirTemp(e.sandboxBase, "*")
 	if err != nil {
@@ -194,25 +219,34 @@ func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	}
 
 	// Stage the input files and directories into the sandbox.
+	md.InputFetchStartTimestamp = timestamppb.Now()
 	if err := sb.Prepare(action); err != nil {
 		return nil, fmt.Errorf("failed to prepare input root: %w", err)
 	}
+	md.InputFetchCompletedTimestamp = timestamppb.Now()
 
 	// Execute the command.
+	md.ExecutionStartTimestamp = timestamppb.Now()
 	actionResult, err := e.executeCommand(sb, action)
+	md.ExecutionCompletedTimestamp = timestamppb.Now()
 	if err != nil {
 		// Store a timed-out action's stdout and stderr in the CAS, so that
 		// the client can see what it wrote.
 		if toErr, ok := errors.AsType[*model.TimeoutError](err); ok {
+			md.OutputUploadStartTimestamp = timestamppb.Now()
 			if serr := e.saveStdOutErr(action.Fn, toErr.Result); serr != nil {
 				return nil, serr
 			}
+			md.OutputUploadCompletedTimestamp = timestamppb.Now()
+			md.WorkerCompletedTimestamp = timestamppb.Now()
+			attachExecutionMetadata(toErr.Result, md)
 			return nil, toErr
 		}
 		return nil, fmt.Errorf("failed to execute command: %w", err)
 	}
 
 	// Save stdout and stderr to the CAS and update their digests in the action result.
+	md.OutputUploadStartTimestamp = timestamppb.Now()
 	if err := e.saveStdOutErr(action.Fn, actionResult); err != nil {
 		return nil, err
 	}
@@ -221,6 +255,7 @@ func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	if err := sb.UploadOutputs(action, actionResult); err != nil {
 		return nil, fmt.Errorf("failed to upload outputs: %w", err)
 	}
+	md.OutputUploadCompletedTimestamp = timestamppb.Now()
 
 	// Attach observed input paths to the action result as auxiliary metadata.
 	if recorder != nil {
@@ -229,7 +264,20 @@ func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 		}
 	}
 
+	// Finish the timing metadata and attach it to the result.
+	md.WorkerCompletedTimestamp = timestamppb.Now()
+	attachExecutionMetadata(actionResult, md)
 	return actionResult, nil
+}
+
+// attachExecutionMetadata sets ar.ExecutionMetadata to md, and moves the
+// AuxiliaryMetadata that ar already carries, such as the observed inputs,
+// into md.
+func attachExecutionMetadata(ar *repb.ActionResult, md *repb.ExecutedActionMetadata) {
+	if ar.ExecutionMetadata != nil {
+		md.AuxiliaryMetadata = ar.ExecutionMetadata.AuxiliaryMetadata
+	}
+	ar.ExecutionMetadata = md
 }
 
 // saveStdOutErr saves stdout and stderr to the CAS and returns the updated action result.

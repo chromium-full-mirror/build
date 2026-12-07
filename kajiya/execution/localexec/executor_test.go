@@ -15,6 +15,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -128,6 +129,84 @@ func TestExecuteTimeoutSavesOutput(t *testing.T) {
 			}
 			if got := string(b); got != tc.want {
 				t.Errorf("content = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestExecuteRecordsTimingMetadata checks that the result of an action, and
+// the partial result of one that timed out, name the worker, carry the queued
+// time that the caller passed, and time every phase in order.
+func TestExecuteRecordsTimingMetadata(t *testing.T) {
+	// Create an executor whose default timeout no test action reaches.
+	localexec.SkipUnlessNsjailWorks(t)
+	cas := newTestCAS(t)
+	executor := newTestExecutor(t, cas, time.Hour)
+
+	// Check the metadata of a completed and of a timed-out action.
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		timeout  *durationpb.Duration
+		timedOut bool
+	}{
+		{name: "completed", args: []string{"/bin/true"}},
+		{name: "timed_out", args: []string{"/bin/sleep", "600"}, timeout: durationpb.New(200 * time.Millisecond), timedOut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Run the action, and take the partial result if it timed out.
+			action := loadAction(t, cas, putCommandAction(t, cas, tc.args, tc.timeout))
+			queuedAt := time.Now()
+			action.QueuedTimestamp = queuedAt
+			ar, err := executor.Execute(action)
+			if tc.timedOut {
+				toErr, ok := errors.AsType[*model.TimeoutError](err)
+				if !ok {
+					t.Fatalf("Execute: err = %v, want a *model.TimeoutError", err)
+				}
+				ar = toErr.Result
+			} else if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			// Check that the metadata names the worker and carries the queued
+			// time.
+			md := ar.GetExecutionMetadata()
+			if md == nil {
+				t.Fatal("ExecutionMetadata is nil")
+			}
+			if md.GetWorker() == "" {
+				t.Error("Worker is empty, want the worker's name")
+			}
+			if got, want := md.GetQueuedTimestamp().AsTime(), queuedAt; !got.Equal(want) {
+				t.Errorf("QueuedTimestamp = %v, want %v", got, want)
+			}
+
+			// Check that every phase is timed, in order.
+			stamps := []struct {
+				name string
+				ts   *timestamppb.Timestamp
+			}{
+				{"queued", md.GetQueuedTimestamp()},
+				{"worker_start", md.GetWorkerStartTimestamp()},
+				{"input_fetch_start", md.GetInputFetchStartTimestamp()},
+				{"input_fetch_completed", md.GetInputFetchCompletedTimestamp()},
+				{"execution_start", md.GetExecutionStartTimestamp()},
+				{"execution_completed", md.GetExecutionCompletedTimestamp()},
+				{"output_upload_start", md.GetOutputUploadStartTimestamp()},
+				{"output_upload_completed", md.GetOutputUploadCompletedTimestamp()},
+				{"worker_completed", md.GetWorkerCompletedTimestamp()},
+			}
+			for i, s := range stamps {
+				if s.ts == nil {
+					t.Fatalf("%s timestamp is unset", s.name)
+				}
+				if i == 0 {
+					continue
+				}
+				if prev := stamps[i-1]; s.ts.AsTime().Before(prev.ts.AsTime()) {
+					t.Errorf("%s = %v, before %s = %v", s.name, s.ts.AsTime(), prev.name, prev.ts.AsTime())
+				}
 			}
 		})
 	}

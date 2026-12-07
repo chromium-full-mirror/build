@@ -117,6 +117,12 @@ type Action struct {
 	// A unique identifier for this execute operation.
 	OpName uuid.UUID
 
+	// QueuedTimestamp is when the execution service queued the action, or
+	// zero if unknown. An executor that builds its own ExecutedActionMetadata
+	// records it as queued_timestamp unless it is zero. One that relays another
+	// server's ActionResult keeps that server's metadata.
+	QueuedTimestamp time.Time
+
 	// The digest function used by the action and all its digests.
 	Fn digest.Function
 
