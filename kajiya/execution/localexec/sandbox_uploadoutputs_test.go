@@ -12,23 +12,12 @@ import (
 	"strings"
 	"testing"
 
-	iradix "github.com/hashicorp/go-immutable-radix/v2"
-
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/kajiya/blobstore"
 	"go.chromium.org/build/kajiya/execution/model"
 )
-
-// makeTrie returns a DirectoryTrie that holds kds under their keys as is.
-func makeTrie(kds map[string]*model.KajiyaDirectory) *model.DirectoryTrie {
-	tx := iradix.New[*model.KajiyaDirectory]().Txn()
-	for path, kd := range kds {
-		tx.Insert([]byte(path), kd)
-	}
-	return tx.Commit()
-}
 
 // newFilesSandboxForTest returns a Sandbox that uses the Files strategy, with
 // an empty CAS and sandbox directory in temporary directories. That is all

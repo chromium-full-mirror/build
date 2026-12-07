@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	errpb "google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -297,6 +298,101 @@ func TestGetActionResult_HideCacheHits(t *testing.T) {
 	}
 }
 
+// TestGetActionResult_ReturnsStoredResult checks that GetActionResult returns
+// the result that UpdateActionResult stored for the action.
+func TestGetActionResult_ReturnsStoredResult(t *testing.T) {
+	// Store a result.
+	svc, cas := newServiceForTest(t)
+	actionDigest := putAction(t, cas)
+	stored := &repb.ActionResult{
+		OutputFiles: []*repb.OutputFile{{Path: "out/result.txt", Digest: putBytes(t, cas, []byte("hello"))}},
+	}
+	if _, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+		ActionDigest: actionDigest,
+		ActionResult: stored,
+	}); err != nil {
+		t.Fatalf("UpdateActionResult: %v", err)
+	}
+
+	// Check that GetActionResult returns it.
+	got, err := svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: actionDigest})
+	if err != nil {
+		t.Fatalf("GetActionResult: %v", err)
+	}
+	if !proto.Equal(got, stored) {
+		t.Errorf("GetActionResult = %v, want %v", got, stored)
+	}
+}
+
+// TestGetActionResult_NotFound checks that GetActionResult reports an action
+// without a stored result as NotFound.
+func TestGetActionResult_NotFound(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	_, err := svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: missingDigest("action")})
+	if got, want := status.Code(err), codes.NotFound; got != want {
+		t.Errorf("GetActionResult: code = %v, want %v (err: %v)", got, want, err)
+	}
+}
+
+// TestGetActionResult_DigestFunction checks that GetActionResult accepts the
+// advertised digest function, SHA-256 by default, explicitly or as UNKNOWN,
+// and rejects other functions as InvalidArgument.
+func TestGetActionResult_DigestFunction(t *testing.T) {
+	// Store a result.
+	svc, cas := newServiceForTest(t)
+	actionDigest := putAction(t, cas)
+	if _, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+		ActionDigest: actionDigest,
+		ActionResult: &repb.ActionResult{},
+	}); err != nil {
+		t.Fatalf("UpdateActionResult: %v", err)
+	}
+
+	// Look the result up with each digest function.
+	for _, tc := range []struct {
+		name     string
+		fn       repb.DigestFunction_Value
+		wantCode codes.Code
+	}{
+		{name: "unknown", fn: repb.DigestFunction_UNKNOWN, wantCode: codes.OK},
+		{name: "sha256", fn: repb.DigestFunction_SHA256, wantCode: codes.OK},
+		{name: "md5", fn: repb.DigestFunction_MD5, wantCode: codes.InvalidArgument},
+		{name: "blake3", fn: repb.DigestFunction_BLAKE3, wantCode: codes.InvalidArgument},
+		{name: "sha1", fn: repb.DigestFunction_SHA1, wantCode: codes.InvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{
+				ActionDigest:   actionDigest,
+				DigestFunction: tc.fn,
+			})
+			if got, want := status.Code(err), tc.wantCode; got != want {
+				t.Errorf("GetActionResult: code = %v, want %v (err: %v)", got, want, err)
+			}
+		})
+	}
+}
+
+// TestGetActionResult_RejectsMalformedDigest checks that GetActionResult
+// reports a malformed action digest as InvalidArgument.
+func TestGetActionResult_RejectsMalformedDigest(t *testing.T) {
+	svc, _ := newServiceForTest(t)
+	for _, tc := range []struct {
+		name   string
+		digest *repb.Digest
+	}{
+		{name: "non_hex", digest: &repb.Digest{Hash: strings.Repeat("z", 64), SizeBytes: 1}},
+		{name: "wrong_length", digest: &repb.Digest{Hash: "abcd", SizeBytes: 1}},
+		{name: "negative_size", digest: &repb.Digest{Hash: digest.SHA256.FromBytes([]byte("x")).Hash, SizeBytes: -1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: tc.digest})
+			if got, want := status.Code(err), codes.InvalidArgument; got != want {
+				t.Errorf("GetActionResult: code = %v, want %v (err: %v)", got, want, err)
+			}
+		})
+	}
+}
+
 // TestUpdateActionResult_RejectsInlineFileContents checks that
 // UpdateActionResult rejects an output file with inline contents as
 // InvalidArgument, as it rejects inline stdout and stderr.
@@ -353,6 +449,19 @@ func TestUpdateActionResult_AcceptsPresentBlobs(t *testing.T) {
 				}
 				return &repb.ActionResult{
 					OutputDirectories: []*repb.OutputDirectory{{Path: "out", TreeDigest: putBlob(t, cas, tree)}},
+				}
+			},
+		},
+		{
+			// Clients don't upload the empty blob, but the CAS always has
+			// it.
+			name: "empty_blobs",
+			ar: func(*testing.T, *blobstore.ContentAddressableStorage) *repb.ActionResult {
+				empty := digest.SHA256.Empty().Proto()
+				return &repb.ActionResult{
+					OutputFiles:  []*repb.OutputFile{{Path: "out/empty", Digest: empty}},
+					StdoutDigest: empty,
+					StderrDigest: empty,
 				}
 			},
 		},
