@@ -22,11 +22,14 @@ import (
 
 // FindMissingBlobs implements the ContentAddressableStorage.FindMissingBlobs RPC.
 func (s *Service) FindMissingBlobs(ctx context.Context, request *repb.FindMissingBlobsRequest) (resp *repb.FindMissingBlobsResponse, err error) {
+	// Log the outcome on return. Take the request size first, because the
+	// filtering below shrinks request.BlobDigests to the missing blobs.
+	numBlobs := len(request.BlobDigests)
 	defer func() {
 		if err != nil {
-			slog.Error("FindMissingBlobs", "blobs", len(request.BlobDigests), "error", err)
+			slog.Error("FindMissingBlobs", "blobs", numBlobs, "error", err)
 		} else {
-			slog.Info("FindMissingBlobs", "blobs", len(request.BlobDigests), "missing", len(resp.MissingBlobDigests))
+			slog.Info("FindMissingBlobs", "blobs", numBlobs, "missing", len(resp.MissingBlobDigests))
 		}
 	}()
 
