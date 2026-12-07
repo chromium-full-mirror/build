@@ -5,11 +5,16 @@
 package localexec_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -18,6 +23,115 @@ import (
 	"go.chromium.org/build/kajiya/execution/localexec"
 	"go.chromium.org/build/kajiya/execution/model"
 )
+
+// TestExecuteKillsLongRunningAction checks that the executor's default
+// timeout kills an action that sets no timeout of its own.
+func TestExecuteKillsLongRunningAction(t *testing.T) {
+	localexec.SkipUnlessNsjailWorks(t)
+
+	// Run an action that sleeps for 10 minutes and sets no timeout, under a
+	// 200ms default timeout.
+	cas := newTestCAS(t)
+	executor := newTestExecutor(t, cas, 200*time.Millisecond)
+	action := loadAction(t, cas, putSleepAction(t, cas, 600, nil))
+	start := time.Now()
+	ar, err := executor.Execute(action)
+	elapsed := time.Since(start)
+
+	// Check that the default timeout killed it.
+	if ar != nil {
+		t.Errorf("Execute returned ActionResult %v, want nil", ar)
+	}
+	toErr, ok := errors.AsType[*model.TimeoutError](err)
+	if !ok {
+		t.Fatalf("Execute: err = %v, want a *model.TimeoutError", err)
+	}
+	if toErr.Result == nil {
+		t.Error("TimeoutError.Result is nil, want the partial result")
+	}
+	if got, want := toErr.Timeout, 200*time.Millisecond; got != want {
+		t.Errorf("TimeoutError.Timeout = %v, want %v", got, want)
+	}
+
+	// Sandbox setup on a slow machine adds up to a few seconds; a run anywhere
+	// near the 10 minutes of sleep means the kill didn't work.
+	if elapsed > 30*time.Second {
+		t.Errorf("Execute took %v, want the timeout to kill the action sooner", elapsed)
+	}
+}
+
+// TestExecuteHonorsActionTimeout checks that an Action.timeout shorter than
+// the executor's default timeout takes precedence.
+func TestExecuteHonorsActionTimeout(t *testing.T) {
+	localexec.SkipUnlessNsjailWorks(t)
+
+	// Run an action that sleeps for 10 minutes with a 200ms timeout, under a
+	// 1h default timeout.
+	cas := newTestCAS(t)
+	executor := newTestExecutor(t, cas, time.Hour)
+	action := loadAction(t, cas, putSleepAction(t, cas, 600, durationpb.New(200*time.Millisecond)))
+	start := time.Now()
+	_, err := executor.Execute(action)
+	elapsed := time.Since(start)
+
+	// Check that the action's timeout killed it.
+	toErr, ok := errors.AsType[*model.TimeoutError](err)
+	if !ok {
+		t.Fatalf("Execute: err = %v, want a *model.TimeoutError", err)
+	}
+	if got, want := toErr.Timeout, 200*time.Millisecond; got != want {
+		t.Errorf("TimeoutError.Timeout = %v, want %v", got, want)
+	}
+	if elapsed > 30*time.Second {
+		t.Errorf("Execute took %v, want Action.timeout to kill the action sooner", elapsed)
+	}
+}
+
+// TestExecuteTimeoutSavesOutput checks that the partial result of a timed-out
+// action refers to its stdout and stderr in the CAS.
+func TestExecuteTimeoutSavesOutput(t *testing.T) {
+	localexec.SkipUnlessNsjailWorks(t)
+
+	// Run an action that writes to stdout and stderr and then sleeps for 10
+	// minutes, under a timeout that leaves it ample time to write.
+	cas := newTestCAS(t)
+	executor := newTestExecutor(t, cas, time.Hour)
+	args := []string{"/bin/sh", "-c", "echo out; echo err >&2; exec /bin/sleep 600"}
+	action := loadAction(t, cas, putCommandAction(t, cas, args, durationpb.New(time.Second)))
+	_, err := executor.Execute(action)
+	toErr, ok := errors.AsType[*model.TimeoutError](err)
+	if !ok {
+		t.Fatalf("Execute: err = %v, want a *model.TimeoutError", err)
+	}
+
+	// Check that stdout and stderr are in the CAS.
+	for _, tc := range []struct {
+		name   string
+		digest *repb.Digest
+		raw    []byte
+		want   string
+	}{
+		{name: "stdout", digest: toErr.Result.GetStdoutDigest(), raw: toErr.Result.GetStdoutRaw(), want: "out\n"},
+		{name: "stderr", digest: toErr.Result.GetStderrDigest(), raw: toErr.Result.GetStderrRaw(), want: "err\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.raw != nil {
+				t.Errorf("raw = %q, want nil", tc.raw)
+			}
+			d, err := digest.SHA256.FromProto(tc.digest)
+			if err != nil {
+				t.Fatalf("digest %v: %v", tc.digest, err)
+			}
+			b, err := cas.Get(digest.SHA256, d)
+			if err != nil {
+				t.Fatalf("cas.Get: %v", err)
+			}
+			if got := string(b); got != tc.want {
+				t.Errorf("content = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
 
 // TestExecutePassesEnvironmentOnlyToAction checks that only the action sees its env vars
 // and neither sees Kajiya's (LD_DEBUG_OUTPUT misses statically linked/non-glibc nsjail).
@@ -42,7 +156,7 @@ func TestExecutePassesEnvironmentOnlyToAction(t *testing.T) {
 			// Create the executor before setting any variables, so that the
 			// helpers it runs at startup, such as fusermount3, don't log.
 			cas := newTestCAS(t)
-			executor := newTestExecutor(t, cas)
+			executor := newTestExecutor(t, cas, time.Hour)
 
 			// Point glibc LD_DEBUG_OUTPUT at a host dir the sandbox cannot write to.
 			ldDir := t.TempDir()
@@ -64,7 +178,7 @@ func TestExecutePassesEnvironmentOnlyToAction(t *testing.T) {
 			}
 
 			// Run the action.
-			ar, err := executor.Execute(loadAction(t, cas, putAction(t, cas, cmd)))
+			ar, err := executor.Execute(loadAction(t, cas, putAction(t, cas, cmd, nil)))
 			if err != nil {
 				t.Fatalf("Execute: %v", err)
 			}
@@ -99,6 +213,31 @@ func TestExecutePassesEnvironmentOnlyToAction(t *testing.T) {
 	}
 }
 
+// TestNewRejectsNonPositiveDefaultTimeout checks that New rejects a default
+// timeout <= 0, which would kill every action right away.
+func TestNewRejectsNonPositiveDefaultTimeout(t *testing.T) {
+	cas := newTestCAS(t)
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{name: "zero", timeout: 0},
+		{name: "negative", timeout: -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// New fails for other reasons too, for example without nsjail, so
+			// check that the error is about defaultTimeout.
+			_, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, tc.timeout)
+			if err == nil {
+				t.Fatalf("New(defaultTimeout=%v) succeeded, want an error", tc.timeout)
+			}
+			if got, want := err.Error(), "defaultTimeout"; !strings.Contains(got, want) {
+				t.Errorf("New(defaultTimeout=%v): err = %q, want it to name %q", tc.timeout, got, want)
+			}
+		})
+	}
+}
+
 // newTestCAS returns an empty CAS in a temporary directory.
 func newTestCAS(t *testing.T) *blobstore.ContentAddressableStorage {
 	t.Helper()
@@ -110,11 +249,11 @@ func newTestCAS(t *testing.T) *blobstore.ContentAddressableStorage {
 }
 
 // newTestExecutor returns an OverlayFS executor backed by cas that runs
-// actions without a container image on the host filesystem. The executor is
-// closed when the test ends.
-func newTestExecutor(t *testing.T, cas *blobstore.ContentAddressableStorage) *localexec.Executor {
+// actions without a container image on the host filesystem, with the given
+// default timeout. The executor is closed when the test ends.
+func newTestExecutor(t *testing.T, cas *blobstore.ContentAddressableStorage, defaultTimeout time.Duration) *localexec.Executor {
 	t.Helper()
-	executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false)
+	executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, defaultTimeout)
 	if err != nil {
 		t.Fatalf("localexec.New: %v", err)
 	}
@@ -132,9 +271,16 @@ func loadAction(t *testing.T, cas *blobstore.ContentAddressableStorage, d digest
 	return action
 }
 
-// putAction stores an Action that runs cmd with an empty input root and
-// returns its digest.
-func putAction(t *testing.T, cas *blobstore.ContentAddressableStorage, cmd *repb.Command) digest.Digest {
+// putCommandAction stores an Action that runs args with an empty input root
+// and the given Action.timeout, which may be nil, and returns its digest.
+func putCommandAction(t *testing.T, cas *blobstore.ContentAddressableStorage, args []string, timeout *durationpb.Duration) digest.Digest {
+	t.Helper()
+	return putAction(t, cas, &repb.Command{Arguments: args}, timeout)
+}
+
+// putAction stores an Action that runs cmd with an empty input root and the
+// given Action.timeout, which may be nil, and returns its digest.
+func putAction(t *testing.T, cas *blobstore.ContentAddressableStorage, cmd *repb.Command, timeout *durationpb.Duration) digest.Digest {
 	t.Helper()
 	put := func(m proto.Message) *repb.Digest {
 		t.Helper()
@@ -154,9 +300,17 @@ func putAction(t *testing.T, cas *blobstore.ContentAddressableStorage, cmd *repb
 	d, err := digest.SHA256.FromProto(put(&repb.Action{
 		CommandDigest:   cmdDigest,
 		InputRootDigest: rootDigest,
+		Timeout:         timeout,
 	}))
 	if err != nil {
 		t.Fatalf("action digest: %v", err)
 	}
 	return d
+}
+
+// putSleepAction stores an Action that runs "/bin/sleep <sleepSeconds>" with
+// the given Action.timeout, which may be nil, and returns its digest.
+func putSleepAction(t *testing.T, cas *blobstore.ContentAddressableStorage, sleepSeconds int, timeout *durationpb.Duration) digest.Digest {
+	t.Helper()
+	return putCommandAction(t, cas, []string{"/bin/sleep", strconv.Itoa(sleepSeconds)}, timeout)
 }

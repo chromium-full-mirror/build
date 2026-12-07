@@ -102,7 +102,8 @@ At startup, Kajiya fails if it can't reach the upstream or if no digest
 function is supported by both sides. `ExecutionCapabilities.digest_functions`
 lists only the configured functions that the upstream supports for both its
 cache and execution; the cache keeps serving all configured functions. The local
-execution flags `-sandbox`, `-allow_host_fs` and `-trace_inputs` are ignored.
+execution flags `-sandbox`, `-allow_host_fs`, `-trace_inputs` and
+`-default_action_timeout` are ignored.
 
 ### Testing
 

@@ -9,7 +9,18 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+
+	"go.chromium.org/build/hashigo/digest"
+	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
+
+	"go.chromium.org/build/kajiya/blobstore"
+	"go.chromium.org/build/kajiya/execution/model"
 )
 
 // TestDeleteSandbox_WithoutWorkDir checks that deleteSandbox removes a
@@ -68,5 +79,64 @@ func TestDeleteSandbox_RestrictedDir(t *testing.T) {
 				t.Errorf("Lstat(sandbox) after deleteSandbox: err = %v, want %v", err, fs.ErrNotExist)
 			}
 		})
+	}
+}
+
+// TestExecuteTimeoutKillsSubprocessesWithoutNsjail checks that a timed-out
+// action run without nsjail kills its whole process group rather than hanging
+// on an orphaned child holding stdout open.
+func TestExecuteTimeoutKillsSubprocessesWithoutNsjail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix sh and sleep")
+	}
+
+	// Construct a Files-strategy executor directly so the test runs even on
+	// Linux hosts without nsjail in PATH.
+	cas, err := blobstore.New(t.Context(), filepath.Join(t.TempDir(), "cas"))
+	if err != nil {
+		t.Fatalf("blobstore.New: %v", err)
+	}
+	executor := &Executor{
+		cas:             cas,
+		sandboxBase:     t.TempDir(),
+		sandboxStrategy: Files,
+		allowHostFS:     true,
+		defaultTimeout:  time.Minute,
+	}
+
+	// Store an action whose shell spawns a long-lived child holding stdout.
+	putMsg := func(m proto.Message) *repb.Digest {
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatalf("proto.Marshal: %v", err)
+		}
+		d, err := cas.Put(digest.SHA256, b)
+		if err != nil {
+			t.Fatalf("cas.Put: %v", err)
+		}
+		return d.Proto()
+	}
+	actionDigest, err := digest.SHA256.FromProto(putMsg(&repb.Action{
+		CommandDigest:   putMsg(&repb.Command{Arguments: []string{"/bin/sh", "-c", "sleep 600 & wait"}}),
+		InputRootDigest: putMsg(&repb.Directory{}),
+		Timeout:         durationpb.New(150 * time.Millisecond),
+	}))
+	if err != nil {
+		t.Fatalf("FromProto: %v", err)
+	}
+	action, err := model.LoadAction(digest.SHA256, actionDigest, cas)
+	if err != nil {
+		t.Fatalf("LoadAction: %v", err)
+	}
+
+	// Execute should time out promptly instead of waiting for sleep.
+	start := time.Now()
+	_, err = executor.Execute(action)
+	elapsed := time.Since(start)
+	if _, ok := errors.AsType[*model.TimeoutError](err); !ok {
+		t.Fatalf("Execute: err = %v, want *model.TimeoutError", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("Execute took %v, want prompt timeout after 150ms", elapsed)
 	}
 }

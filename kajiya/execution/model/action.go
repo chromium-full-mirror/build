@@ -92,6 +92,21 @@ type KajiyaDirectory struct {
 // in the input root of an Action.
 type DirectoryTrie = iradix.Tree[*KajiyaDirectory]
 
+// TimeoutError reports that an action was killed because it exceeded its
+// timeout.
+type TimeoutError struct {
+	// Result is the partial result: the exit code, and the stdout and
+	// stderr that the action wrote before it was killed.
+	Result *repb.ActionResult
+	// Timeout is the timeout that the action exceeded.
+	Timeout time.Duration
+}
+
+// Error returns a message that names the exceeded timeout.
+func (e *TimeoutError) Error() string {
+	return fmt.Sprintf("action exceeded timeout of %s", e.Timeout)
+}
+
 // Action contains all the information needed to execute an action.
 type Action struct {
 	// A unique identifier for this execute operation.
@@ -143,6 +158,9 @@ func LoadAction(fn digest.Function, actionDigest digest.Digest, cas *blobstore.C
 			return nil, invalidActionErrorf("timeout is not a valid duration: %v", err)
 		}
 		ka.Timeout = action.Timeout.AsDuration()
+		if ka.Timeout < 0 {
+			return nil, invalidActionErrorf("timeout %v must not be negative", ka.Timeout)
+		}
 	}
 
 	// All of the action's sub-digests use the same digest function fn.

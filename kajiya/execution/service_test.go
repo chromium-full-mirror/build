@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"path/filepath"
 	"slices"
@@ -449,6 +450,108 @@ func TestExecuteCancelThenWaitExecution(t *testing.T) {
 	}
 	if got, want := string(result.GetStdoutRaw()), "hello"; got != want {
 		t.Errorf("StdoutRaw = %q, want %q", got, want)
+	}
+}
+
+// TestExecuteTimeoutBecomesDeadlineExceeded checks that an action timeout
+// completes the operation with a DEADLINE_EXCEEDED status that Siso recognizes
+// as a timeout. The ExecuteResponse carries the partial ActionResult, and its
+// message names the timeout.
+func TestExecuteTimeoutBecomesDeadlineExceeded(t *testing.T) {
+	// Execute an action whose executor reports a timeout.
+	exec := newControlledExecutor()
+	client, cas := startTestService(t, exec)
+	actionDigest := putTrivialAction(t, cas)
+	stream, err := client.Execute(t.Context(), &repb.ExecuteRequest{
+		ActionDigest:    actionDigest.Proto(),
+		SkipCacheLookup: true,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	exec.releaseErr(&model.TimeoutError{
+		Result: &repb.ActionResult{
+			ExitCode:  -1,
+			StdoutRaw: []byte("partial-out"),
+			StderrRaw: []byte("partial-err"),
+		},
+		Timeout: 250 * time.Millisecond,
+	})
+
+	// Check the response.
+	resp := unwrapResponse(t, drainToDone(t, stream))
+	if got, want := codes.Code(resp.GetStatus().GetCode()), codes.DeadlineExceeded; got != want {
+		t.Errorf("Status.Code = %v, want %v", got, want)
+	}
+	if got, want := resp.GetStatus().GetMessage(), "execution timeout exceeded"; got != want {
+		t.Errorf("Status.Message = %q, want %q", got, want)
+	}
+	if got, want := resp.GetMessage(), "250ms"; !strings.Contains(got, want) {
+		t.Errorf("Message = %q, want it to contain %q", got, want)
+	}
+	if got, want := resp.GetResult().GetExitCode(), int32(-1); got != want {
+		t.Errorf("ExitCode = %d, want %d", got, want)
+	}
+	if got, want := string(resp.GetResult().GetStdoutRaw()), "partial-out"; got != want {
+		t.Errorf("StdoutRaw = %q, want %q", got, want)
+	}
+	if got, want := string(resp.GetResult().GetStderrRaw()), "partial-err"; got != want {
+		t.Errorf("StderrRaw = %q, want %q", got, want)
+	}
+}
+
+// TestExecuteDoesNotCacheTimeout checks that the action cache gets the result
+// of an action that completed, but not the partial result of an action that
+// exceeded its timeout.
+func TestExecuteDoesNotCacheTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		result     execResult
+		wantCached bool
+	}{
+		{
+			name:       "completed",
+			result:     execResult{ar: &repb.ActionResult{}},
+			wantCached: true,
+		},
+		{
+			// The partial result exits 0, so only the timeout keeps it out
+			// of the cache.
+			name: "timed_out",
+			result: execResult{err: &model.TimeoutError{
+				Result:  &repb.ActionResult{ExitCode: 0},
+				Timeout: time.Second,
+			}},
+			wantCached: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Create a service with an action cache, whose executor returns
+			// tc.result.
+			cas := newTestCAS(t)
+			ac, err := actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+			if err != nil {
+				t.Fatalf("actioncache.New: %v", err)
+			}
+			exec := newControlledExecutor()
+			exec.releases <- tc.result
+			svc := newTestService(t, exec, ac, cas)
+
+			// Execute the action.
+			actionDigest := putTrivialAction(t, cas)
+			if err := svc.Execute(&repb.ExecuteRequest{ActionDigest: actionDigest.Proto()}, newFakeOpStream(t.Context())); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			// Check whether the action cache has a result for it.
+			ar, err := ac.Get(digest.SHA256, actionDigest)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("ActionCache.Get: %v", err)
+			}
+			if got, want := ar != nil, tc.wantCached; got != want {
+				t.Errorf("cached = %t, want %t", got, want)
+			}
+		})
 	}
 }
 

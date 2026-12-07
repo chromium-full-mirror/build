@@ -6,6 +6,7 @@ package localexec
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -41,6 +43,9 @@ type Executor struct {
 	allowHostFS     bool
 	traceInputs     bool
 
+	// defaultTimeout applies to actions without a positive Action.timeout.
+	defaultTimeout time.Duration
+
 	// FuseFS-specific machinery. Only set when sandboxStrategy == FuseFS.
 	// Lifecycle (mount + register/unregister + unmount) is owned entirely
 	// by this struct so non-FUSE strategies can leave it nil.
@@ -48,13 +53,17 @@ type Executor struct {
 }
 
 // New creates a new Executor.
-func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStrategy, allowHostFS bool, traceInputs bool) (*Executor, error) {
+func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStrategy, allowHostFS bool, traceInputs bool, defaultTimeout time.Duration) (*Executor, error) {
 	if baseDir == "" {
 		return nil, fmt.Errorf("baseDir must be set")
 	}
 
 	if cas == nil {
 		return nil, fmt.Errorf("cas must be set")
+	}
+
+	if defaultTimeout <= 0 {
+		return nil, fmt.Errorf("defaultTimeout must be positive, got %s", defaultTimeout)
 	}
 
 	// Create the data directory if it doesn't exist.
@@ -138,6 +147,7 @@ func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStr
 		traceInputs:     traceInputs,
 		trees:           trees,
 		allowHostFS:     allowHostFS,
+		defaultTimeout:  defaultTimeout,
 		fuse:            fuseBE,
 	}, nil
 }
@@ -191,6 +201,14 @@ func (e *Executor) Execute(action *model.Action) (*repb.ActionResult, error) {
 	// Execute the command.
 	actionResult, err := e.executeCommand(sb, action)
 	if err != nil {
+		// Store a timed-out action's stdout and stderr in the CAS, so that
+		// the client can see what it wrote.
+		if toErr, ok := errors.AsType[*model.TimeoutError](err); ok {
+			if serr := e.saveStdOutErr(action.Fn, toErr.Result); serr != nil {
+				return nil, serr
+			}
+			return nil, toErr
+		}
 		return nil, fmt.Errorf("failed to execute command: %w", err)
 	}
 
@@ -297,6 +315,11 @@ func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model
 	// a set of limits that works for most tools.
 	cfg = append(cfg, "disable_rl: true")
 
+	// Let executeCommand enforce the deadline, so that a timeout isn't
+	// reported as exit code 137. Killing nsjail also kills the jailed process
+	// through its parent-death signal.
+	cfg = append(cfg, "time_limit: 0")
+
 	// nsjail doesn't look up argv[0] in PATH, so we need to resolve it ourselves
 	// and pass it to nsjail via exec_bin.
 	if !strings.ContainsAny(action.Args[0], "/") {
@@ -311,10 +334,10 @@ func (e *Executor) buildNsjailConfig(sb *Sandbox, imageDir string, action *model
 	return cfg
 }
 
-// executeCommand runs cmd in the sandboxDir, which must already have been prepared by the caller.
-// If we were able to execute the command, a valid ActionResult will be returned and error is nil.
-// This includes the case where we ran the command, and it exited with an exit code != 0.
-// However, if something went wrong during preparation or while spawning the process, an error is returned.
+// executeCommand runs action in the prepared sandbox sb. A command that
+// finishes returns an ActionResult and no error, including for a nonzero exit
+// code. A timeout kills the command and returns a *model.TimeoutError with its
+// exit code, stdout and stderr.
 func (e *Executor) executeCommand(sb *Sandbox, action *model.Action) (*repb.ActionResult, error) {
 	if action.ContainerImage == "" && !e.allowHostFS {
 		return nil, fmt.Errorf("action has no container image and --allow_host_fs is not set; refusing to expose host filesystem")
@@ -349,7 +372,15 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action) (*repb.Acti
 
 	args = append(args, action.Args...)
 
-	c := exec.Command(args[0], args[1:]...)
+	// Kill the command once it exceeds its timeout.
+	effectiveTimeout := action.Timeout
+	if effectiveTimeout <= 0 {
+		effectiveTimeout = e.defaultTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout)
+	defer cancel()
+
+	c := exec.CommandContext(ctx, args[0], args[1:]...)
 
 	// If we're using nsjail, the working directory doesn't really matter, because nsjail will
 	// change to the correct working directory inside the sandbox anyway. However, if we're not
@@ -362,23 +393,38 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action) (*repb.Acti
 	if e.nsjailPath != "" {
 		c.Env = []string{}
 		c.ExtraFiles = []*os.File{nsjailConfig}
+		c.WaitDelay = 5 * time.Second
 	} else {
 		for _, v := range action.EnvVars {
 			c.Env = append(c.Env, fmt.Sprintf("%s=%s", v.Name, v.Value))
 		}
+		configureProcessGroup(c)
 	}
 
 	var stdout, stderr bytes.Buffer
 	c.Stdout = &stdout
 	c.Stderr = &stderr
 
-	if err := c.Run(); err != nil {
+	// Run the command. Run's error doesn't tell the deadline from other
+	// signals, so check ctx to recognize the timeout.
+	runErr := c.Run()
+	if runErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, &model.TimeoutError{
+			Result: &repb.ActionResult{
+				ExitCode:  int32(c.ProcessState.ExitCode()),
+				StdoutRaw: stdout.Bytes(),
+				StderrRaw: stderr.Bytes(),
+			},
+			Timeout: effectiveTimeout,
+		}
+	}
+	if runErr != nil {
 		// ExitError just means that the command returned a non-zero exit code.
 		// In that case we just set the ExitCode in the ActionResult to it.
 		// However, other errors mean that something went wrong, and we need to
 		// return them to the caller.
-		if exitErr := (&exec.ExitError{}); !errors.As(err, &exitErr) {
-			return nil, err
+		if _, ok := errors.AsType[*exec.ExitError](runErr); !ok {
+			return nil, runErr
 		}
 	}
 

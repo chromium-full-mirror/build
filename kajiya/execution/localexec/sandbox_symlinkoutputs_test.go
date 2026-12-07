@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/proto"
@@ -154,7 +155,7 @@ func TestExecuteReportsSymlinkOutputsAsRequested(t *testing.T) {
 					if err != nil {
 						t.Fatalf("blobstore.New: %v", err)
 					}
-					executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, strategy.s, true, false)
+					executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, strategy.s, true, false, time.Minute)
 					if err != nil {
 						t.Fatalf("New: %v", err)
 					}

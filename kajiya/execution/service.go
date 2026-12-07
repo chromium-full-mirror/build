@@ -204,8 +204,9 @@ func (s *Service) newOperation(request *repb.ExecuteRequest) (*opTracker, uuid.U
 // waits for an operation that has no worker. Errors become gRPC statuses:
 // missing blobs become FailedPrecondition with the REAPI missing-blob
 // details, an invalid action InvalidArgument, and any other error that isn't
-// a status already Internal. WaitExecution and GetOperation find the
-// operation until completedOpTTL after it finished.
+// a status already Internal. A *model.TimeoutError completes the operation
+// with the response from executionTimedOut. WaitExecution and GetOperation
+// find the operation until completedOpTTL after it finished.
 func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opName uuid.UUID, fn digest.Function, actionDigest digest.Digest) {
 	start := time.Now()
 	defer s.trackers.markCompleted(tr.name, completedOpTTL)
@@ -228,6 +229,18 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 	finalize := func(op *longrunningpb.Operation, err error) {
 		duration := time.Since(start)
 		if err != nil {
+			if toErr, ok := errors.AsType[*model.TimeoutError](err); ok {
+				doneOp, oerr := executionTimedOut(request.ActionDigest, opName, toErr)
+				if oerr != nil {
+					oerr = status.Errorf(codes.Internal, "failed to build timeout response: %v", oerr)
+					slog.Error("Execute", "action", request.ActionDigest, "duration", duration, "error", oerr)
+					tr.advance(nil, true, oerr)
+					return
+				}
+				slog.Info("Execute", "action", request.ActionDigest, "duration", duration, "timeout", toErr.Timeout)
+				tr.advance(doneOp, true, nil)
+				return
+			}
 			var mberr *blobstore.MissingBlobsError
 			var iaerr *model.InvalidActionError
 			switch {
@@ -390,6 +403,42 @@ func executionComplete(actionDigest *repb.Digest, opName uuid.UUID, r *repb.Acti
 	}
 
 	// Wrap the proto in another proto and return it.
+	op.Done = true
+	op.Result = &longrunningpb.Operation_Response{
+		Response: resp,
+	}
+	return op, nil
+}
+
+// timeoutStatusMessage is the message of the DEADLINE_EXCEEDED status of an
+// action timeout. It matches RBE's message exactly, because Siso tests for it
+// to distinguish an action timeout from a gRPC timeout, which it retries at
+// once.
+const timeoutStatusMessage = "execution timeout exceeded"
+
+// executionTimedOut returns a finished Operation for an action that exceeded
+// its timeout. Its ExecuteResponse carries the partial ActionResult from
+// toErr and a DEADLINE_EXCEEDED status. Its message is toErr's description,
+// which names the timeout.
+func executionTimedOut(actionDigest *repb.Digest, opName uuid.UUID, toErr *model.TimeoutError) (*longrunningpb.Operation, error) {
+	// Report the COMPLETED stage.
+	op, err := executionStage(actionDigest, opName, repb.ExecutionStage_COMPLETED)
+	if err != nil {
+		return nil, err
+	}
+
+	// Put the partial result and the timeout into an Any-wrapped
+	// ExecuteResponse.
+	resp, err := anypb.New(&repb.ExecuteResponse{
+		Result:  toErr.Result,
+		Status:  status.New(codes.DeadlineExceeded, timeoutStatusMessage).Proto(),
+		Message: toErr.Error(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal response: %w", err)
+	}
+
+	// Finish the Operation with the response.
 	op.Done = true
 	op.Result = &longrunningpb.Operation_Response{
 		Response: resp,
