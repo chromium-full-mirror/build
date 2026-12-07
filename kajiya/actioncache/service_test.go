@@ -352,6 +352,27 @@ func TestGetActionResult_NotFound(t *testing.T) {
 	}
 }
 
+// TestGetActionResult_WrongSize checks that GetActionResult reports a digest
+// with a stored action's hash but another size as NotFound.
+func TestGetActionResult_WrongSize(t *testing.T) {
+	// Store a result.
+	svc, cas := newServiceForTest(t)
+	actionDigest := putAction(t, cas)
+	if _, err := svc.UpdateActionResult(t.Context(), &repb.UpdateActionResultRequest{
+		ActionDigest: actionDigest,
+		ActionResult: &repb.ActionResult{},
+	}); err != nil {
+		t.Fatalf("UpdateActionResult: %v", err)
+	}
+
+	// Look it up with the wrong size.
+	wrongSize := &repb.Digest{Hash: actionDigest.Hash, SizeBytes: actionDigest.SizeBytes + 1}
+	_, err := svc.GetActionResult(t.Context(), &repb.GetActionResultRequest{ActionDigest: wrongSize})
+	if got, want := status.Code(err), codes.NotFound; got != want {
+		t.Errorf("GetActionResult: code = %v, want %v (err: %v)", got, want, err)
+	}
+}
+
 // TestGetActionResult_DigestFunction checks that GetActionResult accepts the
 // advertised digest function, SHA-256 by default, explicitly or as UNKNOWN,
 // and rejects other functions as InvalidArgument.

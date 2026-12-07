@@ -186,8 +186,6 @@ Kajiya differs from REAPI in these places without a reason:
   of reporting it in that blob's status.
 - `ByteStream.Write` fails a compressed upload that decompresses to more than
   the digest's size with `INTERNAL` instead of `INVALID_ARGUMENT`.
-- The action cache keys results by hash only, so a lookup with the right hash
-  and a wrong size still hits.
 - `UpdateActionResult` doesn't check that the `Command` blob exists.
 - An action with `do_not_cache` is still looked up in the action cache.
 - `ExecuteOperationMetadata` never carries `digest_function`, which REAPI

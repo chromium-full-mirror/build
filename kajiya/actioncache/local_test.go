@@ -40,12 +40,18 @@ func TestMigrateLegacySHA256Layout(t *testing.T) {
 	dir := t.TempDir()
 	// Legacy flat result at the data dir root. The file name is the action's
 	// digest, unrelated to the file content.
-	flatD := digest.SHA256.FromBytes([]byte("flat action"))
+	flatD, err := cas.Put(digest.SHA256, []byte("flat action"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, flatD.Hash), arBytes, 0644); err != nil {
 		t.Fatal(err)
 	}
 	// Legacy sharded result in a {00..ff} dir at the data dir root.
-	shardD := digest.SHA256.FromBytes([]byte("sharded action"))
+	shardD, err := cas.Put(digest.SHA256, []byte("sharded action"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Join(dir, shardD.Hash[:2]), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -232,5 +238,15 @@ func TestValidateActionOutputDirectoryDigests(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestNewRejectsNilCAS verifies that New and NewWithOpts reject a nil CAS.
+func TestNewRejectsNilCAS(t *testing.T) {
+	if _, err := New(t.Context(), t.TempDir(), nil); err == nil {
+		t.Error("New with nil CAS succeeded, want an error")
+	}
+	if _, err := NewWithOpts(t.Context(), t.TempDir(), nil, Options{}); err == nil {
+		t.Error("NewWithOpts with nil CAS succeeded, want an error")
 	}
 }

@@ -74,6 +74,9 @@ func NewWithOpts(ctx context.Context, dataDir string, cas *blobstore.ContentAddr
 	if dataDir == "" {
 		return nil, fmt.Errorf("data directory must be specified")
 	}
+	if cas == nil {
+		return nil, errors.New("cas must not be nil")
+	}
 
 	if err := os.Mkdir(dataDir, 0755); err != nil && !errors.Is(err, fs.ErrExist) {
 		return nil, err
@@ -222,12 +225,13 @@ func (c *ActionCache) validateRoot(ctx context.Context, g *errgroup.Group, blobs
 	return count, err
 }
 
-// validateAction checks that the action cache holds a valid ActionResult for
-// the action with digest d and that every blob the result references exists
-// in the CAS, and returns the digests of those blobs.
+// validateAction checks that the action cache holds a valid ActionResult
+// under d's hash and that every blob the result references exists in the
+// CAS, and returns the digests of those blobs.
 func (c *ActionCache) validateAction(fn digest.Function, d digest.Digest) ([]digest.Digest, error) {
-	// Get the ActionResult from the cache.
-	actionResult, err := c.Get(fn, d)
+	// Get the ActionResult from the cache. d's size is the result file's,
+	// not the Action's, so Get would miss.
+	actionResult, err := c.load(fn, d)
 	if err != nil {
 		return nil, err
 	}
@@ -380,8 +384,20 @@ func (c *ActionCache) path(fn digest.Function, d digest.Digest) string {
 	return filepath.Join(dir, d.Hash)
 }
 
-// Get returns the cached ActionResult for the given digest.
+// Get returns the cached ActionResult for the given digest. If there is none,
+// the error wraps fs.ErrNotExist.
 func (c *ActionCache) Get(fn digest.Function, actionDigest digest.Digest) (*repb.ActionResult, error) {
+	// Report a miss for a digest with the wrong size. Results are stored by
+	// hash alone, but every cached result's Action is in the CAS, whose
+	// lookup checks the size.
+	if !c.cas.Has(fn, actionDigest) {
+		return nil, fmt.Errorf("action %s: %w", actionDigest, fs.ErrNotExist)
+	}
+	return c.load(fn, actionDigest)
+}
+
+// load reads the cached ActionResult stored under actionDigest's hash.
+func (c *ActionCache) load(fn digest.Function, actionDigest digest.Digest) (*repb.ActionResult, error) {
 	p := c.path(fn, actionDigest)
 
 	// Read the action result for the requested action into a byte slice.
@@ -403,10 +419,11 @@ func (c *ActionCache) Get(fn digest.Function, actionDigest digest.Digest) (*repb
 // actionDigest.
 func (c *ActionCache) Has(fn digest.Function, actionDigest digest.Digest) bool {
 	_, err := os.Stat(c.path(fn, actionDigest))
-	return err == nil
+	return err == nil && c.cas.Has(fn, actionDigest)
 }
 
-// Put stores the given ActionResult for the given digest.
+// Put stores the given ActionResult for the given digest. The Action with that
+// digest must be in the CAS, or Get reports a miss.
 func (c *ActionCache) Put(fn digest.Function, actionDigest digest.Digest, ar *repb.ActionResult) error {
 	_, err, _ := c.syncer.Do(blobstore.DigestKey(fn, actionDigest), func() (any, error) {
 		// Marshal the action result. We use deterministic marshalling to ensure

@@ -938,6 +938,39 @@ func TestExecuteInlinesOnCacheHit(t *testing.T) {
 	}
 }
 
+// TestExecuteWrongSizeMissesCache checks that Execute doesn't answer a digest
+// with a cached action's hash but another size from the action cache.
+func TestExecuteWrongSizeMissesCache(t *testing.T) {
+	// Cache a result.
+	cas := newTestCAS(t)
+	ac, err := actioncache.New(t.Context(), filepath.Join(t.TempDir(), "ac"), cas)
+	if err != nil {
+		t.Fatalf("actioncache.New: %v", err)
+	}
+	actionDigest := putTrivialAction(t, cas)
+	if err := ac.Put(digest.SHA256, actionDigest, &repb.ActionResult{}); err != nil {
+		t.Fatalf("ActionCache.Put: %v", err)
+	}
+
+	// Execute the action with the wrong size.
+	svc := newTestService(t, &recordingExecutor{}, ac, cas)
+	stream := newFakeOpStream(t.Context())
+	wrongSize := &repb.Digest{Hash: actionDigest.Hash, SizeBytes: actionDigest.SizeBytes + 1}
+	if err := svc.Execute(&repb.ExecuteRequest{ActionDigest: wrongSize}, stream); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Check that the cached result didn't answer it. The CAS has no Action
+	// of that size, so Execute reports it as missing.
+	ops := receivedOps(stream)
+	if len(ops) == 0 {
+		t.Fatal("Execute sent no operations")
+	}
+	if got, want := executeStatus(t, ops[len(ops)-1]).Code(), codes.FailedPrecondition; got != want {
+		t.Errorf("Execute: code = %v, want %v", got, want)
+	}
+}
+
 // TestExecuteInlineRespectsMessageSizeLimit checks that inlining counts the
 // whole serialized result against its budget, not just the inlined content.
 // The result has over 2 MiB of output file metadata, and the client asks to
