@@ -452,54 +452,57 @@ func TestExecutePassesEnvironmentOnlyToAction(t *testing.T) {
 // that is empty.
 func TestExecuteInputRootAbsolutePath(t *testing.T) {
 	localexec.SkipUnlessNsjailWorks(t)
-	cas := newTestCAS(t)
-	executor := newTestExecutor(t, cas, time.Hour)
+	localexec.ForEachSandboxStrategy(t, func(t *testing.T, strategy localexec.SandboxStrategy) {
+		cas := newTestCAS(t)
+		executor := newStrategyTestExecutor(t, cas, strategy, time.Hour)
 
-	for _, tc := range []struct {
-		name string
-		root string
-		want string
-	}{
-		{name: "default", want: model.DefaultInputRootAbsolutePath},
-		// This executor runs actions in the host's root file system, where
-		// the path must exist, so use a directory that every Linux host has.
-		{name: "explicit", root: "/var", want: "/var"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// Run an action that writes its working directory, which is the
-			// input root, to an output. The output proves that the input
-			// root is mounted there, because a directory of the host at the
-			// same path would print the same.
-			action := loadAction(t, cas, putAction(t, cas, &repb.Command{
-				Arguments:   []string{"/bin/sh", "-c", "pwd > pwd.txt"},
-				OutputPaths: []string{"pwd.txt"},
-			}, nil))
-			action.InputRootAbsolutePath = tc.root
-			ar, err := executor.Execute(action)
-			if err != nil {
-				t.Fatalf("Execute: %v", err)
-			}
-			if got, want := ar.GetExitCode(), int32(0); got != want {
-				t.Fatalf("exit code = %d, want %d", got, want)
-			}
+		for _, tc := range []struct {
+			name string
+			root string
+			want string
+		}{
+			{name: "default", want: model.DefaultInputRootAbsolutePath},
+			// This executor runs actions in the host's root file system,
+			// where the path must exist, so use a directory that every
+			// Linux host has.
+			{name: "explicit", root: "/var", want: "/var"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Run an action that writes its working directory, which is
+				// the input root, to an output. The output proves that the
+				// input root is mounted there, because a directory of the
+				// host at the same path would print the same.
+				action := loadAction(t, cas, putAction(t, cas, &repb.Command{
+					Arguments:   []string{"/bin/sh", "-c", "pwd > pwd.txt"},
+					OutputPaths: []string{"pwd.txt"},
+				}, nil))
+				action.InputRootAbsolutePath = tc.root
+				ar, err := executor.Execute(action)
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if got, want := ar.GetExitCode(), int32(0); got != want {
+					t.Fatalf("exit code = %d, want %d", got, want)
+				}
 
-			// Check that it wrote the expected path.
-			if got, want := len(ar.GetOutputFiles()), 1; got != want {
-				t.Fatalf("got %d output files, want %d", got, want)
-			}
-			d, err := digest.SHA256.FromProto(ar.GetOutputFiles()[0].GetDigest())
-			if err != nil {
-				t.Fatalf("output digest %v: %v", ar.GetOutputFiles()[0].GetDigest(), err)
-			}
-			out, err := cas.Get(digest.SHA256, d)
-			if err != nil {
-				t.Fatalf("cas.Get: %v", err)
-			}
-			if got, want := string(out), tc.want+"\n"; got != want {
-				t.Errorf("working directory = %q, want %q", got, want)
-			}
-		})
-	}
+				// Check that it wrote the expected path.
+				if got, want := len(ar.GetOutputFiles()), 1; got != want {
+					t.Fatalf("got %d output files, want %d", got, want)
+				}
+				d, err := digest.SHA256.FromProto(ar.GetOutputFiles()[0].GetDigest())
+				if err != nil {
+					t.Fatalf("output digest %v: %v", ar.GetOutputFiles()[0].GetDigest(), err)
+				}
+				out, err := cas.Get(digest.SHA256, d)
+				if err != nil {
+					t.Fatalf("cas.Get: %v", err)
+				}
+				if got, want := string(out), tc.want+"\n"; got != want {
+					t.Errorf("working directory = %q, want %q", got, want)
+				}
+			})
+		}
+	})
 }
 
 // TestExecuteRejectsUnusableInputRootAbsolutePath checks that Execute
@@ -587,12 +590,18 @@ func newTestCAS(t *testing.T) *blobstore.ContentAddressableStorage {
 	return cas
 }
 
-// newTestExecutor returns an OverlayFS executor backed by cas that runs
-// actions without a container image on the host filesystem, with the given
-// default timeout. The executor is closed when the test ends.
+// newTestExecutor is like newStrategyTestExecutor with the OverlayFS
+// sandbox strategy.
 func newTestExecutor(t *testing.T, cas *blobstore.ContentAddressableStorage, defaultTimeout time.Duration) *localexec.Executor {
 	t.Helper()
-	executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, localexec.OverlayFS, true, false, false, defaultTimeout, 0)
+	return newStrategyTestExecutor(t, cas, localexec.OverlayFS, defaultTimeout)
+}
+
+// newStrategyTestExecutor returns a host-FS executor for strategy and cas with
+// defaultTimeout, and closes it when the test ends.
+func newStrategyTestExecutor(t *testing.T, cas *blobstore.ContentAddressableStorage, strategy localexec.SandboxStrategy, defaultTimeout time.Duration) *localexec.Executor {
+	t.Helper()
+	executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, strategy, true, false, false, defaultTimeout, 0)
 	if err != nil {
 		t.Fatalf("localexec.New: %v", err)
 	}
