@@ -74,6 +74,10 @@ func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStr
 		return nil, fmt.Errorf("defaultTimeout must be positive, got %s", defaultTimeout)
 	}
 
+	// Allow actions with larger arguments than the default stack limit
+	// permits, such as large links.
+	ensureArgvLimit()
+
 	// Create the data directory if it doesn't exist.
 	err := os.Mkdir(baseDir, 0755)
 	if err != nil && !errors.Is(err, fs.ErrExist) {
