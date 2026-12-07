@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 
 	errpb "google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/proto"
@@ -230,20 +231,36 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 	return nil
 }
 
-// buildMerkleTree recursively walks through the given directory and builds a
-// merkle tree of the directory. The returned slice contains the root directory
-// and all subdirectories. Files are moved into the CAS. Symlinks stay in place
-// and become SymlinkNodes with the target stored in the link, whether that
-// target is a file, a directory, or doesn't exist.
-func (sb *Sandbox) buildMerkleTree(path string) ([]*repb.Directory, error) {
+// buildMerkleTree moves the files under path into the CAS and stores a
+// Directory blob for path and for every directory below it. It returns the
+// Directory of path and the distinct Directories below it, topologically
+// sorted for Tree.children. Symlinks stay in place and become SymlinkNodes
+// with the target stored in the link, whether that target is a file, a
+// directory, or doesn't exist.
+func (sb *Sandbox) buildMerkleTree(path string) (*repb.Directory, []*repb.Directory, error) {
+	// Collect the Directories in post-order and reverse it. A parent-first
+	// walk that skips repeated Directories would put a Directory with two
+	// parents before the second one.
+	root, children, err := sb.walkMerkleTree(path, make(map[digest.Digest]bool))
+	if err != nil {
+		return nil, nil, err
+	}
+	slices.Reverse(children)
+	return root, children, nil
+}
+
+// walkMerkleTree does the work of buildMerkleTree, but returns the
+// Directories below path in post-order, each after those it contains. It
+// skips the Directories in seen and adds the others to it.
+func (sb *Sandbox) walkMerkleTree(path string, seen map[digest.Digest]bool) (*repb.Directory, []*repb.Directory, error) {
 	dir := &repb.Directory{}
-	dirs := []*repb.Directory{}
+	var descendants []*repb.Directory
 
 	// List the directory. os.ReadDir sorts the entries by name, so the nodes
 	// of dir need no further sorting.
 	dirEntries, err := os.ReadDir(path)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read directory: %w", err)
+		return nil, nil, fmt.Errorf("failed to read directory: %w", err)
 	}
 
 	// Add each entry to dir.
@@ -252,34 +269,38 @@ func (sb *Sandbox) buildMerkleTree(path string) ([]*repb.Directory, error) {
 		case dirEntry.Type()&fs.ModeSymlink != 0:
 			target, err := os.Readlink(filepath.Join(path, dirEntry.Name()))
 			if err != nil {
-				return nil, fmt.Errorf("failed to read symlink: %w", err)
+				return nil, nil, fmt.Errorf("failed to read symlink: %w", err)
 			}
 			dir.Symlinks = append(dir.Symlinks, &repb.SymlinkNode{
 				Name:   dirEntry.Name(),
 				Target: filepath.ToSlash(target),
 			})
 		case dirEntry.IsDir():
-			subDirs, err := sb.buildMerkleTree(filepath.Join(path, dirEntry.Name()))
+			subRoot, subDescendants, err := sb.walkMerkleTree(filepath.Join(path, dirEntry.Name()), seen)
 			if err != nil {
-				return nil, fmt.Errorf("failed to build merkle tree: %w", err)
+				return nil, nil, fmt.Errorf("failed to build merkle tree: %w", err)
 			}
-			d, err := sb.digestFn.FromMessage(subDirs[0])
+			d, err := sb.digestFn.FromMessage(subRoot)
 			if err != nil {
-				return nil, fmt.Errorf("failed to get digest: %w", err)
+				return nil, nil, fmt.Errorf("failed to get digest: %w", err)
 			}
 			dir.Directories = append(dir.Directories, &repb.DirectoryNode{
 				Name:   dirEntry.Name(),
 				Digest: d.Proto(),
 			})
-			dirs = append(dirs, subDirs...)
+			descendants = append(descendants, subDescendants...)
+			if !seen[d] {
+				seen[d] = true
+				descendants = append(descendants, subRoot)
+			}
 		default:
 			d, err := sb.digestFn.FromFile(filepath.Join(path, dirEntry.Name()))
 			if err != nil {
-				return nil, fmt.Errorf("failed to get digest: %w", err)
+				return nil, nil, fmt.Errorf("failed to get digest: %w", err)
 			}
 			fi, err := dirEntry.Info()
 			if err != nil {
-				return nil, fmt.Errorf("failed to get file info: %w", err)
+				return nil, nil, fmt.Errorf("failed to get file info: %w", err)
 			}
 			fileNode := &repb.FileNode{
 				Name:         dirEntry.Name(),
@@ -288,7 +309,7 @@ func (sb *Sandbox) buildMerkleTree(path string) ([]*repb.Directory, error) {
 			}
 			err = sb.cas.Adopt(sb.digestFn, d, filepath.Join(path, dirEntry.Name()))
 			if err != nil {
-				return nil, fmt.Errorf("failed to move file into CAS: %w", err)
+				return nil, nil, fmt.Errorf("failed to move file into CAS: %w", err)
 			}
 			dir.Files = append(dir.Files, fileNode)
 		}
@@ -297,13 +318,13 @@ func (sb *Sandbox) buildMerkleTree(path string) ([]*repb.Directory, error) {
 	// Store dir in the CAS.
 	dirBytes, err := proto.Marshal(dir)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal directory: %w", err)
+		return nil, nil, fmt.Errorf("failed to marshal directory: %w", err)
 	}
 	if _, err = sb.cas.Put(sb.digestFn, dirBytes); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return append([]*repb.Directory{dir}, dirs...), nil
+	return dir, descendants, nil
 }
 
 // UploadOutputs moves all outputs declared in the Command into the CAS and updates the
@@ -376,37 +397,13 @@ func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.Action
 					continue
 				}
 
-				// Upload the directory to the CAS.
-				var dirs []*repb.Directory
-				dirs, err = sb.buildMerkleTree(fullPath)
+				// Upload the directory to the CAS in the requested format.
+				var od *repb.OutputDirectory
+				od, err = sb.uploadOutputDirectory(fullPath, pathFromWorkDir, action.OutputDirectoryFormat)
 				if err != nil {
 					return true
 				}
-
-				tree := repb.Tree{
-					Root: dirs[0],
-				}
-				if len(dirs) > 1 {
-					tree.Children = dirs[1:]
-				}
-
-				var treeBytes []byte
-				treeBytes, err = proto.Marshal(&tree)
-				if err != nil {
-					return true
-				}
-
-				var d digest.Digest
-				d, err = sb.cas.Put(sb.digestFn, treeBytes)
-				if err != nil {
-					return true
-				}
-
-				actionResult.OutputDirectories = append(actionResult.OutputDirectories, &repb.OutputDirectory{
-					Path:                  pathFromWorkDir,
-					TreeDigest:            d.Proto(),
-					IsTopologicallySorted: false,
-				})
+				actionResult.OutputDirectories = append(actionResult.OutputDirectories, od)
 			} else if lfi.Mode().IsRegular() {
 				if outputPath.Type == model.Directory {
 					violations = append(violations, &errpb.PreconditionFailure_Violation{
@@ -444,4 +441,45 @@ func (sb *Sandbox) UploadOutputs(action *model.Action, actionResult *repb.Action
 		return false
 	})
 	return err
+}
+
+// uploadOutputDirectory moves the output directory at fullPath into the CAS
+// and returns its OutputDirectory for pathFromWorkDir in the given format.
+// Every format stores a Directory blob for each directory in the tree. A Tree
+// blob is topologically sorted, and the result says so.
+func (sb *Sandbox) uploadOutputDirectory(fullPath, pathFromWorkDir string, format repb.Command_OutputDirectoryFormat) (*repb.OutputDirectory, error) {
+	// Move the files into the CAS and store a Directory blob for each
+	// directory.
+	root, children, err := sb.buildMerkleTree(fullPath)
+	if err != nil {
+		return nil, err
+	}
+	od := &repb.OutputDirectory{Path: pathFromWorkDir}
+
+	// Refer to the root's Directory blob unless the client wants only a
+	// Tree.
+	if format != repb.Command_TREE_ONLY {
+		rootDigest, err := sb.digestFn.FromMessage(root)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get digest: %w", err)
+		}
+		od.RootDirectoryDigest = rootDigest.Proto()
+	}
+
+	// Store a Tree blob and refer to it unless the client wants only
+	// Directory blobs.
+	if format != repb.Command_DIRECTORY_ONLY {
+		treeBytes, err := proto.Marshal(&repb.Tree{Root: root, Children: children})
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal tree: %w", err)
+		}
+		d, err := sb.cas.Put(sb.digestFn, treeBytes)
+		if err != nil {
+			return nil, err
+		}
+		od.TreeDigest = d.Proto()
+		od.IsTopologicallySorted = true
+	}
+
+	return od, nil
 }

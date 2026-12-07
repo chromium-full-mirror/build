@@ -464,3 +464,56 @@ func TestIsValidNodeName(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadAction_OutputDirectoryFormat checks that LoadAction records each
+// output_directory_format.
+func TestLoadAction_OutputDirectoryFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		format repb.Command_OutputDirectoryFormat
+	}{
+		{name: "tree_only", format: repb.Command_TREE_ONLY},
+		{name: "directory_only", format: repb.Command_DIRECTORY_ONLY},
+		{name: "tree_and_directory", format: repb.Command_TREE_AND_DIRECTORY},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Store an action whose Command sets the format.
+			cas := newCAS(t)
+			b := &inputRootBuilder{t: t, cas: cas}
+			actionDigest := uploadAction(t, cas, &repb.Command{
+				Arguments:             []string{"/bin/true"},
+				OutputDirectoryFormat: tc.format,
+			}, b.dir(nil, nil))
+
+			// Load it, and check the recorded format.
+			ka, err := LoadAction(digest.SHA256, actionDigest, cas)
+			if err != nil {
+				t.Fatalf("LoadAction: %v", err)
+			}
+			if got, want := ka.OutputDirectoryFormat, tc.format; got != want {
+				t.Errorf("OutputDirectoryFormat = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestLoadAction_UnknownOutputDirectoryFormatIsTreeOnly checks that LoadAction
+// records an output_directory_format that it doesn't know as TREE_ONLY.
+func TestLoadAction_UnknownOutputDirectoryFormatIsTreeOnly(t *testing.T) {
+	// Store an action whose Command sets an undefined format.
+	cas := newCAS(t)
+	b := &inputRootBuilder{t: t, cas: cas}
+	actionDigest := uploadAction(t, cas, &repb.Command{
+		Arguments:             []string{"/bin/true"},
+		OutputDirectoryFormat: 99,
+	}, b.dir(nil, nil))
+
+	// Load it, and check that it asks for a Tree only.
+	ka, err := LoadAction(digest.SHA256, actionDigest, cas)
+	if err != nil {
+		t.Fatalf("LoadAction: %v", err)
+	}
+	if got, want := ka.OutputDirectoryFormat, repb.Command_TREE_ONLY; got != want {
+		t.Errorf("OutputDirectoryFormat = %v, want %v", got, want)
+	}
+}

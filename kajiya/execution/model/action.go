@@ -145,7 +145,8 @@ type Action struct {
 	ContainerImage string
 
 	// Parameters influencing the handling of outputs.
-	CaptureWholeTree bool
+	CaptureWholeTree      bool
+	OutputDirectoryFormat repb.Command_OutputDirectoryFormat
 }
 
 // LoadAction loads an Action from the CAS given its digest function and digest.
@@ -252,6 +253,15 @@ func LoadAction(fn digest.Function, actionDigest digest.Digest, cas *blobstore.C
 	}
 	if _, ok := ka.InputTrie.Get([]byte(wdLookup)); !ok {
 		return nil, invalidActionErrorf("working directory %q not found in input root", ka.WorkingDir)
+	}
+
+	// Record the output directory format, taking a value that Kajiya doesn't
+	// know as TREE_ONLY.
+	switch cmd.OutputDirectoryFormat {
+	case repb.Command_DIRECTORY_ONLY, repb.Command_TREE_AND_DIRECTORY:
+		ka.OutputDirectoryFormat = cmd.OutputDirectoryFormat
+	default:
+		ka.OutputDirectoryFormat = repb.Command_TREE_ONLY
 	}
 
 	// Add the output paths to our trie.
