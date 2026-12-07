@@ -27,8 +27,8 @@ type SandboxStrategy int
 
 const (
 	// Files creates a sandbox directory for the input root. Each input file is copied into the
-	// sandbox via clonefile (on macOS) or hardlink (on other OS). There is no protection
-	// against modification of the input files. This strategy requires O(n+m) time with
+	// sandbox with fileio.Clone, so that actions can modify their inputs without changing the
+	// CAS. This strategy requires O(n+m) time with
 	// n = number of input directories, m = number of input files.
 	Files SandboxStrategy = iota
 
@@ -166,7 +166,7 @@ func (sb *Sandbox) Prepare(action *model.Action) (err error) {
 			switch sb.strategy {
 			case Files:
 				dirPath := filepath.Join(sb.sandboxDir, string(k))
-				if err = MaterializeDirectory(sb.cas, sb.digestFn, dirPath, dir, true); err != nil {
+				if err = copyDirectory(sb.cas, sb.digestFn, dirPath, dir, true); err != nil {
 					return true
 				}
 			case OverlayFS:

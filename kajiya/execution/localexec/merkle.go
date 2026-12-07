@@ -5,7 +5,9 @@
 package localexec
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,15 +16,29 @@ import (
 
 	"go.chromium.org/build/kajiya/blobstore"
 	"go.chromium.org/build/kajiya/execution/model"
+	"go.chromium.org/build/kajiya/fileio"
 )
 
 // MaterializeDirectory materializes the *repb.Directory d into the empty directory
-// at the given path.
+// at the given path. The input files may share their inodes with the CAS, so
+// the caller must keep actions from changing them, as an overlay does.
 func MaterializeDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Function, path string, d *model.KajiyaDirectory, withOutputs bool) error {
+	return materializeDirectory(cas, fn, path, d, withOutputs, blobstore.FastCopy)
+}
+
+// copyDirectory is like MaterializeDirectory, but gives every input file its
+// own inode, so that an action can change its inputs without changing the CAS.
+func copyDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Function, path string, d *model.KajiyaDirectory, withOutputs bool) error {
+	return materializeDirectory(cas, fn, path, d, withOutputs, fileio.Clone)
+}
+
+// materializeDirectory implements MaterializeDirectory and copyDirectory. It
+// calls place to put each input file into the directory.
+func materializeDirectory(cas *blobstore.ContentAddressableStorage, fn digest.Function, path string, d *model.KajiyaDirectory, withOutputs bool, place func(source, destination string) error) error {
 	// Materialize all regular input files into the directory.
 	for _, f := range d.Files {
 		filePath := filepath.Join(path, f.Name)
-		if err := MaterializeFile(cas, fn, filePath, f); err != nil {
+		if err := materializeFile(cas, fn, filePath, f, place); err != nil {
 			return err
 		}
 	}
@@ -77,11 +93,22 @@ func CreateOutputDirectories(path string, d *model.KajiyaDirectory) error {
 	return nil
 }
 
-// MaterializeFile downloads the given file from the CAS and writes it to the given path.
+// MaterializeFile links the file f from the CAS to filePath with f's mode.
 func MaterializeFile(cas *blobstore.ContentAddressableStorage, fn digest.Function, filePath string, f model.KajiyaFile) error {
-	// Calculate the file permissions from all relevant fields.
-	if err := cas.LinkTo(fn, f.Digest, filePath); err != nil {
-		return fmt.Errorf("failed to link to file in CAS: %w", err)
+	return materializeFile(cas, fn, filePath, f, blobstore.FastCopy)
+}
+
+// materializeFile puts the file f from the CAS at filePath with f's mode. It
+// calls place with the blob's file.
+func materializeFile(cas *blobstore.ContentAddressableStorage, fn digest.Function, filePath string, f model.KajiyaFile, place func(source, destination string) error) error {
+	src := cas.Path(fn, f.Digest)
+	if err := place(src, filePath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			if _, statErr := os.Lstat(src); errors.Is(statErr, fs.ErrNotExist) {
+				err = &blobstore.MissingBlobsError{Fn: fn, Blobs: []digest.Digest{f.Digest}}
+			}
+		}
+		return fmt.Errorf("failed to materialize file from CAS: %w", err)
 	}
 
 	if f.Executable {
