@@ -378,21 +378,23 @@ func (c *ContentAddressableStorage) Put(fn digest.Function, data []byte) (digest
 // The digest is assumed to have been validated by the caller.
 func (c *ContentAddressableStorage) Adopt(fn digest.Function, d digest.Digest, srcPath string) error {
 	_, err, _ := c.putSyncer.Do(DigestKey(fn, d), func() (any, error) {
-		// If the file is already in the CAS, we're done.
+		// If the blob is already in the CAS, there is nothing to do.
 		if c.Has(fn, d) {
-			if err := os.Remove(srcPath); err != nil {
-				return nil, err
-			}
 			return nil, nil
 		}
 
 		// Move the file into the CAS.
-		if err := os.Rename(srcPath, c.Path(fn, d)); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		return nil, os.Rename(srcPath, c.Path(fn, d))
 	})
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Remove this caller's file unless the shared call moved it into the CAS.
+	if err := os.Remove(srcPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // LinkTo creates a link `path` pointing to the file with digest `d` in the CAS.

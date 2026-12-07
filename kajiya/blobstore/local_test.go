@@ -10,7 +10,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"testing/synctest"
 
 	"go.chromium.org/build/hashigo/digest"
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -40,6 +42,16 @@ func putAll(t *testing.T, cas *ContentAddressableStorage, blobs [][]byte) []dige
 		digests[i] = d
 	}
 	return digests
+}
+
+// newCAS returns a CAS in a fresh temporary directory.
+func newCAS(t *testing.T) *ContentAddressableStorage {
+	t.Helper()
+	cas, err := New(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return cas
 }
 
 func TestMigrate_FlatToSharded(t *testing.T) {
@@ -366,6 +378,79 @@ func TestMultiFunction(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCAS_Adopt_Concurrent verifies that every caller's file is gone after
+// several callers Adopt the same digest at once, including the files of the
+// callers that share another caller's call instead of making their own.
+func TestCAS_Adopt_Concurrent(t *testing.T) {
+	// Write the first caller's file and one file per Adopt caller, all with
+	// the same content.
+	cas := newCAS(t)
+	payload := []byte("racing payload")
+	d := digest.SHA256.FromBytes(payload)
+	tmp := t.TempDir()
+	first := filepath.Join(tmp, "first")
+	srcs := []string{filepath.Join(tmp, "a"), filepath.Join(tmp, "b"), filepath.Join(tmp, "c")}
+	for _, src := range append([]string{first}, srcs...) {
+		if err := os.WriteFile(src, payload, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+
+	// Run the callers in a bubble, where synctest.Wait tells when they all
+	// block.
+	synctest.Test(t, func(t *testing.T) {
+		// Start the first caller's call. Like Adopt's, it moves its file into
+		// the CAS, but only once released.
+		release := make(chan struct{})
+		var firstErr error
+		var shared bool
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_, firstErr, shared = cas.putSyncer.Do(DigestKey(digest.SHA256, d), func() (any, error) {
+				<-release
+				return nil, os.Rename(first, cas.Path(digest.SHA256, d))
+			})
+		})
+		synctest.Wait()
+
+		// Adopt the other files, wait until all of them wait for the first
+		// call, and release it.
+		errs := make([]error, len(srcs))
+		for i, src := range srcs {
+			wg.Go(func() { errs[i] = cas.Adopt(digest.SHA256, d, src) })
+		}
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+
+		// Check that the Adopt calls shared the first call, which stored the
+		// blob, and that every caller's file is gone.
+		if firstErr != nil {
+			t.Fatalf("first call: %v", firstErr)
+		}
+		if !shared {
+			t.Fatal("Adopt calls did not share the first call")
+		}
+		for i, err := range errs {
+			if err != nil {
+				t.Errorf("Adopt(%s): %v", srcs[i], err)
+			}
+		}
+		got, err := cas.Get(digest.SHA256, d)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Errorf("Get = %q, want %q", got, payload)
+		}
+		for _, src := range append([]string{first}, srcs...) {
+			if _, err := os.Stat(src); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("Stat(%s) after Adopt: err = %v, want %v", src, err, fs.ErrNotExist)
+			}
+		}
+	})
 }
 
 // TestMigrateLegacySHA256Layout seeds a data dir in the legacy layout (SHA-256
