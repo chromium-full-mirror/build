@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"slices"
+	"strconv"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -40,26 +41,20 @@ type Service struct {
 	// ServiceOptions.Presence.
 	vp *blobstore.VirtualPresence
 
-	// hideHits makes GetActionResult report every action as a cache miss;
-	// see ServiceOptions.HideCacheHits.
+	// hideHits makes GetActionResult report every action as a cache miss
+	// and ListActions every lookup key; see ServiceOptions.HideCacheHits.
 	hideHits bool
 }
 
 // ServiceOptions holds the optional settings of the action cache service. Its
 // zero value selects the defaults.
 type ServiceOptions struct {
-	// Presence, if not nil, holds the clients' views of the CAS. A cache
-	// hit makes every blob that the result references present in the
-	// client's view. UpdateActionResult still checks the action and the
-	// result's blobs in the CAS itself, not in the view, so it accepts a
-	// result whose blobs the CAS has but the client's view lacks.
+	// Presence, if not nil, marks cache-hit blobs present in the client's view
+	// and filters ListActions to it, while writes still check the full CAS.
 	Presence *blobstore.VirtualPresence
 
-	// HideCacheHits makes GetActionResult return NotFound for every action,
-	// cached or not, so that clients send an Execute request for each one.
-	// The action cache itself is unaffected: an Execute request that doesn't
-	// set skip_cache_lookup still gets the cached result without running the
-	// action.
+	// HideCacheHits makes GetActionResult and ListActions always return
+	// NotFound without affecting Execute's cache lookups.
 	HideCacheHits bool
 }
 
@@ -213,4 +208,149 @@ func (s *Service) UpdateActionResult(ctx context.Context, request *repb.UpdateAc
 
 	// Return the action result.
 	return request.ActionResult, nil
+}
+
+// AddActionLookup associates a custom lookup key with an action digest so
+// that the action can later be discovered via ListActions. It fails with
+// FAILED_PRECONDITION if the Action blob is missing from the CAS, with
+// INVALID_ARGUMENT if the blob isn't a valid Action message, and with
+// INTERNAL if reading it fails.
+func (s *Service) AddActionLookup(ctx context.Context, request *repb.AddActionLookupRequest) (resp *repb.AddActionLookupResponse, err error) {
+	defer func() {
+		if err != nil {
+			slog.Error("AddActionLookup", "lookup_key", request.LookupKey, "action", request.ActionDigest, "error", err)
+		} else {
+			slog.Info("AddActionLookup", "lookup_key", request.LookupKey, "action", request.ActionDigest)
+		}
+	}()
+
+	// Check that the lookup key and the action digest are valid.
+	if request.LookupKey == "" {
+		return nil, status.Error(codes.InvalidArgument, "lookup_key must not be empty")
+	}
+	fn, actionDigest, err := s.config.ResolveDigest(request.DigestFunction, request.ActionDigest)
+	if err != nil {
+		return nil, err
+	}
+
+	// Check that the blob is a valid Action in our CAS, so that ListActions
+	// can return it as a full message later.
+	if _, err := s.cas.Action(fn, actionDigest); err != nil {
+		if _, ok := errors.AsType[*blobstore.MissingBlobsError](err); ok {
+			return nil, status.Errorf(codes.FailedPrecondition, "action digest %s not found in CAS", actionDigest)
+		}
+		if _, ok := errors.AsType[*blobstore.MalformedBlobError](err); ok {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	// Add the action to the key's index. The instance name is ignored, like
+	// in the rest of our storage keys.
+	if err := s.ac.AddLookup(fn, request.LookupKey, actionDigest); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	return &repb.AddActionLookupResponse{}, nil
+}
+
+// ListActions returns the cached Action messages for a lookup key, newest
+// first, omitting missing or hidden entries and returning NotFound if empty.
+func (s *Service) ListActions(ctx context.Context, request *repb.ListActionsRequest) (resp *repb.ListActionsResponse, err error) {
+	defer func() {
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				slog.Warn("ListActions", "lookup_key", request.LookupKey, "result", "lookup miss")
+			} else {
+				slog.Error("ListActions", "lookup_key", request.LookupKey, "error", err)
+			}
+		} else {
+			slog.Info("ListActions", "lookup_key", request.LookupKey, "actions", len(resp.Actions))
+		}
+	}()
+
+	// Check the request.
+	if request.LookupKey == "" {
+		return nil, status.Error(codes.InvalidArgument, "lookup_key must not be empty")
+	}
+	if request.PageSize < 0 {
+		return nil, status.Error(codes.InvalidArgument, "page_size must not be negative")
+	}
+
+	// Resolve the digest function for the key's index, falling back to the
+	// first advertised function that allows omitting digest_function.
+	fn, err := s.config.ResolveFunction(request.DigestFunction)
+	if err != nil {
+		return nil, err
+	}
+	if fn.IsZero() {
+		advertised := s.config.AdvertisedDigestFunctions()
+		i := slices.IndexFunc(advertised, digest.Function.OmitsSegment)
+		if i < 0 {
+			return nil, status.Error(codes.InvalidArgument, "digest_function must be set: every advertised digest function requires it")
+		}
+		fn = advertised[i]
+	}
+
+	// Present the lookup as a miss if cache hits are hidden: the follow-up
+	// GetActionResult would miss anyway.
+	if s.hideHits {
+		return nil, status.Errorf(codes.NotFound, "lookup key %q not found in cache", request.LookupKey)
+	}
+
+	// Read the key's entries.
+	entries, err := s.ac.Lookup(fn, request.LookupKey)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, status.Errorf(codes.NotFound, "lookup key %q not found in cache", request.LookupKey)
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	// Parse page_token as a decimal offset into entries (concurrent updates may
+	// shift offsets, causing a duplicate or skipped candidate).
+	offset := 0
+	if request.PageToken != "" {
+		o, perr := strconv.Atoi(request.PageToken)
+		if perr != nil || o < 0 || o >= len(entries) {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid page_token %q", request.PageToken)
+		}
+		offset = o
+	}
+
+	// Collect up to a page of cached Actions present in the CAS and client view.
+	var invID string
+	if s.vp != nil {
+		invID = server.InvocationID(ctx)
+	}
+	actions := make([]*repb.Action, 0, len(entries)-offset)
+	nextPageToken := ""
+	for i, d := range entries[offset:] {
+		if !s.ac.Has(fn, d) {
+			continue
+		}
+		if s.vp != nil && !s.vp.Has(invID, request.InstanceName, fn, d) {
+			continue
+		}
+		action, aerr := s.cas.Action(fn, d)
+		if aerr != nil {
+			// Skip an entry whose Action blob can't be read or decoded.
+			continue
+		}
+		actions = append(actions, action)
+		if request.PageSize > 0 && len(actions) == int(request.PageSize) {
+			if next := offset + i + 1; next < len(entries) {
+				nextPageToken = strconv.Itoa(next)
+			}
+			break
+		}
+	}
+
+	// A first page without actions is a miss. Later pages may legitimately
+	// come up empty when the remaining entries were skipped.
+	if request.PageToken == "" && len(actions) == 0 {
+		return nil, status.Errorf(codes.NotFound, "lookup key %q not found in cache", request.LookupKey)
+	}
+
+	return &repb.ListActionsResponse{Actions: actions, NextPageToken: nextPageToken}, nil
 }

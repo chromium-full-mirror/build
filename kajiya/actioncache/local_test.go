@@ -104,8 +104,8 @@ func TestDigestFunctionScoping(t *testing.T) {
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if got, want := len(entries), 2; got != want {
-		t.Errorf("data dir has %d entries %v, want %d (md5 and sha256 only)", got, names, want)
+	if got, want := len(entries), 3; got != want {
+		t.Errorf("data dir has %d entries %v, want %d (md5, sha256 and acmap only)", got, names, want)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "sha256")); err != nil {
 		t.Errorf("expected sha256/ to exist: %v", err)

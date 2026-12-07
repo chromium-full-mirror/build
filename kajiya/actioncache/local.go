@@ -38,6 +38,14 @@ type ActionCache struct {
 	roots   map[digest.Function]string           // precomputed per-function root directories
 	syncer  singleflight.Group                   // synchronization mechanism to prevent concurrent puts of the same action
 	cas     *blobstore.ContentAddressableStorage // CAS for validating referenced blobs
+
+	// lookupRoots holds the precomputed per-function root directories of the
+	// lookup-key index under acmap/; see lookup.go.
+	lookupRoots map[digest.Function]string
+
+	// lookupLocks synchronize lookup entry file reads and read-modify-write
+	// cycles, striped by a hash of the entry file's path.
+	lookupLocks [64]sync.RWMutex
 }
 
 // Options configures a local ActionCache.
@@ -82,12 +90,24 @@ func NewWithOpts(ctx context.Context, dataDir string, cas *blobstore.ContentAddr
 		return nil, fmt.Errorf("provisioning action cache storage roots: %w", err)
 	}
 
+	// The lookup-key index (see lookup.go) lives under its own acmap/ subdir
+	// with the same per-function layout as the action results.
+	acmapDir := filepath.Join(dataDir, "acmap")
+	if err := os.Mkdir(acmapDir, 0755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+	lookupRoots, err := blobstore.EnsureFunctionRoots(acmapDir, fns, opts.Sharded)
+	if err != nil {
+		return nil, fmt.Errorf("provisioning action lookup storage roots: %w", err)
+	}
+
 	ac := &ActionCache{
-		dataDir: dataDir,
-		sharded: opts.Sharded,
-		fns:     fns,
-		roots:   roots,
-		cas:     cas,
+		dataDir:     dataDir,
+		sharded:     opts.Sharded,
+		fns:         fns,
+		roots:       roots,
+		lookupRoots: lookupRoots,
+		cas:         cas,
 	}
 
 	now := time.Now()
@@ -114,7 +134,16 @@ func (c *ActionCache) validate(ctx context.Context) (count int, blobs []digest.D
 		n, verr := c.validateRoot(ctx, g, &blobsMu, &blobs, c.roots[fn], fn)
 		count += n
 		if verr != nil {
+			if werr := g.Wait(); werr != nil {
+				return 0, nil, werr
+			}
 			return 0, nil, verr
+		}
+		if cerr := cleanLookupRoot(ctx, c.lookupRoots[fn], fn.HexLen()); cerr != nil {
+			if werr := g.Wait(); werr != nil {
+				return 0, nil, werr
+			}
+			return 0, nil, cerr
 		}
 	}
 
@@ -368,6 +397,13 @@ func (c *ActionCache) Get(fn digest.Function, actionDigest digest.Digest) (*repb
 	}
 
 	return actionResult, nil
+}
+
+// Has reports whether the cache holds a result for the action with digest
+// actionDigest.
+func (c *ActionCache) Has(fn digest.Function, actionDigest digest.Digest) bool {
+	_, err := os.Stat(c.path(fn, actionDigest))
+	return err == nil
 }
 
 // Put stores the given ActionResult for the given digest.

@@ -21,6 +21,7 @@ import (
 	repb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/kajiya/blobstore"
+	"go.chromium.org/build/kajiya/server"
 )
 
 // TestUpdateActionResult_RejectsIncompleteRequest checks that
@@ -407,6 +408,531 @@ func TestGetActionResult_RejectsMalformedDigest(t *testing.T) {
 				t.Errorf("GetActionResult: code = %v, want %v (err: %v)", got, want, err)
 			}
 		})
+	}
+}
+
+// putActionWithSalt stores an Action in cas whose salt makes its digest
+// unique. It caches an empty result for the Action in svc's action cache, so
+// that ListActions lists it, and returns its digest and the Action.
+func putActionWithSalt(t *testing.T, svc *Service, cas *blobstore.ContentAddressableStorage, salt string) (*repb.Digest, *repb.Action) {
+	t.Helper()
+	action := &repb.Action{Salt: []byte(salt)}
+	d := putBlob(t, cas, action)
+	putResult(t, svc, d)
+	return d, action
+}
+
+// putResult caches an empty result in svc's action cache for the action with
+// SHA-256 digest d.
+func putResult(t *testing.T, svc *Service, d *repb.Digest) {
+	t.Helper()
+	dd, err := digest.SHA256.FromProto(d)
+	if err != nil {
+		t.Fatalf("FromProto: %v", err)
+	}
+	if err := svc.ac.Put(digest.SHA256, dd, &repb.ActionResult{}); err != nil {
+		t.Fatalf("ActionCache.Put: %v", err)
+	}
+}
+
+// lookupKey is the lookup key that the ListActions and AddActionLookup tests
+// use.
+const lookupKey = "some-key"
+
+// addLookups associates each of digests with lookupKey through svc, in order.
+func addLookups(t *testing.T, svc *Service, digests ...*repb.Digest) {
+	t.Helper()
+	for _, d := range digests {
+		if _, err := svc.AddActionLookup(t.Context(), &repb.AddActionLookupRequest{
+			LookupKey:    lookupKey,
+			ActionDigest: d,
+		}); err != nil {
+			t.Fatalf("AddActionLookup(%v): %v", d, err)
+		}
+	}
+}
+
+// putLookupActions stores one Action per salt in cas, associates them with
+// lookupKey in order, and returns their digests.
+func putLookupActions(t *testing.T, svc *Service, cas *blobstore.ContentAddressableStorage, salts ...string) []*repb.Digest {
+	t.Helper()
+	var digests []*repb.Digest
+	for _, salt := range salts {
+		d, _ := putActionWithSalt(t, svc, cas, salt)
+		digests = append(digests, d)
+	}
+	addLookups(t, svc, digests...)
+	return digests
+}
+
+// deleteBlob removes the blob with SHA-256 digest d from cas.
+func deleteBlob(t *testing.T, cas *blobstore.ContentAddressableStorage, d *repb.Digest) {
+	t.Helper()
+	dd, err := digest.SHA256.FromProto(d)
+	if err != nil {
+		t.Fatalf("FromProto: %v", err)
+	}
+	if err := cas.Delete(digest.SHA256, dd); err != nil {
+		t.Fatalf("cas.Delete: %v", err)
+	}
+}
+
+// listAllPages calls ListActions for lookupKey with page_size 1, following
+// the returned tokens, and returns the actions of all pages in order. It fails
+// the test if the last page doesn't arrive within maxPages calls.
+func listAllPages(t *testing.T, svc *Service, maxPages int) []*repb.Action {
+	t.Helper()
+	var actions []*repb.Action
+	token := ""
+	for range maxPages {
+		resp, err := svc.ListActions(t.Context(), &repb.ListActionsRequest{
+			LookupKey: lookupKey,
+			PageSize:  1,
+			PageToken: token,
+		})
+		if err != nil {
+			t.Fatalf("ListActions(token=%q): %v", token, err)
+		}
+		if got := len(resp.Actions); got > 1 {
+			t.Fatalf("len(Actions) = %d, want <= 1 (token %q)", got, token)
+		}
+		actions = append(actions, resp.Actions...)
+		token = resp.NextPageToken
+		if token == "" {
+			return actions
+		}
+	}
+	t.Fatalf("ListActions returned next_page_token %q after %d pages, want the last page", token, maxPages)
+	return nil
+}
+
+// actionSalts returns the salts of actions, which identify the actions that
+// putActionWithSalt stored.
+func actionSalts(actions []*repb.Action) []string {
+	var s []string
+	for _, a := range actions {
+		s = append(s, string(a.Salt))
+	}
+	return s
+}
+
+// TestAddActionLookup_ThenListActions_HappyPath checks that ListActions
+// returns the full Actions added to a key, newest first, on one page.
+func TestAddActionLookup_ThenListActions_HappyPath(t *testing.T) {
+	// Add two actions to a key.
+	svc, cas := newServiceForTest(t)
+	digestA, actionA := putActionWithSalt(t, svc, cas, "a")
+	digestB, actionB := putActionWithSalt(t, svc, cas, "b")
+	addLookups(t, svc, digestA, digestB)
+
+	// List them.
+	resp, err := svc.ListActions(t.Context(), &repb.ListActionsRequest{LookupKey: lookupKey})
+	if err != nil {
+		t.Fatalf("ListActions: %v", err)
+	}
+	if got, want := len(resp.Actions), 2; got != want {
+		t.Fatalf("len(Actions) = %d, want %d", got, want)
+	}
+	if !proto.Equal(resp.Actions[0], actionB) {
+		t.Errorf("Actions[0] = %v, want %v", resp.Actions[0], actionB)
+	}
+	if !proto.Equal(resp.Actions[1], actionA) {
+		t.Errorf("Actions[1] = %v, want %v", resp.Actions[1], actionA)
+	}
+	if got, want := resp.NextPageToken, ""; got != want {
+		t.Errorf("NextPageToken = %q, want %q", got, want)
+	}
+}
+
+// TestAddActionLookup_RejectsInvalidRequests checks the status codes of
+// AddActionLookup requests that it must reject.
+func TestAddActionLookup_RejectsInvalidRequests(t *testing.T) {
+	// Store a valid Action, a blob that doesn't parse as an Action because
+	// its first byte, 'n', is a field tag with the undefined wire type 6,
+	// and a directory where the CAS expects the file of a third blob, which
+	// makes reading that blob fail with an I/O error.
+	svc, cas := newServiceForTest(t)
+	actionDigest := putAction(t, cas)
+	malformed, err := cas.Put(digest.SHA256, []byte("not an Action"))
+	if err != nil {
+		t.Fatalf("cas.Put: %v", err)
+	}
+	unreadable := digest.SHA256.FromBytes([]byte("unreadable"))
+	if err := os.MkdirAll(cas.Path(digest.SHA256, unreadable), 0o755); err != nil {
+		t.Fatalf("os.MkdirAll: %v", err)
+	}
+
+	// Send each request and check its status code.
+	for _, tc := range []struct {
+		name string
+		req  *repb.AddActionLookupRequest
+		want codes.Code
+	}{
+		{
+			name: "empty_key",
+			req:  &repb.AddActionLookupRequest{ActionDigest: actionDigest},
+			want: codes.InvalidArgument,
+		},
+		{
+			name: "missing_action",
+			req:  &repb.AddActionLookupRequest{LookupKey: lookupKey, ActionDigest: digest.SHA256.FromBytes([]byte("not-uploaded")).Proto()},
+			want: codes.FailedPrecondition,
+		},
+		{
+			name: "action_with_wrong_size",
+			req: &repb.AddActionLookupRequest{
+				LookupKey:    lookupKey,
+				ActionDigest: &repb.Digest{Hash: actionDigest.Hash, SizeBytes: actionDigest.SizeBytes + 1},
+			},
+			want: codes.FailedPrecondition,
+		},
+		{
+			name: "malformed_action",
+			req:  &repb.AddActionLookupRequest{LookupKey: lookupKey, ActionDigest: malformed.Proto()},
+			want: codes.InvalidArgument,
+		},
+		{
+			name: "unreadable_action",
+			req:  &repb.AddActionLookupRequest{LookupKey: lookupKey, ActionDigest: unreadable.Proto()},
+			want: codes.Internal,
+		},
+		{
+			name: "unsupported_digest_function",
+			req: &repb.AddActionLookupRequest{
+				LookupKey:      lookupKey,
+				ActionDigest:   actionDigest,
+				DigestFunction: repb.DigestFunction_MD5,
+			},
+			want: codes.InvalidArgument,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.AddActionLookup(t.Context(), tc.req)
+			if got := status.Code(err); got != tc.want {
+				t.Errorf("status code = %s, want %s (err: %v)", got, tc.want, err)
+			}
+		})
+	}
+}
+
+// TestAddActionLookup_Idempotent checks that adding the same action to a key
+// repeatedly lists it once.
+func TestAddActionLookup_Idempotent(t *testing.T) {
+	// Add one action three times.
+	svc, cas := newServiceForTest(t)
+	actionDigest, _ := putActionWithSalt(t, svc, cas, "a")
+	addLookups(t, svc, actionDigest, actionDigest, actionDigest)
+
+	// List it.
+	resp, err := svc.ListActions(t.Context(), &repb.ListActionsRequest{LookupKey: lookupKey})
+	if err != nil {
+		t.Fatalf("ListActions: %v", err)
+	}
+	if got, want := len(resp.Actions), 1; got != want {
+		t.Errorf("len(Actions) = %d, want %d", got, want)
+	}
+}
+
+// TestListActions_RejectsInvalidRequests checks the status codes of
+// ListActions requests that it must reject, against a key with one action.
+func TestListActions_RejectsInvalidRequests(t *testing.T) {
+	svc, cas := newServiceForTest(t)
+	putLookupActions(t, svc, cas, "a")
+	for _, tc := range []struct {
+		name string
+		req  *repb.ListActionsRequest
+		want codes.Code
+	}{
+		{
+			name: "unknown_key",
+			req:  &repb.ListActionsRequest{LookupKey: "no-such-key"},
+			want: codes.NotFound,
+		},
+		{
+			name: "empty_key",
+			req:  &repb.ListActionsRequest{},
+			want: codes.InvalidArgument,
+		},
+		{
+			name: "negative_page_size",
+			req:  &repb.ListActionsRequest{LookupKey: lookupKey, PageSize: -1},
+			want: codes.InvalidArgument,
+		},
+		{
+			name: "unsupported_digest_function",
+			req:  &repb.ListActionsRequest{LookupKey: lookupKey, DigestFunction: repb.DigestFunction_MD5},
+			want: codes.InvalidArgument,
+		},
+		{
+			name: "page_token_not_a_number",
+			req:  &repb.ListActionsRequest{LookupKey: lookupKey, PageToken: "next"},
+			want: codes.InvalidArgument,
+		},
+		{
+			name: "page_token_negative",
+			req:  &repb.ListActionsRequest{LookupKey: lookupKey, PageToken: "-1"},
+			want: codes.InvalidArgument,
+		},
+		{
+			name: "page_token_out_of_range",
+			req:  &repb.ListActionsRequest{LookupKey: lookupKey, PageToken: "1"},
+			want: codes.InvalidArgument,
+		},
+		{
+			// 2^31 doesn't fit in a 32-bit int.
+			name: "page_token_above_int32",
+			req:  &repb.ListActionsRequest{LookupKey: lookupKey, PageToken: "2147483648"},
+			want: codes.InvalidArgument,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.ListActions(t.Context(), tc.req)
+			if got := status.Code(err); got != tc.want {
+				t.Errorf("status code = %s, want %s (err: %v)", got, tc.want, err)
+			}
+		})
+	}
+}
+
+// TestListActions_OmitsMissingActions checks that ListActions omits an entry
+// whose Action blob is gone from the CAS and lists the others.
+func TestListActions_OmitsMissingActions(t *testing.T) {
+	// Add two actions to a key and remove the older one's Action blob.
+	svc, cas := newServiceForTest(t)
+	digests := putLookupActions(t, svc, cas, "a", "b")
+	deleteBlob(t, cas, digests[0])
+
+	// List the key.
+	resp, err := svc.ListActions(t.Context(), &repb.ListActionsRequest{LookupKey: lookupKey})
+	if err != nil {
+		t.Fatalf("ListActions: %v", err)
+	}
+	if got, want := actionSalts(resp.Actions), []string{"b"}; !slices.Equal(got, want) {
+		t.Errorf("salts of listed actions = %q, want %q", got, want)
+	}
+}
+
+// TestListActions_AllActionsMissing checks that ListActions reports a key
+// whose Action blobs are all gone from the CAS as NotFound.
+func TestListActions_AllActionsMissing(t *testing.T) {
+	// Add an action to a key and remove its Action blob.
+	svc, cas := newServiceForTest(t)
+	digests := putLookupActions(t, svc, cas, "a")
+	deleteBlob(t, cas, digests[0])
+
+	// List the key.
+	_, err := svc.ListActions(t.Context(), &repb.ListActionsRequest{LookupKey: lookupKey})
+	if got, want := status.Code(err), codes.NotFound; got != want {
+		t.Errorf("status code = %s, want %s (err: %v)", got, want, err)
+	}
+}
+
+// TestListActions_PageSize checks that ListActions returns at most page_size
+// actions, with a next_page_token if and only if more entries remain.
+func TestListActions_PageSize(t *testing.T) {
+	svc, cas := newServiceForTest(t)
+	putLookupActions(t, svc, cas, "a", "b", "c")
+	for _, tc := range []struct {
+		name      string
+		pageSize  int32
+		wantSalts []string
+		wantToken bool
+	}{
+		{name: "unset_returns_all", pageSize: 0, wantSalts: []string{"c", "b", "a"}},
+		{name: "smaller_than_entries", pageSize: 2, wantSalts: []string{"c", "b"}, wantToken: true},
+		{name: "equal_to_entries", pageSize: 3, wantSalts: []string{"c", "b", "a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := svc.ListActions(t.Context(), &repb.ListActionsRequest{
+				LookupKey: lookupKey,
+				PageSize:  tc.pageSize,
+			})
+			if err != nil {
+				t.Fatalf("ListActions: %v", err)
+			}
+			if got := actionSalts(resp.Actions); !slices.Equal(got, tc.wantSalts) {
+				t.Errorf("salts of listed actions = %q, want %q", got, tc.wantSalts)
+			}
+			if got, want := resp.NextPageToken != "", tc.wantToken; got != want {
+				t.Errorf("NextPageToken = %q, want a token: %t", resp.NextPageToken, want)
+			}
+		})
+	}
+}
+
+// TestListActions_PagesThroughAllEntries checks that following the tokens of
+// ListActions with page_size 1 returns every entry of a key once, newest
+// first.
+func TestListActions_PagesThroughAllEntries(t *testing.T) {
+	// Add three actions to a key.
+	svc, cas := newServiceForTest(t)
+	putLookupActions(t, svc, cas, "a", "b", "c")
+
+	// Page through the key.
+	if got, want := actionSalts(listAllPages(t, svc, 4)), []string{"c", "b", "a"}; !slices.Equal(got, want) {
+		t.Errorf("salts of listed actions = %q, want %q", got, want)
+	}
+}
+
+// TestListActions_PagingSkipsMissingBlobs checks that paging with page_size 1
+// skips an entry whose Action blob is gone without losing or duplicating the
+// entries around it.
+func TestListActions_PagingSkipsMissingBlobs(t *testing.T) {
+	// Add three actions to a key and remove the middle one's Action blob.
+	svc, cas := newServiceForTest(t)
+	digests := putLookupActions(t, svc, cas, "a", "b", "c")
+	deleteBlob(t, cas, digests[1])
+
+	// Page through the key.
+	if got, want := actionSalts(listAllPages(t, svc, 4)), []string{"c", "a"}; !slices.Equal(got, want) {
+		t.Errorf("salts of listed actions = %q, want %q", got, want)
+	}
+}
+
+// TestListActions_HideHits verifies that -simulate_action_cache_misses also
+// hides the lookup index: the follow-up GetActionResult would be a forced
+// miss, so returning candidates would only waste client-side verification.
+func TestListActions_HideHits(t *testing.T) {
+	// Add an action to a key, then hide cache hits.
+	svc, cas := newServiceForTest(t)
+	putLookupActions(t, svc, cas, "a")
+	svc.hideHits = true
+
+	// List the key.
+	_, err := svc.ListActions(t.Context(), &repb.ListActionsRequest{LookupKey: lookupKey})
+	if got, want := status.Code(err), codes.NotFound; got != want {
+		t.Errorf("status code = %s, want %s (err: %v)", got, want, err)
+	}
+}
+
+// TestListActions_SimulateEmptyCAS checks that, with virtual presence,
+// ListActions lists only the Actions in the view of the client's invocation,
+// and with instance isolation in that of the request's instance name, and
+// reports a key without any as NotFound.
+func TestListActions_SimulateEmptyCAS(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		isolateInstances bool
+		invID            string
+		instance         string
+		wantCode         codes.Code
+		wantSalts        []string
+	}{
+		{name: "shared_same_instance", invID: "inv", instance: "instance-a", wantCode: codes.OK, wantSalts: []string{"b"}},
+		{name: "shared_other_instance", invID: "inv", instance: "instance-b", wantCode: codes.OK, wantSalts: []string{"b"}},
+		{name: "shared_other_invocation", invID: "other", instance: "instance-a", wantCode: codes.NotFound},
+		{name: "isolated_same_instance", isolateInstances: true, invID: "inv", instance: "instance-a", wantCode: codes.OK, wantSalts: []string{"b"}},
+		{name: "isolated_other_instance", isolateInstances: true, invID: "inv", instance: "instance-b", wantCode: codes.NotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Add two actions to a key, and make the newer one present in the
+			// view of invocation "inv" under instance-a.
+			svc, cas := newServiceForTest(t)
+			digests := putLookupActions(t, svc, cas, "a", "b")
+			vp := blobstore.NewVirtualPresence(t.Context(), tc.isolateInstances)
+			svc.vp = vp
+			d, err := digest.SHA256.FromProto(digests[1])
+			if err != nil {
+				t.Fatalf("FromProto: %v", err)
+			}
+			vp.MarkPresent("inv", "instance-a", digest.SHA256, d)
+
+			// List the key in the case's invocation, under its instance name.
+			bin, err := proto.Marshal(&repb.RequestMetadata{ToolInvocationId: tc.invID})
+			if err != nil {
+				t.Fatalf("proto.Marshal: %v", err)
+			}
+			ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("build.bazel.remote.execution.v2.requestmetadata-bin", string(bin)))
+			resp, err := svc.ListActions(ctx, &repb.ListActionsRequest{InstanceName: tc.instance, LookupKey: lookupKey})
+
+			// Check the listed actions.
+			if got, want := status.Code(err), tc.wantCode; got != want {
+				t.Fatalf("status code = %s, want %s (err: %v)", got, want, err)
+			}
+			if got, want := actionSalts(resp.GetActions()), tc.wantSalts; !slices.Equal(got, want) {
+				t.Errorf("salts of listed actions = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestListActions_OmitsMissingResults checks that ListActions omits an entry
+// whose ActionResult is absent from the action cache, and lists the others.
+func TestListActions_OmitsMissingResults(t *testing.T) {
+	// Add two actions to a key, then remove the older one's cached result.
+	svc, cas := newServiceForTest(t)
+	digests := putLookupActions(t, svc, cas, "a", "b")
+	older, err := digest.SHA256.FromProto(digests[0])
+	if err != nil {
+		t.Fatalf("FromProto: %v", err)
+	}
+	if err := os.Remove(svc.ac.path(digest.SHA256, older)); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if got, want := svc.ac.Has(digest.SHA256, older), false; got != want {
+		t.Fatalf("Has(older) after removal = %t, want %t", got, want)
+	}
+
+	// List the key.
+	resp, err := svc.ListActions(t.Context(), &repb.ListActionsRequest{LookupKey: lookupKey})
+	if err != nil {
+		t.Fatalf("ListActions: %v", err)
+	}
+	if got, want := actionSalts(resp.Actions), []string{"b"}; !slices.Equal(got, want) {
+		t.Errorf("salts of listed actions = %q, want %q", got, want)
+	}
+}
+
+// TestListActions_UnsetDigestFunction checks that AddActionLookup and
+// ListActions without a digest function agree on the function of a SHA-256
+// client's index even if the server advertises a function first that clients
+// must name, such as BLAKE3.
+func TestListActions_UnsetDigestFunction(t *testing.T) {
+	// Create a service that advertises BLAKE3 before SHA-256.
+	blake3Fn, err := digest.Lookup(repb.DigestFunction_BLAKE3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fns := []digest.Function{blake3Fn, digest.SHA256}
+	cas, err := blobstore.NewWithOpts(t.Context(), t.TempDir(), blobstore.Options{DigestFunctions: fns})
+	if err != nil {
+		t.Fatalf("blobstore.NewWithOpts: %v", err)
+	}
+	ac, err := NewWithOpts(t.Context(), t.TempDir(), cas, Options{DigestFunctions: fns})
+	if err != nil {
+		t.Fatalf("actioncache.NewWithOpts: %v", err)
+	}
+	svc := &Service{ac: ac, cas: cas, config: server.Config{DigestFunctions: fns}}
+
+	// Add a SHA-256 action to a key without naming the function.
+	putLookupActions(t, svc, cas, "a")
+
+	// List the key without naming the function.
+	resp, err := svc.ListActions(t.Context(), &repb.ListActionsRequest{LookupKey: lookupKey})
+	if err != nil {
+		t.Fatalf("ListActions: %v", err)
+	}
+	if got, want := actionSalts(resp.Actions), []string{"a"}; !slices.Equal(got, want) {
+		t.Errorf("salts of listed actions = %q, want %q", got, want)
+	}
+}
+
+// TestListActions_UnsetDigestFunctionNotOmittable checks that ListActions
+// without a digest function fails with INVALID_ARGUMENT if the server
+// advertises no function that clients may leave unset.
+func TestListActions_UnsetDigestFunctionNotOmittable(t *testing.T) {
+	// Create a service that advertises only BLAKE3.
+	blake3Fn, err := digest.Lookup(repb.DigestFunction_BLAKE3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, _ := newServiceForTest(t)
+	svc.config = server.Config{DigestFunctions: []digest.Function{blake3Fn}}
+
+	// List a key without naming the function.
+	_, err = svc.ListActions(t.Context(), &repb.ListActionsRequest{LookupKey: lookupKey})
+	if got, want := status.Code(err), codes.InvalidArgument; got != want {
+		t.Errorf("status code = %s, want %s (err: %v)", got, want, err)
 	}
 }
 
