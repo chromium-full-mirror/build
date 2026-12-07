@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -631,5 +632,172 @@ func TestMigrateLegacySHA256Interrupted(t *testing.T) {
 		if got, err := cas.Get(digest.SHA256, tc.d); err != nil || !bytes.Equal(got, tc.content) {
 			t.Errorf("Get(%s) = %q, %v; want %q", tc.d, got, err, tc.content)
 		}
+	}
+}
+
+// TestCAS_Delete_Idempotent verifies that deleting a blob that isn't in the
+// CAS succeeds, whether it was never stored or was already deleted.
+func TestCAS_Delete_Idempotent(t *testing.T) {
+	// Delete a blob that was never stored.
+	cas := newCAS(t)
+	if err := cas.Delete(digest.SHA256, digest.SHA256.FromBytes([]byte("never stored"))); err != nil {
+		t.Fatalf("Delete of a blob that was never stored: %v", err)
+	}
+
+	// Store a blob and delete it twice.
+	d, err := cas.Put(digest.SHA256, []byte("hello"))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if err := cas.Delete(digest.SHA256, d); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if err := cas.Delete(digest.SHA256, d); err != nil {
+		t.Fatalf("Delete of a deleted blob: %v", err)
+	}
+}
+
+// TestCAS_Delete_RemovesFile verifies that a deleted blob is no longer in the
+// CAS.
+func TestCAS_Delete_RemovesFile(t *testing.T) {
+	// Store a blob and delete it.
+	cas := newCAS(t)
+	d, err := cas.Put(digest.SHA256, []byte("delete me"))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if !cas.Has(digest.SHA256, d) {
+		t.Fatal("Has = false after Put, want true")
+	}
+	if err := cas.Delete(digest.SHA256, d); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	// Check that it is gone.
+	if cas.Has(digest.SHA256, d) {
+		t.Errorf("Has = true after Delete, want false")
+	}
+	if _, err := cas.Get(digest.SHA256, d); err == nil {
+		t.Errorf("Get after Delete succeeded, want an error")
+	}
+}
+
+// TestCAS_LinkTo_HappyPath verifies that LinkTo creates a file with the blob's
+// content.
+func TestCAS_LinkTo_HappyPath(t *testing.T) {
+	// Store a blob and link to it.
+	cas := newCAS(t)
+	payload := []byte("link target")
+	d, err := cas.Put(digest.SHA256, payload)
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	dst := filepath.Join(t.TempDir(), "linked")
+	if err := cas.LinkTo(digest.SHA256, d, dst); err != nil {
+		t.Fatalf("LinkTo: %v", err)
+	}
+
+	// Check the linked file's content.
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Errorf("linked file = %q, want %q", got, payload)
+	}
+}
+
+// TestCAS_LinkTo_MissingBlob verifies that LinkTo fails with a
+// *MissingBlobsError that names the digest when the blob isn't in the CAS.
+func TestCAS_LinkTo_MissingBlob(t *testing.T) {
+	// Link to a blob that was never stored and check the error.
+	cas := newCAS(t)
+	missing := digest.SHA256.FromBytes([]byte("never uploaded"))
+	err := cas.LinkTo(digest.SHA256, missing, filepath.Join(t.TempDir(), "link"))
+	mbe, ok := errors.AsType[*MissingBlobsError](err)
+	if !ok {
+		t.Fatalf("LinkTo error = %v (%T), want a *MissingBlobsError", err, err)
+	}
+	if got, want := mbe.Blobs, []digest.Digest{missing}; !slices.Equal(got, want) {
+		t.Errorf("MissingBlobsError.Blobs = %v, want %v", got, want)
+	}
+}
+
+// TestCAS_Adopt_HappyPath verifies that Adopt moves the file into the CAS.
+func TestCAS_Adopt_HappyPath(t *testing.T) {
+	// Adopt a file.
+	cas := newCAS(t)
+	src := filepath.Join(t.TempDir(), "src")
+	payload := []byte("adoption test payload")
+	if err := os.WriteFile(src, payload, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	d := digest.SHA256.FromBytes(payload)
+	if err := cas.Adopt(digest.SHA256, d, src); err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
+
+	// Check that it moved into the CAS.
+	if _, err := os.Stat(src); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Stat(src) after Adopt: err = %v, want %v", err, fs.ErrNotExist)
+	}
+	got, err := cas.Get(digest.SHA256, d)
+	if err != nil {
+		t.Fatalf("Get after Adopt: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Errorf("Get after Adopt = %q, want %q", got, payload)
+	}
+}
+
+// TestCAS_Adopt_AlreadyPresent verifies that Adopt removes the file and keeps
+// the stored blob when the blob is already in the CAS.
+func TestCAS_Adopt_AlreadyPresent(t *testing.T) {
+	// Store a blob, then Adopt a file with the same content.
+	cas := newCAS(t)
+	payload := []byte("already there")
+	d, err := cas.Put(digest.SHA256, payload)
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.WriteFile(src, payload, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := cas.Adopt(digest.SHA256, d, src); err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
+
+	// Check that the file is gone and the blob is still there.
+	if _, err := os.Stat(src); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Stat(src) after Adopt: err = %v, want %v", err, fs.ErrNotExist)
+	}
+	if !cas.Has(digest.SHA256, d) {
+		t.Errorf("Has = false after Adopt, want true")
+	}
+}
+
+// TestCAS_Adopt_RenameFailureLeavesSrc verifies that Adopt leaves the file in
+// place when it fails to move it into the CAS.
+func TestCAS_Adopt_RenameFailureLeavesSrc(t *testing.T) {
+	// Write a file to adopt, and remove the directory that Adopt would move
+	// it into, so that the rename fails.
+	cas := newCAS(t)
+	payload := []byte("rename-fail payload")
+	d := digest.SHA256.FromBytes(payload)
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.WriteFile(src, payload, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Dir(cas.Path(digest.SHA256, d))); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+
+	// Adopt the file and check that it is still there.
+	if err := cas.Adopt(digest.SHA256, d, src); err == nil {
+		t.Fatal("Adopt succeeded, want an error")
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Errorf("Stat(src) after failed Adopt: %v", err)
 	}
 }
