@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
-	"io/fs"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -492,11 +491,13 @@ func (s *Service) Write(server bspb.ByteStream_WriteServer) (err error) {
 				return s.commitWrite(server, req)
 			}
 			return server.SendAndClose(blobAlreadyExists(req.expectedDigest, req.compressor))
-		} else if errors.Is(err, fs.ErrExist) {
-			return status.Error(codes.InvalidArgument, "upload with same uuid already in progress")
 		}
 		return status.Errorf(codes.Internal, "could not create temporary file for upload: %v", err)
 	}
+
+	// Remove the staging file unless Close moves it into the CAS. Receiving or
+	// decoding the stream can fail outside the UploadWriter.
+	defer uw.Discard()
 
 	// Read the data through a zstd.Decoder if it's compressed.
 	var r io.WriterTo = req
@@ -535,7 +536,6 @@ func (s *Service) Write(server bspb.ByteStream_WriteServer) (err error) {
 		}
 		return status.Errorf(codes.Internal, "upload failed: %v", err)
 	}
-	uw = nil
 
 	// Send the response to the client.
 	return s.commitWrite(server, req)

@@ -6,17 +6,23 @@ package blobstore
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+	"uuid"
 
 	bspb "google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"go.chromium.org/build/hashigo/digest"
+
+	"go.chromium.org/build/kajiya/server"
 )
 
 // failingReadServer is a ByteStream_ReadServer whose Send always fails with
@@ -60,4 +66,62 @@ func TestRead_FlushErrorKeepsCause(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), sendErr.Error()) {
 		t.Errorf("Read error = %v, want it to contain %q", err, sendErr)
 	}
+}
+
+// waitFor calls cond until it returns true, and fails the test if that takes
+// longer than 10 seconds. what describes the awaited condition.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+// TestWriteRetryAfterClientDisconnect checks that a client that disconnects
+// mid-upload can retry the upload with the same upload ID right away, while
+// the server may still be handling the interrupted attempt, and that the
+// server removes the interrupted attempt's staging file.
+func TestWriteRetryAfterClientDisconnect(t *testing.T) {
+	// Start a server, and count the staging files of an upload.
+	cas := newCAS(t)
+	bs, _ := dialSimulateClients(t, startTestServer(t, cas, server.Config{}), server.Config{})
+	data, d := randomBlob(t, 300)
+	uploadID := uuid.New()
+	resName := fmt.Sprintf("test-instance/uploads/%s/blobs/%s/%d", uploadID, d.Hash, d.SizeBytes)
+	stagingFiles := func() int {
+		t.Helper()
+		m, err := filepath.Glob(filepath.Join(cas.tmpDir, uploadID.String()+"*"))
+		if err != nil {
+			t.Fatalf("Glob: %v", err)
+		}
+		return len(m)
+	}
+
+	// Send the first chunk of the upload, and disconnect once the server has
+	// staged it.
+	streamCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream, err := bs.Write(streamCtx)
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := stream.Send(&bspb.WriteRequest{ResourceName: resName, Data: data[:100]}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	waitFor(t, "the server to stage the upload", func() bool { return stagingFiles() > 0 })
+	cancel()
+
+	// Retry the upload.
+	resp, err := writeBlob(t.Context(), t, bs, resName, data)
+	if err != nil {
+		t.Fatalf("retry: Write: %v", err)
+	}
+	if got, want := resp.CommittedSize, d.SizeBytes; got != want {
+		t.Errorf("retry: CommittedSize = %d, want %d", got, want)
+	}
+
+	// Check that no staging file is left.
+	waitFor(t, "the server to remove the staging files", func() bool { return stagingFiles() == 0 })
 }

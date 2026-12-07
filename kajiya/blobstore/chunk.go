@@ -118,16 +118,15 @@ func (c *ContentAddressableStorage) Splice(fn digest.Function, blobDigest digest
 		// TODO: verify chunk is created using chunking function?
 		uw, err := c.NewUploadWriter(fn, blobDigest, uuid.New())
 		if err == nil {
+			defer uw.Discard()
 			for _, cd := range chunkDigests {
 				rc, err := c.Open(fn, cd, 0, 0)
 				if err != nil {
-					_ = uw.Close()
 					return nil, err
 				}
 				_, err = io.Copy(uw, rc)
 				_ = rc.Close()
 				if err != nil {
-					_ = uw.Close()
 					return nil, err
 				}
 			}

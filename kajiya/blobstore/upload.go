@@ -12,7 +12,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"uuid"
 
 	"go.chromium.org/build/hashigo/digest"
@@ -48,14 +47,17 @@ var ErrBlobExists = errors.New("blob already exists")
 
 // UploadWriter is an io.WriteCloser that will add the written data as a new blob to the CAS if the calculated digest
 // matches the given digest upon calling Close().
+//
+// UploadWriter stages the data in a temporary file. A caller ends every upload
+// with Close or Discard, which remove that file unless Close moves it into the
+// CAS.
 type UploadWriter struct {
 	fn             digest.Function
 	expectedDigest digest.Digest
-	uploadID       uuid.UUID
 
 	cas    *ContentAddressableStorage
 	file   *os.File
-	path   string
+	path   string // The staging file's path, or "" once it is gone.
 	hasher hash.Hash
 	size   int64
 }
@@ -72,8 +74,11 @@ func (c *ContentAddressableStorage) NewUploadWriter(fn digest.Function, d digest
 	// calls only contribute raw content.
 	hasher := fn.NewContentHasher(d.SizeBytes)
 
-	path := filepath.Join(c.tmpDir, uploadID.String())
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	// Stage the upload in a file of its own, because a client retries an
+	// interrupted upload with the same ID, possibly before the interrupted
+	// attempt has removed its file. The name starts with the upload ID only to
+	// tell whose file it is.
+	f, err := os.CreateTemp(c.tmpDir, uploadID.String()+"-")
 	if err != nil {
 		return nil, err
 	}
@@ -81,33 +86,42 @@ func (c *ContentAddressableStorage) NewUploadWriter(fn digest.Function, d digest
 	return &UploadWriter{
 		fn:             fn,
 		expectedDigest: d,
-		uploadID:       uploadID,
 		cas:            c,
 		file:           f,
-		path:           path,
+		path:           f.Name(),
 		hasher:         hasher,
 	}, nil
 }
 
+// Discard abandons the upload and removes the staging file. It does nothing
+// after Close or an earlier Discard, so a caller can defer it right after
+// NewUploadWriter.
+func (uw *UploadWriter) Discard() {
+	// Close the staging file unless Close did.
+	if uw.file != nil {
+		if err := uw.file.Close(); err != nil {
+			slog.Warn("failed to close temporary file", "path", uw.path, "error", err)
+		}
+		uw.file = nil
+	}
+
+	// Remove the staging file unless it is gone.
+	if uw.path == "" {
+		return
+	}
+	if err := os.Remove(uw.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		slog.Warn("failed to remove temporary file", "path", uw.path, "error", err)
+	}
+	uw.path = ""
+}
+
 // Write writes the given data to the file and updates the hash and size.
 // If the CAS already contains the expected digest, Write will return ErrBlobExists.
+// Write keeps the staging file on error, for Close or Discard to remove.
 func (uw *UploadWriter) Write(p []byte) (n int, err error) {
 	if uw.file == nil {
 		return 0, fs.ErrInvalid
 	}
-
-	// Delete the temporary file if we run into an error.
-	defer func() {
-		if err != nil {
-			if e := uw.file.Close(); e != nil {
-				slog.Warn("failed to close temporary file", "path", uw.path, "error", e)
-			}
-			if e := os.Remove(uw.path); e != nil {
-				slog.Warn("failed to remove temporary file", "path", uw.path, "error", e)
-			}
-			uw.file = nil
-		}
-	}()
 
 	if uw.cas.Has(uw.fn, uw.expectedDigest) {
 		return 0, ErrBlobExists
@@ -126,35 +140,36 @@ func (uw *UploadWriter) Write(p []byte) (n int, err error) {
 }
 
 // Close finishes the upload, verifies that the digest matches the expected value, and then moves the temporary file
-// into the CAS.
+// into the CAS. If any of this fails, Close removes the temporary file instead.
 func (uw *UploadWriter) Close() (err error) {
 	// Ensure that the writer can only be closed once.
 	if uw.file == nil {
 		return fs.ErrInvalid
 	}
 
-	// Make sure that we delete the temporary file if we run into an error.
+	// Remove the staging file if the upload fails.
 	defer func() {
 		if err != nil {
-			if e := os.Remove(uw.path); e != nil {
-				slog.Warn("failed to remove temporary file", "path", uw.path, "error", e)
-			}
+			uw.Discard()
 		}
 	}()
 
-	if err = uw.file.Close(); err != nil {
+	// Close the staging file and verify its digest.
+	err = uw.file.Close()
+	uw.file = nil
+	if err != nil {
 		return err
 	}
-	uw.file = nil
-
 	if d := uw.digest(); d != uw.expectedDigest {
 		return &DigestMismatchError{Actual: d, Expected: uw.expectedDigest}
 	}
 
-	if err = uw.cas.Adopt(uw.fn, uw.expectedDigest, uw.path); err != nil {
+	// Move the staging file into the CAS. Once Adopt succeeds, the file is
+	// gone from its staging path.
+	if err := uw.cas.Adopt(uw.fn, uw.expectedDigest, uw.path); err != nil {
 		return err
 	}
-
+	uw.path = ""
 	return nil
 }
 

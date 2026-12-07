@@ -390,6 +390,7 @@ func (e *Executor) downloadByteStream(ctx context.Context, fn digest.Function, d
 	}
 
 	// Stage the blob in the local CAS, which checks its size and digest.
+	// Discard removes the staging file unless Close moved it into the CAS.
 	w, err := e.cas.NewUploadWriter(fn, d, uuid.New())
 	if errors.Is(err, blobstore.ErrBlobExists) {
 		return nil
@@ -397,16 +398,15 @@ func (e *Executor) downloadByteStream(ctx context.Context, fn digest.Function, d
 	if err != nil {
 		return fmt.Errorf("stage blob %s: %w", d, err)
 	}
+	defer w.Discard()
 
-	// Copy the stream into it. A failed Write removes the staging file
-	// itself, and a failed Close does too.
+	// Copy the stream into it.
 	for {
 		resp, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			_ = w.Close()
 			return fmt.Errorf("ByteStream.Read recv %s: %w", d, err)
 		}
 		if _, err := w.Write(resp.Data); errors.Is(err, blobstore.ErrBlobExists) {
