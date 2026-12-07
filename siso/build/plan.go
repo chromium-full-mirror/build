@@ -250,8 +250,11 @@ type plan struct {
 	q chan *Step
 	// ready is a queue of ready steps prioritized with weights.
 	ready priorityQueue
-	// indexed by Target
+	// indexed by Target. finish drops it, so that it doesn't keep
+	// every Step, Edge and StepDef alive until the build ends.
 	targets []targetInfo
+	// waits[t] lists the steps that wait for Target t. Set by finish.
+	waits [][]*Step
 	// targets sorted topologically.
 	// Used to calculate weights efficiently.
 	targetsSorted []Target
@@ -858,16 +861,23 @@ func (s *scheduler) finish(ctx context.Context, started time.Time, graph Graph) 
 	// free up s.plan.targetsSorted since it's not necessary anymore.
 	s.plan.targetsSorted = nil
 
+	ntargets := len(s.plan.targets)
+	s.plan.waits = make([][]*Step, ntargets)
+	for i := range s.plan.targets {
+		s.plan.waits[i] = s.plan.targets[i].waits
+	}
+	s.plan.targets = nil
+
 	s.plan.pushReadyUnlocked()
 	nready := len(s.plan.q) + len(s.plan.ready)
 	npendings := s.plan.npendings
 	err := s.actionOutputDirs.wait()
 	d := time.Since(started)
-	clog.Infof(ctx, "schedule finish pending:%d+ready:%d (node:%d edge:%d) in %s", npendings, nready, len(s.plan.targets), s.visited, d)
+	clog.Infof(ctx, "schedule finish pending:%d+ready:%d (node:%d edge:%d) in %s", npendings, nready, ntargets, s.visited, d)
 	if d < ui.DurationThreshold {
 		return err
 	}
-	s.progressReport("%6s schedule pending:%d+ready:%d (node:%d edge:%d)\n", ui.FormatDuration(d), npendings, nready, len(s.plan.targets), s.visited)
+	s.progressReport("%6s schedule pending:%d+ready:%d (node:%d edge:%d)\n", ui.FormatDuration(d), npendings, nready, ntargets, s.visited)
 	return err
 }
 
@@ -996,8 +1006,7 @@ func (p *plan) completeStep(ctx context.Context, step *Step) {
 		if log.V(1) {
 			clog.Infof(ctx, "done %v", out)
 		}
-		i := 0
-		for _, s := range p.targets[out].waits {
+		for _, s := range p.waits[out] {
 			prevProcessed := step.String()
 			if step.metrics.skip || step.def.IsPhony() {
 				prevProcessed = step.prevStepIDs[0]
@@ -1009,19 +1018,12 @@ func (p *plan) completeStep(ctx context.Context, step *Step) {
 					clog.Infof(ctx, "step state: %s ready to run %q", s.String(), out0)
 				}
 				p.addReady(s)
-				continue
 			}
-			p.targets[out].waits[i] = s
-			i++
 		}
-		for j := i; j < len(p.targets[out].waits); j++ {
-			p.targets[out].waits[j] = nil
-		}
-		if i == 0 {
-			p.targets[out].waits = nil
-			continue
-		}
-		p.targets[out].waits = p.targets[out].waits[:i]
+		// ReadyToRun has counted out for every waiting step, and out
+		// is done only once. A step that is not ready yet is still in
+		// the waits of the inputs it waits for, so drop all of them.
+		p.waits[out] = nil
 	}
 	if log.V(1) {
 		if nready > 0 {
@@ -1054,8 +1056,7 @@ func (p *plan) dump(ctx context.Context, graph Graph) {
 	}
 	waitTargets := 0
 	clog.Infof(ctx, "ready=%q", ready)
-	for node, ti := range p.targets {
-		ws := ti.waits
+	for node, ws := range p.waits {
 		if len(ws) > 0 {
 			waitTargets++
 		}
