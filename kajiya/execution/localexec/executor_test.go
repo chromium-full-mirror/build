@@ -266,6 +266,62 @@ func TestExecuteRecordsResourceUsage(t *testing.T) {
 	}
 }
 
+// TestExecuteRecordsCgroupTelemetry checks that, if the executor runs actions
+// in cgroups of their own, the result of an action, and the partial result of
+// one that timed out, carry the telemetry of the action's cgroup.
+func TestExecuteRecordsCgroupTelemetry(t *testing.T) {
+	localexec.SkipUnlessNsjailWorks(t)
+	cas := newTestCAS(t)
+	executor := newTestExecutor(t, cas, time.Hour)
+	if !executor.ActionCgroupTelemetryEnabled() {
+		t.Skip("action cgroups need a delegated cgroup v2 subtree, which the test process lacks")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		timeout  *durationpb.Duration
+		timedOut bool
+	}{
+		{name: "completed", args: []string{"/bin/true"}},
+		{name: "timed_out", args: []string{"/bin/sleep", "600"}, timeout: durationpb.New(200 * time.Millisecond), timedOut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Run the action, and take the partial result if it timed out.
+			action := loadAction(t, cas, putCommandAction(t, cas, tc.args, tc.timeout))
+			ar, err := executor.Execute(action)
+			if tc.timedOut {
+				toErr, ok := errors.AsType[*model.TimeoutError](err)
+				if !ok {
+					t.Fatalf("Execute: err = %v, want a *model.TimeoutError", err)
+				}
+				ar = toErr.Result
+			} else if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+
+			// Check that the result carries plausible telemetry. nsjail
+			// itself runs in the action's cgroup, so even /bin/true uses
+			// CPU time and memory.
+			telemetry, found, err := actionmetrics.TelemetryFromAuxiliaryMetadata(ar.GetExecutionMetadata().GetAuxiliaryMetadata())
+			if err != nil {
+				t.Fatalf("TelemetryFromAuxiliaryMetadata: %v", err)
+			}
+			if !found {
+				t.Fatal("TelemetryFromAuxiliaryMetadata found no telemetry")
+			}
+			if telemetry.CgroupID == 0 || telemetry.WallTimeNanos <= 0 || telemetry.CPUUsageNanos <= 0 || telemetry.MemoryPeakBytes <= 0 || telemetry.PIDsPeak <= 0 {
+				t.Errorf("incomplete telemetry: %+v", telemetry)
+			}
+			// nsjail waits for the processes in its PID namespace unless it
+			// is killed, which leaves them to die asynchronously.
+			if !tc.timedOut && telemetry.ProcessesRemainingAfterWait {
+				t.Error("ProcessesRemainingAfterWait = true, want false")
+			}
+		})
+	}
+}
+
 // TestExecuteDropsInheritedCapabilities checks that an action runs with empty
 // inheritable, permitted, effective, and ambient capability sets and no_new_privs.
 func TestExecuteDropsInheritedCapabilities(t *testing.T) {

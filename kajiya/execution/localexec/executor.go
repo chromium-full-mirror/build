@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 
 	"go.chromium.org/build/kajiya/blobstore"
 	"go.chromium.org/build/kajiya/execution/actionmetrics"
+	"go.chromium.org/build/kajiya/execution/localexec/actioncgroup"
 	"go.chromium.org/build/kajiya/execution/model"
 )
 
@@ -65,6 +67,18 @@ type Executor struct {
 	// actionCPUScheduler assigns each action process tree to one disjoint CPU
 	// domain. Nil preserves the kernel's default unrestricted scheduling.
 	actionCPUScheduler *actionCPUScheduler
+
+	// actionCgroups provides the cgroup v2 subgroups that actions run in and
+	// that their telemetry comes from. It is nil if New couldn't create a
+	// session, for example because no cgroup delegates the required
+	// controllers; actions then run in Kajiya's cgroup without telemetry.
+	actionCgroups *actioncgroup.Session
+
+	// actionCgroupsBlocked is set once starting an action in its cgroup fails
+	// with ENOSYS, EPERM, or EACCES (e.g. seccomp blocking clone3 or unwritable
+	// common-ancestor cgroup.procs). Later actions run without cgroups, while
+	// actionCgroups stays for Close to remove.
+	actionCgroupsBlocked atomic.Bool
 }
 
 // New creates a new Executor. allowNetwork makes nsjail run actions in the
@@ -166,6 +180,15 @@ func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStr
 		hostname = "kajiya"
 	}
 
+	// Run the actions in cgroups of their own if the process may create
+	// them.
+	actionCgroups, err := actioncgroup.NewSession()
+	if err != nil {
+		slog.Info("action cgroup telemetry disabled", "error", err)
+	} else {
+		slog.Info("action cgroup telemetry enabled")
+	}
+
 	return &Executor{
 		cas:             cas,
 		images:          images,
@@ -180,6 +203,7 @@ func New(baseDir string, cas *blobstore.ContentAddressableStorage, sb SandboxStr
 		maxConcurrency:  maxConcurrency,
 		workerName:      hostname,
 		fuse:            fuseBE,
+		actionCgroups:   actionCgroups,
 	}, nil
 }
 
@@ -194,7 +218,7 @@ func (e *Executor) Close() error {
 			"wait", stats.wait,
 			"max_wait", stats.maxWait)
 	}
-	return e.fuse.Close()
+	return errors.Join(e.actionCgroups.Close(), e.fuse.Close())
 }
 
 // MaxParallelism returns the maxConcurrency passed to New if it is positive,
@@ -204,6 +228,12 @@ func (e *Executor) MaxParallelism() int {
 		return e.maxConcurrency
 	}
 	return runtime.GOMAXPROCS(0)
+}
+
+// ActionCgroupTelemetryEnabled reports whether actions run in cgroup v2
+// subgroups of their own, whose telemetry their ActionResults carry.
+func (e *Executor) ActionCgroupTelemetryEnabled() bool {
+	return e.actionCgroups != nil && !e.actionCgroupsBlocked.Load()
 }
 
 // Execute executes the given action locally and returns the result. The
@@ -515,41 +545,101 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpu
 	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout)
 	defer cancel()
 
-	c := exec.CommandContext(ctx, args[0], args[1:]...)
-
-	// If we're using nsjail, the working directory doesn't really matter, because nsjail will
-	// change to the correct working directory inside the sandbox anyway. However, if we're not
-	// using nsjail, we need to set the working directory to the sandbox directory.
-	c.Dir = sb.sandboxDir
-	if e.nsjailPath == "" {
-		c.Dir = filepath.Join(c.Dir, action.WorkingDir)
-	}
-
-	if e.nsjailPath != "" {
-		c.Env = []string{}
-		c.ExtraFiles = []*os.File{nsjailConfig}
-		c.WaitDelay = 5 * time.Second
-	} else {
-		for _, v := range action.EnvVars {
-			c.Env = append(c.Env, fmt.Sprintf("%s=%s", v.Name, v.Value))
-		}
-		configureProcessGroup(c)
-	}
-
+	// Build the command. A start without a cgroup builds it again, because
+	// an exec.Cmd can be started only once.
 	var stdout, stderr bytes.Buffer
-	c.Stdout = &stdout
-	c.Stderr = &stderr
+	newCmd := func() *exec.Cmd {
+		c := exec.CommandContext(ctx, args[0], args[1:]...)
+
+		// If we're using nsjail, the working directory doesn't really matter, because nsjail will
+		// change to the correct working directory inside the sandbox anyway. However, if we're not
+		// using nsjail, we need to set the working directory to the sandbox directory.
+		c.Dir = sb.sandboxDir
+		if e.nsjailPath == "" {
+			c.Dir = filepath.Join(c.Dir, action.WorkingDir)
+		}
+
+		if e.nsjailPath != "" {
+			c.Env = []string{}
+			c.ExtraFiles = []*os.File{nsjailConfig}
+			c.WaitDelay = 5 * time.Second
+		} else {
+			for _, v := range action.EnvVars {
+				c.Env = append(c.Env, fmt.Sprintf("%s=%s", v.Name, v.Value))
+			}
+			configureProcessGroup(c)
+		}
+
+		c.Stdout = &stdout
+		c.Stderr = &stderr
+		return c
+	}
+	c := newCmd()
+
+	// Lease a cgroup for the action, if the executor has action cgroups.
+	// Without one, the action still runs, but without telemetry.
+	var actionCgroup *actioncgroup.Action
+	releaseCgroup := func() {
+		if actionCgroup == nil {
+			return
+		}
+		if err := actionCgroup.Close(); err != nil {
+			slog.Warn("failed to release action cgroup", "error", err)
+		}
+		actionCgroup = nil
+	}
+	defer releaseCgroup()
+	if e.actionCgroups != nil && !e.actionCgroupsBlocked.Load() {
+		var err error
+		actionCgroup, err = e.actionCgroups.NewAction()
+		if err != nil {
+			slog.Warn("failed to create action cgroup; executing without cgroup telemetry", "error", err)
+		} else {
+			actionCgroup.Attach(c)
+		}
+	}
 
 	// Run the command, starting it on the domain's CPUs if there is a
 	// domain. Wait's error doesn't tell the deadline from other signals, so
-	// check ctx to recognize the timeout.
+	// check ctx to recognize the timeout. Check it right away, because
+	// reading the telemetry can take long enough to pass the deadline.
+	startedAt := time.Now()
 	runErr := startWithCPUAffinity(domain, c.Start)
+
+	// Start the command again without its cgroup if starting in a cgroup was
+	// blocked (ENOSYS/EPERM from seccomp on clone3, or EACCES on cgroup.procs),
+	// and stop using cgroups.
+	if actionCgroup != nil && isActionCgroupStartBlocked(runErr) {
+		releaseCgroup()
+		if e.actionCgroupsBlocked.CompareAndSwap(false, true) {
+			slog.Warn("can't start actions in cgroups; executing without cgroup telemetry", "error", runErr)
+		}
+		c = newCmd()
+		startedAt = time.Now()
+		runErr = startWithCPUAffinity(domain, c.Start)
+	}
 	if runErr == nil {
 		runErr = c.Wait()
 	}
-	if runErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	timedOut := runErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+
+	// Read the counters of the action's cgroup, if it ran in one. A failure
+	// loses only diagnostics, so it doesn't fail the action.
+	var telemetry *actionmetrics.Telemetry
+	if c.ProcessState != nil && actionCgroup != nil {
+		value, err := actionCgroup.Metrics(time.Since(startedAt))
+		if err != nil {
+			slog.Warn("failed to collect action cgroup telemetry", "error", err)
+		} else {
+			telemetry = &value
+		}
+	}
+
+	// Report a timeout with the partial result, and errors other than a
+	// non-zero exit code as such.
+	if timedOut {
 		return nil, &model.TimeoutError{
-			Result:  commandResult(c.ProcessState, &stdout, &stderr),
+			Result:  commandResult(c.ProcessState, &stdout, &stderr, telemetry),
 			Timeout: effectiveTimeout,
 		}
 	}
@@ -563,15 +653,16 @@ func (e *Executor) executeCommand(sb *Sandbox, action *model.Action, domain *cpu
 		}
 	}
 
-	return commandResult(c.ProcessState, &stdout, &stderr), nil
+	return commandResult(c.ProcessState, &stdout, &stderr, telemetry), nil
 }
 
 // commandResult returns the ActionResult of a command that exited with state,
 // or that never started if state is nil, with the raw stdout and stderr it
 // wrote. The result carries the command's resource usage, if the platform
-// reports it, as AuxiliaryMetadata that actionmetrics.FromAuxiliaryMetadata
-// decodes.
-func commandResult(state *os.ProcessState, stdout, stderr *bytes.Buffer) *repb.ActionResult {
+// reports it, and telemetry unless it is nil, as AuxiliaryMetadata that
+// actionmetrics.FromAuxiliaryMetadata and
+// actionmetrics.TelemetryFromAuxiliaryMetadata decode.
+func commandResult(state *os.ProcessState, stdout, stderr *bytes.Buffer, telemetry *actionmetrics.Telemetry) *repb.ActionResult {
 	// Record the exit code and output.
 	result := &repb.ActionResult{
 		ExitCode:  exitCode(state),
@@ -582,13 +673,28 @@ func commandResult(state *os.ProcessState, stdout, stderr *bytes.Buffer) *repb.A
 	// Attach the resource usage of the command and the descendants it waited
 	// for. A failure to encode it loses only diagnostics, so it doesn't fail
 	// the action.
+	var auxiliary []*anypb.Any
 	if usage, ok := processResourceUsage(state); ok {
 		metadata, err := actionmetrics.NewAuxiliaryMetadata(usage)
 		if err != nil {
 			slog.Warn("failed to encode action resource usage", "error", err)
 		} else {
-			result.ExecutionMetadata = &repb.ExecutedActionMetadata{AuxiliaryMetadata: []*anypb.Any{metadata}}
+			auxiliary = append(auxiliary, metadata)
 		}
+	}
+
+	// Attach the telemetry of the action's cgroup, if any. A failure to
+	// encode it also loses only diagnostics.
+	if telemetry != nil {
+		metadata, err := actionmetrics.NewTelemetryAuxiliaryMetadata(*telemetry)
+		if err != nil {
+			slog.Warn("failed to encode action cgroup telemetry", "error", err)
+		} else {
+			auxiliary = append(auxiliary, metadata)
+		}
+	}
+	if auxiliary != nil {
+		result.ExecutionMetadata = &repb.ExecutedActionMetadata{AuxiliaryMetadata: auxiliary}
 	}
 	return result
 }
@@ -651,4 +757,11 @@ func deleteSandbox(dir string) {
 	if err := os.RemoveAll(dir); err != nil {
 		slog.Error("failed to remove sandbox", "path", dir, "error", err)
 	}
+}
+
+// isActionCgroupStartBlocked reports whether err indicates starting a process
+// inside an action cgroup is blocked (seccomp ENOSYS/EPERM on clone3, or
+// EACCES on the common ancestor's cgroup.procs).
+func isActionCgroupStartBlocked(err error) bool {
+	return errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES)
 }

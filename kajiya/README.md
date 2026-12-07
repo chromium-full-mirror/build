@@ -57,6 +57,58 @@ To disable NUMA-aware action scheduling:
 ./kajiya -action_numa_scheduling=false
 ```
 
+## Per-action cgroup telemetry
+
+On Linux, Kajiya runs each local action in a cgroup v2 subgroup of its own if
+it may create cgroups with the `cpu`, `io`, `memory`, and `pids` controllers.
+If Kajiya's cgroup is named `supervisor`, as systemd's
+`DelegateSubgroup=supervisor` names it, Kajiya enables these controllers in the
+parent cgroup, which the service manager delegated, and creates its subgroups
+there. Otherwise, it creates them under the nearest ancestor of its cgroup that
+enables the controllers for its children and in which it may create cgroups. It
+never goes above the nearest cgroup named `*.service` or `*.scope` that
+contains its own, because subgroups outside a unit's cgroup would escape the
+unit's resource limits. Without such an ancestor, actions run in Kajiya's
+cgroup without telemetry, as they do in a service or scope unit that delegates
+no subgroup to Kajiya. If the
+kernel lacks `memory.peak` (before Linux 5.19), `pids.peak` (before 6.1), or
+pressure stall information, actions also run without telemetry, and Kajiya logs
+why when it starts.
+
+Kajiya reuses idle subgroups instead of creating one per action, and reports
+the increase of the cumulative counters during each action. Before each action,
+it resets `memory.peak` to the subgroup's current usage, which includes page
+cache that earlier actions left charged to the subgroup. Kernels before 6.12
+can't reset it, so there Kajiya removes each subgroup after its action. The
+kernel can't reset `pids.peak`, so the telemetry of an action in a reused
+subgroup marks it as cumulative. The block I/O counters count buffered writes
+only when the kernel writes them back, which is often after the action that
+wrote them, so an action's write counters can include the writeback of earlier
+actions in the same subgroup. Kajiya kills processes that outlive the action's
+process, and removes their subgroup.
+
+Kajiya removes its subgroups when it shuts down. If a Kajiya process exits
+without shutting down, such as when it is killed, its subgroups stay behind.
+The next Kajiya process in the same PID namespace that creates subgroups in the
+same cgroup removes them, except those in which processes still run.
+
+Each `ActionResult` carries the subgroup's CPU time, peak memory usage and task
+count, block I/O, and pressure stall times as auxiliary metadata.
+
+## Running as a systemd service
+
+A systemd system service can delegate the cgroup controllers for per-action
+telemetry to Kajiya. `DelegateSubgroup=supervisor` runs Kajiya in a child
+cgroup of the service's cgroup, which leaves the service's cgroup free for the
+action subgroups. It needs systemd 254 or later:
+
+```ini
+[Service]
+User=builder
+Delegate=cpu io memory pids
+DelegateSubgroup=supervisor
+```
+
 ## Privileges
 
 Kajiya needs no capabilities. With the `fuse` sandbox strategy, it mounts its

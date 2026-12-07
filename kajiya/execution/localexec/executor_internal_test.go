@@ -7,11 +7,13 @@ package localexec
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -165,9 +167,10 @@ func TestBuildNsjailConfig_AllowNetwork(t *testing.T) {
 }
 
 // TestCommandResultWithoutProcessState checks that the result of a command
-// that never started keeps its output and has no resource usage.
+// that never started keeps its output and has no resource usage or
+// telemetry.
 func TestCommandResultWithoutProcessState(t *testing.T) {
-	result := commandResult(nil, bytes.NewBufferString("out"), bytes.NewBufferString("err"))
+	result := commandResult(nil, bytes.NewBufferString("out"), bytes.NewBufferString("err"), nil)
 	if got, want := result.GetExitCode(), int32(-1); got != want {
 		t.Errorf("ExitCode = %d, want %d", got, want)
 	}
@@ -176,5 +179,28 @@ func TestCommandResultWithoutProcessState(t *testing.T) {
 	}
 	if got := result.GetExecutionMetadata(); got != nil {
 		t.Errorf("ExecutionMetadata = %v, want nil", got)
+	}
+}
+
+// TestIsActionCgroupStartBlocked checks that ENOSYS, EPERM, and EACCES trigger
+// fallback to running without cgroups while other errors do not.
+func TestIsActionCgroupStartBlocked(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "enosys", err: syscall.ENOSYS, want: true},
+		{name: "eperm", err: syscall.EPERM, want: true},
+		{name: "eacces", err: syscall.EACCES, want: true},
+		{name: "wrapped_eperm", err: fmt.Errorf("fork/exec: %w", syscall.EPERM), want: true},
+		{name: "enoent", err: syscall.ENOENT, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isActionCgroupStartBlocked(tc.err); got != tc.want {
+				t.Errorf("isActionCgroupStartBlocked(%v) = %t, want %t", tc.err, got, tc.want)
+			}
+		})
 	}
 }
