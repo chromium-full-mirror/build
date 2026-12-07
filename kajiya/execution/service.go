@@ -17,7 +17,6 @@ import (
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"golang.org/x/sync/semaphore"
-	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -52,8 +51,8 @@ type Service struct {
 	sem         *semaphore.Weighted
 	config      server.Config
 
-	// actionDigestDeduper merges multiple parallel requests for the same action.
-	actionDigestDeduper singleflight.Group
+	// executions merges concurrent requests for the same action.
+	executions executionGroup
 
 	// trackers maps the names ("operations/<uuid>") of running operations and
 	// up to maxCompletedOps recently completed ones to their *opTracker.
@@ -290,9 +289,16 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 	}
 	tr.advance(queuedOp, false, nil)
 
-	// Run the action. Requests for the same action merge into one executor
-	// call unless DoNotCache is set; each request keeps its own operation.
-	result, err, _ := s.actionDigestDeduper.Do(dedupKey(fn, actionDigest, opName, action.DoNotCache, action.SkipCacheLookup), func() (any, error) {
+	// Run the action. Concurrent requests for the same action share one
+	// execution, unless DoNotCache is set. Each request still has its own
+	// operation.
+	executingOp, err := executionStage(request.ActionDigest, opName, repb.ExecutionStage_EXECUTING)
+	if err != nil {
+		finalize(nil, err)
+		return
+	}
+	reportExecuting := func() { tr.advance(executingOp, false, nil) }
+	result, err := s.executions.do(dedupKey(fn, actionDigest, opName, action.DoNotCache, action.SkipCacheLookup), reportExecuting, func(started func()) (*repb.ActionResult, error) {
 		// Wait for an execution slot under workRoot, not the RPC's context:
 		// the operation keeps running after its client disconnects. Acquire
 		// fails only once workRoot is done, at shutdown.
@@ -301,13 +307,8 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 		}
 		defer s.sem.Release(1)
 
-		// Report EXECUTING. Only the request that runs the action gets here,
-		// so requests merged into it stay QUEUED until they complete.
-		executingOp, err := executionStage(request.ActionDigest, opName, repb.ExecutionStage_EXECUTING)
-		if err != nil {
-			return nil, err
-		}
-		tr.advance(executingOp, false, nil)
+		// Report EXECUTING to every request merged into this execution.
+		started()
 
 		// Execute the action.
 		ar, err := s.executor.Execute(action)
@@ -329,7 +330,7 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 	}
 
 	// Finish the operation with the action's result.
-	doneOp, err := executionComplete(request.ActionDigest, opName, result.(*repb.ActionResult), false)
+	doneOp, err := executionComplete(request.ActionDigest, opName, result, false)
 	if err != nil {
 		finalize(nil, err)
 		return
@@ -337,11 +338,12 @@ func (s *Service) runExecution(tr *opTracker, request *repb.ExecuteRequest, opNa
 	finalize(doneOp, nil)
 }
 
-// dedupKey returns the singleflight key for an in-flight Execute request.
-// Cacheable requests merge on the action digest, namespaced by digest function
-// so two requests sharing a hash string under different functions don't merge
-// and return the wrong ActionResult. Uncacheable requests (DoNotCache) get the
-// unique operation name so they never merge.
+// dedupKey returns the key under which Service.executions merges an Execute
+// request with the requests in flight for the same action. Cacheable requests
+// merge on the action digest, namespaced by digest function so two requests
+// sharing a hash string under different functions don't merge and return the
+// wrong ActionResult. Uncacheable requests (DoNotCache) get the unique
+// operation name so they never merge.
 func dedupKey(fn digest.Function, actionDigest digest.Digest, opName uuid.UUID, doNotCache, skipCacheLookup bool) string {
 	if doNotCache {
 		return opName.String()

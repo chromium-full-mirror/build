@@ -49,9 +49,9 @@ func mustFn(t testing.TB, v repb.DigestFunction_Value) digest.Function {
 	return fn
 }
 
-// TestDedupKey checks which in-flight Execute requests share a singleflight
-// key: requests for the same action under the same digest function do, unless
-// one of them is DoNotCache or only one of them sets skip_cache_lookup.
+// TestDedupKey checks which in-flight Execute requests share a merge key:
+// requests for the same action under the same digest function do, unless one
+// of them is DoNotCache or only one of them sets skip_cache_lookup.
 func TestDedupKey(t *testing.T) {
 	const hash = "a9993e364706816aba3e25717850c26c9cd0d89d"
 	d := digest.Digest{Hash: hash, SizeBytes: 3}
@@ -245,6 +245,106 @@ func TestNewOperationStage(t *testing.T) {
 			if got != op {
 				t.Errorf("GetOperation returned %v, want the operation's first message %v", got, op)
 			}
+		})
+	}
+}
+
+// TestMergedExecuteReportsStagesTogether checks that two requests merged into
+// one execution report EXECUTING only once it holds an execution slot, whether
+// the second request joins before or after that, and that both complete with
+// the result of the single executor call.
+func TestMergedExecuteReportsStagesTogether(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// joinWhileQueued makes the second request join while the execution
+		// waits for a slot; otherwise it joins while the action runs.
+		joinWhileQueued bool
+	}{
+		{name: "join_while_queued", joinWhileQueued: true},
+		{name: "join_while_executing", joinWhileQueued: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Create a CAS that holds the action.
+			cas := newTestCAS(t)
+			req := &repb.ExecuteRequest{ActionDigest: putTrivialAction(t, cas).Proto()}
+			synctest.Test(t, func(t *testing.T) {
+				// Create a service with a single execution slot, which the
+				// test takes, and an executor that blocks until released.
+				exec := newControlledExecutor()
+				svc := newTestService(t, exec, nil, cas)
+				svc.sem = semaphore.NewWeighted(1)
+				if err := svc.sem.Acquire(t.Context(), 1); err != nil {
+					t.Fatalf("Acquire: %v", err)
+				}
+
+				// observe waits until every goroutine is blocked, collects the
+				// messages that each request's stream received in received,
+				// and returns the latest stage of each request.
+				streams := []*fakeOpStream{newFakeOpStream(t.Context()), newFakeOpStream(t.Context())}
+				received := make([][]*longrunningpb.Operation, len(streams))
+				observe := func() []repb.ExecutionStage_Value {
+					synctest.Wait()
+					latest := make([]repb.ExecutionStage_Value, len(streams))
+					for i, stream := range streams {
+						received[i] = append(received[i], receivedOps(stream)...)
+						if n := len(received[i]); n > 0 {
+							latest[i] = stageOf(t, received[i][n-1])
+						}
+					}
+					return latest
+				}
+
+				// Start the first request, and start the second one before or
+				// after freeing the slot. Check that both report EXECUTING
+				// only once the slot is free.
+				errcs := []chan error{make(chan error, 1), make(chan error, 1)}
+				execute := func(i int) {
+					go func() { errcs[i] <- svc.Execute(req, streams[i]) }()
+				}
+				execute(0)
+				if tc.joinWhileQueued {
+					execute(1)
+					want := []repb.ExecutionStage_Value{repb.ExecutionStage_QUEUED, repb.ExecutionStage_QUEUED}
+					if got := observe(); !slices.Equal(got, want) {
+						t.Errorf("before the slot is free: latest stages = %v, want %v", got, want)
+					}
+					svc.sem.Release(1)
+				} else {
+					svc.sem.Release(1)
+					observe()
+					execute(1)
+				}
+				want := []repb.ExecutionStage_Value{repb.ExecutionStage_EXECUTING, repb.ExecutionStage_EXECUTING}
+				if got := observe(); !slices.Equal(got, want) {
+					t.Errorf("while the action runs: latest stages = %v, want %v", got, want)
+				}
+
+				// Let the single executor call finish, and check that both
+				// requests complete with its result, after stages in order. A
+				// stream may skip a stage that was replaced before it sent it,
+				// such as QUEUED of a request that joins a running execution.
+				exec.releaseOnce(&repb.ActionResult{ExitCode: 3})
+				for i, errc := range errcs {
+					if err := <-errc; err != nil {
+						t.Errorf("request %d: Execute: %v", i+1, err)
+					}
+				}
+				observe()
+				for i, ops := range received {
+					var stages []repb.ExecutionStage_Value
+					for _, op := range ops {
+						stages = append(stages, stageOf(t, op))
+					}
+					// ExecutionStage values increase in stage order.
+					if len(stages) == 0 || !slices.IsSorted(stages) || stages[len(stages)-1] != repb.ExecutionStage_COMPLETED {
+						t.Errorf("request %d: stages = %v, want them in order, ending with %v", i+1, stages, repb.ExecutionStage_COMPLETED)
+						continue
+					}
+					if got, want := unwrapResponse(t, ops[len(ops)-1]).GetResult().GetExitCode(), int32(3); got != want {
+						t.Errorf("request %d: ExitCode = %d, want %d", i+1, got, want)
+					}
+				}
+			})
 		})
 	}
 }
@@ -990,6 +1090,16 @@ func unwrapResponse(t *testing.T, op *longrunningpb.Operation) *repb.ExecuteResp
 		t.Fatal("ExecuteResponse has no result")
 	}
 	return &resp
+}
+
+// receivedOps removes the messages that stream holds and returns them in the
+// order they were sent.
+func receivedOps(stream *fakeOpStream) []*longrunningpb.Operation {
+	var ops []*longrunningpb.Operation
+	for len(stream.ops) > 0 {
+		ops = append(ops, <-stream.ops)
+	}
+	return ops
 }
 
 // stageOf returns the execution stage in op's metadata.
