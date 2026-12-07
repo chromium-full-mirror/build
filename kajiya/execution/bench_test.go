@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -140,53 +141,63 @@ func skipIfFuseUnavailable(b *testing.B) {
 	_ = fuse.Close()
 }
 
-// executeOne sends a single Execute RPC and drains the response stream.
+// executeOne sends a single Execute RPC and drains the response stream. It
+// fails b if the RPC fails or the action exits with a non-zero code.
 func executeOne(b *testing.B, ctx context.Context, cas *blobstore.ContentAddressableStorage, client repb.ExecutionClient, actionDigest digest.Digest) {
 	b.Helper()
+	if err := executeAction(ctx, cas, client, actionDigest); err != nil {
+		b.Fatal(err)
+	}
+}
+
+// executeAction sends a single Execute RPC and drains the response stream. It
+// returns an error if the RPC fails or the action exits with a non-zero code,
+// with the action's stderr if it has any.
+func executeAction(ctx context.Context, cas *blobstore.ContentAddressableStorage, client repb.ExecutionClient, actionDigest digest.Digest) error {
 	stream, err := client.Execute(ctx, &repb.ExecuteRequest{
 		ActionDigest:    actionDigest.Proto(),
 		SkipCacheLookup: true,
 	})
 	if err != nil {
-		b.Fatal(err)
+		return err
 	}
 	for {
 		op, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			b.Fatal("stream ended without a done operation")
+			return errors.New("stream ended without a done operation")
 		}
 		if err != nil {
-			b.Fatal(err)
+			return err
 		}
 		if !op.Done {
 			continue
 		}
 		resp := &repb.ExecuteResponse{}
 		if err := op.GetResponse().UnmarshalTo(resp); err != nil {
-			b.Fatal(err)
+			return err
 		}
 		if err := status.FromProto(resp.GetStatus()).Err(); err != nil {
-			b.Fatal(err)
+			return err
 		}
 		if resp.Result.ExitCode != 0 {
 			stderr := resp.Result.StderrRaw
 			if len(stderr) == 0 && resp.Result.StderrDigest != nil {
 				d, err := digest.SHA256.FromProto(resp.Result.StderrDigest)
 				if err != nil {
-					b.Fatalf("action exited with code %d; stderr digest invalid: %v", resp.Result.ExitCode, err)
+					return fmt.Errorf("action exited with code %d; stderr digest invalid: %w", resp.Result.ExitCode, err)
 				}
 				blob, err := cas.Get(digest.SHA256, d)
 				if err != nil {
-					b.Fatalf("action exited with code %d; fetching stderr from CAS failed: %v", resp.Result.ExitCode, err)
+					return fmt.Errorf("action exited with code %d; fetching stderr from CAS failed: %w", resp.Result.ExitCode, err)
 				}
 				stderr = blob
 			}
 			if len(stderr) != 0 {
-				b.Fatalf("action exited with code %d, stderr: %s", resp.Result.ExitCode, bytes.TrimSpace(stderr))
+				return fmt.Errorf("action exited with code %d, stderr: %s", resp.Result.ExitCode, bytes.TrimSpace(stderr))
 			}
-			b.Fatalf("action exited with code %d (no stderr)", resp.Result.ExitCode)
+			return fmt.Errorf("action exited with code %d (no stderr)", resp.Result.ExitCode)
 		}
-		return
+		return nil
 	}
 }
 
@@ -307,4 +318,131 @@ func putBenchProtos(tb testing.TB, cas *blobstore.ContentAddressableStorage,
 	}
 
 	return actionDigest
+}
+
+// BenchmarkExecuteNetNS measures how nsjail's network namespace (CLONE_NEWNET)
+// affects action throughput across increasing worker-pool parallelism.
+func BenchmarkExecuteNetNS(b *testing.B) {
+	// Skip unless nsjail can run a sandboxed command on this host.
+	nsjailPath, err := exec.LookPath("nsjail")
+	if err != nil {
+		b.Skip("nsjail not found in PATH")
+	}
+	if output, err := exec.Command(nsjailPath, "--quiet", "--chroot", "/", "--cwd", "/", "--disable_rlimits", "--", "/bin/true").CombinedOutput(); err != nil {
+		b.Skipf("nsjail unavailable for sandboxed execution: %v: %s", err, bytes.TrimSpace(output))
+	}
+
+	// Suppress INFO/WARN logs that interfere with benchmark output.
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})))
+	b.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	for _, netns := range []struct {
+		name         string
+		allowNetwork bool
+	}{
+		{name: "on", allowNetwork: false},
+		{name: "off", allowNetwork: true},
+	} {
+		b.Run("netns="+netns.name, func(b *testing.B) {
+			// Start an executor and an in-memory Execution service.
+			ctx := b.Context()
+			baseDir := b.TempDir()
+			cas, err := blobstore.New(ctx, filepath.Join(baseDir, "cas"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			executor, err := localexec.New(filepath.Join(baseDir, "exec"), cas, localexec.OverlayFS, true, netns.allowNetwork, false, 15*time.Minute)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { executor.Close() })
+			lis := bufconn.Listen(benchBufSize)
+			srv := grpc.NewServer()
+			svc, err := NewService(ctx, executor, nil, cas, server.Config{}, ServiceOptions{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			svc.Register(srv)
+			go func() { _ = srv.Serve(lis) }()
+			b.Cleanup(func() { srv.Stop(); lis.Close() })
+
+			// Connect a client to the service.
+			conn, err := grpc.NewClient("passthrough://bufnet",
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+					return lis.Dial()
+				}),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { conn.Close() })
+			client := repb.NewExecutionClient(conn)
+
+			// Upload an action without inputs and outputs, so that sandbox
+			// setup rather than the action itself dominates its cost.
+			actionDigest := putBenchProtos(b, cas, 0, 0, 0, 0)
+
+			for _, p := range parallelismLevels(runtime.NumCPU()) {
+				b.Run(fmt.Sprintf("p=%d", p), func(b *testing.B) {
+					benchmarkParallel(b, p, func() error {
+						return executeAction(ctx, cas, client, actionDigest)
+					})
+				})
+			}
+		})
+	}
+}
+
+// benchmarkParallel calls run in p goroutines, keeping p calls in flight, and
+// counts one iteration of b per finished call. It fails b if any call fails.
+func benchmarkParallel(b *testing.B, p int, run func() error) {
+	// Start p workers that each make one call per job and report its error.
+	jobs := make(chan struct{})
+	errs := make(chan error)
+	var wg sync.WaitGroup
+	for range p {
+		wg.Go(func() {
+			for range jobs {
+				errs <- run()
+			}
+		})
+	}
+
+	// Stop the workers when done or failed, once their calls have finished,
+	// and fail b if any of those calls fails.
+	inflight := 0
+	defer func() {
+		close(jobs)
+		for range inflight {
+			if err := <-errs; err != nil {
+				b.Error(err)
+			}
+		}
+		wg.Wait()
+	}()
+
+	// Keep p calls in flight and wait for one to finish per iteration.
+	for b.Loop() {
+		for ; inflight < p; inflight++ {
+			jobs <- struct{}{}
+		}
+		err := <-errs
+		inflight--
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// parallelismLevels returns the powers of two below maxN followed by maxN, so
+// that a sweep always ends at exactly maxN. A maxN below 1 counts as 1.
+func parallelismLevels(maxN int) []int {
+	maxN = max(maxN, 1)
+	var levels []int
+	for p := 1; p < maxN; p *= 2 {
+		levels = append(levels, p)
+	}
+	return append(levels, maxN)
 }
