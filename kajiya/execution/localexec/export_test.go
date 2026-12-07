@@ -4,9 +4,9 @@
 
 package localexec
 
-// SkipUnlessFuseWorks lets the external tests of this package skip a test
-// unless this process can mount FUSE filesystems; see skipUnlessFuseWorks.
-var SkipUnlessFuseWorks = skipUnlessFuseWorks
+// ForEachSandboxStrategy lets the external tests of this package run a
+// subtest in every sandbox strategy; see forEachSandboxStrategy.
+var ForEachSandboxStrategy = forEachSandboxStrategy
 
 // SkipUnlessNsjailWorks lets the external tests of this package skip a test
 // unless nsjail can run sandboxed commands; see skipUnlessNsjailWorks.

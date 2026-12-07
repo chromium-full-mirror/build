@@ -378,76 +378,61 @@ func TestExecuteKeepsContainerImageUnchanged(t *testing.T) {
 		{name: "image_has_mount_points", dirs: []string{"bin", "build/work", "dev", "proc", "tmp"}},
 	} {
 		t.Run(image.name, func(t *testing.T) {
-			for _, strategy := range []struct {
-				name string
-				s    SandboxStrategy
-			}{
-				{name: "files", s: Files},
-				{name: "overlayfs", s: OverlayFS},
-				{name: "nested_overlayfs", s: NestedOverlayFS},
-				{name: "fusefs", s: FuseFS},
-			} {
-				t.Run(strategy.name, func(t *testing.T) {
-					// Skip FuseFS unless FUSE works here.
-					if strategy.s == FuseFS {
-						skipUnlessFuseWorks(t)
-					}
-
-					// Create an executor without access to the host's
-					// file system.
-					cas, err := blobstore.New(t.Context(), filepath.Join(t.TempDir(), "cas"))
-					if err != nil {
-						t.Fatalf("blobstore.New: %v", err)
-					}
-					executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, strategy.s, false, false, false, time.Minute, 0)
-					if err != nil {
-						t.Fatalf("New: %v", err)
-					}
-					t.Cleanup(func() {
-						if err := executor.Close(); err != nil {
-							t.Errorf("Close: %v", err)
-						}
-					})
-
-					// Put the image where FetchImage finds it without
-					// running docker, which it still requires a path for.
-					hash := strings.Repeat("ab", 32)
-					imageDir := filepath.Join(executor.images.baseDir, hash)
-					for _, dir := range image.dirs {
-						if err := os.MkdirAll(filepath.Join(imageDir, dir), 0o755); err != nil {
-							t.Fatalf("MkdirAll: %v", err)
-						}
-					}
-					if err := os.WriteFile(filepath.Join(imageDir, "bin", "pwd"), pwd, 0o755); err != nil {
-						t.Fatalf("WriteFile: %v", err)
-					}
-					executor.images.dockerPath = "docker"
-					before := listTestTree(t, imageDir)
-
-					// Run /bin/pwd from the image with the input root at
-					// /build/work.
-					action := putImageTestAction(t, cas, "docker://kajiya.test/image@sha256:"+hash, "/build/work")
-					ar, err := executor.Execute(action)
-					if err != nil {
-						t.Fatalf("Execute: %v", err)
-					}
-					if ar.ExitCode != 0 {
-						t.Fatalf("action exited with code %d, stderr: %s", ar.ExitCode, readTestBlob(t, cas, ar.StderrDigest))
-					}
-
-					// Check its working directory, the image, and that no
-					// layer of mount points is left behind.
-					if got, want := readTestBlob(t, cas, ar.StdoutDigest), "/build/work\n"; got != want {
-						t.Errorf("working directory = %q, want %q", got, want)
-					}
-					if got := listTestTree(t, imageDir); !slices.Equal(got, before) {
-						t.Errorf("image changed from %q to %q", before, got)
-					}
-					if got := readDirNames(t, executor.sandboxBase); len(got) != 0 {
-						t.Errorf("sandbox directory has entries %q after Execute, want none", got)
+			forEachSandboxStrategy(t, func(t *testing.T, strategy SandboxStrategy) {
+				// Create an executor without access to the host's
+				// file system.
+				cas, err := blobstore.New(t.Context(), filepath.Join(t.TempDir(), "cas"))
+				if err != nil {
+					t.Fatalf("blobstore.New: %v", err)
+				}
+				executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, strategy, false, false, false, time.Minute, 0)
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				t.Cleanup(func() {
+					if err := executor.Close(); err != nil {
+						t.Errorf("Close: %v", err)
 					}
 				})
-			}
+
+				// Put the image where FetchImage finds it without
+				// running docker, which it still requires a path for.
+				hash := strings.Repeat("ab", 32)
+				imageDir := filepath.Join(executor.images.baseDir, hash)
+				for _, dir := range image.dirs {
+					if err := os.MkdirAll(filepath.Join(imageDir, dir), 0o755); err != nil {
+						t.Fatalf("MkdirAll: %v", err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(imageDir, "bin", "pwd"), pwd, 0o755); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				executor.images.dockerPath = "docker"
+				before := listTestTree(t, imageDir)
+
+				// Run /bin/pwd from the image with the input root at
+				// /build/work.
+				action := putImageTestAction(t, cas, "docker://kajiya.test/image@sha256:"+hash, "/build/work")
+				ar, err := executor.Execute(action)
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if ar.ExitCode != 0 {
+					t.Fatalf("action exited with code %d, stderr: %s", ar.ExitCode, readTestBlob(t, cas, ar.StderrDigest))
+				}
+
+				// Check its working directory, the image, and that no
+				// layer of mount points is left behind.
+				if got, want := readTestBlob(t, cas, ar.StdoutDigest), "/build/work\n"; got != want {
+					t.Errorf("working directory = %q, want %q", got, want)
+				}
+				if got := listTestTree(t, imageDir); !slices.Equal(got, before) {
+					t.Errorf("image changed from %q to %q", before, got)
+				}
+				if got := readDirNames(t, executor.sandboxBase); len(got) != 0 {
+					t.Errorf("sandbox directory has entries %q after Execute, want none", got)
+				}
+			})
 		})
 	}
 }

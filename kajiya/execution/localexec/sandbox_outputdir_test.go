@@ -24,44 +24,30 @@ func TestExecuteCreatesOutputParentDirs(t *testing.T) {
 	localexec.SkipUnlessNsjailWorks(t)
 	const outputPath = "out/deep/result.txt"
 
-	for _, tc := range []struct {
-		name     string
-		strategy localexec.SandboxStrategy
-	}{
-		{name: "files", strategy: localexec.Files},
-		{name: "overlayfs", strategy: localexec.OverlayFS},
-		{name: "nested_overlayfs", strategy: localexec.NestedOverlayFS},
-		{name: "fusefs", strategy: localexec.FuseFS},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.strategy == localexec.FuseFS {
-				localexec.SkipUnlessFuseWorks(t)
-			}
+	localexec.ForEachSandboxStrategy(t, func(t *testing.T, strategy localexec.SandboxStrategy) {
+		// Run an action with an empty input root that writes its output
+		// without creating the output's directory.
+		cas := newTestCAS(t)
+		executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, strategy, true, false, false, time.Minute, 0)
+		if err != nil {
+			t.Fatalf("localexec.New: %v", err)
+		}
+		t.Cleanup(func() { _ = executor.Close() })
+		action := loadAction(t, cas, putAction(t, cas, &repb.Command{
+			Arguments:   []string{"/bin/sh", "-c", "echo hi > " + outputPath},
+			OutputPaths: []string{outputPath},
+		}, nil))
+		ar, err := executor.Execute(action)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if got, want := ar.GetExitCode(), int32(0); got != want {
+			t.Fatalf("exit code = %d, want %d", got, want)
+		}
 
-			// Run an action with an empty input root that writes its output
-			// without creating the output's directory.
-			cas := newTestCAS(t)
-			executor, err := localexec.New(filepath.Join(t.TempDir(), "exec"), cas, tc.strategy, true, false, false, time.Minute, 0)
-			if err != nil {
-				t.Fatalf("localexec.New: %v", err)
-			}
-			t.Cleanup(func() { _ = executor.Close() })
-			action := loadAction(t, cas, putAction(t, cas, &repb.Command{
-				Arguments:   []string{"/bin/sh", "-c", "echo hi > " + outputPath},
-				OutputPaths: []string{outputPath},
-			}, nil))
-			ar, err := executor.Execute(action)
-			if err != nil {
-				t.Fatalf("Execute: %v", err)
-			}
-			if got, want := ar.GetExitCode(), int32(0); got != want {
-				t.Fatalf("exit code = %d, want %d", got, want)
-			}
-
-			// Check that the result has the output.
-			if !slices.ContainsFunc(ar.GetOutputFiles(), func(f *repb.OutputFile) bool { return f.GetPath() == outputPath }) {
-				t.Errorf("output files = %v, want one at %q", ar.GetOutputFiles(), outputPath)
-			}
-		})
-	}
+		// Check that the result has the output.
+		if !slices.ContainsFunc(ar.GetOutputFiles(), func(f *repb.OutputFile) bool { return f.GetPath() == outputPath }) {
+			t.Errorf("output files = %v, want one at %q", ar.GetOutputFiles(), outputPath)
+		}
+	})
 }

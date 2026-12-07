@@ -132,70 +132,79 @@ func TestExecuteReportsSymlinkOutputsAsRequested(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, strategy := range []struct {
-				name string
-				s    SandboxStrategy
-			}{
-				{name: "files", s: Files},
-				{name: "overlayfs", s: OverlayFS},
-				{name: "nested_overlayfs", s: NestedOverlayFS},
-				{name: "fusefs", s: FuseFS},
-			} {
-				t.Run(strategy.name, func(t *testing.T) {
-					// Skip strategies that can't run the case here.
-					if strategy.s == NestedOverlayFS && tc.notNested != "" {
-						t.Skip(tc.notNested)
-					}
-					if strategy.s == FuseFS {
-						skipUnlessFuseWorks(t)
-					}
+			forEachSandboxStrategy(t, func(t *testing.T, strategy SandboxStrategy) {
+				// Skip NestedOverlayFS if it can't run the case.
+				if strategy == NestedOverlayFS && tc.notNested != "" {
+					t.Skip(tc.notNested)
+				}
 
-					// Create an executor and the action.
-					cas, err := blobstore.New(t.Context(), filepath.Join(t.TempDir(), "cas"))
-					if err != nil {
-						t.Fatalf("blobstore.New: %v", err)
-					}
-					executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, strategy.s, true, false, false, time.Minute, 0)
-					if err != nil {
-						t.Fatalf("New: %v", err)
-					}
-					t.Cleanup(func() {
-						if err := executor.Close(); err != nil {
-							t.Errorf("Close: %v", err)
-						}
-					})
-					action := putSymlinkTestAction(t, cas, &repb.Command{
-						Arguments:         []string{"/bin/sh", "-c", tc.script},
-						OutputFiles:       tc.files, //nolint:staticcheck
-						OutputDirectories: tc.dirs,  //nolint:staticcheck
-						OutputPaths:       tc.paths,
-					})
-
-					// Run the action.
-					ar, err := executor.Execute(action)
-					if err != nil {
-						t.Fatalf("Execute: %v", err)
-					}
-					if ar.ExitCode != 0 {
-						t.Fatalf("action exited with code %d, stderr: %s", ar.ExitCode, readTestBlob(t, cas, ar.StderrDigest))
-					}
-
-					// Check the reported symlinks.
-					got := &repb.ActionResult{
-						OutputFileSymlinks:      ar.OutputFileSymlinks,      //nolint:staticcheck
-						OutputDirectorySymlinks: ar.OutputDirectorySymlinks, //nolint:staticcheck
-						OutputSymlinks:          ar.OutputSymlinks,
-					}
-					want := &repb.ActionResult{
-						OutputFileSymlinks:      tc.wantFileLinks, //nolint:staticcheck
-						OutputDirectorySymlinks: tc.wantDirLinks,  //nolint:staticcheck
-						OutputSymlinks:          tc.wantLinks,
-					}
-					if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
-						t.Errorf("symlink outputs mismatch (-want +got):\n%s", diff)
+				// Create an executor and the action.
+				cas, err := blobstore.New(t.Context(), filepath.Join(t.TempDir(), "cas"))
+				if err != nil {
+					t.Fatalf("blobstore.New: %v", err)
+				}
+				executor, err := New(filepath.Join(t.TempDir(), "exec"), cas, strategy, true, false, false, time.Minute, 0)
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				t.Cleanup(func() {
+					if err := executor.Close(); err != nil {
+						t.Errorf("Close: %v", err)
 					}
 				})
+				action := putSymlinkTestAction(t, cas, &repb.Command{
+					Arguments:         []string{"/bin/sh", "-c", tc.script},
+					OutputFiles:       tc.files, //nolint:staticcheck
+					OutputDirectories: tc.dirs,  //nolint:staticcheck
+					OutputPaths:       tc.paths,
+				})
+
+				// Run the action.
+				ar, err := executor.Execute(action)
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if ar.ExitCode != 0 {
+					t.Fatalf("action exited with code %d, stderr: %s", ar.ExitCode, readTestBlob(t, cas, ar.StderrDigest))
+				}
+
+				// Check the reported symlinks.
+				got := &repb.ActionResult{
+					OutputFileSymlinks:      ar.OutputFileSymlinks,      //nolint:staticcheck
+					OutputDirectorySymlinks: ar.OutputDirectorySymlinks, //nolint:staticcheck
+					OutputSymlinks:          ar.OutputSymlinks,
+				}
+				want := &repb.ActionResult{
+					OutputFileSymlinks:      tc.wantFileLinks, //nolint:staticcheck
+					OutputDirectorySymlinks: tc.wantDirLinks,  //nolint:staticcheck
+					OutputSymlinks:          tc.wantLinks,
+				}
+				if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
+					t.Errorf("symlink outputs mismatch (-want +got):\n%s", diff)
+				}
+			})
+		})
+	}
+}
+
+// forEachSandboxStrategy runs f in a subtest for each sandbox strategy, named
+// after it, and skips the subtest for a strategy that this host can't run.
+func forEachSandboxStrategy(t *testing.T, f func(t *testing.T, strategy SandboxStrategy)) {
+	t.Helper()
+	for _, strategy := range []struct {
+		name string
+		s    SandboxStrategy
+	}{
+		{name: "files", s: Files},
+		{name: "overlayfs", s: OverlayFS},
+		{name: "nested_overlayfs", s: NestedOverlayFS},
+		{name: "fusefs", s: FuseFS},
+	} {
+		t.Run(strategy.name, func(t *testing.T) {
+			if strategy.s == FuseFS {
+				skipUnlessFuseWorks(t)
 			}
+			f(t, strategy.s)
 		})
 	}
 }
