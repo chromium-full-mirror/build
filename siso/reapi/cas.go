@@ -132,7 +132,7 @@ func (u *uploadOp) wait(ctx context.Context) error {
 
 var (
 	errUploadNotFinished = errors.New("upload not finished")
-	errUploadNoResponse  = errors.New("upload no response")
+	errUploadNoResponse  = status.Error(codes.Unavailable, "upload no response")
 )
 
 // ErrClientClosed is the error upload requests fail with when the Client
@@ -842,7 +842,30 @@ type missingError struct {
 }
 
 func (e missingError) Error() string {
-	return fmt.Sprintf("missing %d blobs", len(e.Blobs))
+	var firstErr error
+	var n int
+	for _, b := range e.Blobs {
+		if b.Err != nil {
+			if firstErr == nil {
+				firstErr = b.Err
+			}
+			n++
+		}
+	}
+	if n == 0 {
+		return "missing 0 blobs"
+	}
+	return fmt.Sprintf("missing %d blobs: %v", n, firstErr)
+}
+
+func (e missingError) Unwrap() []error {
+	errs := make([]error, 0, len(e.Blobs))
+	for _, b := range e.Blobs {
+		if b.Err != nil {
+			errs = append(errs, b.Err)
+		}
+	}
+	return errs
 }
 
 // upload uploads blobs in digest stores.

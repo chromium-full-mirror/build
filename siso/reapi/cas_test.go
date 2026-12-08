@@ -1101,3 +1101,65 @@ func TestGetWithBatchReadBlobs_LocalCache(t *testing.T) {
 		t.Errorf("LocalCache.HasContent(%s) = true after error; want false", missing)
 	}
 }
+
+func TestMissingErrorUnwrap_GRPCStatus(t *testing.T) {
+	d := digest.SHA256.FromBytes([]byte("blob"))
+	for _, tc := range []struct {
+		name     string
+		blobErr  error
+		wantCode codes.Code
+	}{
+		{
+			name:     "deadline_exceeded",
+			blobErr:  status.Error(codes.DeadlineExceeded, "timed out"),
+			wantCode: codes.DeadlineExceeded,
+		},
+		{
+			name:     "permission_denied",
+			blobErr:  status.Error(codes.PermissionDenied, "denied"),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name:     "upload_no_response",
+			blobErr:  errUploadNoResponse,
+			wantCode: codes.Unavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fmt.Errorf("upload: %w", missingError{
+				Blobs: []missingBlob{{Digest: d, Err: tc.blobErr}},
+			})
+			if !errors.Is(err, tc.blobErr) {
+				t.Errorf("errors.Is(%v, %v) = false; want true", err, tc.blobErr)
+			}
+			if got := status.Code(err); got != tc.wantCode {
+				t.Errorf("status.Code(%v) = %v; want %v", err, got, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestMissingErrorUnwrap_LocalError(t *testing.T) {
+	d1 := digest.SHA256.FromBytes([]byte("blob1"))
+	d2 := digest.SHA256.FromBytes([]byte("blob2"))
+	localErr := errors.New("disk read error")
+	err := fmt.Errorf("upload: %w", missingError{
+		Blobs: []missingBlob{
+			{Digest: d1, Err: errBlobNotInReq},
+			{Digest: d2, Err: localErr},
+		},
+	})
+	if !errors.Is(err, errBlobNotInReq) {
+		t.Errorf("errors.Is(%v, errBlobNotInReq) = false; want true", err)
+	}
+	if !errors.Is(err, localErr) {
+		t.Errorf("errors.Is(%v, localErr) = false; want true", err)
+	}
+	if _, ok := status.FromError(err); ok {
+		t.Errorf("status.FromError(%v) ok = true; want false", err)
+	}
+	want := fmt.Sprintf("upload: missing 2 blobs: %v", errBlobNotInReq)
+	if got := err.Error(); got != want {
+		t.Errorf("err.Error() = %q; want %q", got, want)
+	}
+}
