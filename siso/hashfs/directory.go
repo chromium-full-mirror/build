@@ -30,6 +30,8 @@ import (
 // directory is per-directory entry map to reduce mutex contention.
 // TODO: use generics as DirMap<K,V>?
 type directory struct {
+	// updateMu serializes updateDir scans and guards mtime.
+	updateMu sync.Mutex
 	// mtime on the local disk when it reads the dir.
 	mtime time.Time
 	// inline, mid and large map the basename of a file in the directory

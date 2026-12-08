@@ -311,8 +311,9 @@ func (e *entry) isDiskProbe() bool {
 }
 
 func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname string) []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	dir := e.directory
+	dir.updateMu.Lock()
+	defer dir.updateMu.Unlock()
 	defer e.entryErrLogged.Store(false)
 	d, err := os.Open(dname)
 	if err != nil {
@@ -331,9 +332,9 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname string) []stri
 		clog.Warningf(ctx, "updateDir %s: is not dir?", dname)
 		return nil
 	}
-	if fi.ModTime().Equal(e.directory.mtime) {
+	if fi.ModTime().Equal(dir.mtime) {
 		if log.V(1) {
-			clog.Infof(ctx, "updateDir %s: up-to-date %s", dname, e.mtime)
+			clog.Infof(ctx, "updateDir %s: up-to-date %s", dname, e.getMtime())
 		}
 		return nil
 	}
@@ -382,12 +383,14 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname string) []stri
 			}
 		}
 	}
-	clog.Infof(ctx, "updateDir mtime %s %d %s -> %s: %s", dname, len(names), e.directory.mtime, fi.ModTime(), time.Since(started))
-	e.directory.mtime = fi.ModTime()
+	clog.Infof(ctx, "updateDir mtime %s %d %s -> %s: %s", dname, len(names), dir.mtime, fi.ModTime(), time.Since(started))
+	dir.mtime = fi.ModTime()
 	// if local dir is updated after hashfs update, update hashfs mtime.
-	if e.mtime.Before(e.directory.mtime) {
-		e.mtime = e.directory.mtime
+	e.mu.Lock()
+	if e.mtime.Before(dir.mtime) {
+		e.mtime = dir.mtime
 	}
+	e.mu.Unlock()
 	return names
 }
 
