@@ -88,7 +88,7 @@ func (b *Builder) resolveSymlinkForInputDeps(ctx context.Context, dir, labelSuff
 
 // treeInput returns the precomputed subtree of dir. A file under dir that
 // remoteInputs maps to another local file is that file in the subtree.
-func (b *Builder) treeInput(ctx context.Context, dir, labelSuffix string, fixFn func(context.Context, []string) []string, remoteInputs map[path.Path]path.Path) (merkletree.TreeEntry, error) {
+func (b *Builder) treeInput(ctx context.Context, dir, labelSuffix string, fixFn func(context.Context, []string) []string, remoteInputs map[path.Path]path.Path) (merkletree.TreeEntry, error) { //nolint:unparam
 	if b.reapiclient == nil {
 		return merkletree.TreeEntry{}, errors.New("reapi is not configured")
 	}
