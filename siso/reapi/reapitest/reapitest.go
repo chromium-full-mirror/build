@@ -99,12 +99,9 @@ func newServer(ctx context.Context, t testing.TB, fake *Fake) *testServer {
 	// BatchUpdateBlobs) to return before Stop returns, so they don't race
 	// with dir's t.TempDir RemoveAll cleanup. b/575196094
 	serv := grpc.NewServer(grpc.WaitForHandlers(true))
-	s.cleanups = append(s.cleanups, func() {
-		serv.Stop()
-	})
 
 	cfg := server.Config{}
-	capabilities.Register(serv, cfg)
+	capabilities.Register(serv, cfg, capabilities.ServiceOptions{ActionCache: true, Execution: true})
 
 	casDir := filepath.Join(dir, "cas")
 	cas, err := blobstore.New(ctx, casDir)
@@ -113,22 +110,36 @@ func newServer(ctx context.Context, t testing.TB, fake *Fake) *testServer {
 	}
 	fake.CAS = cas
 
-	blobstore.Register(serv, cas, cfg)
+	blobstore.Register(serv, cas, cfg, blobstore.ServiceOptions{})
 	acDir := filepath.Join(dir, "ac")
 	ac, err := actioncache.New(ctx, acDir, cas)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = actioncache.Register(serv, ac, cas, cfg)
+	err = actioncache.Register(serv, ac, cas, cfg, actioncache.ServiceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	err = execution.Register(serv, fake, ac, cas, cfg)
+	svcCtx, cancelSvc := context.WithCancel(ctx)
+	svc, err := execution.NewService(svcCtx, fake, ac, cas, cfg, execution.ServiceOptions{})
 	if err != nil {
+		cancelSvc()
 		t.Fatal(err)
 	}
+	svc.Register(serv)
 	reflection.Register(serv)
+	// Cleanups run in reverse order: stop the gRPC server first, then cancel
+	// and wait for background execution goroutines before t.TempDir cleanup.
+	s.cleanups = append(s.cleanups,
+		func() {
+			cancelSvc()
+			svc.Wait()
+		},
+		func() {
+			serv.Stop()
+		},
+	)
 	go func() {
 		defer close(s.closed)
 		err := serv.Serve(lis)

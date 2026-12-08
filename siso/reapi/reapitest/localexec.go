@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -43,35 +44,47 @@ func NewLocalExec(ctx context.Context, t *testing.T) *reapi.Client {
 	dir := t.TempDir()
 	serv := grpc.NewServer()
 	cfg := server.Config{}
-	capabilities.Register(serv, cfg)
+	capabilities.Register(serv, cfg, capabilities.ServiceOptions{ActionCache: true, Execution: true})
 
 	cas, err := blobstore.New(ctx, filepath.Join(dir, "cas"))
 	if err != nil {
 		lis.Close()
 		t.Fatal(err)
 	}
-	blobstore.Register(serv, cas, cfg)
+	blobstore.Register(serv, cas, cfg, blobstore.ServiceOptions{})
 
 	ac, err := actioncache.New(ctx, filepath.Join(dir, "ac"), cas)
 	if err != nil {
 		lis.Close()
 		t.Fatal(err)
 	}
-	if err := actioncache.Register(serv, ac, cas, cfg); err != nil {
+	if err := actioncache.Register(serv, ac, cas, cfg, actioncache.ServiceOptions{}); err != nil {
 		lis.Close()
 		t.Fatal(err)
 	}
 
 	// allowHostFS=true so image-less actions can use host tools (python3).
-	executor, err := localexec.New(filepath.Join(dir, "exec"), cas, localexec.OverlayFS, true, false)
+	executor, err := localexec.New(filepath.Join(dir, "exec"), cas, localexec.OverlayFS, true, false, false, 15*time.Minute, 0)
 	if err != nil {
 		lis.Close()
 		t.Fatal(err)
 	}
-	if err := execution.Register(serv, executor, ac, cas, cfg); err != nil {
+	// Close the executor, which removes the cgroups that it runs actions in.
+	// Cleanups run in reverse order, so this one runs after the server's
+	// cleanup below has let the operations finish.
+	t.Cleanup(func() {
+		if err := executor.Close(); err != nil {
+			t.Errorf("close kajiya executor: %v", err)
+		}
+	})
+	svcCtx, cancelSvc := context.WithCancel(ctx)
+	svc, err := execution.NewService(svcCtx, executor, ac, cas, cfg, execution.ServiceOptions{})
+	if err != nil {
+		cancelSvc()
 		lis.Close()
 		t.Fatal(err)
 	}
+	svc.Register(serv)
 	reflection.Register(serv)
 
 	closed := make(chan struct{})
@@ -81,9 +94,14 @@ func NewLocalExec(ctx context.Context, t *testing.T) *reapi.Client {
 		t.Logf("kajiya local-exec serve finished: %v", err)
 	}()
 	t.Cleanup(func() {
+		// Cancel svcCtx before GracefulStop so queued Execute calls waiting
+		// for a slot fail instead of blocking shutdown, then wait for running
+		// operations to finish before the executor closes.
+		cancelSvc()
 		serv.GracefulStop()
 		lis.Close()
 		<-closed
+		svc.Wait()
 	})
 
 	// passthrough:// avoids DNS-resolving the dummy target; the dialer returns the pipe.
