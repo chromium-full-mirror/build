@@ -500,24 +500,24 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 	}
 	fullname := filepath.Join(pe.elems...)
 	dfi, err := os.Lstat(fullname)
+	onDisk := false
 	if err == nil {
 		mtime = dfi.ModTime()
 		switch {
 		case dfi.IsDir():
+			onDisk = true
 		case dfi.Mode().Type() == fs.ModeSymlink:
 			target, err := os.Readlink(fullname)
 			if err != nil {
 				clog.Warningf(ctx, "readlink %s: %v", fullname, err)
 				return nil, "", false
 			}
-			lready := make(chan bool, 1)
-			lready <- true
 			newDent := &entry{
-				lready: lready,
 				mode:   0644 | fs.ModeSymlink,
 				mtime:  mtime,
 				target: target,
 			}
+			newDent.initLocalReady(true)
 			dent, _ := d.loadOrStoreChild(elem, newDent)
 			if dent.mode != newDent.mode || dent.target != newDent.target {
 				clog.Warningf(ctx, "store %s symlink dir: race? store %s %s / loaded %s %s", pe.origFname, newDent.mode, newDent.target, dent.mode, dent.target)
@@ -531,15 +531,13 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 	if !notExistEntry {
 		err = nil
 	}
-	lready := make(chan bool, 1)
-	lready <- true
 	newDent := &entry{
-		lready:    lready,
 		err:       err,
 		mode:      0o644 | fs.ModeDir,
 		mtime:     mtime,
 		diskProbe: err != nil,
 	}
+	newDent.initLocalReady(err != nil || onDisk)
 	if newDent.err == nil {
 		// don't set directory.mtime for intermediate dir.
 		// mtime will be updated by updateDir

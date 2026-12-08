@@ -5,11 +5,14 @@
 package hashfs
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -45,7 +48,7 @@ func TestFlush_LocalReadyDirInputNotFlushed(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := hfs.Close(ctx); err != nil {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
 			t.Errorf("hfs.Close=%v", err)
 		}
 	})
@@ -83,57 +86,150 @@ func TestFlush_LocalReadyDirInputNotFlushed(t *testing.T) {
 }
 
 // TestFlush_LocalReadyDirMtimeNotRestored verifies Flush does not rewrite the
-// on-disk mtime of a local-ready source directory it skipped. Resetting it to
-// the recorded mtime would make updateDir's mtime comparison see no change, so
-// a file the user added mid-build would stay invisible to ReadDir/Glob.
+// on-disk mtime of a local-ready source directory it skipped, whether it was
+// populated via a direct Stat or as an intermediate directory via storeNextDir.
+// Resetting it to the recorded mtime would make updateDir's mtime comparison
+// see no change, so a file the user added mid-build would stay invisible to
+// ReadDir/Glob.
 func TestFlush_LocalReadyDirMtimeNotRestored(t *testing.T) {
-	ctx := t.Context()
-	root := t.TempDir()
-	root, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	src := filepath.Join(root, "srcdir")
-	if err := os.MkdirAll(src, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(src, "f"), []byte("x"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		name     string
+		statPath path.Path
+	}{
+		{name: "direct_stat", statPath: "srcdir"},
+		{name: "intermediate_stat", statPath: "srcdir/f"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := filepath.Join(root, "srcdir")
+			if err := os.MkdirAll(src, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(src, "f"), []byte("x"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			initial := time.Unix(1699999000, 0)
+			if err := os.Chtimes(src, time.Time{}, initial); err != nil {
+				t.Fatal(err)
+			}
 
-	hfs, err := New(ctx, Option{})
-	if err != nil {
-		t.Fatal(err)
+			hfs, err := New(ctx, Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+					t.Errorf("hfs.Close=%v", err)
+				}
+			})
+			if _, err := hfs.Stat(ctx, root, tc.statPath); err != nil {
+				t.Fatalf("stat %q: %v", tc.statPath, err)
+			}
+			// Populate directory.mtime via updateDir so the post-Flush ReadDir
+			// relies on the on-disk mtime advancing past initial.
+			initialDents, err := hfs.ReadDir(ctx, root, "srcdir")
+			if err != nil {
+				t.Fatalf("initial ReadDir(srcdir): %v", err)
+			}
+			if !slices.ContainsFunc(initialDents, func(de DirEntry) bool { return de.Name() == "f" }) {
+				t.Fatalf("initial ReadDir(srcdir) missing file f")
+			}
+
+			// The user adds a file mid-build, bumping the directory mtime.
+			if err := os.WriteFile(filepath.Join(src, "g"), []byte("y"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			bumped := time.Unix(1700000000, 0)
+			if err := os.Chtimes(src, time.Time{}, bumped); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := hfs.Flush(ctx, root, []path.Path{"srcdir"}); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			fi, err := os.Lstat(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := fi.ModTime(), bumped; !got.Equal(want) {
+				t.Errorf("dir mtime after flush = %v; want %v (skipped local-ready dir must not be reset to the recorded mtime)", got, want)
+			}
+			dents, err := hfs.ReadDir(ctx, root, "srcdir")
+			if err != nil {
+				t.Fatalf("ReadDir: %v", err)
+			}
+			if !slices.ContainsFunc(dents, func(de DirEntry) bool { return de.Name() == "g" }) {
+				t.Errorf("ReadDir(srcdir) missed newly added file g after Flush")
+			}
+		})
 	}
-	t.Cleanup(func() {
-		if err := hfs.Close(ctx); err != nil {
-			t.Errorf("hfs.Close=%v", err)
+}
+
+func TestStoreNextDir_SymlinkAndMissingAreLocalReady(t *testing.T) {
+	t.Run("symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no symlink on windows")
+		}
+		ctx := t.Context()
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "real"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "real/f"), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("real", filepath.Join(root, "link")); err != nil {
+			t.Fatal(err)
+		}
+
+		hfs, err := New(ctx, Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+				t.Errorf("hfs.Close=%v", err)
+			}
+		})
+		if _, err := hfs.Stat(ctx, root, "link/f"); err != nil {
+			t.Fatalf("Stat(link/f): %v", err)
+		}
+		linkEnt, _, _, ok := hfs.directory.lookup(ctx, makeFullpath(root, "link"))
+		if !ok || !linkEnt.isLocalReady() {
+			t.Errorf("intermediate symlink entry: ok=%v isLocalReady=%v, want true/true", ok, ok && linkEnt.isLocalReady())
 		}
 	})
-	// Stat records srcdir as a local-ready directory input.
-	if _, err := hfs.Stat(ctx, root, "srcdir"); err != nil {
-		t.Fatalf("stat: %v", err)
-	}
 
-	// The user adds a file mid-build, bumping the directory mtime.
-	if err := os.WriteFile(filepath.Join(src, "g"), []byte("y"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	bumped := time.Unix(1700000000, 0)
-	if err := os.Chtimes(src, time.Time{}, bumped); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := hfs.Flush(ctx, root, []path.Path{"srcdir"}); err != nil {
-		t.Fatalf("flush: %v", err)
-	}
-	fi, err := os.Lstat(src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := fi.ModTime(), bumped; !got.Equal(want) {
-		t.Errorf("dir mtime after flush = %v; want %v (skipped local-ready dir must not be reset to the recorded mtime)", got, want)
-	}
+	t.Run("missing", func(t *testing.T) {
+		ctx := t.Context()
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		hfs, err := New(ctx, Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+				t.Errorf("hfs.Close=%v", err)
+			}
+		})
+		if _, err := hfs.Stat(ctx, root, "absent/f"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("Stat(absent/f) = %v, want ErrNotExist", err)
+		}
+		absentEnt, _, _, ok := hfs.directory.lookup(ctx, makeFullpath(root, "absent"))
+		if !ok || !absentEnt.isLocalReady() {
+			t.Errorf("missing intermediate dir entry: ok=%v isLocalReady=%v, want true/true", ok, ok && absentEnt.isLocalReady())
+		}
+	})
 }
 
 // TestFlush_PopulatedDirReplacesStaleNonDir covers a directory output whose
@@ -187,7 +283,7 @@ func TestFlush_PopulatedDirReplacesStaleNonDir(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() {
-					if err := hfs.Close(ctx); err != nil {
+					if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
 						t.Errorf("hfs.Close=%v", err)
 					}
 				})
