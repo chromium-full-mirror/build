@@ -88,22 +88,23 @@ func (w *failureSummaryWriter) Write(data []byte) (int, error) {
 
 type cleanupFunc func(*error)
 
-func (c *Command) initLogWriters(ctx context.Context, buildPath *build.Path) (logWriters, cleanupFunc, error) {
-	var writers logWriters
+func (c *Command) initLogWriters(ctx context.Context, buildPath *build.Path) (writers logWriters, _ cleanupFunc, err error) {
 	var dones []cleanupFunc
-	var err error
 	var done cleanupFunc
+	defer func() {
+		if err != nil {
+			var cerr error
+			for _, done := range slices.Backward(dones) {
+				done(&cerr)
+			}
+		}
+	}()
 
 	if fname := c.logFilename(c.failureSummaryFile, ""); fname != "" {
 		writers.failureSummaryWriter = &failureSummaryWriter{
 			filename: fname,
 		}
 	}
-	dones = append(dones, func(errp *error) {
-		if writers.failureSummaryWriter != nil && *errp != nil {
-			fmt.Fprintf(writers.failureSummaryWriter, "error: %v\n", *errp)
-		}
-	})
 
 	writers.failedCommandsWriter, done, err = c.logWriter(ctx, c.failedCommandsFile)
 	if err != nil {
@@ -130,7 +131,7 @@ func (c *Command) initLogWriters(ctx context.Context, buildPath *build.Path) (lo
 	}
 	dones = append(dones, done)
 
-	writers.explainWriter, done, err = c.logWriter(ctx, c.explainFile)
+	writers.explainWriter, done, err = c.asyncLogWriter(ctx, c.explainFile)
 	if err != nil {
 		return writers, nil, err
 	}
@@ -155,9 +156,12 @@ func (c *Command) initLogWriters(ctx context.Context, buildPath *build.Path) (lo
 	}
 	dones = append(dones, done)
 
-	return writers, func(err *error) {
+	return writers, func(errp *error) {
 		for _, done := range slices.Backward(dones) {
-			done(err)
+			done(errp)
+		}
+		if writers.failureSummaryWriter != nil && *errp != nil {
+			fmt.Fprintf(writers.failureSummaryWriter, "error: %v\n", *errp)
 		}
 	}, nil
 }
@@ -278,6 +282,23 @@ func (c *Command) logWriter(ctx context.Context, fname string) (io.Writer, func(
 		if *errp == nil {
 			*errp = cerr
 		}
+	}, nil
+}
+
+// asyncLogWriter is like logWriter, but its writer doesn't wait for the
+// file, so that steps don't wait for each other's lines.
+func (c *Command) asyncLogWriter(ctx context.Context, fname string) (io.Writer, func(errp *error), error) {
+	w, done, err := c.logWriter(ctx, fname)
+	if err != nil || w == nil {
+		return w, done, err
+	}
+	logPath := c.logFilename(fname, "")
+	aw := newAsyncWriter(w, maxPendingLog)
+	return aw, func(errp *error) {
+		if err := aw.Close(); err != nil {
+			clog.Warningf(ctx, "failed to write %s: %v", logPath, err)
+		}
+		done(errp)
 	}, nil
 }
 
