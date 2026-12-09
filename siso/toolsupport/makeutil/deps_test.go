@@ -68,6 +68,14 @@ func TestParseDeps(t *testing.T) {
 			},
 		},
 		{
+			name:     "backslash-cr",
+			depsfile: []byte("foo.o: bar\\\rbaz \\\r"),
+			want: []string{
+				"bar",
+				"baz",
+			},
+		},
+		{
 			name:     "backslashes",
 			depsfile: []byte("foo\\bar.o: baz\\qux\\\n  quux\\corge"),
 			want: []string{

@@ -93,8 +93,11 @@ skipSpaces:
 			i++
 			continue
 		}
-		if s[i] == '\\' && i+2 < len(s) && s[i+1] == '\r' && s[i+2] == '\n' {
-			i += 2
+		if s[i] == '\\' && i+1 < len(s) && s[i+1] == '\r' {
+			i++
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			}
 			continue
 		}
 		switch s[i] {
