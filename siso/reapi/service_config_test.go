@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
@@ -38,18 +39,18 @@ type flakyActionCache struct {
 	rpb.UnimplementedActionCacheServer
 
 	// reply returns the error for attempt n (1-based); nil means success.
-	reply func(n int) error
+	reply func(ctx context.Context, n int) error
 
 	mu       sync.Mutex
 	attempts int
 }
 
-func (f *flakyActionCache) GetActionResult(_ context.Context, _ *rpb.GetActionResultRequest) (*rpb.ActionResult, error) {
+func (f *flakyActionCache) GetActionResult(ctx context.Context, _ *rpb.GetActionResultRequest) (*rpb.ActionResult, error) {
 	f.mu.Lock()
 	f.attempts++
 	n := f.attempts
 	f.mu.Unlock()
-	if err := f.reply(n); err != nil {
+	if err := f.reply(ctx, n); err != nil {
 		return nil, err
 	}
 	return &rpb.ActionResult{ExitCode: 0}, nil
@@ -63,8 +64,9 @@ func (f *flakyActionCache) count() int {
 
 // dialWithServiceConfig serves cache over bufconn and dials it with the real
 // RE API dial options, so the connection carries the production
-// service_config.json and nothing else retries on top of it.
-func dialWithServiceConfig(t *testing.T, cache rpb.ActionCacheServer) rpb.ActionCacheClient {
+// service_config.json and nothing else retries on top of it. It pre-warms
+// the connection to Ready so short client timeouts do not expire during dial.
+func dialWithServiceConfig(t *testing.T, cache rpb.ActionCacheServer, extraOpts ...grpc.DialOption) *grpc.ClientConn {
 	t.Helper()
 
 	lis := bufconn.Listen(1 << 20)
@@ -79,12 +81,19 @@ func dialWithServiceConfig(t *testing.T, cache rpb.ActionCacheServer) rpb.Action
 		}),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
+	dopts = append(dopts, extraOpts...)
 	conn, err := grpc.NewClient("passthrough:///bufnet", dopts...)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	return rpb.NewActionCacheClient(conn)
+	conn.Connect()
+	for s := conn.GetState(); s != connectivity.Ready; s = conn.GetState() {
+		if !conn.WaitForStateChange(t.Context(), s) {
+			t.Fatalf("grpc conn did not reach Ready (state=%v): %v", s, t.Context().Err())
+		}
+	}
+	return conn
 }
 
 // TestServiceConfigRetriesGetActionResult documents what the gRPC method
@@ -130,10 +139,8 @@ func TestServiceConfigRetriesGetActionResult(t *testing.T) {
 		},
 		{
 			// DeadlineExceeded is NOT in retryableStatusCodes, so gRPC gives
-			// up after one attempt. This is why the action cache lookup wraps
-			// the call in its own DeadlineExceeded-only retry: without it a
-			// timed-out probe is reported as a cache miss and the step runs
-			// locally. See build.Cache.GetActionResult.
+			// up after one attempt. Client.GetActionResult handles
+			// DeadlineExceeded retries directly on top of the service config.
 			name:         "DeadlineExceeded",
 			reply:        func(int) error { return status.Error(codes.DeadlineExceeded, "deadline exceeded") },
 			wantAttempts: 1,
@@ -149,8 +156,8 @@ func TestServiceConfigRetriesGetActionResult(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cache := &flakyActionCache{reply: tc.reply}
-			cli := dialWithServiceConfig(t, cache)
+			cache := &flakyActionCache{reply: func(_ context.Context, n int) error { return tc.reply(n) }}
+			cli := rpb.NewActionCacheClient(dialWithServiceConfig(t, cache))
 
 			_, err := cli.GetActionResult(t.Context(), &rpb.GetActionResultRequest{
 				InstanceName: "projects/test/instances/default_instance",

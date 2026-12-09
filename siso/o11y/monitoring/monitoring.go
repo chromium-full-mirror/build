@@ -47,8 +47,8 @@ var (
 	buildLatency metric.Float64Histogram
 	// buildCount is a metric for tracking the number of builds.
 	buildCount metric.Int64Counter
-	// reapiCancellations counts watchdog-triggered cancellations of
-	// REAPI RPCs, tagged by call and reason.
+	// reapiCancellations counts REAPI RPC attempts cut by a watchdog or
+	// retried after hitting their deadline, tagged by call and reason.
 	reapiCancellations metric.Int64Counter
 	// reapiRetryDuration records latency and outcome of a retry that
 	// followed a watchdog cancellation, so the cancel+retry payoff is
@@ -139,7 +139,7 @@ func Setup(ctx context.Context, version string, labels map[string]string) (*Metr
 
 	reapiCancellations, err = meter.Int64Counter(
 		"reapi.cancellations",
-		metric.WithDescription("Watchdog-triggered cancellations of REAPI RPCs (call=which RPC, reason=which watchdog)."),
+		metric.WithDescription("REAPI RPC attempts cut by a watchdog or retried after hitting their deadline (call=which RPC, reason=which watchdog, pre_first_byte_deadline, or deadline)."),
 		metric.WithUnit("{event}"),
 	)
 	if err != nil {
@@ -234,7 +234,8 @@ func NewMetricProvider(ctx context.Context, metricsProject, rbeProject string, e
 
 // RecordCancellation increments the reapi.cancellations counter.
 // call: the RPC (e.g. "bytestream-read", "cache-check").
-// reason: which watchdog fired (e.g. "pre_first_byte", "no_ops").
+// reason: which watchdog fired (e.g. "pre_first_byte", "no_ops"),
+// "pre_first_byte_deadline", or "deadline".
 func RecordCancellation(ctx context.Context, call, reason string) {
 	if reapiCancellations == nil {
 		return
