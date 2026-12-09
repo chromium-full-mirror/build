@@ -27,6 +27,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	pb "go.chromium.org/build/siso/hashfs/proto"
 	"go.chromium.org/build/siso/reapi"
+	"go.chromium.org/build/siso/reapi/retry"
 	"go.chromium.org/build/siso/signals"
 	"go.chromium.org/build/siso/sync/semaphore"
 )
@@ -308,27 +309,31 @@ func (c *flushCommand) flushEntry(ctx context.Context, cacheStore reapi.CacheSto
 
 func (c *flushCommand) flushFile(ctx context.Context, cacheStore reapi.CacheStore, fname string, d digest.Digest, ent *pb.Entry) error {
 	started := time.Now()
-	w, err := os.Create(fname)
-	if err != nil {
-		return err
-	}
 	src := cacheStore.Source(ctx, d, fname)
-	r, err := src.Open(ctx)
+	err := retry.Do(ctx, func() error {
+		r, err := src.Open(ctx)
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		w, err := os.Create(fname)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(w, r)
+		if err != nil {
+			_ = w.Close()
+			_ = os.Remove(fname)
+			return err
+		}
+		err = w.Close()
+		if err != nil {
+			_ = os.Remove(fname)
+			return err
+		}
+		return nil
+	})
 	if err != nil {
-		_ = w.Close()
-		_ = os.Remove(fname)
-		return err
-	}
-	defer r.Close()
-	_, err = io.Copy(w, r)
-	if err != nil {
-		_ = w.Close()
-		_ = os.Remove(fname)
-		return err
-	}
-	err = w.Close()
-	if err != nil {
-		_ = os.Remove(fname)
 		return err
 	}
 	if ent.IsExecutable {
