@@ -1,0 +1,39 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+pool weighted
+  depth = 4
+  resources = memory:100MiB,cpu:4
+
+pool legacy_depth
+  depth = 1
+
+rule heavy
+  command = python3 ../../tools/track.py ../../locks .heavy $label 0.10 $out
+  pool = weighted
+
+rule light
+  command = python3 ../../tools/track.py ../../locks .light $label 10.0 $out 2
+
+rule legacy
+  command = python3 ../../tools/track.py ../../locks .legacy $label 0.05 $out
+  pool = legacy_depth
+
+build h1.out: heavy | ../../tools/track.py
+  label = h1
+  resources = memory:60MiB,cpu:1
+build h2.out: heavy | ../../tools/track.py
+  label = h2
+  resources = memory:60MiB,cpu:1
+build l1.out: light | ../../tools/track.py
+  label = l1
+build l2.out: light | ../../tools/track.py
+  label = l2
+build d1.out: legacy | ../../tools/track.py
+  label = d1
+build d2.out: legacy | ../../tools/track.py
+  label = d2
+build all: phony h1.out h2.out l1.out l2.out d1.out d2.out
+
+build build.ninja: phony

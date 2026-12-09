@@ -336,7 +336,9 @@ func (ch *chunk) countStatement(i int, t statementType) int {
 	return n
 }
 
-// setupInChunk processes var declarations / pool / rule.
+// setupInChunk processes var declarations and rules.
+// Pool statements are evaluated later in setupPoolsInChunk once all chunks
+// have populated variable declarations into ch.scope.
 func (ch *chunk) setupInChunk(ctx context.Context) error {
 	var err error
 	for i := 0; i < len(ch.statements); {
@@ -351,10 +353,7 @@ func (ch *chunk) setupInChunk(ctx context.Context) error {
 			continue
 
 		case statementPool:
-			i, err = ch.parsePool(i, ch.poolArena.new())
-			if err != nil {
-				return err
-			}
+			i = ch.skipStatement(i+1, statementPoolVar)
 			continue
 
 		case statementRule:
@@ -377,6 +376,30 @@ func (ch *chunk) setupInChunk(ctx context.Context) error {
 			continue
 		default:
 			return fmt.Errorf("line:%d bad statement? %s %q", lineno(ch.buf, st.s), st.t, ch.buf[st.s:st.e])
+		}
+	}
+	return nil
+}
+
+// setupPoolsInChunk parses pool statements after all chunks have finished
+// setupInChunk, so pool variable bindings can reference top-level variables
+// declared in earlier chunks.
+func (ch *chunk) setupPoolsInChunk(ctx context.Context) error {
+	var err error
+	for i := 0; i < len(ch.statements); {
+		st := ch.statements[i]
+		switch st.t {
+		case statementPool:
+			i, err = ch.parsePool(ctx, i, ch.poolArena.new())
+			if err != nil {
+				return err
+			}
+		case statementRule:
+			i = ch.skipStatement(i+1, statementRuleVar)
+		case statementBuild:
+			i = ch.skipStatement(i+1, statementBuildVar)
+		default:
+			i++
 		}
 	}
 	return nil
@@ -683,7 +706,7 @@ func freezeBytes(a *bumpArena[byte], src []byte) []byte {
 }
 
 // parsePool parses pool statement at statements[i].
-func (ch *chunk) parsePool(i int, pool *Pool) (int, error) {
+func (ch *chunk) parsePool(ctx context.Context, i int, pool *Pool) (int, error) {
 	st := ch.statements[i]
 	name, err := ch.parseName(st.v, st.e)
 	if err != nil {
@@ -694,20 +717,46 @@ func (ch *chunk) parsePool(i int, pool *Pool) (int, error) {
 	n := ch.countStatement(i, statementPoolVar)
 	poolScope.set(ch.buf, ch.statements[i:i+n])
 	i += n
-	v, ok := poolScope.lookupVar(ch.statements[i-1].pos+1, []byte("depth"))
-	if !ok {
+
+	env := pathEnv{scope: ch.scope, pos: st.pos}
+
+	var depth int
+	var hasDepth bool
+	if v, ok := poolScope.lookupVar(ch.statements[i-1].pos+1, []byte("depth")); ok {
+		v.pos = -1
+		value, err := evaluate(&env, &ch.scratchBuf, v)
+		if err != nil {
+			return 0, fmt.Errorf("line:%d invalid pool depth %q: %w", lineno(ch.buf, st.s), v.v, err)
+		}
+		depth, err = strconv.Atoi(string(value))
+		if err != nil || depth < 0 {
+			return 0, fmt.Errorf("line:%d invalid pool depth %q: %w", lineno(ch.buf, st.s), value, err)
+		}
+		hasDepth = true
+	}
+
+	var res Resources
+	var hasResources bool
+	if rv, ok := poolScope.lookupVar(ch.statements[i-1].pos+1, []byte("resources")); ok {
+		rv.pos = -1
+		rval, err := evaluate(&env, &ch.scratchBuf, rv)
+		if err != nil {
+			return 0, fmt.Errorf("line:%d invalid pool resources %q: %w", lineno(ch.buf, st.s), rv.v, err)
+		}
+		res, err = ParseResources(ctx, string(rval))
+		if err != nil {
+			return 0, fmt.Errorf("line:%d invalid pool resources %q: %w", lineno(ch.buf, st.s), rval, err)
+		}
+		hasResources = true
+	}
+
+	if !hasDepth && !hasResources {
 		return 0, fmt.Errorf("line:%d expect 'depth=' line", lineno(ch.buf, st.s))
-	}
-	value, err := evaluate(ch.scope, &ch.scratchBuf, v)
-	if err != nil {
-		return 0, fmt.Errorf("line:%d invalid pool depth %q: %w", lineno(ch.buf, st.s), v.v, err)
-	}
-	depth, err := strconv.Atoi(string(value))
-	if err != nil || depth < 0 {
-		return 0, fmt.Errorf("line:%d invalid pool depth %q: %w", lineno(ch.buf, st.s), value, err)
 	}
 	pool.name = string(name)
 	pool.depth = depth
+	pool.resources = res
+	pool.hasResources = hasResources
 	ch.state.addPool(pool)
 	return i, nil
 }

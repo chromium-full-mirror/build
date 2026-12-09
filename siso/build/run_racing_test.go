@@ -32,6 +32,7 @@ import (
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/merkletree"
 	"go.chromium.org/build/siso/reapi/reapitest"
+	"go.chromium.org/build/siso/sync/semaphore"
 )
 
 // TestAdoptRacingLocalResultPreservesWeightedDuration checks that a local
@@ -830,7 +831,7 @@ func TestRunRacing_RemoteFailureWithLocalWin(t *testing.T) {
 			// Pre-acquire the single local semaphore slot (Limits.Local = 1) so
 			// the local racer blocks until releaseLocal() is called at the exact
 			// point required by each test case.
-			_, done, err := b.localSema.WaitAcquire(ctx, 1)
+			_, done, err := b.localSema.WaitAcquire(ctx, 1, semaphore.Resources{CPU: 1})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1159,7 +1160,7 @@ func TestRunRacing_RemoteWinsWhileLocalQueuedSkipsLocalInputFlush(t *testing.T) 
 	b := env.newBuilder(t, nil)
 	// Hold the single local slot so the racing local goroutine stays queued
 	// until remote wins and cancels it.
-	_, releaseLocal, err := b.localSema.WaitAcquire(ctx, 1)
+	_, releaseLocal, err := b.localSema.WaitAcquire(ctx, 1, semaphore.Resources{CPU: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1213,7 +1214,7 @@ func TestExecLocal_NonRacingFlushesInputsBeforeSemaphore(t *testing.T) {
 			}
 
 			b := env.newBuilder(t, nil)
-			_, releaseLocal, err := b.localSema.WaitAcquire(ctx, 1)
+			_, releaseLocal, err := b.localSema.WaitAcquire(ctx, 1, semaphore.Resources{CPU: 1})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1271,7 +1272,7 @@ func TestRunRacing_LocalWinsCopiesExecStartAndQueueTime(t *testing.T) {
 	b := env.newBuilder(t, nil)
 
 	// Hold the local slot briefly so QueueTime is deterministically > 0.
-	_, releaseLocal, err := b.localSema.WaitAcquire(ctx, 1)
+	_, releaseLocal, err := b.localSema.WaitAcquire(ctx, 1, semaphore.Resources{CPU: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

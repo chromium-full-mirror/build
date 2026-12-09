@@ -18,6 +18,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
+	"go.chromium.org/build/siso/sync/semaphore"
 )
 
 type fakeGraph struct {
@@ -54,6 +55,10 @@ func (fakeGraph) EnvConfig(ctx context.Context) *EnvConfig { return nil }
 
 func (g fakeGraph) StepLimits(ctx context.Context) map[string]int {
 	return map[string]int{}
+}
+
+func (g fakeGraph) ResourceLimits(ctx context.Context) map[string]semaphore.Resources {
+	return map[string]semaphore.Resources{}
 }
 
 func (g fakeGraph) Binding(key string) string { return "" }

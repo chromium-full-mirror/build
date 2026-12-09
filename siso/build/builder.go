@@ -245,9 +245,10 @@ type Builder struct {
 	scanDepsSema *semaphore.Prioritized
 	scanDeps     *scandeps.ScanDeps
 
-	localSema *semaphore.Prioritized
-	poolSemas map[string]*semaphore.Prioritized
-	localExec localexec.LocalExec
+	localSema     *semaphore.ResourceSemaphore
+	poolSemas     map[string]*semaphore.Prioritized
+	resourcePools map[string]semaphore.Resources
+	localExec     localexec.LocalExec
 
 	rewrapSema *semaphore.Prioritized
 
@@ -444,6 +445,36 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 	if opts.Limits.FastLocal > 0 {
 		fastLocalSema = semaphore.New("fastlocal", opts.Limits.FastLocal)
 	}
+	resourceLimits := graph.ResourceLimits(ctx)
+	if len(resourceLimits) > 1 {
+		return nil, fmt.Errorf("multiple resource-aware pools not supported: %v", slices.Sorted(maps.Keys(resourceLimits)))
+	}
+	localCap := semaphore.Resources{
+		CPU: int64(opts.Limits.Local),
+	}
+	if opts.Limits.LocalMemExplicit {
+		localCap.MemoryBytes = opts.Limits.LocalMemBytes
+	}
+	for _, k := range slices.Sorted(maps.Keys(resourceLimits)) {
+		r := resourceLimits[k]
+		if !opts.Limits.LocalMemExplicit && r.MemoryBytes > 0 {
+			if opts.Limits.LocalMemBytes > 0 {
+				localCap.MemoryBytes = min(opts.Limits.LocalMemBytes, r.MemoryBytes)
+			} else {
+				localCap.MemoryBytes = r.MemoryBytes
+			}
+		}
+		// Keep CPU as an upper bound (min) rather than a bidirectional override
+		// like LocalMemExplicit, matching Ninja's legacy pool-depth semantics
+		// in Build where --local_jobs never raises a pool above its declared limit.
+		if r.CPU > 0 && (localCap.CPU <= 0 || r.CPU < localCap.CPU) {
+			localCap.CPU = r.CPU
+		}
+		logger.Infof("resource pool %s -> memory=%d,cpu=%d", k, r.MemoryBytes, r.CPU)
+	}
+	if len(resourceLimits) > 0 {
+		logger.Infof("limit localexec -> memory=%d,cpu=%d", localCap.MemoryBytes, localCap.CPU)
+	}
 	b := &Builder{
 		jobID:     opts.JobID,
 		id:        opts.ID,
@@ -464,7 +495,8 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 			InputsRequiringClangScandeps: graph.InputsRequiringClangScandeps(ctx),
 			ClangMode:                    graph.ClangScandeps(ctx),
 		}),
-		localSema:          semaphore.NewPrioritized("localexec", opts.Limits.Local),
+		localSema:          semaphore.NewResourceSemaphore("localexec", localCap),
+		resourcePools:      resourceLimits,
 		localExec:          le,
 		rewrapSema:         semaphore.NewPrioritized("rewrap", opts.Limits.REWrap),
 		fastLocalSema:      fastLocalSema,

@@ -1,0 +1,20 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+pool weighted
+  resources = memory:200MiB,cpu:4
+
+rule medium
+  command = python3 ../../tools/track.py ../../override_locks .active $label 10.0 $out 2
+  pool = weighted
+
+build x.out: medium | ../../tools/track.py
+  label = x
+  resources = memory:150MiB,cpu:1
+build y.out: medium | ../../tools/track.py
+  label = y
+  resources = memory:150MiB,cpu:1
+build all: phony x.out y.out
+
+build build.ninja: phony

@@ -25,6 +25,8 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/sync/semaphore"
+	"go.chromium.org/build/siso/toolsupport/ninjautil"
 )
 
 func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
@@ -74,12 +76,25 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 
 	stateMessage := "local exec"
 	var stateMessagePrefix string
-	sema := b.localSema
+	var poolSema *semaphore.Prioritized
+	var req semaphore.Resources
 	pool := step.def.Binding("pool")
 	step.cmd.Console = pool == "console"
-	if s, ok := b.poolSemas[pool]; ok {
-		sema = s
-		stateMessage += " (pool=" + pool + ")"
+	useREWrapper := step.def.Binding("use_remote_exec_wrapper") != ""
+	if !useREWrapper {
+		if s, ok := b.poolSemas[pool]; ok {
+			poolSema = s
+			stateMessage += " (pool=" + pool + ")"
+		} else if _, ok := b.resourcePools[pool]; ok {
+			stateMessage += " (pool=" + pool + ")"
+			var err error
+			req, err = localStepResources(ctx, step)
+			if err != nil {
+				return err
+			}
+		} else {
+			req = semaphore.Resources{CPU: 1}
+		}
 	}
 	phase := stepLocalRun
 	var executor execute.Executor = b.localExec
@@ -121,11 +136,11 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 	}
 	step.enforceDepfileOnlyPromotes = enforceDepfileOnlyPromotes(sandbox, sandboxOption)
 
-	if step.def.Binding("use_remote_exec_wrapper") != "" {
+	if useREWrapper {
 		// no sandbox and no need to file trace for gomacc/rewwapper.
 		stateMessage = "remote exec wrapper"
 		phase = stepREWrapperRun
-		sema = b.rewrapSema
+		poolSema = b.rewrapSema
 	}
 	if phase == stepLocalRun && step.metrics.Fallback {
 		phase = stepFallbackRun
@@ -136,7 +151,7 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 	var started time.Time
 	var dur time.Duration
 	step.setPhase(phase.wait())
-	err := sema.Do(ctx, step.weight, func(ctx context.Context) error {
+	doLocal := func(ctx context.Context) error {
 		acquiredTime := time.Now()
 		if deferPrepare {
 			if err := prepareLocal(ctx); err != nil {
@@ -173,7 +188,13 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 			}
 		}
 		return err
-	})
+	}
+	var err error
+	if poolSema != nil {
+		err = poolSema.Do(ctx, step.weight, doLocal)
+	} else {
+		err = b.localSema.Do(ctx, step.weight, req, doLocal)
+	}
 	if !started.IsZero() && !errors.Is(err, context.Canceled) {
 		logLocalExec := b.logLocalExec
 		if le, ok := executor.(interface {
@@ -575,4 +596,20 @@ command: %q %d
 		clog.Warningf(ctx, "failed to log localexec: %v", err)
 	}
 	return nil
+}
+
+func localStepResources(ctx context.Context, step *Step) (semaphore.Resources, error) {
+	resStr := step.def.Binding("resources")
+	if resStr == "" {
+		return semaphore.Resources{CPU: 1}, nil
+	}
+	r, err := ninjautil.ParseResources(ctx, resStr)
+	if err != nil {
+		return semaphore.Resources{}, fmt.Errorf("invalid resources %q: %w", resStr, err)
+	}
+	cpu := r.CPU
+	if cpu <= 0 {
+		cpu = 1
+	}
+	return semaphore.Resources{MemoryBytes: r.MemoryBytes, CPU: cpu}, nil
 }

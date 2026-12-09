@@ -359,7 +359,13 @@ func (e *Edge) Print(w io.Writer) {
 	e.scope.Print(w)
 	if e.pool != nil && e.pool.Name() != "" {
 		fmt.Fprintf(w, "pool %s\n", e.pool.Name())
-		fmt.Fprintf(w, "  depth = %d\n\n", e.pool.Depth())
+		fmt.Fprintf(w, "  depth = %d\n", e.pool.Depth())
+		if e.pool.HasResources() {
+			if s := e.pool.Resources().String(); s != "" {
+				fmt.Fprintf(w, "  resources = %s\n", s)
+			}
+		}
+		fmt.Fprintf(w, "\n")
 	}
 	fmt.Fprintf(w, "rule %s\n", e.rule.name)
 	for _, rb := range e.rule.bindings {

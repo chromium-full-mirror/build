@@ -9,15 +9,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
+	log "github.com/golang/glog"
+
 	"go.chromium.org/build/siso/mmapfile"
+	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/scandeps"
+	"go.chromium.org/build/siso/sync/semaphore"
 )
 
 var (
@@ -30,12 +36,149 @@ var (
 	phonyRule = &rule{name: "phony"}
 )
 
+// ErrInvalidResources indicates a malformed or out-of-range ninja `resources`
+// specification.
+var ErrInvalidResources = errors.New("invalid resources")
+
+// Resources holds parsed resource capacities or requirements (memory in bytes,
+// CPU threads) from a ninja `resources` variable.
+type Resources struct {
+	MemoryBytes int64
+	CPU         int64
+}
+
+// String formats r in ninja `resources` syntax (implements fmt.Stringer).
+func (r Resources) String() string {
+	var dims []string
+	if r.MemoryBytes > 0 {
+		dims = append(dims, "memory:"+semaphore.FormatMemoryBytes(r.MemoryBytes))
+	}
+	if r.CPU > 0 {
+		dims = append(dims, fmt.Sprintf("cpu:%d", r.CPU))
+	}
+	return strings.Join(dims, ",")
+}
+
+// ParseMemoryBytes parses a positive byte quantity with an optional unit suffix
+// (B, KiB, MiB, GiB, TiB, KB, MB, GB, TB). A bare integer is interpreted as
+// bytes.
+func ParseMemoryBytes(s string) (int64, error) {
+	if s == "" {
+		return 0, fmt.Errorf("%w: empty memory value", ErrInvalidResources)
+	}
+	type suffixUnit struct {
+		suffix string
+		mult   int64
+	}
+	units := []suffixUnit{
+		{"TiB", 1 << 40},
+		{"GiB", 1 << 30},
+		{"MiB", 1 << 20},
+		{"KiB", 1 << 10},
+		{"TB", 1000 * 1000 * 1000 * 1000},
+		{"GB", 1000 * 1000 * 1000},
+		{"MB", 1000 * 1000},
+		{"KB", 1000},
+		{"B", 1},
+	}
+	numStr := s
+	mult := int64(1)
+	for _, u := range units {
+		if trimmed, ok := strings.CutSuffix(s, u.suffix); ok {
+			numStr = trimmed
+			mult = u.mult
+			break
+		}
+	}
+	uval, err := strconv.ParseUint(numStr, 10, 63)
+	if err != nil {
+		return 0, fmt.Errorf("%w: invalid memory value %q: %w", ErrInvalidResources, s, err)
+	}
+	if uval == 0 {
+		return 0, fmt.Errorf("%w: memory must be > 0, got %q", ErrInvalidResources, s)
+	}
+	val := int64(uval)
+	if val > math.MaxInt64/mult {
+		return 0, fmt.Errorf("%w: memory value %q overflows int64", ErrInvalidResources, s)
+	}
+	return val * mult, nil
+}
+
+// ParseResources parses a comma-separated `<dim>:<value>` resource
+// specification with no whitespace. Known dimensions are "memory" (bytes, with
+// optional B/KiB/MiB/GiB/TiB/KB/MB/GB/TB suffix; bare integer = bytes) and
+// "cpu" (positive integer threads). Unknown dimensions with non-negative
+// integer values and an optional ASCII letter unit suffix are ignored with a
+// V(1) log.
+func ParseResources(ctx context.Context, s string) (Resources, error) {
+	if s == "" {
+		return Resources{}, fmt.Errorf("%w: empty resources", ErrInvalidResources)
+	}
+	if strings.ContainsAny(s, " \t\r\n") {
+		return Resources{}, fmt.Errorf("%w: whitespace not allowed in %q", ErrInvalidResources, s)
+	}
+	var res Resources
+	var seenMemory, seenCPU bool
+	for part := range strings.SplitSeq(s, ",") {
+		key, valStr, ok := strings.Cut(part, ":")
+		if !ok || key == "" || valStr == "" {
+			return Resources{}, fmt.Errorf("%w: invalid entry %q in %q", ErrInvalidResources, part, s)
+		}
+		switch key {
+		case "memory":
+			if seenMemory {
+				return Resources{}, fmt.Errorf("%w: duplicate dimension %q in %q", ErrInvalidResources, key, s)
+			}
+			memBytes, err := ParseMemoryBytes(valStr)
+			if err != nil {
+				return Resources{}, fmt.Errorf("resource %q in %q: %w", key, s, err)
+			}
+			res.MemoryBytes = memBytes
+			seenMemory = true
+		case "cpu":
+			if seenCPU {
+				return Resources{}, fmt.Errorf("%w: duplicate dimension %q in %q", ErrInvalidResources, key, s)
+			}
+			uval, err := strconv.ParseUint(valStr, 10, 63)
+			if err != nil {
+				return Resources{}, fmt.Errorf("%w: invalid integer value for %q in %q: %w", ErrInvalidResources, key, s, err)
+			}
+			if uval == 0 {
+				return Resources{}, fmt.Errorf("%w: resource %q must be > 0, got %d in %q", ErrInvalidResources, key, uval, s)
+			}
+			res.CPU = int64(uval)
+			seenCPU = true
+		default:
+			numEnd := 0
+			for numEnd < len(valStr) && valStr[numEnd] >= '0' && valStr[numEnd] <= '9' {
+				numEnd++
+			}
+			if _, err := strconv.ParseUint(valStr[:numEnd], 10, 63); err != nil {
+				return Resources{}, fmt.Errorf("%w: invalid value for %q in %q: %w", ErrInvalidResources, key, s, err)
+			}
+			for i := numEnd; i < len(valStr); i++ {
+				c := valStr[i]
+				if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+					return Resources{}, fmt.Errorf("%w: invalid unit suffix for %q in %q", ErrInvalidResources, key, s)
+				}
+			}
+			if log.V(1) {
+				clog.Infof(ctx, "ignoring unknown resource dimension %q=%s", key, valStr)
+			}
+		}
+	}
+	return res, nil
+}
+
 // A Pool limits the number of concurrently running actions.
 type Pool struct {
 	// Name identifies how this pool is referred to from rules or build statements.
 	name string
 	// Depth is the maximum number of actions allowed to run concurrently.
 	depth int
+	// resources holds weighted resource capacities if declared via `resources = ...`.
+	resources    Resources
+	hasResources bool
 }
 
 // Name returns the pool name.
@@ -46,6 +189,16 @@ func (p *Pool) Name() string {
 // Depth returns the depth of the pool.
 func (p *Pool) Depth() int {
 	return p.depth
+}
+
+// Resources returns the weighted resource capacities of the pool.
+func (p *Pool) Resources() Resources {
+	return p.resources
+}
+
+// HasResources reports whether the pool declared a `resources` specification.
+func (p *Pool) HasResources() bool {
+	return p.hasResources
 }
 
 func newPool(name string, depth int) *Pool {

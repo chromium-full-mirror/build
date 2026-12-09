@@ -7,14 +7,17 @@ package build
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 
+	"go.chromium.org/build/siso/build/metadata/host"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi"
+	"go.chromium.org/build/siso/toolsupport/ninjautil"
 	"go.chromium.org/build/siso/ui"
 )
 
@@ -35,16 +38,27 @@ const (
 // Limits specifies the resource limits used in siso build process.
 // zero limit means default.
 type Limits struct {
-	Step          int
-	Preproc       int
-	ScanDeps      int
-	Local         int
-	FastLocal     int
-	StartLocal    int
-	Remote        int
-	REWrap        int
-	Cache         int
-	TwoPhaseCache int
+	Step     int
+	Preproc  int
+	ScanDeps int
+	Local    int
+	// LocalMemBytes specifies the local execution memory budget in bytes.
+	// When LocalMemExplicit is false, it acts as an upper bound on a
+	// resource-aware pool's declared memory limit.
+	LocalMemBytes int64
+	// LocalMemExplicit reports whether LocalMemBytes was explicitly configured
+	// (for example via SISO_LIMITS=local_mem=...). When true, LocalMemBytes
+	// overrides a resource pool's memory limit in either direction (including
+	// raising it above the pool limit) and applies even without a memory-aware
+	// pool, unlike Local which always clamps downward to match Ninja pool
+	// depth semantics.
+	LocalMemExplicit bool
+	FastLocal        int
+	StartLocal       int
+	Remote           int
+	REWrap           int
+	Cache            int
+	TwoPhaseCache    int
 	// Upload limits the number of CAS upload requests in flight
 	// (reapi.Option.UploadLimit).
 	Upload int
@@ -67,11 +81,12 @@ func DefaultLimits(ctx context.Context) Limits {
 		numCPU := runtime.GOMAXPROCS(0)
 		stepLimit := limitForStep(numCPU)
 		defaultLimits = Limits{
-			Step:      stepLimit,
-			Preproc:   stepLimit,
-			ScanDeps:  scanDepsLimitFactor * numCPU,
-			Local:     numCPU,
-			FastLocal: limitForFastLocal(numCPU),
+			Step:          stepLimit,
+			Preproc:       stepLimit,
+			ScanDeps:      scanDepsLimitFactor * numCPU,
+			Local:         numCPU,
+			LocalMemBytes: limitForLocalMem(ctx),
+			FastLocal:     limitForFastLocal(numCPU),
 			// TODO(crbug.com/429473708): set reasonable default for StartLocal
 			Remote:        limitForRemote(numCPU),
 			REWrap:        limitForREWrapper(ctx, numCPU),
@@ -87,55 +102,69 @@ func DefaultLimits(ctx context.Context) Limits {
 			defaultLimits.Thread = maxThreads
 		}
 		overrides := os.Getenv("SISO_LIMITS")
-		if overrides == "" {
-			return
-		}
-		for ov := range strings.SplitSeq(overrides, ",") {
-			ov = strings.TrimSpace(ov)
-			clog.Infof(ctx, "apply SISO_LIMITS=%s", ov)
-			k, v, ok := strings.Cut(ov, "=")
-			if !ok {
-				clog.Warningf(ctx, "wrong SISO_LIMITS value %q", ov)
-				continue
-			}
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 0 || (n == 0 && k != "fastlocal") {
-				clog.Warningf(ctx, "wrong limits value for %s: %v", k, v)
-				continue
-			}
-			switch k {
-			case "step":
-				defaultLimits.Step = n
-			case "preproc":
-				defaultLimits.Preproc = n
-			case "scandeps":
-				defaultLimits.ScanDeps = n
-			case "local":
-				defaultLimits.Local = n
-			case "fastlocal":
-				defaultLimits.FastLocal = n
-			case "startlocal":
-				defaultLimits.StartLocal = n
-			case "remote":
-				defaultLimits.Remote = n
-			case "rewrap":
-				defaultLimits.REWrap = n
-			case "cache":
-				defaultLimits.Cache = n
-			case "two_phase_cache":
-				defaultLimits.TwoPhaseCache = n
-			case "upload":
-				defaultLimits.Upload = n
-			case "thread":
-				defaultLimits.Thread = n
-			default:
-				clog.Warningf(ctx, "unknown limits name %q", k)
-				continue
-			}
-			ui.Default.PrintLines(ui.SGR(ui.Yellow, fmt.Sprintf("use SISO_LIMITS=%s=%d\n", k, n)))
+		if overrides != "" {
+			applyLimitsOverrides(ctx, &defaultLimits, overrides)
 		}
 	})
 	return defaultLimits
+}
+
+func applyLimitsOverrides(ctx context.Context, limits *Limits, overrides string) {
+	for ov := range strings.SplitSeq(overrides, ",") {
+		ov = strings.TrimSpace(ov)
+		clog.Infof(ctx, "apply SISO_LIMITS=%s", ov)
+		k, v, ok := strings.Cut(ov, "=")
+		if !ok {
+			clog.Warningf(ctx, "wrong SISO_LIMITS value %q", ov)
+			continue
+		}
+		if k == "local_mem" {
+			memBytes, err := ninjautil.ParseMemoryBytes(v)
+			if err != nil {
+				clog.Warningf(ctx, "wrong limits value for %s: %v", k, v)
+				continue
+			}
+			limits.LocalMemBytes = memBytes
+			limits.LocalMemExplicit = true
+			ui.Default.PrintLines(ui.SGR(ui.Yellow, fmt.Sprintf("use SISO_LIMITS=%s=%s\n", k, v)))
+			continue
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || (n == 0 && k != "fastlocal") {
+			clog.Warningf(ctx, "wrong limits value for %s: %v", k, v)
+			continue
+		}
+		switch k {
+		case "step":
+			limits.Step = n
+		case "preproc":
+			limits.Preproc = n
+		case "scandeps":
+			limits.ScanDeps = n
+		case "local":
+			limits.Local = n
+		case "fastlocal":
+			limits.FastLocal = n
+		case "startlocal":
+			limits.StartLocal = n
+		case "remote":
+			limits.Remote = n
+		case "rewrap":
+			limits.REWrap = n
+		case "cache":
+			limits.Cache = n
+		case "two_phase_cache":
+			limits.TwoPhaseCache = n
+		case "upload":
+			limits.Upload = n
+		case "thread":
+			limits.Thread = n
+		default:
+			clog.Warningf(ctx, "unknown limits name %q", k)
+			continue
+		}
+		ui.Default.PrintLines(ui.SGR(ui.Yellow, fmt.Sprintf("use SISO_LIMITS=%s=%d\n", k, n)))
+	}
 }
 
 // UnitTestLimits returns limits used in unit tests.
@@ -161,6 +190,18 @@ func UnitTestLimits(ctx context.Context) Limits {
 // Test should restore the original value after the test.
 func SetDefaultForTest(limits Limits) {
 	defaultLimits = limits
+}
+
+func limitForLocalMem(ctx context.Context) int64 {
+	mem, err := host.MemoryTotal()
+	if err != nil {
+		clog.Warningf(ctx, "failed to detect host memory: %v", err)
+		return 0
+	}
+	if mem > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(mem)
 }
 
 func limitForStep(numCPU int) int {

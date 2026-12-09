@@ -64,6 +64,11 @@ e.g. limit the local/remote concurrencies to 10/100 respectively.
 - `scandeps`: maximum number of concurrent scandeps.
 - `local`: maximum number of concurrent local executions.
       same with `--local_jobs`
+- `local_mem`: explicit memory budget for local execution (for example,
+      `local_mem=64GiB`), accepting a positive integer in bytes with an optional
+      `B`, `KiB`, `MiB`, `GiB`, `TiB`, `KB`, `MB`, `GB`, or `TB` suffix.
+      Overrides a resource-aware pool's declared `memory` limit in either
+      direction.
 - `fastlocal`: maximum number of local executions when local is idle
       even if step is remote executable.
 - `startlocal`: maximum initial steps to run locally

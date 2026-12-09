@@ -1,0 +1,24 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+pool weighted
+  depth = 4
+  resources = memory:100MiB,cpu:4
+
+rule heavy
+  command = python3 ../../tools/track.py ../../mem_locks .active $label 0.15 $out
+  pool = weighted
+
+build a.out: heavy | ../../tools/track.py
+  label = a
+  resources = memory:60MiB
+build b.out: heavy | ../../tools/track.py
+  label = b
+  resources = memory:60MiB
+build c.out: heavy | ../../tools/track.py
+  label = c
+  resources = memory:60MiB
+build all: phony a.out b.out c.out
+
+build build.ninja: phony

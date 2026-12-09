@@ -93,6 +93,21 @@ declare a whole tree as an input or output instead of listing every file. Only
 one step may produce a directory tree, and consumers depend on the whole tree;
 Siso rejects an output produced under another step's directory output.
 
+### resources
+
+`resources = <dim>:<value>,...` (with no whitespace) declares weighted
+local-execution resource capacities on a `pool` and per-action requirements on
+a `rule` or `build`. Siso recognizes `memory` (positive integer bytes with an
+optional `B`, `KiB`, `MiB`, `GiB`, `TiB`, `KB`, `MB`, `GB`, or `TB` suffix) and
+`cpu` (positive integer threads, defaulting to 1 for steps in a resource-aware
+pool). Unknown dimensions with a non-negative integer value and optional ASCII
+letter unit suffix are ignored. At most one pool may declare `memory` or `cpu`
+resources, and non-phony steps assigned to a memory-constrained pool must
+specify a positive `memory` value.
+
+Note that upstream Ninja will error out on seeing this extra binding, whereas
+the Android fork of Ninja parses and ignores it.
+
 ## Concurrent builds for the same build directory
 
   * **Ninja:** Allows multiple build invocations to run for the same build

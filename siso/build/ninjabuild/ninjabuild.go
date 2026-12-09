@@ -31,6 +31,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/sync/semaphore"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
 )
 
@@ -38,6 +39,14 @@ var (
 	errShellPathNotCleanOrLocal = errors.New("shell path must be clean and local")
 	errInvalidShellBasename     = errors.New("shell basename must be 'sh' or 'bash'")
 	errShellNotExecutable       = errors.New("shell must be marked executable")
+
+	// ErrMultipleResourcePools indicates that more than one resource-aware pool
+	// was declared in the ninja manifest.
+	ErrMultipleResourcePools = errors.New("multiple resource-aware pools are not supported")
+
+	// ErrMissingResourceMemory indicates that a step assigned to a
+	// memory-constrained resource pool omitted a positive memory requirement.
+	ErrMissingResourceMemory = errors.New("step in resource pool requires resources with memory>0")
 )
 
 // Graph holds build graph, i.e. all step defs described in build.ninja.
@@ -242,8 +251,91 @@ func Load(ctx context.Context, fname string) (*ninjautil.State, error) {
 	if err := validateDirOutputs(state); err != nil {
 		return nil, err
 	}
+	if err := validatePoolResources(ctx, state); err != nil {
+		return nil, err
+	}
 	clog.Infof(ctx, "load %s %s", fname, time.Since(started))
 	return state, nil
+}
+
+// hasActiveResources reports whether p declares a positive limit on at least
+// one known resource dimension (memory or CPU).
+func hasActiveResources(p *ninjautil.Pool) bool {
+	if p == nil || !p.HasResources() {
+		return false
+	}
+	res := p.Resources()
+	return res.MemoryBytes > 0 || res.CPU > 0
+}
+
+// validatePoolResources enforces that at most one resource-aware pool exists
+// and verifies that every non-phony step in that pool specifies valid resources
+// (memory>0 when the pool constrains memory, positive cpu when given).
+func validatePoolResources(ctx context.Context, state *ninjautil.State) error {
+	var resPools []*ninjautil.Pool
+	for _, p := range state.Pools() {
+		if hasActiveResources(p) {
+			resPools = append(resPools, p)
+		}
+	}
+	if len(resPools) == 0 {
+		return nil
+	}
+	if len(resPools) > 1 {
+		names := make([]string, len(resPools))
+		for i, p := range resPools {
+			names[i] = p.Name()
+		}
+		slices.Sort(names)
+		return fmt.Errorf("%w: %s", ErrMultipleResourcePools, strings.Join(names, ", "))
+	}
+	resPool := resPools[0]
+	poolRes := resPool.Resources()
+	edges := state.Edges()
+
+	validateSlice := func(ctx context.Context, chunk []*ninjautil.Edge) error {
+		for i, edge := range chunk {
+			if i%1024 == 0 && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if edge.Pool() != resPool || edge.IsPhony() {
+				continue
+			}
+			resStr := edge.Binding("resources")
+			if poolRes.MemoryBytes > 0 {
+				if resStr == "" {
+					return fmt.Errorf("step %s in resource pool %q: %w", edge.Outputs()[0].Path(), resPool.Name(), ErrMissingResourceMemory)
+				}
+				res, err := ninjautil.ParseResources(ctx, resStr)
+				if err != nil {
+					return fmt.Errorf("step %s in resource pool %q has invalid resources %q: %w", edge.Outputs()[0].Path(), resPool.Name(), resStr, err)
+				}
+				if res.MemoryBytes <= 0 {
+					return fmt.Errorf("step %s in resource pool %q (got %q): %w", edge.Outputs()[0].Path(), resPool.Name(), resStr, ErrMissingResourceMemory)
+				}
+			} else if resStr != "" {
+				if _, err := ninjautil.ParseResources(ctx, resStr); err != nil {
+					return fmt.Errorf("step %s in resource pool %q has invalid resources %q: %w", edge.Outputs()[0].Path(), resPool.Name(), resStr, err)
+				}
+			}
+		}
+		return nil
+	}
+
+	const minChunkSize = 4096
+	numWorkers := min(runtime.GOMAXPROCS(0), (len(edges)+minChunkSize-1)/minChunkSize)
+	if numWorkers <= 1 {
+		return validateSlice(ctx, edges)
+	}
+	eg, gctx := errgroup.WithContext(ctx)
+	chunkSize := (len(edges) + numWorkers - 1) / numWorkers
+	for start := 0; start < len(edges); start += chunkSize {
+		chunk := edges[start:min(start+chunkSize, len(edges))]
+		eg.Go(func() error {
+			return validateSlice(gctx, chunk)
+		})
+	}
+	return eg.Wait()
 }
 
 // validateDirOutputs rejects a graph where any output is nested under a
@@ -827,14 +919,28 @@ func (g *Graph) EnvConfig(ctx context.Context) *build.EnvConfig {
 	return g.globals.stepConfig.Env
 }
 
-// StepLimits returns a map of maximum number of concurrent steps by pool name.
+// StepLimits returns a map of maximum number of concurrent steps by pool name
+// for legacy depth-only pools.
 func (g *Graph) StepLimits(ctx context.Context) map[string]int {
 	m := make(map[string]int)
 	for k, v := range g.globals.nstate.Pools() {
-		if v == nil || v.Depth() == 0 {
+		if v == nil || v.Depth() == 0 || hasActiveResources(v) {
 			continue
 		}
 		m[k] = v.Depth()
+	}
+	return m
+}
+
+// ResourceLimits returns a map of weighted resource limits by pool name.
+func (g *Graph) ResourceLimits(ctx context.Context) map[string]semaphore.Resources {
+	m := make(map[string]semaphore.Resources)
+	for k, v := range g.globals.nstate.Pools() {
+		if !hasActiveResources(v) {
+			continue
+		}
+		res := v.Resources()
+		m[k] = semaphore.Resources{MemoryBytes: res.MemoryBytes, CPU: res.CPU}
 	}
 	return m
 }

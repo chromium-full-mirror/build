@@ -26,6 +26,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/sync/semaphore"
 	"go.chromium.org/build/siso/ui"
 )
 
@@ -94,8 +95,11 @@ type Graph interface {
 	EnvConfig(context.Context) *EnvConfig
 
 	// StepLimits returns a map of maximum number of concurrent
-	// steps by pool name.
+	// steps by pool name for legacy depth-only pools.
 	StepLimits(context.Context) map[string]int
+
+	// ResourceLimits returns a map of weighted resource limits by pool name.
+	ResourceLimits(context.Context) map[string]semaphore.Resources
 
 	// Binding returns top-level binding
 	Binding(name string) string

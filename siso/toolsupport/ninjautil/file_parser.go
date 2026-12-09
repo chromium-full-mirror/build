@@ -198,6 +198,17 @@ func (p *fileParser) parseContent(ctx context.Context) error {
 		return err
 	}
 
+	if p.full.npool > 0 {
+		t = time.Now()
+		err = p.setupPools(ctx)
+		if log.V(1) {
+			clog.Infof(ctx, "setup pools %s %v: %s", p.fname, err, time.Since(t))
+		}
+		if err != nil {
+			return err
+		}
+	}
+
 	t = time.Now()
 	err = p.buildGraph(ctx)
 	if log.V(1) {
@@ -288,7 +299,7 @@ func (p *fileParser) alloc(ctx context.Context) {
 	}
 }
 
-// setup prepares binding scopes (var, pool, rule).
+// setup prepares binding scopes (var, rule).
 func (p *fileParser) setup(ctx context.Context) error {
 	defer trace.StartRegion(ctx, "ninja.setup").End()
 	var eg errgroup.Group
@@ -302,6 +313,22 @@ func (p *fileParser) setup(ctx context.Context) error {
 		})
 	}
 	return eg.Wait()
+}
+
+// setupPools evaluates pool statements after setup has populated all variable
+// bindings across chunks into p.scope, before buildGraph looks up pools.
+func (p *fileParser) setupPools(ctx context.Context) error {
+	defer trace.StartRegion(ctx, "ninja.setupPools").End()
+	for i := range p.chunks {
+		ch := &p.chunks[i]
+		if ch.npool == 0 {
+			continue
+		}
+		if err := ch.setupPoolsInChunk(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // buildGraph parses build statements and rule bindings concurrently.
