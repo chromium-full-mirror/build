@@ -71,10 +71,8 @@ func TestBuild_CycleCheckSiblingOutput(t *testing.T) {
 	if !ok {
 		t.Fatalf("ninja %v; want %T", err, build.DependencyCycleError{})
 	}
-	// scheduleTarget currently records only the cycle start target
-	// on unwind, matching TestBuild_CycleCheck.
 	want := build.DependencyCycleError{
-		Targets: []string{"b", "b"},
+		Targets: []string{"b", "x", "b"},
 	}
 	if diff := cmp.Diff(want, cycleErr); diff != "" {
 		t.Errorf("diff (-want +got):\n%s", diff)

@@ -719,10 +719,8 @@ func TestSchedule_DuplicateStep(t *testing.T) {
 		if !ok {
 			t.Fatalf("schedule err = %v; want %T", err, DependencyCycleError{})
 		}
-		// scheduleTarget currently records only the cycle start target
-		// on unwind, matching TestBuild_CycleCheck.
 		want := DependencyCycleError{
-			Targets: []string{"p2", "p2"},
+			Targets: []string{"p2", "x", "p2"},
 		}
 		if diff := cmp.Diff(want, cycleErr); diff != "" {
 			t.Errorf("DependencyCycleError diff (-want +got):\n%s", diff)
@@ -761,4 +759,130 @@ func TestSchedule_DuplicateStep(t *testing.T) {
 			t.Errorf("len(waits[gen.stamp]) = %d; want 0", len(sched.plan.waits[tGen]))
 		}
 	})
+}
+
+// TestSchedule_DependencyCycle verifies that schedule reports the full cycle
+// in dependency order without including non-cycle ancestors.
+func TestSchedule_DependencyCycle(t *testing.T) {
+	const (
+		tAll Target = iota
+		tA
+		tB
+		tC
+		tX
+		tY
+	)
+	paths := []string{
+		tAll: "out/siso/all",
+		tA:   "out/siso/a",
+		tB:   "out/siso/b",
+		tC:   "out/siso/c",
+		tX:   "out/siso/x",
+		tY:   "out/siso/y",
+	}
+
+	makeEdge := func(outs []Target, ins ...Target) *Edge {
+		return &Edge{
+			StepDef: fakeStepDef{actionName: "touch"},
+			Outputs: outs,
+			Inputs:  ins,
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		root        string
+		buildEdges  func() map[Target]*Edge
+		wantTargets []string
+	}{
+		{
+			name: "self",
+			root: "all",
+			buildEdges: func() map[Target]*Edge {
+				return map[Target]*Edge{
+					tAll: makeEdge([]Target{tAll}, tA),
+					tA:   makeEdge([]Target{tA}, tA),
+				}
+			},
+			wantTargets: []string{"a", "a"},
+		},
+		{
+			name: "multi_hop",
+			root: "all",
+			buildEdges: func() map[Target]*Edge {
+				return map[Target]*Edge{
+					tAll: makeEdge([]Target{tAll}, tA),
+					tA:   makeEdge([]Target{tA}, tB),
+					tB:   makeEdge([]Target{tB}, tC),
+					tC:   makeEdge([]Target{tC}, tA),
+				}
+			},
+			wantTargets: []string{"a", "b", "c", "a"},
+		},
+		{
+			name: "root_cycle",
+			root: "a",
+			buildEdges: func() map[Target]*Edge {
+				return map[Target]*Edge{
+					tA: makeEdge([]Target{tA}, tB),
+					tB: makeEdge([]Target{tB}, tA),
+				}
+			},
+			wantTargets: []string{"a", "b", "a"},
+		},
+		{
+			name: "sibling_direct",
+			root: "all",
+			buildEdges: func() map[Target]*Edge {
+				ab := makeEdge([]Target{tA, tB}, tB)
+				return map[Target]*Edge{
+					tAll: makeEdge([]Target{tAll}, tA),
+					tA:   ab,
+					tB:   ab,
+				}
+			},
+			wantTargets: []string{"b", "b"},
+		},
+		{
+			name: "sibling_multi_hop",
+			root: "all",
+			buildEdges: func() map[Target]*Edge {
+				ab := makeEdge([]Target{tA, tB}, tX)
+				return map[Target]*Edge{
+					tAll: makeEdge([]Target{tAll}, tA),
+					tA:   ab,
+					tB:   ab,
+					tX:   makeEdge([]Target{tX}, tY),
+					tY:   makeEdge([]Target{tY}, tB),
+				}
+			},
+			wantTargets: []string{"b", "x", "y", "b"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			// Build the graph and scheduler for this cycle case.
+			g := &scheduleTestGraph{
+				paths:   paths,
+				edges:   tc.buildEdges(),
+				visited: make(map[*Edge]bool),
+			}
+			sched := newScheduler(ctx, schedulerOption{
+				NumTargets: g.NumTargets(),
+				Path:       NewPath(t.TempDir(), "out/siso"),
+			})
+
+			// Run schedule and check the reported DependencyCycleError.
+			err := schedule(ctx, sched, g, tc.root)
+			cycleErr, ok := errors.AsType[DependencyCycleError](err)
+			if !ok {
+				t.Fatalf("schedule err = %v; want %T", err, DependencyCycleError{})
+			}
+			want := DependencyCycleError{Targets: tc.wantTargets}
+			if diff := cmp.Diff(want, cycleErr); diff != "" {
+				t.Errorf("DependencyCycleError diff (-want +got):\n%s", diff)
+			}
+		})
+	}
 }

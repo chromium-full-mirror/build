@@ -453,6 +453,20 @@ func (d DependencyCycleError) Error() string {
 	return fmt.Sprintf("dependency cycle: %s", strings.Join(d.Targets, " -> "))
 }
 
+// cycleUnwindError tracks a dependency cycle while unwinding scheduleTarget.
+// scheduleTarget converts it to DependencyCycleError once unwinding reaches end.
+type cycleUnwindError struct {
+	targets []string
+	// end is the visiting target on the call stack where the cycle closes.
+	// For a sibling-output cycle, end is the visiting sibling rather than the
+	// input target that detected the cycle.
+	end Target
+}
+
+func (e cycleUnwindError) Error() string {
+	return DependencyCycleError{Targets: e.targets}.Error()
+}
+
 // scheduleTarget schedules a build plan for target, which is required to next StepDef, from graph into sched.
 // It also returns validationQueue updated while scheduling.
 func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target Target, next StepDef, ignore bool, validationQueue []Target) ([]Target, error) {
@@ -478,8 +492,9 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 			targets[target].scan = scanStateDone
 		}()
 	case scanStateVisiting:
-		return validationQueue, DependencyCycleError{
-			Targets: []string{sched.path.MaybeToRelative(ctx, string(targetPath(ctx, graph, target)))},
+		return validationQueue, cycleUnwindError{
+			targets: []string{sched.path.MaybeToRelative(ctx, string(targetPath(ctx, graph, target)))},
+			end:     target,
 		}
 	case scanStateIgnored:
 		if ignore {
@@ -528,8 +543,9 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 			for _, out := range newEdge.Outputs {
 				if out != target && targets[out].scan == scanStateVisiting {
 					// The step needs its own output.
-					return validationQueue, DependencyCycleError{
-						Targets: []string{sched.path.MaybeToRelative(ctx, string(targetPath(ctx, graph, target)))},
+					return validationQueue, cycleUnwindError{
+						targets: []string{sched.path.MaybeToRelative(ctx, string(targetPath(ctx, graph, target)))},
+						end:     out,
 					}
 				}
 			}
@@ -668,12 +684,21 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 			}
 			validationQueue, err = scheduleTarget(ctx, sched, graph, in, next, inIgnore, validationQueue)
 			if err != nil {
-				if cycleErr, ok := errors.AsType[DependencyCycleError](err); ok {
-					if len(cycleErr.Targets) <= 1 || cycleErr.Targets[0] != cycleErr.Targets[len(cycleErr.Targets)-1] {
-						cur := sched.path.MaybeToRelative(ctx, string(targetPath(ctx, graph, in)))
-						cycleErr.Targets = append(cycleErr.Targets, cur)
+				if unwindErr, ok := errors.AsType[cycleUnwindError](err); ok {
+					if target == unwindErr.end {
+						// Close the loop with the cycle's entry target and reverse
+						// from unwind order into dependency order (A -> B means A
+						// depends on B), matching Ninja.
+						unwindErr.targets = append(unwindErr.targets, unwindErr.targets[0])
+						slices.Reverse(unwindErr.targets)
+						return validationQueue, DependencyCycleError{Targets: unwindErr.targets}
 					}
-					return validationQueue, cycleErr
+					cur := sched.path.MaybeToRelative(ctx, string(targetPath(ctx, graph, target)))
+					unwindErr.targets = append(unwindErr.targets, cur)
+					return validationQueue, unwindErr
+				}
+				if _, ok := errors.AsType[DependencyCycleError](err); ok {
+					return validationQueue, err
 				}
 				if missingErr, ok := errors.AsType[MissingSourceError](err); ok {
 					cur := sched.path.MaybeToRelative(ctx, string(targetPath(ctx, graph, in)))
