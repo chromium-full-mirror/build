@@ -1,6 +1,6 @@
 module go.chromium.org/build/kajiya
 
-go 1.27.4
+go 1.27.5
 
 require (
 	cloud.google.com/go/longrunning v1.2.0

@@ -1,6 +1,6 @@
 module go.chromium.org/build/hashigo
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/twmb/murmur3 v1.1.8
