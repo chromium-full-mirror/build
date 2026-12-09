@@ -1690,7 +1690,7 @@ func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
 			if pent.ModTime.Equal(ent.ModTime) {
 				continue
 			}
-			if pent.Entry == nil || ent.Entry == nil {
+			if pent.Entry == nil || ent.Entry == nil || pent.Entry.Data.IsZero() || ent.Entry.Data.IsZero() {
 				continue
 			}
 			d := ent.Entry.Data.Digest()

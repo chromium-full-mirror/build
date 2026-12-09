@@ -842,6 +842,7 @@ func TestRecordOutputsFromLocal_RestatMismatchWarning(t *testing.T) {
 		restatContent         bool
 		restatContentDisabled bool
 		skipWrite             bool
+		isDir                 bool
 		wantChanged           bool
 		wantWarning           string
 	}{
@@ -884,6 +885,13 @@ func TestRecordOutputsFromLocal_RestatMismatchWarning(t *testing.T) {
 			skipWrite:             true,
 			wantChanged:           false,
 		},
+		{
+			// Directory entries carry zero digest.Data and must not be reported
+			// as empty files when their mtime changes.
+			name:        "dir_output_does_not_warn_empty_file",
+			isDir:       true,
+			wantChanged: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -900,30 +908,38 @@ func TestRecordOutputsFromLocal_RestatMismatchWarning(t *testing.T) {
 			}
 
 			outRel := path.Path("out/Default/foo.stamp")
+			if tc.isDir {
+				outRel = path.Path("out/Default/Foo.framework")
+			}
 			outAbs := filepath.Join(dir, filepath.FromSlash(string(outRel)))
-			if err := os.MkdirAll(filepath.Dir(outAbs), 0755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(outAbs, []byte(tc.content), 0644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chtimes(outAbs, time.Time{}, preTime); err != nil {
-				t.Fatal(err)
-			}
-			preData := blob.FromBytes(digest.SHA256, string(outRel), []byte(tc.content))
-			err = hfs.Update(ctx, dir, []hashfs.UpdateEntry{{
-				Name: outRel,
-				Entry: &merkletree.Entry{
-					Name: outRel,
-					Data: preData,
-				},
-				Mode:        0644,
+			preEntry := hashfs.UpdateEntry{
+				Name:        outRel,
 				ModTime:     preTime,
 				UpdatedTime: preTime,
 				CmdHash:     []byte("prev-cmd"),
 				IsLocal:     true,
-			}})
-			if err != nil {
+			}
+			if tc.isDir {
+				if err := os.MkdirAll(outAbs, 0755); err != nil {
+					t.Fatal(err)
+				}
+				preEntry.Entry = &merkletree.Entry{Name: outRel}
+				preEntry.Mode = fs.ModeDir | 0755
+			} else {
+				if err := os.MkdirAll(filepath.Dir(outAbs), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(outAbs, []byte(tc.content), 0644); err != nil {
+					t.Fatal(err)
+				}
+				preData := blob.FromBytes(digest.SHA256, string(outRel), []byte(tc.content))
+				preEntry.Entry = &merkletree.Entry{Name: outRel, Data: preData}
+				preEntry.Mode = 0644
+			}
+			if err := os.Chtimes(outAbs, time.Time{}, preTime); err != nil {
+				t.Fatal(err)
+			}
+			if err := hfs.Update(ctx, dir, []hashfs.UpdateEntry{preEntry}); err != nil {
 				t.Fatal(err)
 			}
 
@@ -942,7 +958,11 @@ func TestRecordOutputsFromLocal_RestatMismatchWarning(t *testing.T) {
 			c.RecordPreOutputs(ctx)
 
 			if !tc.skipWrite {
-				if err := os.WriteFile(outAbs, []byte(tc.content), 0644); err != nil {
+				if tc.isDir {
+					if err := os.Chtimes(outAbs, time.Time{}, now); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(outAbs, []byte(tc.content), 0644); err != nil {
 					t.Fatal(err)
 				}
 			}
