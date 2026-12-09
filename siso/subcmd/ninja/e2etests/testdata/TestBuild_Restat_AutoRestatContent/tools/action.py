@@ -13,19 +13,21 @@ def main():
   parser.add_argument("inputs", nargs="*")
   options = parser.parse_args()
 
-  data = ""
+  data = b""
   for input_path in options.inputs:
-    with open(input_path) as f:
+    with open(input_path, "rb") as f:
       data += f.read()
 
   if os.path.exists(options.output):
-    with open(options.output) as f:
+    with open(options.output, "rb") as f:
       current = f.read()
 
     if data == current:
       return 0
 
-  with open(options.output, "w") as f:
+  # Binary mode keeps line endings verbatim on Windows so local output bytes
+  # match fake remote execution.
+  with open(options.output, "wb") as f:
     f.write(data)
   return 0
 

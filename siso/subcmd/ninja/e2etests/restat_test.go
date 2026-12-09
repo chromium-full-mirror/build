@@ -541,8 +541,8 @@ func TestBuild_Restat_RestatContent(t *testing.T) {
 }
 
 // Test the auto-restat-content experiment: restat=1 is treated as
-// restat_content for remotely produced outputs, unless restat_content=false
-// is set explicitly.
+// restat_content for both remote and local outputs, unless
+// restat_content=false is set explicitly.
 func TestBuild_Restat_AutoRestatContent(t *testing.T) {
 	if !runInSubProcess(t) {
 		return
@@ -681,6 +681,151 @@ func TestBuild_Restat_AutoRestatContent(t *testing.T) {
 	_, outs = runNinja(t)
 	if want := []string{"bar.out", "foo.out"}; !slices.Equal(outs, want) {
 		t.Errorf("experiment on, modified: ran %q; want %q", outs, want)
+	}
+}
+
+// TestBuild_Restat_LocalRestatContent_BwoB verifies that when a previous BwoB
+// remote build left outputs absent from local disk, a subsequent local run
+// (such as a winning local racer or local fallback) that rewrites identical
+// content with a fresh mtime still skips downstream steps under
+// auto-restat-content, restores disk mtime, and keeps the next build a no-op.
+func TestBuild_Restat_LocalRestatContent_BwoB(t *testing.T) {
+	if !runInSubProcess(t) {
+		return
+	}
+	ctx := t.Context()
+	dir := tempDir(t)
+
+	fakere := &reapitest.Fake{
+		ExecuteFunc: func(fakere *reapitest.Fake, action *rpb.Action) (*rpb.ActionResult, error) {
+			cmd := &rpb.Command{}
+			if err := fakere.FetchProto(ctx, action.CommandDigest, cmd); err != nil {
+				return nil, err
+			}
+			tree := reapitest.InputTree{CAS: fakere.CAS, Root: action.InputRootDigest}
+			var output string
+			var data []byte
+			for _, arg := range cmd.Arguments[2:] {
+				if out, ok := strings.CutPrefix(arg, "--output="); ok {
+					output = out
+					continue
+				}
+				fn, err := tree.LookupFileNode(ctx, filepath.ToSlash(filepath.Join(cmd.WorkingDirectory, arg)))
+				if err != nil {
+					return nil, err
+				}
+				if fn.Digest.SizeBytes == 0 {
+					continue
+				}
+				buf, err := fakere.Fetch(ctx, fn.Digest)
+				if err != nil {
+					return nil, err
+				}
+				data = append(data, buf...)
+			}
+			d, err := fakere.Put(ctx, data)
+			if err != nil {
+				return nil, err
+			}
+			return &rpb.ActionResult{
+				OutputFiles: []*rpb.OutputFile{{Path: output, Digest: d}},
+			}, nil
+		},
+	}
+
+	var ds build.DataSource
+	defer func() {
+		if err := ds.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	ds.Client = reapitest.New(ctx, t, fakere)
+	ds.Cache = ds.Client.CacheStore()
+
+	runNinja := func(t *testing.T, reExec bool) (build.Stats, []string) {
+		t.Helper()
+		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
+			StateFile:   ".siso_fs_state",
+			DataSource:  ds,
+			OutputLocal: func(context.Context, string) bool { return false },
+		})
+		defer cleanup()
+		if reExec {
+			opt.REAPIClient = ds.Client
+		}
+		var metricsBuffer syncBuffer
+		opt.MetricsJSONWriter = &metricsBuffer
+
+		stats, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var outs []string
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		for dec.More() {
+			var m build.StepMetric
+			if err := dec.Decode(&m); err != nil {
+				t.Errorf("decode %v", err)
+			}
+			if m.StepID == "" {
+				continue
+			}
+			if m.Err {
+				t.Errorf("%s err=%t; want false", m.Output(), m.Err)
+			}
+			outs = append(outs, filepath.Base(m.Output()))
+		}
+		sort.Strings(outs)
+		return stats, outs
+	}
+
+	t.Cleanup(func() { build.SetExperimentForTest("") })
+	build.SetExperimentForTest("auto-restat-content")
+
+	setupFiles(t, dir, "TestBuild_Restat_AutoRestatContent", nil)
+	t.Logf("-- first build: remote BwoB (outputs absent from local disk)")
+	stats, outs := runNinja(t, true)
+	if want := []string{"bar.out", "baz.out", "foo.out", "qux.out"}; !slices.Equal(outs, want) {
+		t.Fatalf("first build ran %q; want %q", outs, want)
+	}
+	if stats.Remote+stats.CacheHit != 4 {
+		t.Fatalf("remote=%d cache_hit=%d; want 4 remote steps", stats.Remote, stats.CacheHit)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out/siso/foo.out")); !os.IsNotExist(err) {
+		t.Fatalf("foo.out exists on disk after BwoB build; err=%v", err)
+	}
+
+	st, err := hashfs.Load(ctx, hashfs.Option{StateFile: filepath.Join(dir, "out/siso/.siso_fs_state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fooPath := filepath.ToSlash(filepath.Join(dir, "out/siso/foo.out"))
+	build1FooMtime := hashfs.StateMap(digest.SHA256, st)[fooPath].GetId().GetModTime()
+
+	t.Logf("-- second build: local execution rewrites absent foo.out and baz.out with same content")
+	touchFile(t, dir, "base/foo.in")
+	touchFile(t, dir, "base/baz.in")
+	stats, outs = runNinja(t, false)
+	// foo.out matches pre-output content -> bar.out is skipped.
+	// baz.out opts out with restat_content = false -> qux.out runs.
+	if want := []string{"baz.out", "foo.out", "qux.out"}; !slices.Equal(outs, want) {
+		t.Errorf("second build ran %q; want %q", outs, want)
+	}
+	if stats.Local != 3 {
+		t.Errorf("second build local=%d; want 3", stats.Local)
+	}
+	lfi, err := os.Lstat(filepath.Join(dir, "out/siso/foo.out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lfi.ModTime().UnixNano(); got != build1FooMtime {
+		t.Errorf("foo.out disk mtime=%d; want %d (restored to build 1 mtime)", got, build1FooMtime)
+	}
+
+	t.Logf("-- third build: confirm no-op after state reload")
+	stats, outs = runNinja(t, false)
+	if len(outs) != 0 || stats.Local != 0 || stats.Remote != 0 {
+		t.Errorf("third build ran %q (local=%d remote=%d); want 0 steps", outs, stats.Local, stats.Remote)
 	}
 }
 

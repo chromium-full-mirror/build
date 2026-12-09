@@ -1498,10 +1498,11 @@ func (c *Cmd) computeOutputEntries(entries []hashfs.UpdateEntry, updatedTime tim
 		ent.UpdatedTime = updatedTime
 		pent := pre[ent.Name]
 		switch {
-		case c.Restat && ent.IsLocal:
-			ent.IsChanged = !pent.ModTime.Equal(ent.ModTime)
-
 		case c.RestatContent:
+			if c.Restat && ent.Entry == nil && unchangedLocalMtime(ent, pent) {
+				ent.IsChanged = false
+				break
+			}
 			ent.IsChanged = true
 			if pent.Entry != nil && !pent.Entry.Data.IsZero() && ent.Entry != nil && !ent.Entry.Data.IsZero() {
 				ent.IsChanged = pent.Entry.Data.Digest() != ent.Entry.Data.Digest()
@@ -1511,6 +1512,8 @@ func (c *Cmd) computeOutputEntries(entries []hashfs.UpdateEntry, updatedTime tim
 			} else {
 				ent.ModTime = pent.ModTime
 			}
+		case c.Restat && ent.IsLocal:
+			ent.IsChanged = !pent.ModTime.Equal(ent.ModTime)
 		default:
 			ent.ModTime = updatedTime
 			ent.IsChanged = true
@@ -1518,6 +1521,72 @@ func (c *Cmd) computeOutputEntries(entries []hashfs.UpdateEntry, updatedTime tim
 		ret = append(ret, ent)
 	}
 	return ret
+}
+
+// unchangedLocalMtime reports whether a local regular file output appears
+// untouched since RecordPreOutputs based on matching local mtime and byte
+// size. Non-regular outputs (such as directories, whose own mtime ignores
+// nested edits) return false so RestatContent treats them conservatively as
+// changed, matching remote execution.
+func unchangedLocalMtime(ent, pent hashfs.UpdateEntry) bool {
+	if !ent.IsLocal || !pent.IsLocal || pent.ModTime.IsZero() || !pent.ModTime.Equal(ent.ModTime) {
+		return false
+	}
+	if !ent.Mode.IsRegular() || !pent.Mode.IsRegular() {
+		return false
+	}
+	if pent.Entry != nil && !pent.Entry.Data.IsZero() {
+		return ent.Size == pent.Entry.Data.Digest().SizeBytes
+	}
+	return ent.Size == pent.Size
+}
+
+// populateLocalRestatContentEntries computes digests for local outputs that
+// may match their pre-execution content under RestatContent. Outputs with no
+// pre-output, unchanged local mtime (when Restat is set), non-regular mode,
+// or a different byte size are skipped without hashing.
+func (c *Cmd) populateLocalRestatContentEntries(ctx context.Context, entries []hashfs.UpdateEntry) {
+	if !c.RestatContent || len(c.preOutputEntries) == 0 || ctx.Err() != nil {
+		return
+	}
+	pre := make(map[path.Path]hashfs.UpdateEntry, len(c.preOutputEntries))
+	for _, ent := range c.preOutputEntries {
+		pre[ent.Name] = ent
+	}
+	var candidates []path.Path
+	idxByName := make(map[path.Path]int)
+	for i, ent := range entries {
+		if !ent.IsLocal || !ent.Mode.IsRegular() || ent.Entry != nil {
+			continue
+		}
+		pent, ok := pre[ent.Name]
+		if !ok || pent.Entry == nil || pent.Entry.Data.IsZero() {
+			continue
+		}
+		if ent.Size != pent.Entry.Data.Digest().SizeBytes {
+			continue
+		}
+		if c.Restat && unchangedLocalMtime(ent, pent) {
+			continue
+		}
+		candidates = append(candidates, ent.Name)
+		idxByName[ent.Name] = i
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	ments, err := c.HashFS.Entries(ctx, c.WorkspaceRoot, candidates)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			clog.Warningf(ctx, "restat_content: failed to compute local output digests: %v", err)
+		}
+		return
+	}
+	for i := range ments {
+		if idx, ok := idxByName[ments[i].Name]; ok {
+			entries[idx].Entry = &ments[i]
+		}
+	}
 }
 
 // RecordOutputsFromLocal records cmd's outputs from local disk in hashfs.
@@ -1550,6 +1619,7 @@ func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
 			return 0
 		})
 		entries := c.HashFS.RetrieveUpdateEntriesFromLocal(ctx, c.WorkspaceRoot, additionalOutputs)
+		c.populateLocalRestatContentEntries(ctx, entries)
 		additionalEntries = c.computeOutputEntries(entries, now, nil)
 	}
 	outs := make([]path.Path, 0, len(c.outfiles))
@@ -1566,11 +1636,26 @@ func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
 		return 0
 	})
 	entries := c.HashFS.RetrieveUpdateEntriesFromLocal(ctx, c.WorkspaceRoot, outs)
+	c.populateLocalRestatContentEntries(ctx, entries)
+	var diskMtimes map[path.Path]time.Time
+	if c.RestatContent && len(c.preOutputEntries) > 0 {
+		diskMtimes = make(map[path.Path]time.Time, len(entries))
+		for _, ent := range entries {
+			diskMtimes[ent.Name] = ent.ModTime
+		}
+	}
 	entries = c.computeOutputEntries(entries, now, c.CmdHash)
 	entries = append(entries, additionalEntries...)
 	err := c.HashFS.Update(ctx, c.WorkspaceRoot, entries)
 	if err != nil {
 		return fmt.Errorf("failed to update hashfs from local: %w", err)
+	}
+	for _, ent := range entries {
+		if !ent.IsChanged && ent.Entry != nil && !ent.Entry.Data.IsZero() {
+			if origMtime, ok := diskMtimes[ent.Name]; ok && !origMtime.Equal(ent.ModTime) {
+				clog.Infof(ctx, "restat_content: local output mtime restored %q %s %s->%s", ent.Name, ent.Entry.Data.Digest(), origMtime, ent.ModTime)
+			}
+		}
 	}
 	outputs := make(map[path.Path]hashfs.UpdateEntry)
 	for _, ent := range entries {
@@ -1589,10 +1674,9 @@ func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
 	}
 	// Log warnings when a local restat step updates mtime without changing
 	// content, which would differ in an mtime-less / restat_content build.
-	// Skip when restat_content is explicitly disabled, since those steps are
-	// already opted out of content-based restat.
+	// Skip when restat_content is enabled or explicitly disabled.
 	// TODO: remove when mtime-based build is deprecated.
-	if (c.Restat || c.RestatContent) && !c.RestatContentDisabled {
+	if c.Restat && !c.RestatContent && !c.RestatContentDisabled && len(c.preOutputEntries) > 0 {
 		pre := make(map[path.Path]hashfs.UpdateEntry)
 		for _, ent := range c.preOutputEntries {
 			pre[ent.Name] = ent
@@ -1615,16 +1699,6 @@ func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
 			}
 			if d.SizeBytes == 0 {
 				clog.Warningf(ctx, "restat: empty file %q %s->%s", ent.Name, pent.ModTime, ent.ModTime)
-				continue
-			}
-			if c.RestatContent {
-				// Locally written outputs use mtime for restat even
-				// when restat_content is set (computeOutputEntries
-				// checks Restat && IsLocal first). The output is
-				// considered changed here, but would be considered
-				// unchanged if the step had run remotely, so the
-				// results diverge between local and remote execution.
-				clog.Warningf(ctx, "restat_content: local output mtime updated but content unchanged %q %s %s->%s", ent.Name, d, pent.ModTime, ent.ModTime)
 				continue
 			}
 			clog.Warningf(ctx, "restat: changed but not modified %q %s %s->%s", ent.Name, d, pent.ModTime, ent.ModTime)

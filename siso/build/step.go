@@ -747,7 +747,6 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 // An explicit restat_content binding (in the Ninja rule/edge or the Starlark
 // step config) always wins. Otherwise, with the auto-restat-content
 // experiment, restat=true is treated as restat_content.
-// Outputs written locally still restat by mtime; see computeOutputEntries.
 func stepRestatContent(stepDef StepDef) (enabled, disabled bool) {
 	switch stepDef.Binding("restat_content") {
 	case "true":

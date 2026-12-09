@@ -864,14 +864,10 @@ func TestRecordOutputsFromLocal_RestatMismatchWarning(t *testing.T) {
 			wantWarning: "restat: changed but not modified",
 		},
 		{
-			// TODO(b/575621006): local outputs currently fall back to mtime
-			// restat even when restatContent is true; update to wantChanged: false
-			// once local restat_content is implemented.
-			name:          "same_content_warns_when_restat_content_enabled",
+			name:          "same_content_unchanged_when_restat_content_enabled",
 			content:       "hello world",
 			restatContent: true,
-			wantChanged:   true,
-			wantWarning:   "restat_content: local output mtime updated but content unchanged",
+			wantChanged:   false,
 		},
 		{
 			name:                  "same_content_suppressed_when_explicitly_disabled",
@@ -980,6 +976,273 @@ func TestRecordOutputsFromLocal_RestatMismatchWarning(t *testing.T) {
 				t.Errorf("logs missing %q:\n%s", tc.wantWarning, logs)
 			}
 		})
+	}
+}
+
+func TestRecordOutputsFromLocal_RestatContent(t *testing.T) {
+	preTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	now := time.Now().Truncate(time.Second)
+
+	tests := []struct {
+		name          string
+		restat        bool
+		restatContent bool
+		preOnDisk     bool
+		preContent    string
+		postContent   string
+		skipWrite     bool
+		keepPreMtime  bool
+		wantChanged   bool
+		wantMtime     time.Time
+	}{
+		{
+			name:          "local_overwrite_same_content",
+			restat:        true,
+			restatContent: true,
+			preOnDisk:     true,
+			preContent:    "hello world",
+			postContent:   "hello world",
+			wantChanged:   false,
+			wantMtime:     preTime,
+		},
+		{
+			name:          "local_overwrite_same_mtime_diff_size",
+			restat:        true,
+			restatContent: true,
+			preOnDisk:     true,
+			preContent:    "hello",
+			postContent:   "hello world",
+			keepPreMtime:  true,
+			wantChanged:   true,
+			wantMtime:     now,
+		},
+		{
+			name:          "bwob_remote_pre_local_overwrite_same_content",
+			restat:        true,
+			restatContent: true,
+			preOnDisk:     false,
+			preContent:    "hello world",
+			postContent:   "hello world",
+			wantChanged:   false,
+			wantMtime:     preTime,
+		},
+		{
+			name:          "bwob_remote_pre_local_overwrite_diff_content_same_size",
+			restat:        true,
+			restatContent: true,
+			preOnDisk:     false,
+			preContent:    "hello world",
+			postContent:   "HELLO WORLD",
+			wantChanged:   true,
+			wantMtime:     now,
+		},
+		{
+			name:          "bwob_remote_pre_local_overwrite_diff_size",
+			restat:        true,
+			restatContent: true,
+			preOnDisk:     false,
+			preContent:    "hello",
+			postContent:   "hello world",
+			wantChanged:   true,
+			wantMtime:     now,
+		},
+		{
+			name:          "local_untouched_preserves_mtime",
+			restat:        true,
+			restatContent: true,
+			preOnDisk:     true,
+			preContent:    "hello world",
+			skipWrite:     true,
+			wantChanged:   false,
+			wantMtime:     preTime,
+		},
+		{
+			name:          "local_overwrite_empty_file_same_content",
+			restat:        true,
+			restatContent: true,
+			preOnDisk:     false,
+			preContent:    "",
+			postContent:   "",
+			wantChanged:   false,
+			wantMtime:     preTime,
+		},
+		{
+			name:          "restat_content_false_uses_mtime",
+			restat:        true,
+			restatContent: false,
+			preOnDisk:     false,
+			preContent:    "hello world",
+			postContent:   "hello world",
+			wantChanged:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			hfs, err := hashfs.New(ctx, hashfs.Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hfs.Close(ctx)
+			if err := hfs.WaitReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			outRel := path.Path("out/Default/foo.jar")
+			outAbs := filepath.Join(dir, filepath.FromSlash(string(outRel)))
+			if err := os.MkdirAll(filepath.Dir(outAbs), 0755); err != nil {
+				t.Fatal(err)
+			}
+
+			preData := blob.FromBytes(digest.SHA256, string(outRel), []byte(tc.preContent))
+			if tc.preOnDisk {
+				if err := os.WriteFile(outAbs, []byte(tc.preContent), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(outAbs, time.Time{}, preTime); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = hfs.Update(ctx, dir, []hashfs.UpdateEntry{{
+				Name: outRel,
+				Entry: &merkletree.Entry{
+					Name: outRel,
+					Data: preData,
+				},
+				Size:        int64(len(tc.preContent)),
+				Mode:        0644,
+				ModTime:     preTime,
+				UpdatedTime: preTime,
+				CmdHash:     []byte("prev-cmd"),
+				IsLocal:     tc.preOnDisk,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			c := &Cmd{
+				WorkspaceRoot: dir,
+				WorkDir:       "out/Default",
+				Outputs:       []path.Path{outRel},
+				Restat:        tc.restat,
+				RestatContent: tc.restatContent,
+				HashFS:        hfs,
+				CmdHash:       []byte("new-cmd"),
+				EdgeHash:      []byte("edge"),
+			}
+			c.InitOutputs()
+			c.RecordPreOutputs(ctx)
+
+			if !tc.skipWrite {
+				if err := os.WriteFile(outAbs, []byte(tc.postContent), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if tc.keepPreMtime {
+					if err := os.Chtimes(outAbs, time.Time{}, preTime); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			if err := c.RecordOutputsFromLocal(ctx, now); err != nil {
+				t.Fatalf("RecordOutputsFromLocal: %v", err)
+			}
+
+			fi, err := hfs.Stat(ctx, dir, outRel)
+			if err != nil {
+				t.Fatalf("Stat: %v", err)
+			}
+			if fi.IsChanged() != tc.wantChanged {
+				t.Errorf("IsChanged=%t; want %t", fi.IsChanged(), tc.wantChanged)
+			}
+			if !tc.wantMtime.IsZero() {
+				if !fi.ModTime().Equal(tc.wantMtime) {
+					t.Errorf("hashfs ModTime=%v; want %v", fi.ModTime(), tc.wantMtime)
+				}
+				lfi, err := os.Lstat(outAbs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !lfi.ModTime().Equal(tc.wantMtime) {
+					t.Errorf("disk ModTime=%v; want %v", lfi.ModTime(), tc.wantMtime)
+				}
+			}
+		})
+	}
+}
+
+func TestRecordOutputsFromLocal_RestatContent_DirOutput(t *testing.T) {
+	preTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	now := time.Now().Truncate(time.Second)
+
+	ctx := t.Context()
+	dir := t.TempDir()
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hfs.Close(ctx)
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	outRel := path.Path("out/Default/Foo.framework")
+	outAbs := filepath.Join(dir, filepath.FromSlash(string(outRel)))
+	nestedAbs := filepath.Join(outAbs, "inner.txt")
+	if err := os.MkdirAll(outAbs, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedAbs, []byte("v1"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(outAbs, time.Time{}, preTime); err != nil {
+		t.Fatal(err)
+	}
+	err = hfs.Update(ctx, dir, []hashfs.UpdateEntry{{
+		Name:        outRel,
+		Entry:       &merkletree.Entry{Name: outRel},
+		Mode:        fs.ModeDir | 0755,
+		ModTime:     preTime,
+		UpdatedTime: preTime,
+		CmdHash:     []byte("prev-cmd"),
+		IsLocal:     true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := &Cmd{
+		WorkspaceRoot: dir,
+		WorkDir:       "out/Default",
+		Outputs:       []path.Path{outRel},
+		Restat:        true,
+		RestatContent: true,
+		HashFS:        hfs,
+		CmdHash:       []byte("new-cmd"),
+		EdgeHash:      []byte("edge"),
+	}
+	c.InitOutputs()
+	c.RecordPreOutputs(ctx)
+
+	// Editing an existing nested file leaves the directory's own mtime unchanged.
+	if err := os.WriteFile(nestedAbs, []byte("v2"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(outAbs, time.Time{}, preTime); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.RecordOutputsFromLocal(ctx, now); err != nil {
+		t.Fatalf("RecordOutputsFromLocal: %v", err)
+	}
+	fi, err := hfs.Stat(ctx, dir, outRel)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if !fi.IsChanged() {
+		t.Errorf("IsChanged=false; want true for directory output under RestatContent")
 	}
 }
 

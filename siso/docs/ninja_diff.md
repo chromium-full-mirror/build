@@ -64,9 +64,8 @@ update mtime to make it dirty.
 With `SISO_EXPERIMENTS=auto-restat-content`, `restat = true` is treated as
 `restat_content = true`, unless `restat_content` is set explicitly (in the
 Ninja rule/build or the step config).
-Outputs written locally, including local execution, local fallback and racing
-results, still use mtime for `restat`, so this only affects outputs produced
-by remote execution.
+This applies to both remotely and locally produced outputs (including local
+execution, local fallback, and racing results).
 
 ### sandbox_disabled
 
