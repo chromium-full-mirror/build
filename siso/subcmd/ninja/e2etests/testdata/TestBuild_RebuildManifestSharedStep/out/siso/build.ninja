@@ -1,0 +1,10 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+rule touch
+  command = python3 ../../tools/touch.py ${out}
+
+build gen.stamp: touch
+build build.ninja: phony gen.stamp
+build all: touch gen.stamp

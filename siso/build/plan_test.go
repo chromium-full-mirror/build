@@ -10,8 +10,11 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestLocallyNeededSet(t *testing.T) {
@@ -453,4 +456,309 @@ func TestScheduler_StepWeight(t *testing.T) {
 	if failedStep.weight != math.MaxInt {
 		t.Errorf("failedStep.weight = %d, want math.MaxInt (%d)", failedStep.weight, math.MaxInt)
 	}
+}
+
+// scheduleTestGraph is a minimal Graph for testing schedule.
+type scheduleTestGraph struct {
+	fakeGraph
+	paths        []string
+	edges        map[Target]*Edge
+	visited      map[*Edge]bool
+	nilDuplicate bool
+}
+
+// NumTargets returns the number of targets in the test graph.
+func (g *scheduleTestGraph) NumTargets() int { return len(g.paths) }
+
+// Targets resolves build-dir-relative target names to target IDs.
+func (g *scheduleTestGraph) Targets(_ context.Context, args ...string) ([]Target, error) {
+	var out []Target
+	for _, arg := range args {
+		want := "out/siso/" + arg
+		found := false
+		for i, p := range g.paths {
+			if p == want {
+				out = append(out, Target(i))
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, ErrNoTarget
+		}
+	}
+	return out, nil
+}
+
+// TargetPath returns the workspace-relative path of target t.
+func (g *scheduleTestGraph) TargetPath(_ context.Context, t Target) (string, error) {
+	if int(t) < 0 || int(t) >= len(g.paths) {
+		return "", ErrNoTarget
+	}
+	return g.paths[t], nil
+}
+
+// Edge returns the edge for target t, reporting ErrDuplicateStep once visited.
+func (g *scheduleTestGraph) Edge(_ context.Context, t Target, _ StepDef) (*Edge, error) {
+	edge, ok := g.edges[t]
+	if !ok {
+		return nil, ErrTargetIsSource
+	}
+	if g.visited[edge] {
+		if g.nilDuplicate {
+			return nil, ErrDuplicateStep
+		}
+		return edge, ErrDuplicateStep
+	}
+	g.visited[edge] = true
+	return edge, nil
+}
+
+// TestSchedule_DuplicateStep verifies ErrDuplicateStep handling for
+// manifest-visited phonies, phony_output validation, multi-output phony cycles,
+// and nil duplicate edges.
+func TestSchedule_DuplicateStep(t *testing.T) {
+	const (
+		tManifest Target = iota
+		tGen
+		tSharedPhony
+		tPhonyOut
+		tAll
+		tP1
+		tP2
+		tX
+	)
+	paths := []string{
+		tManifest:    "out/siso/build.ninja",
+		tGen:         "out/siso/gen.stamp",
+		tSharedPhony: "out/siso/shared_phony",
+		tPhonyOut:    "out/siso/po",
+		tAll:         "out/siso/all",
+		tP1:          "out/siso/p1",
+		tP2:          "out/siso/p2",
+		tX:           "out/siso/x",
+	}
+
+	newSched := func(t *testing.T, g Graph) *scheduler {
+		t.Helper()
+		return newScheduler(t.Context(), schedulerOption{
+			NumTargets: g.NumTargets(),
+			Path:       NewPath(t.TempDir(), "out/siso"),
+		})
+	}
+
+	t.Run("phony_output_dep_error_preserved", func(t *testing.T) {
+		ctx := t.Context()
+
+		// Simulate a manifest build that visits a phony_output target as order-only.
+		g := &scheduleTestGraph{
+			paths: paths,
+			edges: map[Target]*Edge{
+				tPhonyOut: {
+					StepDef: fakeStepDef{
+						actionName: "phony_out",
+						bindings:   map[string]string{"phony_output": "true"},
+					},
+					Outputs: []Target{tPhonyOut},
+				},
+				tManifest: {
+					StepDef:   classifyStepDef{phony: true},
+					Outputs:   []Target{tManifest},
+					OrderOnly: []Target{tPhonyOut},
+				},
+				tAll: {
+					StepDef: fakeStepDef{actionName: "touch"},
+					Outputs: []Target{tAll},
+					Inputs:  []Target{tPhonyOut},
+				},
+			},
+			visited: make(map[*Edge]bool),
+		}
+		if err := schedule(ctx, newSched(t, g), g, "build.ninja"); err != nil {
+			t.Fatalf("manifest schedule err = %v; want nil", err)
+		}
+
+		// Main build depending on the phony_output as a normal input must fail.
+		err := schedule(ctx, newSched(t, g), g, "all")
+		if err == nil || !strings.Contains(err.Error(), "depends on phony_output") {
+			t.Fatalf("main schedule err = %v; want error containing %q", err, "depends on phony_output")
+		}
+	})
+
+	t.Run("phony_output_order_only_allowed", func(t *testing.T) {
+		ctx := t.Context()
+
+		// Simulate a manifest build and a main build both using order-only deps on phony_output.
+		g := &scheduleTestGraph{
+			paths: paths,
+			edges: map[Target]*Edge{
+				tPhonyOut: {
+					StepDef: fakeStepDef{
+						actionName: "phony_out",
+						bindings:   map[string]string{"phony_output": "true"},
+					},
+					Outputs: []Target{tPhonyOut},
+				},
+				tManifest: {
+					StepDef:   classifyStepDef{phony: true},
+					Outputs:   []Target{tManifest},
+					OrderOnly: []Target{tPhonyOut},
+				},
+				tAll: {
+					StepDef:   fakeStepDef{actionName: "touch"},
+					Outputs:   []Target{tAll},
+					OrderOnly: []Target{tPhonyOut},
+				},
+			},
+			visited: make(map[*Edge]bool),
+		}
+		if err := schedule(ctx, newSched(t, g), g, "build.ninja"); err != nil {
+			t.Fatalf("manifest schedule err = %v; want nil", err)
+		}
+
+		// Main build schedules only all and does not wait for the already-built phony_output.
+		sched := newSched(t, g)
+		if err := schedule(ctx, sched, g, "all"); err != nil {
+			t.Fatalf("main schedule err = %v; want nil", err)
+		}
+		if sched.total != 1 {
+			t.Errorf("sched.total = %d; want 1", sched.total)
+		}
+		if len(sched.plan.waits[tPhonyOut]) != 0 {
+			t.Errorf("len(waits[po]) = %d; want 0", len(sched.plan.waits[tPhonyOut]))
+		}
+	})
+
+	t.Run("manifest_phony_skipped_top_level_and_scheduled_for_dependent", func(t *testing.T) {
+		ctx := t.Context()
+
+		// Simulate a manifest build visiting build.ninja -> shared_phony -> gen.stamp.
+		g := &scheduleTestGraph{
+			paths: paths,
+			edges: map[Target]*Edge{
+				tGen: {
+					StepDef: fakeStepDef{actionName: "touch"},
+					Outputs: []Target{tGen},
+				},
+				tSharedPhony: {
+					StepDef: classifyStepDef{phony: true},
+					Outputs: []Target{tSharedPhony},
+					Inputs:  []Target{tGen},
+				},
+				tManifest: {
+					StepDef: classifyStepDef{phony: true},
+					Outputs: []Target{tManifest},
+					Inputs:  []Target{tSharedPhony},
+				},
+				tAll: {
+					StepDef: fakeStepDef{actionName: "touch"},
+					Outputs: []Target{tAll},
+					Inputs:  []Target{tSharedPhony},
+				},
+			},
+			visited: make(map[*Edge]bool),
+		}
+		if err := schedule(ctx, newSched(t, g), g, "build.ninja"); err != nil {
+			t.Fatalf("manifest schedule err = %v; want nil", err)
+		}
+
+		// Requesting the manifest-visited phony alone schedules no steps.
+		schedOnly := newSched(t, g)
+		if err := schedule(ctx, schedOnly, g, "shared_phony"); err != nil {
+			t.Fatalf("schedule(shared_phony) err = %v; want nil", err)
+		}
+		if schedOnly.total != 0 {
+			t.Errorf("schedOnly.total = %d; want 0", schedOnly.total)
+		}
+
+		// Requesting shared_phony before all still schedules shared_phony for all.
+		schedBoth := newSched(t, g)
+		if err := schedule(ctx, schedBoth, g, "shared_phony", "all"); err != nil {
+			t.Fatalf("schedule(shared_phony, all) err = %v; want nil", err)
+		}
+		if schedBoth.total != 2 {
+			t.Errorf("schedBoth.total = %d; want 2 (shared_phony and all)", schedBoth.total)
+		}
+		if len(schedBoth.plan.waits[tSharedPhony]) != 1 {
+			t.Errorf("len(waits[shared_phony]) = %d; want 1", len(schedBoth.plan.waits[tSharedPhony]))
+		}
+		if len(schedBoth.plan.waits[tGen]) != 0 {
+			t.Errorf("len(waits[gen.stamp]) = %d; want 0", len(schedBoth.plan.waits[tGen]))
+		}
+	})
+
+	t.Run("phony_sibling_output_cycle", func(t *testing.T) {
+		ctx := t.Context()
+
+		// Build a cycle through another output of a multi-output phony edge.
+		pEdge := &Edge{
+			StepDef: classifyStepDef{phony: true},
+			Outputs: []Target{tP1, tP2},
+			Inputs:  []Target{tX},
+		}
+		g := &scheduleTestGraph{
+			paths: paths,
+			edges: map[Target]*Edge{
+				tAll: {
+					StepDef: classifyStepDef{phony: true},
+					Outputs: []Target{tAll},
+					Inputs:  []Target{tP1},
+				},
+				tP1: pEdge,
+				tP2: pEdge,
+				tX: {
+					StepDef: fakeStepDef{actionName: "touch"},
+					Outputs: []Target{tX},
+					Inputs:  []Target{tP2},
+				},
+			},
+			visited: make(map[*Edge]bool),
+		}
+		err := schedule(ctx, newSched(t, g), g, "all")
+		cycleErr, ok := errors.AsType[DependencyCycleError](err)
+		if !ok {
+			t.Fatalf("schedule err = %v; want %T", err, DependencyCycleError{})
+		}
+		// scheduleTarget currently records only the cycle start target
+		// on unwind, matching TestBuild_CycleCheck.
+		want := DependencyCycleError{
+			Targets: []string{"p2", "p2"},
+		}
+		if diff := cmp.Diff(want, cycleErr); diff != "" {
+			t.Errorf("DependencyCycleError diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("nil_duplicate_edge", func(t *testing.T) {
+		ctx := t.Context()
+
+		// Pre-visit gen.stamp and configure the graph to return a nil Edge on duplicate.
+		genEdge := &Edge{
+			StepDef: fakeStepDef{actionName: "touch"},
+			Outputs: []Target{tGen},
+		}
+		g := &scheduleTestGraph{
+			paths: paths,
+			edges: map[Target]*Edge{
+				tGen: genEdge,
+				tAll: {
+					StepDef: fakeStepDef{actionName: "touch"},
+					Outputs: []Target{tAll},
+					Inputs:  []Target{tGen},
+				},
+			},
+			visited:      map[*Edge]bool{genEdge: true},
+			nilDuplicate: true,
+		}
+		sched := newSched(t, g)
+		if err := schedule(ctx, sched, g, "all"); err != nil {
+			t.Fatalf("schedule err = %v; want nil", err)
+		}
+		if sched.total != 1 {
+			t.Errorf("sched.total = %d; want 1", sched.total)
+		}
+		if len(sched.plan.waits[tGen]) != 0 {
+			t.Errorf("len(waits[gen.stamp]) = %d; want 0", len(sched.plan.waits[tGen]))
+		}
+	})
 }

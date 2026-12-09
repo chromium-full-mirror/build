@@ -73,7 +73,7 @@ type Graph interface {
 	// if err is ErrTargetIsSource, target is source and no step to
 	// generate the target.
 	// if err is ErrDuplicateStep, a step that generates the target
-	// is already processed.
+	// is already processed, and Edge still returns the *Edge for it.
 	Edge(context.Context, Target, StepDef) (*Edge, error)
 
 	// InputDeps returns input dependencies.
@@ -458,10 +458,15 @@ func (d DependencyCycleError) Error() string {
 func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target Target, next StepDef, ignore bool, validationQueue []Target) ([]Target, error) {
 	targets := sched.plan.targets
 	scanState := targets[target].scan
+	var keepUnvisited bool
 	switch scanState {
 	case scanStateNotVisited:
 		targets[target].scan = scanStateVisiting
 		defer func() {
+			if keepUnvisited {
+				targets[target].scan = scanStateNotVisited
+				return
+			}
 			if ignore {
 				targets[target].scan = scanStateIgnored
 				clog.Infof(ctx, "scan state ignore target %s", targetPath(ctx, graph, target))
@@ -519,10 +524,43 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 			clog.Infof(ctx, "need to sched duplicate step for %s", targetPath(ctx, graph, target))
 			break
 		}
-		// this step is already processed.
+		if newEdge != nil {
+			for _, out := range newEdge.Outputs {
+				if out != target && targets[out].scan == scanStateVisiting {
+					// The step needs its own output.
+					return validationQueue, DependencyCycleError{
+						Targets: []string{sched.path.MaybeToRelative(ctx, string(targetPath(ctx, graph, target)))},
+					}
+				}
+			}
+			if newEdge.StepDef != nil {
+				if newEdge.StepDef.IsPhony() {
+					// A manifest-visited phony must still be scheduled when
+					// another step depends on it so the main builder records
+					// its input mtime in b.targets. When requested directly
+					// (next == nil), skip it without marking it source or
+					// done so a later dependent target still schedules it.
+					if next != nil {
+						if log.V(1) {
+							clog.Infof(ctx, "need to sched duplicate phony for %s", targetPath(ctx, graph, target))
+						}
+						break
+					}
+					if log.V(1) {
+						clog.Infof(ctx, "skip duplicate phony %v", targetPath(ctx, graph, target))
+					}
+					keepUnvisited = true
+					return validationQueue, nil
+				}
+				targets[target].phonyOutput = newEdge.StepDef.Binding("phony_output") != ""
+			}
+		}
+		// Otherwise, an earlier build, such as the manifest build,
+		// has built the target already.
 		if log.V(1) {
 			clog.Infof(ctx, "sched duplicate step for %v", targetPath(ctx, graph, target))
 		}
+		targets[target].source = true
 		return validationQueue, nil
 	default:
 		if log.V(1) {

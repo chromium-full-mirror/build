@@ -5,8 +5,10 @@
 package e2etests
 
 import (
+	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -45,6 +47,34 @@ func TestBuild_CycleCheck(t *testing.T) {
 	}
 	want := build.DependencyCycleError{
 		Targets: []string{"gen/foo.txt", "gen/foo.txt"},
+	}
+	if diff := cmp.Diff(want, cycleErr); diff != "" {
+		t.Errorf("diff (-want +got):\n%s", diff)
+	}
+}
+
+// TestBuild_CycleCheckSiblingOutput checks a cycle through another
+// output of the step that is being scheduled.
+func TestBuild_CycleCheckSiblingOutput(t *testing.T) {
+	if !runInSubProcess(t) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	dir := tempDir(t)
+	setupFiles(t, dir, t.Name(), nil)
+
+	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{StateFile: ".siso_fs_state"})
+	defer cleanup()
+	_, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
+	cycleErr, ok := errors.AsType[build.DependencyCycleError](err)
+	if !ok {
+		t.Fatalf("ninja %v; want %T", err, build.DependencyCycleError{})
+	}
+	// scheduleTarget currently records only the cycle start target
+	// on unwind, matching TestBuild_CycleCheck.
+	want := build.DependencyCycleError{
+		Targets: []string{"b", "b"},
 	}
 	if diff := cmp.Diff(want, cycleErr); diff != "" {
 		t.Errorf("diff (-want +got):\n%s", diff)
