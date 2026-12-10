@@ -31,6 +31,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi/retry"
+	"go.chromium.org/build/siso/sync/clockcache"
 )
 
 // walkDirEntry is a directory produced by a walkDirIter iterator.
@@ -44,35 +45,46 @@ type walkDirEntry struct {
 
 // loadWalkdir returns the directory d from walkdirCache or LocalCache.
 func (c *Client) loadWalkdir(ctx context.Context, d digest.Digest) (*Dir, bool) {
-	dir, ok := c.walkdirCache.Load(d)
+	dir, _, ok := c.loadWalkdirHandle(ctx, d)
+	return dir, ok
+}
+
+func (c *Client) loadWalkdirHandle(ctx context.Context, d digest.Digest) (*Dir, *clockcache.Handle[*Dir], bool) {
+	dir, h, ok := c.walkdirCache.LoadHandle(d)
 	if ok {
-		return dir, true
+		return dir, h, true
 	}
 	if c.opt.LocalCache == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	b, err := c.opt.LocalCache.GetContent(ctx, d, d.String())
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	dir, err = ParseDir(b)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	// d may point into the Dir of a parent; don't let the cache key
 	// keep that alive.
 	d.Hash = strings.Clone(d.Hash)
-	return c.walkdirCache.LoadOrStore(d, dir), true
+	dir, h = c.walkdirCache.LoadOrStoreHandle(d, dir)
+	return dir, h, true
 }
 
 // storeWalkdir stores dir, whose wire bytes are raw, as directory d in
 // walkdirCache and LocalCache, and returns the cached directory.
 func (c *Client) storeWalkdir(ctx context.Context, d digest.Digest, dir *Dir, raw []byte) *Dir {
-	dir = c.walkdirCache.LoadOrStore(d, dir)
+	dir, _ = c.storeWalkdirHandle(ctx, d, dir, raw)
+	return dir
+}
+
+func (c *Client) storeWalkdirHandle(ctx context.Context, d digest.Digest, dir *Dir, raw []byte) (*Dir, *clockcache.Handle[*Dir]) {
+	dir, h := c.walkdirCache.LoadOrStoreHandle(d, dir)
 	if c.opt.LocalCache != nil {
 		_ = c.opt.LocalCache.SetContent(ctx, d, d.String(), raw)
 	}
-	return dir
+	return dir, h
 }
 
 // WalkDir walks the directory tree rooted identified by d,

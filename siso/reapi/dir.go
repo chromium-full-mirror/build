@@ -7,14 +7,19 @@ package reapi
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
+	"weak"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
+
+	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/sync/clockcache"
 )
 
 // Dir is a read-only REAPI Directory without node properties. The
@@ -24,9 +29,13 @@ type Dir struct {
 	buf []byte
 	// nodes are the files, then the directories, then the symlinks,
 	// each in Directory order.
-	nodes  []dirNode
-	nfiles int32
-	ndirs  int32
+	nodes []dirNode
+	// childDirs lazily caches weak pointers to child cache handles indexed by
+	// subdirectory index, so evicted entries can be collected while hits still
+	// refresh CLOCK recency.
+	childDirs atomic.Pointer[childDirLinks]
+	nfiles    int32
+	ndirs     int32
 }
 
 // strRef refers to buf[off:off+n] of a Dir.
@@ -40,6 +49,8 @@ type dirNode struct {
 	// a symlink.
 	hash strRef
 	size int64
+	// nameHash is path.HashName(name), precomputed once when Dir is built.
+	nameHash uint32
 	// isExecutable is for a file.
 	isExecutable bool
 }
@@ -72,6 +83,15 @@ func (d *Dir) File(i int) (name string, dg digest.Digest, isExecutable bool) {
 	return d.str(n.name), digest.Digest{Hash: d.str(n.hash), SizeBytes: n.size}, n.isExecutable
 }
 
+// FileWithHash returns the i-th file along with its precomputed path.HashName(name).
+func (d *Dir) FileWithHash(i int) (name string, nameHash uint32, dg digest.Digest, isExecutable bool) {
+	if i < 0 || i >= int(d.nfiles) {
+		panic(fmt.Sprintf("reapi: file %d of %d", i, d.nfiles))
+	}
+	n := &d.nodes[i]
+	return d.str(n.name), n.nameHash, digest.Digest{Hash: d.str(n.hash), SizeBytes: n.size}, n.isExecutable
+}
+
 // Directory returns the i-th directory.
 func (d *Dir) Directory(i int) (name string, dg digest.Digest) {
 	if i < 0 || i >= int(d.ndirs) {
@@ -79,6 +99,61 @@ func (d *Dir) Directory(i int) (name string, dg digest.Digest) {
 	}
 	n := &d.nodes[int(d.nfiles)+i]
 	return d.str(n.name), digest.Digest{Hash: d.str(n.hash), SizeBytes: n.size}
+}
+
+// DirectoryWithHash returns the i-th directory along with its precomputed path.HashName(name).
+func (d *Dir) DirectoryWithHash(i int) (name string, nameHash uint32, dg digest.Digest) {
+	if i < 0 || i >= int(d.ndirs) {
+		panic(fmt.Sprintf("reapi: directory %d of %d", i, d.ndirs))
+	}
+	n := &d.nodes[int(d.nfiles)+i]
+	return d.str(n.name), n.nameHash, digest.Digest{Hash: d.str(n.hash), SizeBytes: n.size}
+}
+
+type childDirLinks struct {
+	ptrs []atomic.Pointer[weak.Pointer[clockcache.Handle[*Dir]]]
+}
+
+func (d *Dir) loadChildDir(i int) *Dir {
+	if i < 0 || i >= int(d.ndirs) {
+		return nil
+	}
+	links := d.childDirs.Load()
+	if links == nil {
+		return nil
+	}
+	wp := links.ptrs[i].Load()
+	if wp == nil {
+		return nil
+	}
+	h := wp.Value()
+	if h == nil || !h.Touch() {
+		links.ptrs[i].CompareAndSwap(wp, nil)
+		return nil
+	}
+	return h.Value()
+}
+
+func (d *Dir) storeChildDir(i int, h *clockcache.Handle[*Dir]) {
+	if i < 0 || i >= int(d.ndirs) || h == nil || h.Evicted() {
+		return
+	}
+	links := d.childDirs.Load()
+	if links == nil {
+		nl := &childDirLinks{
+			ptrs: make([]atomic.Pointer[weak.Pointer[clockcache.Handle[*Dir]]], d.ndirs),
+		}
+		if d.childDirs.CompareAndSwap(nil, nl) {
+			links = nl
+		} else {
+			links = d.childDirs.Load()
+		}
+	}
+	if cur := links.ptrs[i].Load(); cur != nil && cur.Value() == h {
+		return
+	}
+	wp := weak.Make(h)
+	links.ptrs[i].Store(&wp)
 }
 
 // Symlink returns the i-th symlink.
@@ -161,24 +236,30 @@ func (b *dirBuilder) dir() *Dir {
 func NewDir(dir *rpb.Directory) *Dir {
 	var b dirBuilder
 	for _, f := range dir.GetFiles() {
+		name := f.GetName()
 		b.files = append(b.files, dirNode{
-			name:         b.add(f.GetName()),
+			name:         b.add(name),
 			hash:         b.add(f.GetDigest().GetHash()),
 			size:         f.GetDigest().GetSizeBytes(),
+			nameHash:     path.HashName(name),
 			isExecutable: f.GetIsExecutable(),
 		})
 	}
 	for _, sd := range dir.GetDirectories() {
+		name := sd.GetName()
 		b.dirs = append(b.dirs, dirNode{
-			name: b.add(sd.GetName()),
-			hash: b.add(sd.GetDigest().GetHash()),
-			size: sd.GetDigest().GetSizeBytes(),
+			name:     b.add(name),
+			hash:     b.add(sd.GetDigest().GetHash()),
+			size:     sd.GetDigest().GetSizeBytes(),
+			nameHash: path.HashName(name),
 		})
 	}
 	for _, s := range dir.GetSymlinks() {
+		name := s.GetName()
 		b.symlinks = append(b.symlinks, dirNode{
-			name: b.add(s.GetName()),
-			hash: b.add(s.GetTarget()),
+			name:     b.add(name),
+			hash:     b.add(s.GetTarget()),
+			nameHash: path.HashName(name),
 		})
 	}
 	return b.dir()
@@ -386,6 +467,9 @@ func parseNode(bld *dirBuilder, kind protowire.Number, b []byte) (dirNode, bool)
 	}
 	if hasName {
 		node.name = bld.addBytes(name)
+		node.nameHash = path.HashNameBytes(name)
+	} else {
+		node.nameHash = path.HashName("")
 	}
 	if hasHash {
 		node.hash = bld.addBytes(hash)

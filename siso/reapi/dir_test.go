@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"runtime/metrics"
 	"testing"
+	"unsafe"
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -19,6 +20,9 @@ import (
 
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
+
+	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/sync/clockcache"
 )
 
 func testDirectories() []*rpb.Directory {
@@ -310,4 +314,75 @@ func liveHeap(f func() any) (objects, scanBytes float64) {
 	o1, b1 := read()
 	runtime.KeepAlive(v)
 	return float64(o1) - float64(o0), float64(b1) - float64(b0)
+}
+
+func TestDirHashesAndChildDirLinks(t *testing.T) {
+	if got := unsafe.Sizeof(dirNode{}); got != 32 {
+		t.Errorf("sizeof(dirNode) = %d; want 32", got)
+	}
+	if got := unsafe.Sizeof(Dir{}); got != 64 {
+		t.Errorf("sizeof(Dir) = %d; want 64", got)
+	}
+	for i, orig := range testDirectories() {
+		b, err := proto.Marshal(orig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			d    *Dir
+		}{
+			{"parse", mustParseDir(t, b)},
+			{"new", NewDir(orig)},
+		} {
+			for j := range tc.d.NumFiles() {
+				name, h, dg, exec := tc.d.FileWithHash(j)
+				wn, wdg, wexec := tc.d.File(j)
+				if name != wn || dg != wdg || exec != wexec || h != path.HashName(name) {
+					t.Errorf("case %d %s FileWithHash(%d) mismatch: got (%q, %#x, %v, %t)", i, tc.name, j, name, h, dg, exec)
+				}
+			}
+			for j := range tc.d.NumDirectories() {
+				name, h, dg := tc.d.DirectoryWithHash(j)
+				wn, wdg := tc.d.Directory(j)
+				if name != wn || dg != wdg || h != path.HashName(name) {
+					t.Errorf("case %d %s DirectoryWithHash(%d) mismatch: got (%q, %#x, %v)", i, tc.name, j, name, h, dg)
+				}
+			}
+		}
+	}
+
+	parent := NewDir(&rpb.Directory{
+		Directories: []*rpb.DirectoryNode{
+			{Name: "sub", Digest: digest.SHA256.Empty().Proto()},
+		},
+	})
+	if got := parent.loadChildDir(0); got != nil {
+		t.Fatalf("initial loadChildDir(0) = %p; want nil", got)
+	}
+	var cache clockcache.Cache[string, *Dir]
+	cache.Init(1, func(string, *Dir) int64 { return 1 })
+	child := NewDir(&rpb.Directory{})
+	_, h := cache.LoadOrStoreHandle("sub", child)
+	parent.storeChildDir(0, h)
+	if got := parent.loadChildDir(0); got != child {
+		t.Fatalf("loadChildDir(0) = %p; want %p", got, child)
+	}
+	// Evicting the child handle from the cache clears the weak link on load.
+	cache.LoadOrStore("other", NewDir(&rpb.Directory{}))
+	if got := parent.loadChildDir(0); got != nil {
+		t.Fatalf("loadChildDir(0) after eviction = %p; want nil", got)
+	}
+	if links := parent.childDirs.Load(); links.ptrs[0].Load() != nil {
+		t.Fatal("evicted child link slot was not cleared")
+	}
+}
+
+func mustParseDir(t *testing.T, b []byte) *Dir {
+	t.Helper()
+	d, err := ParseDir(b)
+	if err != nil {
+		t.Fatalf("ParseDir: %v", err)
+	}
+	return d
 }

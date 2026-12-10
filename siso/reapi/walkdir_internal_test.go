@@ -114,3 +114,26 @@ func TestJoinSubdir(t *testing.T) {
 		}
 	}
 }
+
+func TestWalkTreeLoop(t *testing.T) {
+	ctx := t.Context()
+	c := &Client{}
+	c.walkdirCache.Init(-1, walkdirEntryBytes)
+	dA := digest.SHA256.FromBytes([]byte("A"))
+	dB := digest.SHA256.FromBytes([]byte("B"))
+	dirA := NewDir(&rpb.Directory{
+		Directories: []*rpb.DirectoryNode{{Name: "b", Digest: dB.Proto()}},
+	})
+	dirB := NewDir(&rpb.Directory{
+		Directories: []*rpb.DirectoryNode{{Name: "a", Digest: dA.Proto()}},
+	})
+	c.walkdirCache.LoadOrStore(dA, dirA)
+	c.walkdirCache.LoadOrStore(dB, dirB)
+
+	err := WalkTree(ctx, c, dA, "", func(_ string, _ digest.Digest, _ *Dir, _ []string) error {
+		return nil
+	})
+	if err == nil {
+		t.Fatal("WalkTree on cyclic directory = nil; want loop error")
+	}
+}
