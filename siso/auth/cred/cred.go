@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -24,6 +25,25 @@ import (
 	"google.golang.org/grpc/credentials/oauth"
 
 	"go.chromium.org/build/siso/o11y/clog"
+)
+
+// 3 minutes and 45 seconds before expiration.
+// The shortest MDS cache is 4 minutes, so we give it
+// 15 seconds to refresh it's cache before attempting to
+// refresh a token.
+// used in cloud.google.com/go/auth
+// https://github.com/googleapis/google-cloud-go/blob/auth/v0.24.5/auth/auth.go#L47
+// and golang.org/x/oauth2/google
+// https://cs.opensource.google/go/x/oauth2/+/refs/tags/v0.38.0:google/google.go;l=256
+const earlyExpiry = 3*time.Minute + 45*time.Second
+
+// LUCI_CONTEXT local_auth server refreshes cached tokens at 3m remaining
+// (and the protocol guarantees > 150s), so keep luciAuthTokenLifetime <= 2m
+// and luciAuthEarlyExpiry strictly smaller to avoid hot-looping refreshes
+// before local_auth will mint a new token.
+const (
+	luciAuthEarlyExpiry   = 1*time.Minute + 45*time.Second
+	luciAuthTokenLifetime = 2 * time.Minute
 )
 
 // AuthError is an authentication error.
@@ -382,7 +402,14 @@ func (c *lazyCredWrapper) init(ctx context.Context) {
 		t, _ = tok.Extra("x-token-source").(string)
 		email, _ = tok.Extra("x-token-email").(string)
 		clog.Infof(ctx, "use auth %v email: %s", t, email)
-		ts = oauth2.ReuseTokenSource(tok, ts)
+		switch ts.(type) {
+		case *credHelperGoogle:
+			// credHelper caches credentials with refreshAt.
+		case *luciAuthTokenSource:
+			ts = oauth2.ReuseTokenSourceWithExpiry(tok, ts, luciAuthEarlyExpiry)
+		default:
+			ts = oauth2.ReuseTokenSourceWithExpiry(tok, ts, earlyExpiry)
+		}
 	}
 	perRPCCredentials := c.opts.PerRPCCredentials
 	if perRPCCredentials == nil {

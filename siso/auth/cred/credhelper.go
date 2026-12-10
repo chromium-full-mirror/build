@@ -28,6 +28,9 @@ var errNoAuthorization = errors.New("no authrozation header")
 type credHelper struct {
 	path string
 
+	// runFunc overrides run in tests.
+	runFunc func(ctx context.Context, endpoint string) (credHelperResp, error)
+
 	mu    sync.Mutex
 	cache map[string]*credCacheEntry
 }
@@ -81,9 +84,10 @@ type credCacheEntry struct {
 }
 
 type credHelperPerRPCCredentials struct {
-	headers map[string]string
-	expires time.Time
-	stdout  []byte
+	headers   map[string]string
+	expires   time.Time
+	refreshAt time.Time
+	stdout    []byte
 }
 
 func (h *credHelper) get(ctx context.Context, endpoint string) (credHelperPerRPCCredentials, error) {
@@ -103,21 +107,30 @@ func (h *credHelper) get(ctx context.Context, endpoint string) (credHelperPerRPC
 
 	cce.mu.Lock()
 	defer cce.mu.Unlock()
-	if cce.cred.expires.IsZero() || cce.cred.expires.Before(time.Now()) {
+	if cce.cred.refreshAt.IsZero() || cce.cred.refreshAt.Before(time.Now()) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 1*time.Minute)
 		defer cancel()
 		// first call, or expired
 		started := time.Now()
-		resp, err := h.run(ctx, endpoint)
+		run := h.run
+		if h.runFunc != nil {
+			run = h.runFunc
+		}
+		resp, err := run(ctx, endpoint)
 		if err != nil {
 			return cce.cred, fmt.Errorf("credhelper failed: %w", err)
 		}
-		expires := time.Now().Add(1 * time.Hour)
+		now := time.Now()
+		expires := now.Add(1 * time.Hour)
 		if resp.Expires != "" {
 			expires, err = time.Parse(time.RFC3339, resp.Expires)
 			if err != nil {
 				return cce.cred, fmt.Errorf("failed to parse credhelper expires %q: %v", resp.Expires, err)
 			}
+		}
+		refreshAt := expires
+		if expires.Sub(now) > earlyExpiry {
+			refreshAt = expires.Add(-earlyExpiry)
 		}
 		cce.cred.headers = make(map[string]string)
 		for k, v := range resp.Headers {
@@ -127,8 +140,9 @@ func (h *credHelper) get(ctx context.Context, endpoint string) (credHelperPerRPC
 			cce.cred.headers[strings.ToLower(k)] = strings.Join(v, ",")
 		}
 		cce.cred.expires = expires
+		cce.cred.refreshAt = refreshAt
 		cce.cred.stdout = resp.stdout
-		clog.Infof(ctx, "cred %s %s valid %s", endpoint, time.Since(started), time.Until(expires))
+		clog.Infof(ctx, "cred %s %s valid %s (refresh in %s)", endpoint, time.Since(started), expires.Sub(now), refreshAt.Sub(now))
 	}
 	return cce.cred, nil
 }
@@ -165,7 +179,8 @@ func (*credHelper) RequireTransportSecurity() bool {
 	return true
 }
 
-func (h *credHelper) token(ctx context.Context, endpoint string) (*oauth2.Token, error) {
+func (h *credHelper) token(ctx context.Context) (*oauth2.Token, error) {
+	const endpoint = "https://*.googleapis.com/"
 	prc, err := h.get(ctx, endpoint)
 	if err != nil {
 		return nil, err
@@ -190,5 +205,5 @@ type credHelperGoogle struct {
 }
 
 func (h *credHelperGoogle) Token() (*oauth2.Token, error) {
-	return h.h.token(context.Background(), "https://*.googleapis.com/")
+	return h.h.token(context.Background())
 }

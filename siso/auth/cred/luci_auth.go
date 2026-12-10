@@ -91,6 +91,8 @@ func (ts *luciAuthTokenSource) Token() (*oauth2.Token, error) {
 			"token",
 			"--json-output",
 			"-",
+			"--lifetime",
+			luciAuthTokenLifetime.String(),
 		}
 		args = append(args, ts.flags()...)
 		if len(ts.contextArgs) > 0 {
