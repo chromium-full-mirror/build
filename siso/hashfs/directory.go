@@ -192,8 +192,9 @@ func shouldKeep(ctx context.Context, origFname path.Path, ee, e *entry, isProbe 
 	if e.mode.IsRegular() && e.local && !ee.isLocal() {
 		return e, false
 	}
+	hadNoCmdHash := len(e.cmdhash) == 0
 	// old entry has cmdhash, but new entry has no cmdhash&action (not by Update*).
-	if len(ee.cmdhash) > 0 && len(e.cmdhash) == 0 && e.action.IsZero() {
+	if len(ee.cmdhash) > 0 && hadNoCmdHash && e.action.IsZero() {
 		// keep cmdhash and action
 		e.cmdhash = ee.cmdhash
 		e.edgehash = ee.edgehash
@@ -265,16 +266,18 @@ func shouldKeep(ctx context.Context, origFname path.Path, ee, e *entry, isProbe 
 		}
 		return ee, true
 	} else if ee.getDir() != nil && e.getDir() != nil {
-		// ok if mkdir with the no cmdhash or same cmdhash.
-		if (len(ee.cmdhash) > 0 && len(e.cmdhash) == 0) || bytes.Equal(ee.cmdhash, e.cmdhash) {
+		// Keep an existing generated dir on a plain mkdir (no cmdhash) even
+		// when permission bits differ, and keep ee on same-cmdhash stores
+		// unless mode changed (which installs the replacement entry below).
+		if (len(ee.cmdhash) > 0 && hadNoCmdHash) || (ee.mode == e.mode && bytes.Equal(ee.cmdhash, e.cmdhash)) {
 			return ee, true
 		}
 	}
-	// e should replace ee. If ee is an intermediate directory (no cmdhash)
-	// and a real dir output e lands on it, carry ee's children into e: e's
-	// fresh empty dir would orphan them, and a build-without-bytes dir output
-	// has no local disk to recover them from.
-	if ee.getDir() != nil && e.getDir() != nil && len(ee.cmdhash) == 0 {
+	// e should replace ee. Carry ee's children into e when ee is an
+	// intermediate directory (no cmdhash) or when cmdhash, edgehash, and
+	// action all match (e.g. replaced for a mode change), so e's fresh
+	// empty dir does not orphan recorded children.
+	if ee.getDir() != nil && e.getDir() != nil && (len(ee.cmdhash) == 0 || (!cmdchanged && !edgechanged && !actionchanged)) {
 		e.directory = ee.getDir()
 	}
 	return e, false
@@ -543,6 +546,7 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		// mtime will be updated by updateDir
 		// when all dirents have been loaded.
 		newDent.directory = &directory{}
+		newDent.metaState.Store(metaReadyDir)
 	}
 	// TODO: store newDent.err=fs.ErrNotExist when notExistEntry and err=fs.ErrNotExist?
 	var dent *entry

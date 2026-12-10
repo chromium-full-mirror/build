@@ -695,6 +695,7 @@ func (ies *initialEntryStates) initStateEntry(ctx context.Context, es *entryStat
 	es.e.src = src
 	es.e.d = entDigest
 	es.e.directory = dir
+	es.e.publishMetaState()
 
 	es.e.cmdhash = es.ent.CmdHash
 	es.e.edgehash = es.ent.EdgeHash
@@ -848,6 +849,7 @@ func (ies *initialEntryStates) handleBeforeLocal(ctx context.Context, es *entryS
 		es.e.size = fi.Size()
 		es.e.src = src
 		es.e.d = data.Digest()
+		es.e.publishMetaState()
 	}
 	es.tainted = true
 	clog.Warningf(ctx, "keep tainted %s %q: state:%s disk:%s", es.ftype, es.ent.Name, es.e.mtime, fi.ModTime())

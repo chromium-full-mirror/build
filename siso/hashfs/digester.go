@@ -115,6 +115,7 @@ func (d *digester) setEmptyDigest(e *entry) {
 		return
 	}
 	e.d = d.fn.Empty()
+	e.publishFileReadyLocked()
 	e.unreferenced.Store(false)
 }
 
@@ -192,7 +193,10 @@ func (d *digester) batchDigestForABFS(ctx context.Context, reqs []digestReq) {
 	for i, dg := range digests {
 		e := batchReqs[i].e
 		e.mu.Lock()
-		e.d = dg
+		if e.err == nil && e.d.IsZero() && !dg.IsZero() {
+			e.d = dg
+			e.publishFileReadyLocked()
+		}
 		e.mu.Unlock()
 	}
 }

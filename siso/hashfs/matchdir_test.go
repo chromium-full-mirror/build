@@ -5,6 +5,10 @@
 package hashfs_test
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,6 +18,7 @@ import (
 
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi/merkletree"
 )
 
 // newMatchDirFS creates this tree under a temp dir and returns it with a
@@ -279,4 +284,269 @@ func TestMatchDirDigestError(t *testing.T) {
 	if hfs.MatchDir(ctx, fulldir, want) {
 		t.Error("MatchDir after a failed digest = true; want false")
 	}
+}
+
+func TestDirCursorAndModeMutations(t *testing.T) {
+	ctx := t.Context()
+	hfs, root := newMatchDirFS(t)
+	loadMatchDirTree(t, hfs, root)
+	f := fileChild(t, hfs, root, "a/f")
+
+	rootFull := hashfs.MakeFullpath(root, "")
+	rootCur, ok := hfs.LookupDirCursor(ctx, rootFull)
+	if !ok || !rootCur.Valid() {
+		t.Fatalf("LookupDirCursor(%q) = %v, %t; want valid cursor", rootFull, rootCur, ok)
+	}
+	// Symlink to directory must not produce a DirCursor.
+	if _, ok := rootCur.ChildDir("l", path.HashName("l")); ok {
+		t.Error("ChildDir(l) = true for symlink; want false")
+	}
+	aCur, ok := rootCur.ChildDir("a", path.HashName("a"))
+	if !ok || !aCur.Valid() {
+		t.Fatalf("ChildDir(a) = %v, %t; want valid cursor", aCur, ok)
+	}
+	if !aCur.MatchFile("f", path.HashName("f"), f.Digest, f.IsExecutable) {
+		t.Fatal("MatchFile(f) = false; want true")
+	}
+	if _, ok := aCur.ChildDir("d", path.HashName("d")); !ok {
+		t.Error("ChildDir(d) = false; want true")
+	}
+	if aCur.MatchFile("s", path.HashName("s"), f.Digest, false) {
+		t.Error("MatchFile(s) = true for symlink; want false")
+	}
+
+	// SetExecutables must replace the entry so lock-free MatchFile reflects the new bit.
+	if !f.IsExecutable {
+		full := path.JoinRoot(root, "a/f")
+		hfs.SetExecutables(ctx, map[path.Path]bool{full: true})
+		if aCur.MatchFile("f", path.HashName("f"), f.Digest, false) {
+			t.Error("MatchFile(f, exec=false) = true after SetExecutables; want false")
+		}
+		if !aCur.MatchFile("f", path.HashName("f"), f.Digest, true) {
+			t.Error("MatchFile(f, exec=true) = false after SetExecutables; want true")
+		}
+	}
+
+	// Update with same mtime and changed mode must also replace the entry.
+	fi, err := hfs.Stat(ctx, root, "a/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+		Name:        "a/f",
+		ModTime:     fi.ModTime(),
+		Mode:        fs.FileMode(0644),
+		UpdatedTime: fi.UpdatedTime(),
+		IsLocal:     true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if !aCur.MatchFile("f", path.HashName("f"), f.Digest, false) {
+		t.Error("MatchFile(f, exec=false) = false after Update(mode=0644); want true")
+	}
+	if aCur.MatchFile("f", path.HashName("f"), f.Digest, true) {
+		t.Error("MatchFile(f, exec=true) = true after Update(mode=0644); want false")
+	}
+}
+
+func TestDirCursor_MatchEmptyFile(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "empty"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := hfs.Entries(ctx, root, []path.Path{"empty"}); err != nil {
+		t.Fatal(err)
+	}
+	rootFull := hashfs.MakeFullpath(root, "")
+	cur, ok := hfs.LookupDirCursor(ctx, rootFull)
+	if !ok {
+		t.Fatalf("LookupDirCursor(%q) = false; want true", rootFull)
+	}
+	if !cur.MatchFile("empty", path.HashName("empty"), digest.SHA256.Empty(), false) {
+		t.Error("MatchFile(empty) = false; want true")
+	}
+}
+
+func TestMkdir_KeepsGeneratedDirOnModeMismatch(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Error(err)
+		}
+	})
+	origTime := time.Now().Add(-time.Minute).Truncate(time.Second)
+	cmdhash := []byte("cmd1")
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+		Name:        "gen",
+		Entry:       &merkletree.Entry{Name: "gen"},
+		Mode:        0755 | fs.ModeDir,
+		ModTime:     origTime,
+		UpdatedTime: origTime,
+		CmdHash:     cmdhash,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.WriteFile(ctx, root, "gen/child", []byte("x"), false, origTime, cmdhash, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.Mkdir(ctx, root, "gen", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hfs.Stat(ctx, root, "gen/child"); err != nil {
+		t.Errorf("Stat(gen/child) after Mkdir = %v; want nil", err)
+	}
+	// Use StatIfExists to read the cached entry without Stat's directory Lstat refresh.
+	fi, err := hfs.StatIfExists(ctx, root, "gen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(fi.CmdHash(), cmdhash) {
+		t.Errorf("gen CmdHash() = %q; want %q", fi.CmdHash(), cmdhash)
+	}
+	if fi.Mode() != 0755|fs.ModeDir {
+		t.Errorf("gen Mode() = %v; want %v", fi.Mode(), 0755|fs.ModeDir)
+	}
+	if !fi.ModTime().Equal(origTime) {
+		t.Errorf("gen ModTime() = %v; want %v", fi.ModTime(), origTime)
+	}
+	if !fi.UpdatedTime().Equal(origTime) {
+		t.Errorf("gen UpdatedTime() = %v; want %v", fi.UpdatedTime(), origTime)
+	}
+	if fi.IsChanged() {
+		t.Error("gen IsChanged() = true; want false")
+	}
+}
+
+func TestUpdateDir_SameCmdHashModeMismatchPreservesChildren(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Error(err)
+		}
+	})
+	now := time.Now()
+	cmdhash := []byte("cmd1")
+	action := digest.Digest{Hash: "act", SizeBytes: 1}
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+		Name:        "gen",
+		Entry:       &merkletree.Entry{Name: "gen"},
+		Mode:        0644 | fs.ModeDir,
+		ModTime:     now,
+		UpdatedTime: now,
+		CmdHash:     cmdhash,
+		Action:      action,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.WriteFile(ctx, root, "gen/child", []byte("x"), false, now, cmdhash, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+		Name:        "gen",
+		Entry:       &merkletree.Entry{Name: "gen"},
+		Mode:        0755 | fs.ModeDir,
+		ModTime:     now,
+		UpdatedTime: now,
+		CmdHash:     cmdhash,
+		Action:      action,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hfs.Stat(ctx, root, "gen/child"); err != nil {
+		t.Errorf("Stat(gen/child) after mode-changing Update = %v; want nil", err)
+	}
+	fi, err := hfs.Stat(ctx, root, "gen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode() != 0755|fs.ModeDir {
+		t.Errorf("gen Mode() = %v; want %v", fi.Mode(), 0755|fs.ModeDir)
+	}
+}
+
+func assertUpdateDirDropsChild(t *testing.T, nextEdge []byte, nextAction digest.Digest) {
+	t.Helper()
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Error(err)
+		}
+	})
+	now := time.Now()
+	cmdhash := []byte("cmd1")
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+		Name:        "gen",
+		Entry:       &merkletree.Entry{Name: "gen"},
+		Mode:        0644 | fs.ModeDir,
+		ModTime:     now,
+		UpdatedTime: now,
+		CmdHash:     cmdhash,
+		EdgeHash:    []byte("edge1"),
+		Action:      digest.Digest{Hash: "act1", SizeBytes: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.WriteFile(ctx, root, "gen/child", []byte("x"), false, now, cmdhash, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+		Name:        "gen",
+		Entry:       &merkletree.Entry{Name: "gen"},
+		Mode:        0755 | fs.ModeDir,
+		ModTime:     now,
+		UpdatedTime: now,
+		CmdHash:     cmdhash,
+		EdgeHash:    nextEdge,
+		Action:      nextAction,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hfs.Stat(ctx, root, "gen/child"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Stat(gen/child) = %v; want %v", err, fs.ErrNotExist)
+	}
+}
+
+func TestUpdateDir_ActionChangeDoesNotPreserveChildren(t *testing.T) {
+	assertUpdateDirDropsChild(t, []byte("edge1"), digest.Digest{Hash: "act2", SizeBytes: 1})
+}
+
+func TestUpdateDir_EdgeChangeDoesNotPreserveChildren(t *testing.T) {
+	assertUpdateDirDropsChild(t, []byte("edge2"), digest.Digest{Hash: "act1", SizeBytes: 1})
 }

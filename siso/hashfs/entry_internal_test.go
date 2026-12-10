@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -140,6 +141,74 @@ func TestEntryCompute_PreservesDigestOnLateError(t *testing.T) {
 	}
 	if len(ents) != 1 || ents[0].Data.Digest() != fix.want {
 		t.Fatalf("Entries() = %v; want 1 entry with digest %v", ents, fix.want)
+	}
+}
+
+func TestUpdateDir_ConcurrentClonedEntry(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a"), []byte("a"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := New(ctx, Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Error(err)
+		}
+	})
+	orig := &entry{
+		mode:      0644 | fs.ModeDir,
+		directory: &directory{},
+	}
+	orig.mu.Lock()
+	clone := orig.cloneWithModeLocked(0755 | fs.ModeDir)
+	orig.mu.Unlock()
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, ent := range []*entry{orig, clone} {
+		wg.Go(func() {
+			<-start
+			ent.updateDir(ctx, hfs, dir)
+		})
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestSetExecutables_RequeuesPendingDigest(t *testing.T) {
+	ctx := t.Context()
+	fix := setupBlockingInput(ctx, t)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- fix.entry.compute(ctx, digest.SHA256, fix.fname)
+	}()
+	<-fix.started
+
+	full := makeFullpath(fix.dir, "in.txt")
+	fix.hfs.SetExecutables(ctx, map[path.Path]bool{full: true})
+	fix.release()
+	if err := <-errCh; err != nil {
+		t.Fatalf("old entry.compute() = %v; want nil", err)
+	}
+	rootFull := MakeFullpath(fix.dir, "")
+	cur, ok := fix.hfs.LookupDirCursor(ctx, rootFull)
+	if !ok {
+		t.Fatalf("LookupDirCursor(%q) = false; want true", rootFull)
+	}
+	// Wait for the background digester to finish the re-queued clone.
+	deadline := time.Now().Add(5 * time.Second)
+	for !cur.MatchFile("in.txt", path.HashName("in.txt"), fix.want, true) {
+		if time.Now().After(deadline) {
+			t.Fatal("MatchFile(in.txt, exec=true) stayed false after SetExecutables; clone digest was not re-queued")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

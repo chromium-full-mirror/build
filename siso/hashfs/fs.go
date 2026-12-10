@@ -317,10 +317,30 @@ func (hfs *HashFS) Notify(f NotifyFunc) {
 func (hfs *HashFS) SetExecutables(ctx context.Context, m map[path.Path]bool) {
 	hfs.executables = m
 	for fname := range m {
-		e, _, _, ok := hfs.directory.lookup(ctx, fname)
-		if ok {
+		for {
+			e, resolved, parentDir, ok := hfs.directory.lookup(ctx, fname)
+			if !ok || e == nil || parentDir == nil {
+				break
+			}
+			e.mu.Lock()
+			if e.mode&0111 != 0 {
+				e.mu.Unlock()
+				break
+			}
+			clone := e.cloneWithModeLocked(e.mode | 0111)
+			needDigest := clone.err == nil && clone.src != nil && clone.d.IsZero()
+			trimmed := strings.TrimRight(string(resolved), "/")
+			base := trimmed[strings.LastIndexByte(trimmed, '/')+1:]
+			swapped := parentDir.swapChild(base, e, clone)
+			e.mu.Unlock()
+			if !swapped {
+				continue
+			}
 			clog.Infof(ctx, "set executable bit on %q", fname)
-			e.mode |= 0111
+			if needDigest {
+				hfs.digester.lazyCompute(ctx, string(resolved), clone)
+			}
+			break
 		}
 	}
 }
@@ -919,8 +939,9 @@ func (hfs *HashFS) ReadFile(ctx context.Context, root string, fname path.Path) (
 		if needDigest {
 			d := blob.FromBytes(hfs.opt.DigestFunction, string(fullname), buf).Digest()
 			e.mu.Lock()
-			if e.d.IsZero() {
+			if e.err == nil && e.d.IsZero() {
 				e.d = d
+				e.publishFileReadyLocked()
 			}
 			e.mu.Unlock()
 		}
@@ -975,6 +996,7 @@ func (hfs *HashFS) writeFile(ctx context.Context, root string, fname path.Path, 
 		updatedTime: time.Now(),
 		isChanged:   true,
 	}
+	e.publishMetaState()
 	err := hfs.commitEntry(ctx, fullname, e)
 	if err == nil {
 		hfs.invalidateDirInputCache(string(fullname))
@@ -1057,6 +1079,7 @@ func (hfs *HashFS) Copy(ctx context.Context, root string, src, dst path.Path, mt
 		updatedTime: time.Now(),
 		isChanged:   true,
 	}
+	newEnt.publishMetaState()
 	err = hfs.commitEntry(ctx, dstfname, newEnt)
 	if err == nil {
 		hfs.invalidateDirInputCache(string(dstfname))
@@ -1105,6 +1128,7 @@ func (hfs *HashFS) Mkdir(ctx context.Context, root string, dirname path.Path, cm
 		updatedTime: time.Now(),
 		isChanged:   true,
 	}
+	e.publishMetaState()
 	origDirname := dirname
 	ee, dirname, err := hfs.directory.store(ctx, dirname, e)
 	if err == nil {
@@ -1949,6 +1973,7 @@ func newEntryFromUpdate(ent UpdateEntry) *entry {
 		e.local = ent.IsLocal
 		e.directory = &directory{}
 	}
+	e.publishMetaState()
 	return e
 }
 
@@ -2147,12 +2172,19 @@ func (hfs *HashFS) resolveUpdateEntry(ctx context.Context, workspaceRoot string,
 	}
 	var restoreMtime bool
 	if e.getMtime().Equal(ent.ModTime) || e.getDir() != nil {
-		// Mtime unchanged or directory. Reuse existing entry,
-		// including mode from the update.
+		// Mtime unchanged or directory. Reuse existing entry if mode is
+		// unchanged; otherwise replace with a clone so a published entry's
+		// mode never mutates in place.
 		e.mu.Lock()
-		e.applyUpdateMetadata(ent)
-		e.mode = ent.Mode
-		e.mu.Unlock()
+		if e.mode == ent.Mode {
+			e.applyUpdateMetadata(ent)
+			e.mu.Unlock()
+		} else {
+			clone := e.cloneWithModeLocked(ent.Mode)
+			clone.applyUpdateMetadata(ent)
+			e.mu.Unlock()
+			e = clone
+		}
 	} else {
 		// Mtime changed on a non-directory, re-init from disk.
 		// Mode comes from init(), not the update.

@@ -5,9 +5,10 @@
 package hashfs
 
 import (
-	"hash/maphash"
 	"math/bits"
 	"sync/atomic"
+
+	"go.chromium.org/build/siso/path"
 )
 
 // The children of a directory map the basename of each child to its
@@ -70,13 +71,12 @@ type dirChild struct {
 type dirSlot struct {
 	name string
 	e    atomic.Pointer[entry]
+	// hash is path.HashName(name), written before e is published.
+	hash uint32
 }
 
 // deletedChild marks the slot of a deleted child.
 var deletedChild = &entry{}
-
-// dirHashSeed seeds the hash of child names in tables.
-var dirHashSeed = maphash.MakeSeed()
 
 // dirTable is an open-addressing hash table of children with linear
 // probing. Readers only read slots; used and live are guarded by d.mu.
@@ -89,17 +89,17 @@ type dirTable struct {
 	live int
 }
 
-// find returns the slot of name in t, and the pointer it holds, or nils
-// if name has no slot.
-func (t *dirTable) find(name string) (*dirSlot, *entry) {
+// findHash returns the slot of name (with precomputed h = path.HashName(name))
+// in t, and the pointer it holds, or nils if name has no slot.
+func (t *dirTable) findHash(name string, h uint32) (*dirSlot, *entry) {
 	mask := uint64(len(t.slots) - 1)
-	for i := maphash.String(dirHashSeed, name) & mask; ; i = (i + 1) & mask {
+	for i := uint64(h) & mask; ; i = (i + 1) & mask {
 		s := &t.slots[i]
 		e := s.e.Load()
 		if e == nil {
 			return nil, nil
 		}
-		if s.name == name {
+		if s.hash == h && s.name == name {
 			return s, e
 		}
 	}
@@ -107,24 +107,25 @@ func (t *dirTable) find(name string) (*dirSlot, *entry) {
 
 // newDirTable returns an empty table with room for n children.
 func newDirTable(n int) *dirTable {
-	// Keep at most 3/4 of the slots used.
-	size := max(minTableSize, 1<<bits.Len(uint(n*4/3)))
+	// Keep at most 5/8 of the slots used to keep probe chains short.
+	size := max(minTableSize, 1<<bits.Len(uint(n*8/5)))
 	return &dirTable{slots: make([]dirSlot, size)}
 }
 
 // hasRoom reports whether t can take one more child without growing.
 func (t *dirTable) hasRoom() bool {
-	return (t.used+1)*4 <= len(t.slots)*3
+	return (t.used+1)*8 <= len(t.slots)*5
 }
 
-// add adds a child name, which must have no slot in t, while t is not
-// shared or under d.mu. t must have room for it.
-func (t *dirTable) add(name string, e *entry) {
+// add adds a child name with hash h, which must have no slot in t, while t is
+// not shared or under d.mu. t must have room for it.
+func (t *dirTable) add(name string, h uint32, e *entry) {
 	mask := uint64(len(t.slots) - 1)
-	for i := maphash.String(dirHashSeed, name) & mask; ; i = (i + 1) & mask {
+	for i := uint64(h) & mask; ; i = (i + 1) & mask {
 		s := &t.slots[i]
 		if s.e.Load() == nil {
 			s.name = name
+			s.hash = h
 			s.e.Store(e)
 			t.used++
 			t.live++
@@ -133,16 +134,16 @@ func (t *dirTable) add(name string, e *entry) {
 	}
 }
 
-// findIn returns the slot of name in slots, filled in order, and the
-// pointer it holds. end reports whether the scan reached an unused slot.
-func findIn(slots []dirSlot, name string) (s *dirSlot, e *entry, end bool) {
+// findInHash returns the slot of name (with hash h) in slots, filled in order,
+// and the pointer it holds. end reports whether the scan reached an unused slot.
+func findInHash(slots []dirSlot, name string, h uint32) (s *dirSlot, e *entry, end bool) {
 	for i := range slots {
 		s := &slots[i]
 		e := s.e.Load()
 		if e == nil {
 			return nil, nil, true
 		}
-		if s.name == name {
+		if s.hash == h && s.name == name {
 			return s, e, false
 		}
 	}
@@ -152,33 +153,40 @@ func findIn(slots []dirSlot, name string) (s *dirSlot, e *entry, end bool) {
 // find returns the slot of name, and the pointer it holds, which is
 // deletedChild for a deleted child, or nils if name has no slot.
 func (d *directory) find(name string) (*dirSlot, *entry) {
+	return d.findHash(name, path.HashName(name))
+}
+
+// findHash is find using a precomputed h = path.HashName(name).
+func (d *directory) findHash(name string, h uint32) (*dirSlot, *entry) {
 	// Load mid before large; see the comment at the top of this file.
 	mid := d.mid.Load()
 	if t := d.large.Load(); t != nil {
-		return t.find(name)
+		return t.findHash(name, h)
 	}
-	s, e, end := findIn(d.inline[:], name)
+	s, e, end := findInHash(d.inline[:], name, h)
 	if s != nil || end || mid == nil {
 		return s, e
 	}
-	s, e, _ = findIn(mid[:], name)
+	s, e, _ = findInHash(mid[:], name, h)
 	return s, e
 }
 
 // addLocked adds a child name, which must have no slot.
 func (d *directory) addLocked(name string, e *entry) {
+	h := path.HashName(name)
 	if t := d.large.Load(); t != nil {
 		if !t.hasRoom() {
 			t = d.copyToTable(t.live + 1)
 			d.large.Store(t)
 		}
-		t.add(name, e)
+		t.add(name, h, e)
 		return
 	}
 	for i := range d.inline {
 		s := &d.inline[i]
 		if s.e.Load() == nil {
 			s.name = name
+			s.hash = h
 			s.e.Store(e)
 			return
 		}
@@ -187,6 +195,7 @@ func (d *directory) addLocked(name string, e *entry) {
 	if mid == nil {
 		mid = new([midChildren]dirSlot)
 		mid[0].name = name
+		mid[0].hash = h
 		mid[0].e.Store(e)
 		d.mid.Store(mid)
 		return
@@ -195,12 +204,13 @@ func (d *directory) addLocked(name string, e *entry) {
 		s := &mid[i]
 		if s.e.Load() == nil {
 			s.name = name
+			s.hash = h
 			s.e.Store(e)
 			return
 		}
 	}
 	t := d.copyToTable(maxSmallDir + 1)
-	t.add(name, e)
+	t.add(name, h, e)
 	d.large.Store(t)
 	d.mid.Store(nil)
 }
@@ -213,7 +223,7 @@ func (d *directory) copyToTable(n int) *dirTable {
 		for i := range slots {
 			s := &slots[i]
 			if e := s.e.Load(); e != nil && e != deletedChild {
-				nt.add(s.name, e)
+				nt.add(s.name, s.hash, e)
 			}
 		}
 	}
@@ -248,6 +258,15 @@ func (d *directory) setLocked(s *dirSlot, old, e *entry) {
 // child returns the child entry name, if any.
 func (d *directory) child(name string) (*entry, bool) {
 	_, e := d.find(name)
+	if e == nil || e == deletedChild {
+		return nil, false
+	}
+	return e, true
+}
+
+// childHash returns the child entry name using precomputed h = path.HashName(name).
+func (d *directory) childHash(name string, h uint32) (*entry, bool) {
+	_, e := d.findHash(name, h)
 	if e == nil || e == deletedChild {
 		return nil, false
 	}

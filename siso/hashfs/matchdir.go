@@ -22,54 +22,80 @@ type DirChild struct {
 	IsExecutable bool
 }
 
+// DirCursor is a live, read-only handle to a recorded non-symlink directory
+// in HashFS. It caches no match state; every lookup reads live HashFS
+// directory tables and lock-free published entry metadata.
+type DirCursor struct {
+	d *directory
+}
+
+// Valid reports whether c points to a directory.
+func (c DirCursor) Valid() bool {
+	return c.d != nil
+}
+
+// LookupDirCursor resolves fulldir (a full path as returned by MakeFullpath)
+// without crossing symlinks and returns a live DirCursor.
+func (hfs *HashFS) LookupDirCursor(ctx context.Context, fulldir string) (DirCursor, bool) {
+	e, fname, _, ok := hfs.directory.lookup(ctx, path.Path(fulldir))
+	if !ok || e == nil || string(fname) != fulldir {
+		return DirCursor{}, false
+	}
+	if e.metaState.Load() == metaReadyDir {
+		return DirCursor{d: e.directory}, true
+	}
+	return DirCursor{}, false
+}
+
+// MatchFile reports whether direct child name (with precomputed
+// h = path.HashName(name)) is already recorded as a non-symlink file with
+// exact digest dg and executable bit isExec. Lock-free and allocation-free.
+func (c DirCursor) MatchFile(name string, h uint32, dg digest.Digest, isExec bool) bool {
+	ce, ok := c.d.childHash(name, h)
+	if !ok {
+		return false
+	}
+	want := metaReadyFile
+	if isExec {
+		want = metaReadyFileExec
+	}
+	if ce.metaState.Load() != want {
+		return false
+	}
+	return ce.d.SizeBytes == dg.SizeBytes && ce.d.Hash == dg.Hash
+}
+
+// ChildDir returns a live DirCursor for direct child directory name (with
+// precomputed h = path.HashName(name)) if it is already recorded as a
+// non-symlink directory with no error. Lock-free and allocation-free.
+func (c DirCursor) ChildDir(name string, h uint32) (DirCursor, bool) {
+	ce, ok := c.d.childHash(name, h)
+	if !ok {
+		return DirCursor{}, false
+	}
+	if ce.metaState.Load() != metaReadyDir {
+		return DirCursor{}, false
+	}
+	return DirCursor{d: ce.directory}, true
+}
+
 // MatchDir reports whether every child in want is recorded directly under
 // the directory fulldir, a full path as returned by MakeFullpath: a file
 // with exactly the given digest and executable bit, or a directory.
-//
-// It is a fast path for callers that would otherwise call Entries for the
-// same children and compare. It only reads what is already in memory: it
-// never reads the disk, computes a digest, blocks or allocates, and it keeps
-// no state between calls. False means "not known to match", not "mismatch":
-// the caller must then fall back to Entries, which gives the authoritative
-// answer and loads what was missing. In particular it returns false when
-// fulldir is reached through a symlink, when a child is a symlink, is not
-// loaded yet, has an error, or has no digest yet.
-//
-// True implies that Entries on the same children, at the same moment, would
-// return a file entry with the same digest and executable bit for every file
-// and a directory entry for every directory.
 func (hfs *HashFS) MatchDir(ctx context.Context, fulldir string, want []DirChild) bool {
-	e, fname, _, ok := hfs.directory.lookup(ctx, path.Path(fulldir))
-	if !ok || e == nil || string(fname) != fulldir {
-		// Not recorded, or resolved through a symlink.
-		return false
-	}
-	d := e.getDir()
-	if d == nil || e.getErr() != nil || e.isSymlink() {
+	cur, ok := hfs.LookupDirCursor(ctx, fulldir)
+	if !ok {
 		return false
 	}
 	for _, w := range want {
-		ce, ok := d.child(w.Name)
-		if !ok {
-			return false
-		}
-		if ce.isSymlink() {
-			return false
-		}
-		ce.mu.RLock()
-		err, dg, mode := ce.err, ce.d, ce.mode
-		ce.mu.RUnlock()
-		if err != nil {
-			return false
-		}
+		h := path.HashName(w.Name)
 		if w.Digest.IsZero() {
-			// Want a directory.
-			if !ce.isDirectory() || !dg.IsZero() {
+			if _, ok := cur.ChildDir(w.Name, h); !ok {
 				return false
 			}
 			continue
 		}
-		if ce.isDirectory() || dg != w.Digest || (mode&0111 != 0) != w.IsExecutable {
+		if !cur.MatchFile(w.Name, h, w.Digest, w.IsExecutable) {
 			return false
 		}
 	}

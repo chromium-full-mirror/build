@@ -95,7 +95,79 @@ type entry struct {
 	d            digest.Digest
 	dch          chan struct{} // wait for digest computation
 	unreferenced atomic.Bool   // created by updateDir and not yet referenced
-	directory    *directory
+	// metaState publishes ready immutable match metadata (0=not ready/err/symlink,
+	// 1=ready non-exec file, 2=ready exec file, 3=ready dir). Once non-zero,
+	// d, err, target, directory and mode's executable bit never change on this entry.
+	metaState atomic.Uint32
+	directory *directory
+}
+
+const (
+	metaReadyFile     uint32 = 1
+	metaReadyFileExec uint32 = 2
+	metaReadyDir      uint32 = 3
+)
+
+// publishMetaState sets metaState before e is published into a directory.
+func (e *entry) publishMetaState() {
+	if e.err != nil || e.target != "" {
+		return
+	}
+	if e.directory != nil {
+		if e.d.IsZero() {
+			e.metaState.Store(metaReadyDir)
+		}
+		return
+	}
+	if !e.d.IsZero() {
+		if e.mode&0111 != 0 {
+			e.metaState.Store(metaReadyFileExec)
+		} else {
+			e.metaState.Store(metaReadyFile)
+		}
+	}
+}
+
+// publishFileReadyLocked transitions metaState from 0 to ready file under e.mu.
+func (e *entry) publishFileReadyLocked() {
+	if e.err != nil || e.target != "" || e.directory != nil || e.d.IsZero() {
+		return
+	}
+	if e.mode&0111 != 0 {
+		e.metaState.Store(metaReadyFileExec)
+	} else {
+		e.metaState.Store(metaReadyFile)
+	}
+}
+
+// cloneWithModeLocked returns a new entry identical to e except with newMode,
+// so a published entry's mode never mutates in place. Caller must hold e.mu.
+func (e *entry) cloneWithModeLocked(newMode fs.FileMode) *entry {
+	c := &entry{
+		lready:           e.lready,
+		err:              e.err,
+		size:             e.size,
+		mode:             newMode,
+		cmdhash:          e.cmdhash,
+		edgehash:         e.edgehash,
+		action:           e.action,
+		local:            e.local,
+		isChanged:        e.isChanged,
+		isMissingChecked: e.isMissingChecked,
+		inPlace:          e.inPlace,
+		target:           e.target,
+		src:              e.src,
+		buf:              e.buf,
+		mtime:            e.mtime,
+		mtimeUpdated:     e.mtimeUpdated,
+		updatedTime:      e.updatedTime,
+		diskProbe:        e.diskProbe,
+		d:                e.d,
+		directory:        e.directory,
+	}
+	c.unreferenced.Store(e.unreferenced.Load())
+	c.publishMetaState()
+	return c
 }
 
 func newLocalEntry() *entry {
@@ -170,6 +242,7 @@ func (e *entry) init(ctx context.Context, fname string, executables map[path.Pat
 		}
 		e.directory = &directory{}
 		e.mode = 0644 | fs.ModeDir
+		e.metaState.Store(metaReadyDir)
 	case fi.Mode().Type() == fs.ModeSymlink:
 		e.mode = 0644 | fs.ModeSymlink
 		e.target, err = osfs.Readlink(ctx, fname)
@@ -244,6 +317,7 @@ func (e *entry) computeWith(ctx context.Context, fn digest.Function, fname strin
 					e.err = err
 				} else {
 					e.d = data.Digest()
+					e.publishFileReadyLocked()
 				}
 			}
 			e.entryErrLogged.Store(false)
