@@ -92,6 +92,26 @@ func TestScanFileDoesNotCacheContextCancel(t *testing.T) {
 	}
 }
 
+func TestReadDirCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	const root = "/work"
+	dname := path.New("out/gen")
+	fsys := &filesystem{}
+	dc := &dircache{wait: make(chan struct{})}
+	fsys.dircache.Store(path.JoinRoot(root, dname), dc)
+
+	if _, _, err := fsys.ReadDir(ctx, root, dname); !errors.Is(err, context.Canceled) {
+		t.Errorf("ReadDir before the directory is read: err=%v; want %v", err, context.Canceled)
+	}
+	close(dc.wait)
+	dc.ready.Store(true)
+	m, _, err := fsys.ReadDir(ctx, root, dname)
+	if m != &dc.m || err != nil {
+		t.Errorf("ReadDir after the directory is read: %p, %v; want %p, nil", m, err, &dc.m)
+	}
+}
+
 func TestFilesystemUpdate(t *testing.T) {
 	dir := t.TempDir()
 	ctx := t.Context()
