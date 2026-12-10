@@ -221,25 +221,32 @@ type Step struct {
 	// digest, and "" otherwise. updateDeps uses and clears both.
 	depsChecked  []string
 	depsVerified []sisopath.Path
+
+	// matchedInputs records the input count from a two-phase cache hit when
+	// Check did not materialize step.cmd.Inputs.
+	matchedInputs    int
+	hasMatchedInputs bool
 }
 
 // Clone creates a shallow clone of the step with a cloned Cmd
 // and fresh mutable state, suitable for the local racer in racing mode.
 func (s *Step) Clone() *Step {
 	return &Step{
-		idnum:          s.idnum,
-		def:            s.def,
-		weight:         s.weight,
-		outputs:        s.outputs,
-		outputPaths:    s.outputPaths,
-		cmd:            s.cmd.Clone(),
-		readyTime:      s.readyTime,
-		startTime:      s.startTime,
-		state:          &stepState{},
-		startReported:  s.startReported,
-		finishReported: s.finishReported,
-		metrics:        s.metrics,
-		depsExpanded:   s.depsExpanded,
+		idnum:            s.idnum,
+		def:              s.def,
+		weight:           s.weight,
+		outputs:          s.outputs,
+		outputPaths:      s.outputPaths,
+		cmd:              s.cmd.Clone(),
+		readyTime:        s.readyTime,
+		startTime:        s.startTime,
+		state:            &stepState{},
+		startReported:    s.startReported,
+		finishReported:   s.finishReported,
+		metrics:          s.metrics,
+		depsExpanded:     s.depsExpanded,
+		matchedInputs:    s.matchedInputs,
+		hasMatchedInputs: s.hasMatchedInputs,
 	}
 }
 
