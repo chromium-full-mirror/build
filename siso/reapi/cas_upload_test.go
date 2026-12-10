@@ -10,12 +10,15 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/hashigo/digest"
@@ -394,5 +397,93 @@ func TestUploadAll_PropagatesRequestMetadataAndTraceContext(t *testing.T) {
 					oteltrace.TraceID(wantTraceID), oteltrace.SpanID(wantSpanID))
 			}
 		}
+	}
+}
+
+func TestMissing_DeadlineExceededReturnsError(t *testing.T) {
+	ctx := t.Context()
+	unary := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if method == rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName {
+			return status.Error(codes.DeadlineExceeded, "find missing timed out")
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+	cl := reapitest.NewWithOption(ctx, t, &reapitest.Fake{}, reapi.Option{}, grpc.WithChainUnaryInterceptor(unary))
+	t.Cleanup(func() {
+		if err := cl.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	d1 := digest.SHA256.FromBytes([]byte("blob-1"))
+	d2 := digest.SHA256.FromBytes([]byte("blob-2"))
+	missing, err := cl.Missing(ctx, []digest.Digest{d1, d2})
+	if got := status.Code(err); got != codes.DeadlineExceeded {
+		t.Fatalf("Missing() err=%v (code=%v); want code %v", err, got, codes.DeadlineExceeded)
+	}
+	if len(missing) != 0 {
+		t.Errorf("Missing()=%v; want empty on error", missing)
+	}
+}
+
+func TestUploadAll_FindMissingDeadlineExceeded(t *testing.T) {
+	ctx := t.Context()
+	fake := &reapitest.Fake{}
+	var findMissingCalls atomic.Int32
+	unary := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if method == rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName {
+			findMissingCalls.Add(1)
+			return status.Error(codes.DeadlineExceeded, "find missing timed out")
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+	cl := reapitest.NewWithOption(ctx, t, fake, reapi.Option{}, grpc.WithChainUnaryInterceptor(unary))
+	t.Cleanup(func() {
+		if err := cl.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	existing := blob.FromBytes(digest.SHA256, "existing", []byte("already in cas"))
+	if _, err := fake.Put(ctx, []byte("already in cas")); err != nil {
+		t.Fatalf("fake.Put: %v", err)
+	}
+	fresh := blob.FromBytes(digest.SHA256, "fresh", []byte("needs upload"))
+
+	ds := blob.NewStore()
+	ds.Set(existing)
+	ds.Set(fresh)
+
+	n, err := cl.UploadAll(ctx, ds)
+	if err != nil {
+		t.Fatalf("UploadAll()=%d,%v; want 2,nil", n, err)
+	}
+	if n != 2 {
+		t.Errorf("UploadAll() uploaded=%d; want 2", n)
+	}
+	if got := findMissingCalls.Load(); got != 1 {
+		t.Errorf("FindMissingBlobs calls=%d; want 1", got)
+	}
+	for _, b := range []struct {
+		name string
+		d    digest.Digest
+		want string
+	}{
+		{"existing", existing.Digest(), "already in cas"},
+		{"fresh", fresh.Digest(), "needs upload"},
+	} {
+		got, err := cl.Get(ctx, b.d, b.name)
+		if err != nil || string(got) != b.want {
+			t.Errorf("Get(%s)=%q,%v; want %q,nil", b.name, got, err, b.want)
+		}
+	}
+
+	// Second UploadAll should skip both blobs via knownDigests without calling FindMissingBlobs again.
+	n, err = cl.UploadAll(ctx, ds)
+	if err != nil || n != 0 {
+		t.Errorf("second UploadAll()=%d,%v; want 0,nil", n, err)
+	}
+	if got := findMissingCalls.Load(); got != 1 {
+		t.Errorf("FindMissingBlobs calls after second UploadAll=%d; want 1", got)
 	}
 }

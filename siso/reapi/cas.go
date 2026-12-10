@@ -607,18 +607,11 @@ func (c *Client) Missing(ctx context.Context, blobs []digest.Digest) ([]digest.D
 			c.m.OpsDone(err)
 			return err
 		})
-		if status.Code(err) == codes.DeadlineExceeded {
-			// consider blobs are missing and try uploading.
-			// uploading may detect they already exist in CAS.
-			for _, b := range blobspb {
-				ret = append(ret, digest.FromProto(b))
-			}
-		} else if err != nil {
+		if err != nil {
 			return nil, fmt.Errorf("find missing: %w", err)
-		} else {
-			for _, b := range resp.GetMissingBlobDigests() {
-				ret = append(ret, digest.FromProto(b))
-			}
+		}
+		for _, b := range resp.GetMissingBlobDigests() {
+			ret = append(ret, digest.FromProto(b))
 		}
 		blobspb = remain
 	}
@@ -748,9 +741,18 @@ func (c *Client) uploadNewBlobs(ctx context.Context, ds *blob.Store, newBlobs ma
 	// For all "new" blobs, use FindMissingBlobs to ask the remote CAS which of them are
 	// really still missing - they might already be present and we just don't know about it yet.
 	t := time.Now()
-	missingBlobs, err = c.Missing(ctx, slices.Collect(maps.Keys(newBlobs)))
+	digests := slices.Collect(maps.Keys(newBlobs))
+	missingBlobs, err = c.Missing(ctx, digests)
 	if err != nil {
-		return 0, err
+		if status.Code(err) == codes.DeadlineExceeded && ctx.Err() == nil {
+			// Consider blobs are missing and try uploading.
+			// Uploading may detect they already exist in CAS.
+			clog.Warningf(ctx, "find missing timed out for %d blobs, proceeding to upload: %v", len(digests), err)
+			missingBlobs = digests
+			err = nil
+		} else {
+			return 0, err
+		}
 	}
 	// All "new" blobs that the remote CAS did *not* report as missing are by inverse confirmed
 	// to be present, so we can memoize this in the knownDigests map and notify any other
