@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -300,5 +302,216 @@ func BenchmarkInvalidateDirInputCache(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		hfs.invalidateDirInputCache(p)
+	}
+}
+
+// TestExpandDirInputs_UpdateDuringWalk checks that an update under a
+// directory input during its walk keeps the walk's result out of the cache,
+// so the next expansion walks again and sees the new file.
+func TestExpandDirInputs_UpdateDuringWalk(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		otherCached bool
+	}{
+		{name: "first_walk"},
+		{name: "other_dir_cached", otherCached: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mkTreeForDigest(t, root, 5)
+
+			trigger := filepath.Join(root, "gen", "sub0", "f0.dat")
+			var hfs *HashFS
+			var updated bool
+			hfs, err = New(ctx, Option{
+				Ignore: func(ctx context.Context, p string) bool {
+					if !updated && p == trigger {
+						updated = true
+						data := blob.FromBytes(digest.SHA256, "newf", []byte("NEW"))
+						if err := hfs.Update(ctx, root, []UpdateEntry{{
+							Name:    "gen/newsub/newf",
+							Entry:   &merkletree.Entry{Data: data},
+							Mode:    0644,
+							ModTime: time.Unix(1000, 0),
+						}}); err != nil {
+							t.Errorf("Update: %v", err)
+						}
+					}
+					return false
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { hfs.Close(context.WithoutCancel(ctx)) })
+			if err := hfs.WaitReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.otherCached {
+				if err := os.MkdirAll(filepath.Join(root, "other"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "other", "a"), []byte("A"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				hfs.expandDirInputs(ctx, root, []path.Path{"other/"})
+			}
+
+			// ReadDir("gen") already ran before updateDir visits gen/sub0/f0.dat,
+			// so this walk misses gen/newsub/newf while Update invalidates the mark.
+			first := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+			if !updated {
+				t.Fatal("Ignore hook did not fire during walk")
+			}
+			if slices.Contains(first, "gen/newsub/newf") {
+				t.Fatalf("first expandDirInputs(gen/) unexpectedly contained gen/newsub/newf: %v", first)
+			}
+
+			got := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+			if !slices.Contains(got, "gen/newsub/newf") {
+				t.Errorf("expandDirInputs(gen/) after an update during the previous walk = %v; want it to contain gen/newsub/newf", got)
+			}
+		})
+	}
+}
+
+// TestExpandDirInputs_ConcurrentWalks checks that a concurrent cold walk does
+// not overwrite an in-flight walk's mark in dirInputCache, so the first walk
+// still caches its result when it finishes.
+func TestExpandDirInputs_ConcurrentWalks(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nFiles = 5
+	mkTreeForDigest(t, root, nFiles)
+
+	trigger := filepath.Join(root, "gen", "sub0", "f0.dat")
+	inWalk := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	hfs, err := New(ctx, Option{
+		Ignore: func(ctx context.Context, p string) bool {
+			if p == trigger {
+				once.Do(func() {
+					close(inWalk)
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				})
+			}
+			return false
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hfs.Close(context.WithoutCancel(ctx)) })
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var releaseOnce sync.Once
+	releaseWalk := func() { releaseOnce.Do(func() { close(release) }) }
+
+	expandDirInputsWalks.Store(0)
+	var got1 []path.Path
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		got1 = hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+	}()
+	defer func() {
+		releaseWalk()
+		<-done1
+	}()
+
+	select {
+	case <-inWalk:
+	case <-done1:
+		t.Fatal("first walk returned before Ignore hook fired")
+	}
+
+	key := string(makeFullpath(root, "gen"))
+	v, ok := hfs.dirInputCache.Load(key)
+	mark, isWalk := v.(*dirInputWalk)
+	if !ok || !isWalk {
+		t.Fatalf("dirInputCache[%q] during first walk = %T (ok=%v); want *dirInputWalk", key, v, ok)
+	}
+
+	var got2 []path.Path
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		got2 = hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+	}()
+	defer func() {
+		releaseWalk()
+		<-done2
+	}()
+
+	// Wait until the second caller has passed LoadOrStore and started walking.
+	deadline := time.Now().Add(5 * time.Second)
+	for expandDirInputsWalks.Load() < 2 {
+		select {
+		case <-done2:
+			t.Fatal("second walk returned before incrementing expandDirInputsWalks")
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for second walk to start")
+		}
+		runtime.Gosched()
+	}
+
+	if got, _ := hfs.dirInputCache.Load(key); got != mark {
+		t.Errorf("second concurrent walk replaced mark %p with %v", mark, got)
+	}
+
+	releaseWalk()
+	<-done1
+	<-done2
+	if len(got1) != nFiles || len(got2) != nFiles {
+		t.Fatalf("concurrent expandDirInputs returned %d and %d files; want %d", len(got1), len(got2), nFiles)
+	}
+
+	// The first walk's CompareAndSwap should have cached the result.
+	got3 := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+	if len(got3) != nFiles {
+		t.Fatalf("post-walk expandDirInputs returned %d files; want %d", len(got3), nFiles)
+	}
+	if walks := expandDirInputsWalks.Load(); walks != 2 {
+		t.Errorf("post-walk expandDirInputs walked again: walks=%d; want 2", walks)
+	}
+}
+
+// TestExpandDirInputs_ClearsMarkOnErrorAndEmpty checks that an erroring or
+// empty-directory walk removes its in-flight mark from dirInputCache instead
+// of leaving a stale sentinel that would disable caching for that directory.
+func TestExpandDirInputs_ClearsMarkOnErrorAndEmpty(t *testing.T) {
+	ctx := t.Context()
+	hfs, root := newDigestHashFS(t)
+	if err := os.MkdirAll(filepath.Join(root, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, dir := range []string{"missing", "empty"} {
+		t.Run(dir, func(t *testing.T) {
+			got := hfs.expandDirInputs(ctx, root, []path.Path{path.Path(dir + "/")})
+			if !slices.Equal(got, []path.Path{path.Path(dir)}) {
+				t.Errorf("expandDirInputs(%s/) = %v; want [%s]", dir, got, dir)
+			}
+			key := string(makeFullpath(root, path.New(dir)))
+			if v, ok := hfs.dirInputCache.Load(key); ok {
+				t.Errorf("dirInputCache[%q] after %s walk = %T; want no entry", key, dir, v)
+			}
+		})
 	}
 }

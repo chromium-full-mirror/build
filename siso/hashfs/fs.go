@@ -157,7 +157,8 @@ type HashFS struct {
 	missingOutputs sync.Map
 
 	// dirInputCache memoizes expandDirInputs results within a build, keyed by
-	// the directory's full path -> []path.Path of its files.
+	// the directory's full path -> []path.Path of its files, or a
+	// *dirInputWalk while a walk of the directory runs.
 	dirInputCache sync.Map
 	// dirInputCached gates invalidation so builds with no directory inputs pay
 	// only an atomic load.
@@ -1705,9 +1706,24 @@ func (hfs *HashFS) expandDirInputs(ctx context.Context, root string, inputs []pa
 		}
 		dir := strings.TrimSuffix(string(input), "/")
 		cacheKey := string(makeFullpath(root, path.New(dir)))
+		// Check the cache with Load first so hits avoid allocating a walk mark
+		// and taking the sync.Map LoadOrStore miss path.
 		if v, ok := hfs.dirInputCache.Load(cacheKey); ok {
-			expanded = append(expanded, v.([]path.Path)...)
-			continue
+			if files, ok := v.([]path.Path); ok {
+				expanded = append(expanded, files...)
+				continue
+			}
+		}
+		// Mark cacheKey before walking so an invalidation during the walk
+		// deletes the mark and keeps the stale result out of the cache.
+		walk := new(dirInputWalk)
+		hfs.dirInputCached.Store(true)
+		if v, loaded := hfs.dirInputCache.LoadOrStore(cacheKey, walk); loaded {
+			if files, ok := v.([]path.Path); ok {
+				expanded = append(expanded, files...)
+				continue
+			}
+			walk = nil
 		}
 		var files []path.Path
 		var subdirs []string
@@ -1726,6 +1742,9 @@ func (hfs *HashFS) expandDirInputs(ctx context.Context, root string, inputs []pa
 			return nil
 		})
 		if err != nil {
+			if walk != nil {
+				hfs.dirInputCache.CompareAndDelete(cacheKey, walk)
+			}
 			// Fall back to the directory path so resolveInputEntries surfaces
 			// the missing/erroring entry.
 			clog.Warningf(ctx, "expand dir input %s: %v", input, err)
@@ -1733,6 +1752,9 @@ func (hfs *HashFS) expandDirInputs(ctx context.Context, root string, inputs []pa
 			continue
 		}
 		if len(files) == 0 {
+			if walk != nil {
+				hfs.dirInputCache.CompareAndDelete(cacheKey, walk)
+			}
 			// Keep the bare dir so an empty directory input is still
 			// represented in the input tree. Not cached: re-walking is cheap.
 			expanded = append(expanded, path.Path(dir))
@@ -1758,14 +1780,19 @@ func (hfs *HashFS) expandDirInputs(ctx context.Context, root string, inputs []pa
 				}
 			}
 		}
-		// files is built fresh per walk and never mutated, so it is safe to
-		// share from the cache.
-		hfs.dirInputCache.Store(cacheKey, files)
-		hfs.dirInputCached.Store(true)
+		if walk != nil {
+			// files is built fresh per walk and never mutated, so it is safe to
+			// share from the cache.
+			hfs.dirInputCache.CompareAndSwap(cacheKey, walk, files)
+		}
 		expanded = append(expanded, files...)
 	}
 	return expanded
 }
+
+// dirInputWalk marks a directory in dirInputCache while expandDirInputs walks
+// it. It isn't empty because pointers to zero-size values may be equal.
+type dirInputWalk struct{ _ byte }
 
 // expandDirInputsWalks counts directory-input tree walks done by
 // expandDirInputs; it backs the tests that verify the once-per-build walk.
