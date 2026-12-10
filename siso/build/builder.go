@@ -926,6 +926,9 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 
 	var wg sync.WaitGroup
 	var stuck bool
+	// inflight counts launched steps whose results haven't been read from
+	// errch yet.
+	var inflight int
 	errch := make(chan error, 1000)
 
 loop:
@@ -953,22 +956,22 @@ loop:
 			}
 		case err := <-errch:
 			done(err)
+			inflight--
 			var shouldFail bool
 			if err != nil {
 				clog.Infof(ctx, "err from errch: %v", err)
 				shouldFail = b.failures.shouldFail(err)
 			}
-			numServs := b.stepSema.NumServs()
 			hasReady := b.plan.hasReady()
-			// no active steps and no ready steps?
+			// no inflight steps and no ready steps?
 			if !stuck {
-				stuck = numServs == 0 && !hasReady
+				stuck = inflight == 0 && !hasReady
 			}
 			if log.V(1) {
-				clog.Infof(ctx, "errs=%d numServs=%d hasReady=%t stuck=%t", b.failures.n, numServs, hasReady, stuck)
+				clog.Infof(ctx, "errs=%d inflight=%d hasReady=%t stuck=%t", b.failures.n, inflight, hasReady, stuck)
 			}
 			if shouldFail || stuck {
-				clog.Infof(ctx, "unable to proceed nerrs=%d numServs=%d hasReady=%t stuck=%t", b.failures.n, numServs, hasReady, stuck)
+				clog.Infof(ctx, "unable to proceed nerrs=%d inflight=%d hasReady=%t stuck=%t", b.failures.n, inflight, hasReady, stuck)
 				cancel()
 				break loop
 			}
@@ -981,6 +984,7 @@ loop:
 			return context.Cause(ctx)
 		}
 		b.plan.pushReady()
+		inflight++
 		wg.Add(1)
 		go func(step *Step) {
 			defer wg.Done()
