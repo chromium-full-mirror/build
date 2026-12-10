@@ -7,13 +7,13 @@ package reapi
 import (
 	"context"
 	"errors"
-	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -116,6 +116,92 @@ func TestKeepFirstAttempt(t *testing.T) {
 	}
 }
 
+func TestCtxErr(t *testing.T) {
+	origTimeUntil := timeUntil
+	t.Cleanup(func() { timeUntil = origTimeUntil })
+
+	for _, tc := range []struct {
+		name      string
+		timeUntil func(time.Time) time.Duration
+		newCtx    func(t *testing.T) context.Context
+		want      error
+	}{
+		{
+			name: "live_no_deadline",
+			newCtx: func(t *testing.T) context.Context {
+				return t.Context()
+			},
+			want: nil,
+		},
+		{
+			name: "live_future_deadline",
+			newCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			want: nil,
+		},
+		{
+			name: "canceled",
+			newCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				return ctx
+			},
+			want: context.Canceled,
+		},
+		{
+			name:      "canceled_takes_precedence_over_elapsed_deadline",
+			timeUntil: func(time.Time) time.Duration { return -time.Second },
+			newCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				cancel()
+				return ctx
+			},
+			want: context.Canceled,
+		},
+		{
+			name: "expired_deadline",
+			newCtx: func(t *testing.T) context.Context {
+				return firedTimeoutCtx(t, context.DeadlineExceeded)
+			},
+			want: context.DeadlineExceeded,
+		},
+		{
+			name:      "elapsed_deadline_before_timer",
+			timeUntil: func(time.Time) time.Duration { return 0 },
+			newCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			want: context.DeadlineExceeded,
+		},
+		{
+			name:      "past_deadline_before_timer",
+			timeUntil: func(time.Time) time.Duration { return -time.Millisecond },
+			newCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			want: context.DeadlineExceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.timeUntil != nil {
+				timeUntil = tc.timeUntil
+			} else {
+				timeUntil = origTimeUntil
+			}
+			if got := ctxErr(tc.newCtx(t)); !errors.Is(got, tc.want) {
+				t.Errorf("ctxErr() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 var (
 	testMetricsOnce   sync.Once
 	testMetricsReader *sdkmetric.ManualReader
@@ -140,8 +226,8 @@ func initTestMetrics(t *testing.T) *sdkmetric.ManualReader {
 }
 
 type cacheCheckMetrics struct {
-	cancellations map[string]int64
-	retryDuration map[string]uint64
+	Cancellations map[string]int64
+	RetryDuration map[string]uint64
 }
 
 func attrString(set attribute.Set, key string) string {
@@ -159,8 +245,8 @@ func collectCacheCheckMetrics(t *testing.T, reader *sdkmetric.ManualReader) cach
 		t.Fatalf("reader.Collect: %v", err)
 	}
 	res := cacheCheckMetrics{
-		cancellations: make(map[string]int64),
-		retryDuration: make(map[string]uint64),
+		Cancellations: make(map[string]int64),
+		RetryDuration: make(map[string]uint64),
 	}
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
@@ -172,7 +258,7 @@ func collectCacheCheckMetrics(t *testing.T, reader *sdkmetric.ManualReader) cach
 				}
 				for _, dp := range sum.DataPoints {
 					if attrString(dp.Attributes, "call") == "cache-check" {
-						res.cancellations[attrString(dp.Attributes, "reason")] += dp.Value
+						res.Cancellations[attrString(dp.Attributes, "reason")] += dp.Value
 					}
 				}
 			case "reapi.retry.duration":
@@ -182,7 +268,7 @@ func collectCacheCheckMetrics(t *testing.T, reader *sdkmetric.ManualReader) cach
 				}
 				for _, dp := range hist.DataPoints {
 					if attrString(dp.Attributes, "call") == "cache-check" {
-						res.retryDuration[attrString(dp.Attributes, "outcome")] += dp.Count
+						res.RetryDuration[attrString(dp.Attributes, "outcome")] += dp.Count
 					}
 				}
 			}
@@ -192,37 +278,24 @@ func collectCacheCheckMetrics(t *testing.T, reader *sdkmetric.ManualReader) cach
 }
 
 func diffCacheCheckMetrics(before, after cacheCheckMetrics) cacheCheckMetrics {
-	diff := cacheCheckMetrics{
-		cancellations: make(map[string]int64),
-		retryDuration: make(map[string]uint64),
-	}
-	for k, v := range after.cancellations {
-		if d := v - before.cancellations[k]; d != 0 {
-			diff.cancellations[k] = d
+	var diff cacheCheckMetrics
+	for k, v := range after.Cancellations {
+		if d := v - before.Cancellations[k]; d != 0 {
+			if diff.Cancellations == nil {
+				diff.Cancellations = make(map[string]int64)
+			}
+			diff.Cancellations[k] = d
 		}
 	}
-	for k, v := range after.retryDuration {
-		if d := v - before.retryDuration[k]; d != 0 {
-			diff.retryDuration[k] = d
+	for k, v := range after.RetryDuration {
+		if d := v - before.RetryDuration[k]; d != 0 {
+			if diff.RetryDuration == nil {
+				diff.RetryDuration = make(map[string]uint64)
+			}
+			diff.RetryDuration[k] = d
 		}
 	}
 	return diff
-}
-
-func assertCacheCheckMetrics(t *testing.T, got cacheCheckMetrics, wantCancellations map[string]int64, wantRetryDuration map[string]uint64) {
-	t.Helper()
-	if wantCancellations == nil {
-		wantCancellations = map[string]int64{}
-	}
-	if wantRetryDuration == nil {
-		wantRetryDuration = map[string]uint64{}
-	}
-	if !maps.Equal(got.cancellations, wantCancellations) {
-		t.Errorf("reapi.cancellations = %v, want %v", got.cancellations, wantCancellations)
-	}
-	if !maps.Equal(got.retryDuration, wantRetryDuration) {
-		t.Errorf("reapi.retry.duration counts = %v, want %v", got.retryDuration, wantRetryDuration)
-	}
 }
 
 const testAttempt0MetadataKey = "x-test-attempt0"
@@ -500,7 +573,13 @@ func TestClientGetActionResult_DeadlineRetries(t *testing.T) {
 			if !slices.Equal(gotBackoff, tc.wantBackoff) {
 				t.Errorf("backoff called for attempts %v, want %v", gotBackoff, tc.wantBackoff)
 			}
-			assertCacheCheckMetrics(t, diffCacheCheckMetrics(before, after), tc.wantCancellations, tc.wantRetryDuration)
+			wantMetrics := cacheCheckMetrics{
+				Cancellations: tc.wantCancellations,
+				RetryDuration: tc.wantRetryDuration,
+			}
+			if diff := cmp.Diff(wantMetrics, diffCacheCheckMetrics(before, after)); diff != "" {
+				t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
+			}
 		})
 	}
 
@@ -531,7 +610,9 @@ func TestClientGetActionResult_DeadlineRetries(t *testing.T) {
 		if got := cache.count(); got != 0 {
 			t.Errorf("server attempts = %d, want 0", got)
 		}
-		assertCacheCheckMetrics(t, diffCacheCheckMetrics(before, after), nil, nil)
+		if diff := cmp.Diff(cacheCheckMetrics{}, diffCacheCheckMetrics(before, after)); diff != "" {
+			t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
+		}
 	})
 
 	t.Run("parent_deadline_expired_in_flight", func(t *testing.T) {
@@ -549,9 +630,9 @@ func TestClientGetActionResult_DeadlineRetries(t *testing.T) {
 		}
 		cli := newTestClient(t, cache)
 
+		before := collectCacheCheckMetrics(t, reader)
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer cancel()
-		before := collectCacheCheckMetrics(t, reader)
 		res, err := cli.GetActionResult(ctx, d)
 		after := collectCacheCheckMetrics(t, reader)
 		if got := status.Code(err); got != codes.DeadlineExceeded {
@@ -569,7 +650,9 @@ func TestClientGetActionResult_DeadlineRetries(t *testing.T) {
 		if len(gotBackoff) != 0 {
 			t.Errorf("backoff called for attempts %v, want none", gotBackoff)
 		}
-		assertCacheCheckMetrics(t, diffCacheCheckMetrics(before, after), nil, nil)
+		if diff := cmp.Diff(cacheCheckMetrics{}, diffCacheCheckMetrics(before, after)); diff != "" {
+			t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
+		}
 	})
 
 	t.Run("parent_canceled_after_watchdog", func(t *testing.T) {
@@ -605,7 +688,9 @@ func TestClientGetActionResult_DeadlineRetries(t *testing.T) {
 		if got := cache.count(); got != 1 {
 			t.Errorf("server attempts = %d, want 1", got)
 		}
-		assertCacheCheckMetrics(t, diffCacheCheckMetrics(before, after), nil, nil)
+		if diff := cmp.Diff(cacheCheckMetrics{}, diffCacheCheckMetrics(before, after)); diff != "" {
+			t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
+		}
 	})
 
 	t.Run("parent_canceled_during_watchdog_retry", func(t *testing.T) {
@@ -642,7 +727,10 @@ func TestClientGetActionResult_DeadlineRetries(t *testing.T) {
 		if got := cache.count(); got != 2 {
 			t.Errorf("server attempts = %d, want 2", got)
 		}
-		assertCacheCheckMetrics(t, diffCacheCheckMetrics(before, after), map[string]int64{"pre_first_byte": 1}, nil)
+		wantMetrics := cacheCheckMetrics{Cancellations: map[string]int64{"pre_first_byte": 1}}
+		if diff := cmp.Diff(wantMetrics, diffCacheCheckMetrics(before, after)); diff != "" {
+			t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
+		}
 	})
 
 	t.Run("parent_canceled_during_backoff", func(t *testing.T) {
@@ -690,7 +778,9 @@ func TestClientGetActionResult_DeadlineRetries(t *testing.T) {
 		if want := []int{1}; !slices.Equal(gotBackoff, want) {
 			t.Errorf("backoff called for attempts %v, want %v", gotBackoff, want)
 		}
-		assertCacheCheckMetrics(t, diffCacheCheckMetrics(before, after), nil, nil)
+		if diff := cmp.Diff(cacheCheckMetrics{}, diffCacheCheckMetrics(before, after)); diff != "" {
+			t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
+		}
 	})
 
 	t.Run("backoff_waits_before_retry", func(t *testing.T) {
@@ -728,6 +818,176 @@ func TestClientGetActionResult_DeadlineRetries(t *testing.T) {
 		if got := cache.count(); got != 2 {
 			t.Errorf("server attempts = %d, want 2", got)
 		}
-		assertCacheCheckMetrics(t, diffCacheCheckMetrics(before, after), map[string]int64{"deadline": 1}, nil)
+		wantMetrics := cacheCheckMetrics{Cancellations: map[string]int64{"deadline": 1}}
+		if diff := cmp.Diff(wantMetrics, diffCacheCheckMetrics(before, after)); diff != "" {
+			t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
+		}
 	})
+}
+
+// setupGetActionResultDeadlineTest configures GetActionResultTimeout,
+// getActionResultRetryBackoff, and timeUntil for a test and restores them via
+// t.Cleanup. Calling the returned expire function makes timeUntil report 0 for
+// any deadline while leaving ctx.Err() unchanged.
+func setupGetActionResultDeadlineTest(t *testing.T, firstTimeout time.Duration, backoff func(int) time.Duration) (expire func()) {
+	t.Helper()
+	origTimeout := GetActionResultTimeout
+	origBackoff := getActionResultRetryBackoff
+	origTimeUntil := timeUntil
+	t.Cleanup(func() {
+		GetActionResultTimeout = origTimeout
+		getActionResultRetryBackoff = origBackoff
+		timeUntil = origTimeUntil
+	})
+	GetActionResultTimeout = firstTimeout
+	getActionResultRetryBackoff = backoff
+	var expired atomic.Bool
+	timeUntil = func(dl time.Time) time.Duration {
+		if expired.Load() {
+			return 0
+		}
+		return origTimeUntil(dl)
+	}
+	return func() { expired.Store(true) }
+}
+
+func TestClientGetActionResult_ParentDeadlineElapsedBeforeCtxErr(t *testing.T) {
+	reader := initTestMetrics(t)
+	d := digest.SHA256.FromBytes([]byte("action"))
+
+	for _, tc := range []struct {
+		name         string
+		firstTimeout time.Duration
+	}{
+		{name: "with_watchdog", firstTimeout: 30 * time.Second},
+		{name: "without_watchdog", firstTimeout: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBackoff []int
+			expire := setupGetActionResultDeadlineTest(t, tc.firstTimeout, func(attempt int) time.Duration {
+				gotBackoff = append(gotBackoff, attempt)
+				return 0
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+			defer cancel()
+			cache := &flakyActionCache{
+				reply: func(_ context.Context, _ int) error {
+					expire()
+					return status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+				},
+			}
+			cli := newTestClient(t, cache)
+
+			before := collectCacheCheckMetrics(t, reader)
+			res, err := cli.GetActionResult(ctx, d)
+			after := collectCacheCheckMetrics(t, reader)
+			if got := status.Code(err); got != codes.DeadlineExceeded {
+				t.Errorf("GetActionResult code = %v, want %v (err: %v)", got, codes.DeadlineExceeded, err)
+			}
+			if res != nil {
+				t.Errorf("GetActionResult result = %v, want nil", res)
+			}
+			if got := cli.m.Stats().Ops; got != 1 {
+				t.Errorf("iometrics Ops = %d, want 1", got)
+			}
+			if got := cache.count(); got != 1 {
+				t.Errorf("server attempts = %d, want 1", got)
+			}
+			if len(gotBackoff) != 0 {
+				t.Errorf("backoff called for attempts %v, want none", gotBackoff)
+			}
+			if diff := cmp.Diff(cacheCheckMetrics{}, diffCacheCheckMetrics(before, after)); diff != "" {
+				t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestClientGetActionResult_ParentDeadlineElapsedDuringBackoff(t *testing.T) {
+	reader := initTestMetrics(t)
+	d := digest.SHA256.FromBytes([]byte("action"))
+
+	var gotBackoff []int
+	var expire func()
+	expire = setupGetActionResultDeadlineTest(t, 0, func(attempt int) time.Duration {
+		gotBackoff = append(gotBackoff, attempt)
+		expire()
+		return 0
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+	defer cancel()
+	cache := &flakyActionCache{
+		reply: func(_ context.Context, _ int) error {
+			return status.Error(codes.DeadlineExceeded, "deadline exceeded")
+		},
+	}
+	cli := newTestClient(t, cache)
+
+	before := collectCacheCheckMetrics(t, reader)
+	res, err := cli.GetActionResult(ctx, d)
+	after := collectCacheCheckMetrics(t, reader)
+	if got := status.Code(err); got != codes.DeadlineExceeded {
+		t.Errorf("GetActionResult code = %v, want %v (err: %v)", got, codes.DeadlineExceeded, err)
+	}
+	if res != nil {
+		t.Errorf("GetActionResult result = %v, want nil", res)
+	}
+	if got := cli.m.Stats().Ops; got != 1 {
+		t.Errorf("iometrics Ops = %d, want 1", got)
+	}
+	if got := cache.count(); got != 1 {
+		t.Errorf("server attempts = %d, want 1", got)
+	}
+	if want := []int{1}; !slices.Equal(gotBackoff, want) {
+		t.Errorf("backoff called for attempts %v, want %v", gotBackoff, want)
+	}
+	if diff := cmp.Diff(cacheCheckMetrics{}, diffCacheCheckMetrics(before, after)); diff != "" {
+		t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestClientGetActionResult_ParentDeadlineElapsedDuringWatchdogRetry(t *testing.T) {
+	reader := initTestMetrics(t)
+	d := digest.SHA256.FromBytes([]byte("action"))
+
+	var gotBackoff []int
+	expire := setupGetActionResultDeadlineTest(t, 50*time.Millisecond, func(attempt int) time.Duration {
+		gotBackoff = append(gotBackoff, attempt)
+		return 0
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+	defer cancel()
+	reply, opt := watchdogAttempt0Setup(func(sctx context.Context, _ int) error {
+		if isTestAttempt0(sctx) {
+			<-sctx.Done()
+			return status.FromContextError(sctx.Err()).Err()
+		}
+		expire()
+		return status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+	}, nil)
+	cache := &flakyActionCache{reply: reply}
+	cli := newTestClient(t, cache, opt)
+
+	before := collectCacheCheckMetrics(t, reader)
+	res, err := cli.GetActionResult(ctx, d)
+	after := collectCacheCheckMetrics(t, reader)
+	if got := status.Code(err); got != codes.DeadlineExceeded {
+		t.Errorf("GetActionResult code = %v, want %v (err: %v)", got, codes.DeadlineExceeded, err)
+	}
+	if res != nil {
+		t.Errorf("GetActionResult result = %v, want nil", res)
+	}
+	if got := cli.m.Stats().Ops; got != 1 {
+		t.Errorf("iometrics Ops = %d, want 1", got)
+	}
+	if got := cache.count(); got != 2 {
+		t.Errorf("server attempts = %d, want 2", got)
+	}
+	if len(gotBackoff) != 0 {
+		t.Errorf("backoff called for attempts %v, want none", gotBackoff)
+	}
+	wantMetrics := cacheCheckMetrics{Cancellations: map[string]int64{"pre_first_byte": 1}}
+	if diff := cmp.Diff(wantMetrics, diffCacheCheckMetrics(before, after)); diff != "" {
+		t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
+	}
 }

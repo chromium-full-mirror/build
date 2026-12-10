@@ -925,6 +925,25 @@ func keepFirstAttempt(callCtx context.Context, timeoutCause, callErr error) bool
 	return !cutByOurTimeout
 }
 
+// timeUntil returns the duration until t. Tests may override it to
+// deterministically model an elapsed deadline before ctx.Err() is updated.
+var timeUntil = time.Until
+
+// ctxErr returns ctx.Err(), or context.DeadlineExceeded when ctx's deadline
+// has already elapsed even if its timer callback has not yet updated ctx.Err().
+// This matches grpc-go's time.Until(dl) <= 0 check when encoding grpc-timeout,
+// avoiding a race where a server-side deadline response arrives before the
+// local context timer callback runs.
+func ctxErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dl, ok := ctx.Deadline(); ok && timeUntil(dl) <= 0 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // ValidateActionResult checks whether the action result is valid.
 func ValidateActionResult(result *rpb.ActionResult) bool {
 	if result == nil {
@@ -984,15 +1003,12 @@ func (c *Client) GetActionResult(ctx context.Context, d digest.Digest) (*rpb.Act
 		cancel()
 		clog.Infof(ctx, "GetActionResult keep=%t err=%v", keep, err)
 		switch {
-		case ctx.Err() != nil:
+		case status.Code(err) != codes.DeadlineExceeded || ctxErr(ctx) != nil:
 			c.recordActionResult(ctx, d, result, err)
 			return result, err
 		case !keep:
 			monitoring.RecordCancellation(ctx, "cache-check", "pre_first_byte")
 			watchdogFired = true
-		case status.Code(err) != codes.DeadlineExceeded:
-			c.recordActionResult(ctx, d, result, err)
-			return result, err
 		default:
 			monitoring.RecordCancellation(ctx, "cache-check", "pre_first_byte_deadline")
 			clog.Warningf(ctx, "GetActionResult attempt 0 hit backend deadline, retrying: %v", err)
@@ -1011,19 +1027,19 @@ func (c *Client) GetActionResult(ctx context.Context, d digest.Digest) (*rpb.Act
 			} else {
 				clog.Warningf(ctx, "GetActionResult retry %d/%d after %v", attempt, getActionResultMaxDeadlineRetries, err)
 			}
-			if ctx.Err() != nil {
+			if cerr := ctxErr(ctx); cerr != nil {
 				result = nil
-				err = status.FromContextError(ctx.Err()).Err()
+				err = status.FromContextError(cerr).Err()
 				break
 			}
 			monitoring.RecordCancellation(ctx, "cache-check", "deadline")
 		}
 		start := time.Now()
 		result, err = client.GetActionResult(ctx, req)
-		if watchdogFired && attempt == 0 && ctx.Err() == nil {
+		if watchdogFired && attempt == 0 && ctxErr(ctx) == nil {
 			monitoring.RecordRetryDuration(ctx, "cache-check", time.Since(start), err)
 		}
-		if status.Code(err) != codes.DeadlineExceeded || ctx.Err() != nil {
+		if status.Code(err) != codes.DeadlineExceeded || ctxErr(ctx) != nil {
 			break
 		}
 	}
