@@ -8,9 +8,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -575,4 +577,439 @@ func TestUpdateDir_ActionChangeDoesNotPreserveChildren(t *testing.T) {
 
 func TestUpdateDir_EdgeChangeDoesNotPreserveChildren(t *testing.T) {
 	assertUpdateDirDropsChild(t, []byte("edge2"), digest.Digest{Hash: "act1", SizeBytes: 1})
+}
+
+func TestUpdate_LocalModeMismatchClearsNilCmdHash(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "f"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Error(err)
+		}
+	})
+	now := time.Now().Truncate(time.Second)
+	cmdhash := []byte("cmd1")
+	edgehash := []byte("edge1")
+
+	// Seed a local generated file and directory with cmdhash/edgehash.
+	if err := hfs.WriteFile(ctx, root, "f", []byte("x"), false, now, cmdhash, edgehash); err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+		Name:        "f",
+		Mode:        0644,
+		ModTime:     now,
+		UpdatedTime: now,
+		CmdHash:     cmdhash,
+		EdgeHash:    edgehash,
+		IsLocal:     true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+		Name:        "d",
+		Entry:       &merkletree.Entry{Name: "d"},
+		Mode:        0644 | fs.ModeDir,
+		ModTime:     now,
+		UpdatedTime: now,
+		CmdHash:     cmdhash,
+		EdgeHash:    edgehash,
+		IsLocal:     true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Local mode-changing Update with Entry==nil and CmdHash==nil must clear
+	// cmdhash/edgehash and update mode, matching the equal-mode path.
+	later := now.Add(time.Second)
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{
+		{
+			Name:        "f",
+			Mode:        0755,
+			ModTime:     now,
+			UpdatedTime: later,
+			IsLocal:     true,
+		},
+		{
+			Name:        "d",
+			Mode:        0755 | fs.ModeDir,
+			ModTime:     later,
+			UpdatedTime: later,
+			IsLocal:     true,
+			IsChanged:   true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fiFile, err := hfs.StatIfExists(ctx, root, "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fiFile.Mode() != 0755 {
+		t.Errorf("f Mode() = %v; want %v", fiFile.Mode(), fs.FileMode(0755))
+	}
+	if len(fiFile.CmdHash()) != 0 {
+		t.Errorf("f CmdHash() = %q; want empty", fiFile.CmdHash())
+	}
+	if len(fiFile.EdgeHash()) != 0 {
+		t.Errorf("f EdgeHash() = %q; want empty", fiFile.EdgeHash())
+	}
+
+	fiDir, err := hfs.StatIfExists(ctx, root, "d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fiDir.Mode() != 0755|fs.ModeDir {
+		t.Errorf("d Mode() = %v; want %v", fiDir.Mode(), 0755|fs.ModeDir)
+	}
+	if len(fiDir.CmdHash()) != 0 {
+		t.Errorf("d CmdHash() = %q; want empty", fiDir.CmdHash())
+	}
+	if len(fiDir.EdgeHash()) != 0 {
+		t.Errorf("d EdgeHash() = %q; want empty", fiDir.EdgeHash())
+	}
+	if !fiDir.IsChanged() {
+		t.Error("d IsChanged() = false; want true")
+	}
+}
+
+func TestUpdate_ConcurrentLocalDirModeMismatch(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Error(err)
+		}
+	})
+
+	const numDirs = 128
+	const workers = 4
+	dirNames := make([]path.Path, numDirs)
+	for i := range numDirs {
+		name := fmt.Sprintf("d%03d", i)
+		dirNames[i] = path.Path(name)
+		if err := os.MkdirAll(filepath.Join(root, name), 0755); err != nil {
+			t.Fatal(err)
+		}
+		// Probe into HashFS so initial mode is 0644|ModeDir.
+		if _, err := hfs.Stat(ctx, root, dirNames[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now().Truncate(time.Second)
+	for _, name := range dirNames {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		for range workers {
+			wg.Go(func() {
+				<-start
+				if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+					Name:        name,
+					Mode:        0755 | fs.ModeDir,
+					ModTime:     now,
+					UpdatedTime: now,
+					IsLocal:     true,
+				}}); err != nil {
+					errs <- err
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Errorf("concurrent Update(%s) error: %v", name, err)
+		}
+	}
+}
+
+func TestUpdate_ConcurrentLocalSwapAndReplace(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "f"), []byte("payload"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := hfs.Stat(ctx, root, "d"); err != nil {
+		t.Fatal(err)
+	}
+	fiFile, err := hfs.Stat(ctx, root, "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileMtime := fiFile.ModTime()
+	rootCur, ok := hfs.LookupDirCursor(ctx, hashfs.MakeFullpath(root, ""))
+	if !ok {
+		t.Fatal("LookupDirCursor(root) = false; want true")
+	}
+
+	const iters = 300
+	cmd1 := []byte("cmd1")
+	cmd2 := []byte("cmd2")
+	edge1 := []byte("edge1")
+	act1 := digest.Digest{Hash: "act1", SizeBytes: 1}
+	act2 := digest.Digest{Hash: "act2", SizeBytes: 2}
+	fileDg := digest.SHA256.FromBytes([]byte("payload"))
+	dHash := path.HashName("d")
+	fHash := path.HashName("f")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	done := make(chan struct{})
+
+	// Lock-free DirCursor readers exercising ChildDir and MatchFile.
+	for range 2 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				_, _ = rootCur.ChildDir("d", dHash)
+				_ = rootCur.MatchFile("f", fHash, fileDg, false)
+				_ = rootCur.MatchFile("f", fHash, fileDg, true)
+			}
+		})
+	}
+
+	// FileInfo metadata readers exercising unlocked CmdHash/EdgeHash/Action and IsChanged.
+	wg.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			for _, name := range []path.Path{"d", "f"} {
+				if fi, err := hfs.StatIfExists(ctx, root, name); err == nil {
+					_ = fi.Mode()
+					_ = fi.CmdHash()
+					_ = fi.EdgeHash()
+					_ = fi.Action()
+					_ = fi.IsChanged()
+					_ = fi.ModTime()
+				}
+			}
+		}
+	})
+
+	// Writers: concurrent local Updates toggling mode/cmdhash/edgehash/action/isChanged,
+	// plus concurrent Mkdir and Update(Entry!=nil) replacing the same directory entry.
+	var writers sync.WaitGroup
+	for w := range 3 {
+		writers.Go(func() {
+			for i := range iters {
+				t0 := time.Now()
+				mode := fs.FileMode(0755)
+				var cmd, edge []byte
+				var act digest.Digest
+				if (i+w)%2 == 0 {
+					mode = 0644
+					cmd = cmd1
+					edge = edge1
+					act = act1
+				}
+				if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{
+					{
+						Name:        "d",
+						Mode:        mode | fs.ModeDir,
+						ModTime:     t0,
+						UpdatedTime: t0,
+						CmdHash:     cmd,
+						EdgeHash:    edge,
+						Action:      act,
+						IsLocal:     true,
+						IsChanged:   (i+w)%3 == 0,
+					},
+					{
+						Name:        "f",
+						Mode:        mode,
+						ModTime:     fileMtime,
+						UpdatedTime: t0,
+						CmdHash:     cmd,
+						EdgeHash:    edge,
+						Action:      act,
+						IsLocal:     true,
+						IsChanged:   (i+w)%2 == 0,
+					},
+				}); err != nil {
+					select {
+					case errs <- fmt.Errorf("local Update worker %d iter %d: %w", w, i, err):
+					default:
+					}
+					return
+				}
+			}
+		})
+	}
+	writers.Go(func() {
+		for i := range iters {
+			t0 := time.Now()
+			if i%2 == 0 {
+				_ = hfs.Mkdir(ctx, root, "d", cmd2, nil)
+			} else {
+				_ = hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+					Name:        "d",
+					Entry:       &merkletree.Entry{Name: "d"},
+					Mode:        0755 | fs.ModeDir,
+					ModTime:     t0,
+					UpdatedTime: t0,
+					CmdHash:     cmd2,
+					Action:      act2,
+					IsLocal:     true,
+					IsChanged:   true,
+				}})
+			}
+		}
+	})
+
+	writers.Wait()
+	close(done)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+func TestUpdate_LocalThroughSymlinkParent(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "real"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "real", "f"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Error(err)
+		}
+	})
+	var notified []path.Path
+	hfs.Notify(func(_ context.Context, fi *hashfs.FileInfo) {
+		notified = append(notified, fi.Path())
+	})
+	fi, err := hfs.Stat(ctx, root, "link/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdhash := []byte("cmd-sym")
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+		Name:        "link/f",
+		Mode:        0755,
+		ModTime:     fi.ModTime(),
+		UpdatedTime: fi.ModTime(),
+		CmdHash:     cmdhash,
+		IsLocal:     true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	wantNotify := path.Path(hashfs.MakeFullpath(root, "link/f"))
+	if len(notified) != 1 || notified[0] != wantNotify {
+		t.Errorf("Notify paths = %v; want [%q]", notified, wantNotify)
+	}
+	for _, p := range []path.Path{"real/f", "link/f"} {
+		got, err := hfs.StatIfExists(ctx, root, p)
+		if err != nil {
+			t.Fatalf("StatIfExists(%q) = %v", p, err)
+		}
+		if got.Mode() != 0755 {
+			t.Errorf("%s Mode() = %v; want %v", p, got.Mode(), fs.FileMode(0755))
+		}
+		if !bytes.Equal(got.CmdHash(), cmdhash) {
+			t.Errorf("%s CmdHash() = %q; want %q", p, got.CmdHash(), cmdhash)
+		}
+	}
+}
+
+func TestUpdate_LocalMissingEntryZeroModTime(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Error(err)
+		}
+	})
+	// Probe a path under a missing parent so directory.lookup returns missingEntry (nil parentDir).
+	if _, err := hfs.Stat(ctx, root, "absent/f"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Stat(absent/f) = %v; want %v", err, fs.ErrNotExist)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "absent"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "absent", "f"), []byte("hi"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cmdhash := []byte("cmd-absent")
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+		Name:    "absent/f",
+		Mode:    0644,
+		CmdHash: cmdhash,
+		IsLocal: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := hfs.StatIfExists(ctx, root, "absent/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(fi.CmdHash(), cmdhash) {
+		t.Errorf("absent/f CmdHash() = %q; want %q", fi.CmdHash(), cmdhash)
+	}
 }

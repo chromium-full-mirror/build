@@ -488,10 +488,9 @@ func (e *entry) isGenerated() bool {
 }
 
 // applyUpdateMetadata sets the metadata fields from an UpdateEntry.
-// Does not set e.mode. Callers that reuse an existing entry should
-// set it explicitly; callers that reinit from disk get it from init().
+// Does not set e.mode.
 //
-// Caller must hold e.mu or ensure no concurrent access (e.g. newly created entry).
+// Caller must ensure e is not yet published (e.g. newly created or cloned entry).
 func (e *entry) applyUpdateMetadata(ent UpdateEntry) {
 	e.mtime = ent.ModTime
 	e.cmdhash = ent.CmdHash

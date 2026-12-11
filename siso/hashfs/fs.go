@@ -313,6 +313,13 @@ func (hfs *HashFS) Notify(f NotifyFunc) {
 	hfs.notifies = append(hfs.notifies, f)
 }
 
+// entryBaseName extracts the final path component used as the child key in a
+// parent directory, ignoring any trailing slash.
+func entryBaseName(p path.Path) string {
+	trimmed := strings.TrimRight(string(p), "/")
+	return trimmed[strings.LastIndexByte(trimmed, '/')+1:]
+}
+
 // SetExecutables sets a map of full paths for files to be
 // considered as executable, even if it is not executable on local disk.
 func (hfs *HashFS) SetExecutables(ctx context.Context, m map[path.Path]bool) {
@@ -330,9 +337,7 @@ func (hfs *HashFS) SetExecutables(ctx context.Context, m map[path.Path]bool) {
 			}
 			clone := e.cloneWithModeLocked(e.mode | 0111)
 			needDigest := clone.err == nil && clone.src != nil && clone.d.IsZero()
-			trimmed := strings.TrimRight(string(resolved), "/")
-			base := trimmed[strings.LastIndexByte(trimmed, '/')+1:]
-			swapped := parentDir.swapChild(base, e, clone)
+			swapped := parentDir.swapChild(entryBaseName(resolved), e, clone)
 			e.mu.Unlock()
 			if !swapped {
 				continue
@@ -546,16 +551,23 @@ func (hfs *HashFS) dirLookup(ctx context.Context, root string, fname path.Path) 
 // tree, triggers digest computation, notifies observers, and journals.
 func (hfs *HashFS) commitEntry(ctx context.Context, fname path.Path, e *entry) error {
 	origFname := fname
-	ee, fname, err := hfs.directory.store(ctx, fname, e)
+	ee, resolvedFname, err := hfs.directory.store(ctx, fname, e)
 	if err != nil {
 		return err
 	}
-	hfs.digester.lazyCompute(ctx, string(fname), ee)
-	for _, f := range hfs.notifies {
-		f(ctx, &FileInfo{fname: origFname, e: ee})
-	}
-	hfs.journalEntry(ctx, string(fname), ee)
+	hfs.postStoreEntry(ctx, origFname, resolvedFname, ee)
 	return nil
+}
+
+// postStoreEntry runs post-publication work (digest scheduling, observer
+// notifications, and journaling) for an entry already installed in the
+// directory tree at resolvedFname.
+func (hfs *HashFS) postStoreEntry(ctx context.Context, origFname, resolvedFname path.Path, e *entry) {
+	hfs.digester.lazyCompute(ctx, string(resolvedFname), e)
+	for _, f := range hfs.notifies {
+		f(ctx, &FileInfo{fname: origFname, e: e})
+	}
+	hfs.journalEntry(ctx, string(resolvedFname), e)
 }
 
 // getOrCreateEntry looks up fname in the directory tree, creating and
@@ -2038,14 +2050,16 @@ func (hfs *HashFS) Update(ctx context.Context, workspaceRoot string, entries []U
 	for i, ent := range entries {
 		clog.Infof(ctx, "update %v", ent)
 		fname := path.JoinRoot(workspaceRoot, ent.Name)
-		e, restoreMtime, err := hfs.resolveUpdateEntry(ctx, workspaceRoot, fname, ent, fromLocal[i])
+		e, resolvedFname, restoreMtime, published, err := hfs.resolveUpdateEntry(ctx, workspaceRoot, fname, ent, fromLocal[i])
 		if e == nil {
 			if err != nil {
 				return err
 			}
 			continue // warning already logged
 		}
-		if err = hfs.commitEntry(ctx, fname, e); err != nil {
+		if published {
+			hfs.postStoreEntry(ctx, fname, resolvedFname, e)
+		} else if err = hfs.commitEntry(ctx, fname, e); err != nil {
 			return err
 		}
 		if err := hfs.updateMtimeIfNeeded(ctx, string(fname), e, ent, restoreMtime); err != nil {
@@ -2166,12 +2180,14 @@ func (hfs *HashFS) abfsRegister(ctx context.Context, workspaceRoot string, entri
 	}
 }
 
-// resolveUpdateEntry returns the entry to store for an UpdateEntry, and
-// whether disk mtime must be restored via Chtimes (when a local !IsChanged
-// update rolls ModTime back to an earlier timestamp).
-// Returns (nil, false, nil) if the entry was not found (warning already logged).
-// Returns (nil, false, err) on fatal errors like context cancellation.
-func (hfs *HashFS) resolveUpdateEntry(ctx context.Context, workspaceRoot string, fname path.Path, ent UpdateEntry, fromLocal bool) (*entry, bool, error) {
+// resolveUpdateEntry prepares or publishes the entry for an UpdateEntry.
+// When published is true, the entry is already live in the directory tree at
+// resolvedFname and the caller must run postStoreEntry rather than commitEntry.
+// restoreMtime reports whether disk mtime must be restored via Chtimes (when a
+// local !IsChanged update rolls ModTime back to an earlier timestamp).
+// Returns (nil, "", false, false, nil) if the entry was not found (warning logged).
+// Returns (nil, "", false, false, err) on fatal errors like context cancellation.
+func (hfs *HashFS) resolveUpdateEntry(ctx context.Context, workspaceRoot string, fname path.Path, ent UpdateEntry, fromLocal bool) (*entry, path.Path, bool, bool, error) {
 	if ent.Entry != nil {
 		e := newEntryFromUpdate(ent)
 		restoreMtime := fromLocal && !ent.IsChanged
@@ -2188,43 +2204,65 @@ func (hfs *HashFS) resolveUpdateEntry(ctx context.Context, workspaceRoot string,
 				restoreMtime = !ent.IsChanged && !prev.getMtime().Equal(ent.ModTime)
 			}
 		}
-		return e, restoreMtime, nil
+		return e, "", restoreMtime, false, nil
 	}
 	// Entry was captured by RetrieveUpdateEntriesFromLocal,
-	// so look up the existing entry.
-	e, _, _, ok := hfs.dirLookup(ctx, workspaceRoot, ent.Name)
-	if !ok {
-		clog.Warningf(ctx, "failed to update: no entry %s", ent.Name)
-		return nil, false, nil
-	}
-	var restoreMtime bool
-	if e.getMtime().Equal(ent.ModTime) || e.getDir() != nil {
-		// Mtime unchanged or directory. Reuse existing entry if mode is
-		// unchanged; otherwise replace with a clone so a published entry's
-		// mode never mutates in place.
-		e.mu.Lock()
-		if e.mode == ent.Mode {
-			e.applyUpdateMetadata(ent)
-			e.mu.Unlock()
-		} else {
-			clone := e.cloneWithModeLocked(ent.Mode)
-			clone.applyUpdateMetadata(ent)
-			e.mu.Unlock()
-			e = clone
+	// so look up the existing entry via the root directory to obtain the full
+	// symlink-resolved path and parent directory.
+	for {
+		cur, resolved, parentDir, ok := hfs.directory.lookup(ctx, fname)
+		if !ok {
+			clog.Warningf(ctx, "failed to update: no entry %s", ent.Name)
+			return nil, "", false, false, nil
 		}
-	} else {
-		// Mtime changed on a non-directory, re-init from disk.
-		// Mode comes from init(), not the update.
-		// No lock needed: entry is freshly created, not yet visible.
-		restoreMtime = fromLocal && !ent.IsChanged
-		e = newLocalEntry()
+		if parentDir != nil {
+			cur.mu.Lock()
+			if cur.err == nil && (cur.mtime.Equal(ent.ModTime) || cur.directory != nil) {
+				// Mtime unchanged or directory. Only mu-protected fields may
+				// mutate in place (verified still live in parentDir); any
+				// change to mode or unlocked-read metadata (cmdhash, edgehash,
+				// action, local) swaps in a fresh clone instead.
+				if cur.mode == ent.Mode &&
+					bytes.Equal(cur.cmdhash, ent.CmdHash) &&
+					bytes.Equal(cur.edgehash, ent.EdgeHash) &&
+					cur.action == ent.Action &&
+					cur.local == ent.IsLocal {
+					live := parentDir.updateChildIfSame(entryBaseName(resolved), cur, func() {
+						cur.mtime = ent.ModTime
+						cur.updatedTime = ent.UpdatedTime
+						cur.isChanged = ent.IsChanged
+						cur.diskProbe = false
+						cur.entryErrLogged.Store(false)
+					})
+					cur.mu.Unlock()
+					if !live {
+						continue
+					}
+					return cur, resolved, false, true, nil
+				}
+				clone := cur.cloneWithModeLocked(ent.Mode)
+				clone.applyUpdateMetadata(ent)
+				swapped := parentDir.swapChild(entryBaseName(resolved), cur, clone)
+				cur.mu.Unlock()
+				if !swapped {
+					continue
+				}
+				return clone, resolved, false, true, nil
+			}
+			cur.mu.Unlock()
+		}
+		// Mtime changed on a non-directory, negative/error entry, or nil
+		// parentDir (missingEntry): re-init from disk. Mode comes from init(),
+		// not the update. Entry is freshly created and not yet visible.
+		restoreMtime := fromLocal && !ent.IsChanged
+		e := newLocalEntry()
 		e.init(ctx, string(fname), hfs.executables, hfs.OS)
 		e.applyUpdateMetadata(ent)
+		if err := e.getErr(); errors.Is(err, context.Canceled) {
+			return nil, "", false, false, err
+		}
+		return e, "", restoreMtime, false, nil
 	}
-	if err := e.getErr(); errors.Is(err, context.Canceled) {
-		return nil, false, err
-	}
-	return e, restoreMtime, nil
 }
 
 // updateMtimeIfNeeded updates the mtime on disk after storing an entry.
@@ -2240,7 +2278,7 @@ func (hfs *HashFS) updateMtimeIfNeeded(ctx context.Context, fname string, e *ent
 		}
 		return nil
 	}
-	if !ent.IsLocal || (!e.isChanged && !restoreMtime) || e.isSymlink() {
+	if !ent.IsLocal || (!ent.IsChanged && !restoreMtime) || e.isSymlink() {
 		return nil
 	}
 	err := hfs.OS.Chtimes(ctx, fname, time.Time{}, e.getMtime())
