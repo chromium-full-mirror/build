@@ -24,11 +24,11 @@ import (
 // cpuSink keeps the burn-cpu loop's work from being optimized away.
 var cpuSink int
 
-// selfCPU returns this process's own user+system CPU time so far.
+// selfCPU returns this process's own user CPU time so far.
 func selfCPU() time.Duration {
 	var ru unix.Rusage
 	_ = unix.Getrusage(unix.RUSAGE_SELF, &ru)
-	return time.Duration(ru.Utime.Nano()) + time.Duration(ru.Stime.Nano())
+	return time.Duration(ru.Utime.Nano())
 }
 
 // TestMain lets the test binary act as the spawn helper when re-exec'd by launch,
