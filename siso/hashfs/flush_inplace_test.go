@@ -27,6 +27,18 @@ func TestFlush_WriteFileInPlace(t *testing.T) {
 	const content = "new content"
 	mtime := time.Unix(1000000000, 0)
 
+	// Derive the expected permission bits from os.WriteFile so the test
+	// respects the process umask on Unix and Windows's default mode.
+	ref := filepath.Join(t.TempDir(), "ref")
+	if err := os.WriteFile(ref, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	refInfo, err := os.Lstat(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMode := refInfo.Mode().Perm()
+
 	for _, tc := range []struct {
 		name    string
 		inPlace bool
@@ -108,10 +120,6 @@ func TestFlush_WriteFileInPlace(t *testing.T) {
 				}
 				if !fi.ModTime().Equal(mtime) {
 					t.Errorf("mtime=%v; want %v", fi.ModTime(), mtime)
-				}
-				wantMode := fs.FileMode(0644)
-				if runtime.GOOS == "windows" {
-					wantMode = 0666
 				}
 				if fi.Mode().Perm() != wantMode {
 					t.Errorf("mode=%v; want %v", fi.Mode().Perm(), wantMode)
