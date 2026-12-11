@@ -11,10 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sync"
 )
 
@@ -152,6 +154,21 @@ func loadStepWeights(filename string) (*stepWeights, error) {
 		rules:         rules,
 		defaultWeight: defaultWeight,
 	}, nil
+}
+
+// fastLocalMaxWeight returns the 90th-percentile output weight as a unitless
+// upper bound for fast-local execution during large builds, or 0 when sw has
+// no output weights. Heaviest-first scheduling dispatches the slowest steps
+// first, so capping fast-local when concurrent remote-eligible steps exceed
+// fastLocalSema.Capacity() keeps heavy critical-path steps on remote execution
+// (allowing them to populate the remote action cache) while preserving
+// fast-local for small edit-compile loops and typical steps.
+func (sw *stepWeights) fastLocalMaxWeight() int {
+	if sw == nil || len(sw.outputs) == 0 {
+		return 0
+	}
+	weights := slices.Sorted(maps.Values(sw.outputs))
+	return weights[(len(weights)-1)*9/10]
 }
 
 // actionWeightFn returns a concurrency-safe fallback function mapping Ninja

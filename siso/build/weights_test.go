@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+
+	"go.chromium.org/build/siso/sync/semaphore"
 )
 
 type lookupTargetGraph struct {
@@ -450,5 +452,73 @@ func TestScheduler_LoadedStepWeights(t *testing.T) {
 	}
 	if failedStep.weight != math.MaxInt {
 		t.Errorf("failedStep.weight = %d, want math.MaxInt (%d)", failedStep.weight, math.MaxInt)
+	}
+	if binStep.ownWeight != 15000 || phonyStep.ownWeight != 0 || objStep.ownWeight != 7500 || genStep.ownWeight != 1000 || stampStep.ownWeight != 1 || failedStep.ownWeight != math.MaxInt {
+		t.Errorf("ownWeights = (bin=%d, phony=%d, obj=%d, gen=%d, stamp=%d, failed=%d), want (15000, 0, 7500, 1000, 1, %d)",
+			binStep.ownWeight, phonyStep.ownWeight, objStep.ownWeight, genStep.ownWeight, stampStep.ownWeight, failedStep.ownWeight, math.MaxInt)
+	}
+}
+
+func TestStepWeights_FastLocalMaxWeight(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sw   *stepWeights
+		want int
+	}{
+		{name: "nil", sw: nil, want: 0},
+		{name: "empty_outputs", sw: &stepWeights{defaultWeight: 500}, want: 0},
+		{name: "single_output", sw: &stepWeights{outputs: map[string]int{"a.o": 500}}, want: 500},
+		{name: "equal_outputs", sw: &stepWeights{outputs: map[string]int{"a.o": 500, "b.o": 500, "c.o": 500}}, want: 500},
+		{
+			name: "p90_excludes_heavy_outlier",
+			sw: &stepWeights{outputs: map[string]int{
+				"a.o": 100, "b.o": 200, "c.o": 300, "d.o": 400, "e.o": 500,
+				"f.o": 600, "g.o": 700, "h.o": 800, "i.o": 900, "j.o": 30000,
+			}},
+			want: 900,
+		},
+		{
+			name: "scale_invariant",
+			sw: &stepWeights{outputs: map[string]int{
+				"a.o": 1000, "b.o": 2000, "c.o": 3000, "d.o": 4000, "e.o": 5000,
+				"f.o": 6000, "g.o": 7000, "h.o": 8000, "i.o": 9000, "j.o": 300000,
+			}},
+			want: 9000,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.sw.fastLocalMaxWeight(); got != tc.want {
+				t.Errorf("fastLocalMaxWeight() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuilder_AllowFastLocal(t *testing.T) {
+	sema := semaphore.New("fastlocal", 2)
+	for _, tc := range []struct {
+		name         string
+		builder      *Builder
+		activeRemote int32
+		ownWeight    int
+		cpWeight     int
+		want         bool
+	}{
+		{name: "disabled_without_sema", builder: &Builder{fastLocalMaxWeight: 8000}, activeRemote: 10, ownWeight: 100, want: false},
+		{name: "unbounded_without_weights", builder: &Builder{fastLocalSema: sema}, activeRemote: 10, ownWeight: 30000, cpWeight: 50000, want: true},
+		{name: "heavy_step_allowed_on_single_edit", builder: &Builder{fastLocalSema: sema, fastLocalMaxWeight: 8000}, activeRemote: 1, ownWeight: 30000, cpWeight: 30000, want: true},
+		{name: "heavy_step_allowed_at_capacity", builder: &Builder{fastLocalSema: sema, fastLocalMaxWeight: 8000}, activeRemote: 2, ownWeight: 30000, cpWeight: 30000, want: true},
+		{name: "heavy_step_skipped_above_capacity", builder: &Builder{fastLocalSema: sema, fastLocalMaxWeight: 8000}, activeRemote: 3, ownWeight: 8001, cpWeight: 8001, want: false},
+		{name: "short_step_on_deep_chain", builder: &Builder{fastLocalSema: sema, fastLocalMaxWeight: 8000}, activeRemote: 3, ownWeight: 2000, cpWeight: 50000, want: true},
+		{name: "at_threshold_above_capacity", builder: &Builder{fastLocalSema: sema, fastLocalMaxWeight: 8000}, activeRemote: 3, ownWeight: 8000, cpWeight: 8000, want: true},
+		{name: "previously_failed_target", builder: &Builder{fastLocalSema: sema, fastLocalMaxWeight: 8000}, activeRemote: 3, ownWeight: math.MaxInt, cpWeight: math.MaxInt, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.builder.activeRemote.Store(tc.activeRemote)
+			step := &Step{ownWeight: tc.ownWeight, weight: tc.cpWeight}
+			if got := tc.builder.allowFastLocal(step); got != tc.want {
+				t.Errorf("allowFastLocal(active=%d, own=%d, cp=%d) = %v, want %v", tc.activeRemote, tc.ownWeight, tc.cpWeight, got, tc.want)
+			}
+		})
 	}
 }

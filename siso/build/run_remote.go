@@ -142,6 +142,26 @@ func (b *Builder) setupFallback(ctx context.Context, step *Step, err error) {
 	step.cmd.AuxiliaryOutputDigests = nil
 }
 
+// allowFastLocal reports whether step may use fast-local execution.
+// When a weights file is loaded and more remote-eligible steps are active
+// than fastLocalSema can run locally, steps whose intrinsic weight exceeds
+// fastLocalMaxWeight stay on remote execution, except previously-failed
+// targets marked with math.MaxInt (> maxStepWeight). Small interactive
+// edit-compile loops within fastLocalSema.Capacity() keep fast-local even
+// for heavy steps.
+func (b *Builder) allowFastLocal(step *Step) bool {
+	if b.fastLocalSema == nil {
+		return false
+	}
+	if b.fastLocalMaxWeight > 0 &&
+		int(b.activeRemote.Load()) > b.fastLocalSema.Capacity() &&
+		step.ownWeight > b.fastLocalMaxWeight &&
+		step.ownWeight <= maxStepWeight {
+		return false
+	}
+	return true
+}
+
 // runRemote runs step with using remote apis.
 //
 //  1. for initial steps of startLocal, run locally.
@@ -154,6 +174,9 @@ func (b *Builder) setupFallback(ctx context.Context, step *Step, err error) {
 // - Before each remote exec, it checks remote cache before running.
 // - The fallbacks can be disabled via experiment flags.
 func (b *Builder) runRemote(ctx context.Context, step *Step) error {
+	b.activeRemote.Add(1)
+	defer b.activeRemote.Add(-1)
+
 	preprocErr := errNeedPreproc
 	needCheckCache := true
 	cacheCheck := b.cache != nil && b.reCacheEnableRead
@@ -186,14 +209,16 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 				clog.Infof(ctx, "cmd cache miss: %v", err)
 			}
 		}
-		if ctx, done, err := b.fastLocalSema.TryAcquire(ctx); err == nil {
-			var err error
-			defer func() { done(err) }()
-			clog.Infof(ctx, "fast local %s", step.cmd.Desc)
-			// TODO: detach remote for future cache hit.
-			err = b.execLocal(ctx, step)
-			step.metrics.FastLocal = true
-			return err
+		if b.allowFastLocal(step) {
+			if ctx, done, err := b.fastLocalSema.TryAcquire(ctx); err == nil {
+				var err error
+				defer func() { done(err) }()
+				clog.Infof(ctx, "fast local %s", step.cmd.Desc)
+				// TODO: detach remote for future cache hit.
+				err = b.execLocal(ctx, step)
+				step.metrics.FastLocal = true
+				return err
+			}
 		}
 	}
 	if errors.Is(preprocErr, errNeedPreproc) {

@@ -171,6 +171,7 @@ type Step struct {
 	def                        StepDef
 	nwaits                     int
 	weight                     int
+	ownWeight                  int // intrinsic step weight before critical-path accumulation
 	outputs                    []Target
 	outputPaths                []string // target name in ninja, i.e. output path relative to wd.
 	enforceDepfileOnlyPromotes bool
@@ -235,6 +236,7 @@ func (s *Step) Clone() *Step {
 		idnum:            s.idnum,
 		def:              s.def,
 		weight:           s.weight,
+		ownWeight:        s.ownWeight,
 		outputs:          s.outputs,
 		outputPaths:      s.outputPaths,
 		cmd:              s.cmd.Clone(),

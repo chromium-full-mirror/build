@@ -993,6 +993,7 @@ func (s *scheduler) addStep(ctx context.Context, step *Step, graph Graph, target
 		if s.stepWeight != nil {
 			stepWeight = max(s.stepWeight(step), 1)
 		}
+		step.ownWeight = stepWeight
 		// don't add output for phony targets. https://crbug.com/1517575
 		for _, output := range step.outputs {
 			s.plan.targets[output].output = true

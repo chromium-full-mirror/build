@@ -246,9 +246,11 @@ type Builder struct {
 
 	rewrapSema *semaphore.Prioritized
 
-	fastLocalSema     *semaphore.Semaphore
-	startLocalCounter atomic.Int32
-	racingEnabled     bool
+	fastLocalSema      *semaphore.Semaphore
+	fastLocalMaxWeight int
+	activeRemote       atomic.Int32
+	startLocalCounter  atomic.Int32
+	racingEnabled      bool
 
 	remoteSema         *semaphore.Prioritized
 	remoteExec         *remoteexec.RemoteExec
@@ -742,9 +744,13 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 			clog.Warningf(ctx, "failed to get last failure targets: %v", err)
 		}
 	}
+	b.fastLocalMaxWeight = 0
+	if b.fastLocalSema != nil && b.reExecEnable {
+		b.fastLocalMaxWeight = sw.fastLocalMaxWeight()
+	}
 	stepWeightFn, matchedWeights := newStepWeightFn(b.graph, sw, failedTargets)
 	if sw != nil {
-		clog.Infof(ctx, "loaded %d output weights (%d matched graph targets), %d action rules (default=%d) from %q in %s", len(sw.outputs), matchedWeights, len(sw.rules), sw.defaultWeight, b.weightsFile, time.Since(weightsStart))
+		clog.Infof(ctx, "loaded %d output weights (%d matched graph targets), %d action rules (default=%d, fast_local_max_weight=%d) from %q in %s", len(sw.outputs), matchedWeights, len(sw.rules), sw.defaultWeight, b.fastLocalMaxWeight, b.weightsFile, time.Since(weightsStart))
 	}
 	schedOpts := schedulerOption{
 		NumTargets:    b.graph.NumTargets(),
