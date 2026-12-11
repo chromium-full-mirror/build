@@ -28,6 +28,21 @@ import (
 	"go.chromium.org/build/siso/reapi/reapitest"
 )
 
+func (rt reapiTwoPhaseCaching) matchAction(ctx context.Context, step *Step, action *rpb.Action, localDigest digest.Digest) ([]path.Path, *matchedOutputs, error) {
+	inputs, _, outputs, err := rt.matchActionInputs(ctx, step, action, localDigest, true)
+	return inputs, outputs, err
+}
+
+func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDigest digest.Digest) ([]path.Path, error) {
+	inputs, _, err := rt.matchInputRootWalk(ctx, inputRootDigest, true)
+	return inputs, err
+}
+
+func (rt reapiTwoPhaseCaching) matchInputRootCount(ctx context.Context, inputRootDigest digest.Digest) (int, error) {
+	_, nInputs, err := rt.matchInputRootWalk(ctx, inputRootDigest, false)
+	return nInputs, err
+}
+
 func TestMatchInputRoot(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("two phase caching test is only on linux")
@@ -1044,6 +1059,159 @@ func TestMatchAction_Outputs(t *testing.T) {
 			}
 			if !slices.Equal(got.dirs, tc.wantDirs) {
 				t.Errorf("matchAction() dirs = %q; want %q", got.dirs, tc.wantDirs)
+			}
+		})
+	}
+}
+
+func TestJoinCleanRelAndBuildDirPath(t *testing.T) {
+	for _, tc := range []struct {
+		dname, name, want string
+	}{
+		{"", "frameworks", "frameworks"},
+		{"frameworks", "base", "frameworks/base"},
+		{"", ".", "."},
+		{".", "a", "a"},
+		{"a/b", "..", "a"},
+		{"a/b", "c/d", "a/b/c/d"},
+		{"a/", "b", "a/b"},
+		{"a", "", "a"},
+	} {
+		if got := joinCleanRel(tc.dname, tc.name); got != tc.want {
+			t.Errorf("joinCleanRel(%q, %q) = %q; want %q", tc.dname, tc.name, got, tc.want)
+		}
+	}
+	nodes := []matchPathNode{
+		{parent: -1, name: "a"},
+		{parent: 0, name: "b"},
+		{parent: 1, name: "c"},
+		{parent: 1, name: ".."},
+	}
+	if got := buildDirPath(nodes, -1); got != "" {
+		t.Errorf("buildDirPath(-1) = %q; want \"\"", got)
+	}
+	if got := buildDirPath(nodes, 0); got != "a" {
+		t.Errorf("buildDirPath(0) = %q; want \"a\"", got)
+	}
+	if got := buildDirPath(nodes, 2); got != "a/b/c" {
+		t.Errorf("buildDirPath(2) = %q; want \"a/b/c\"", got)
+	}
+	if got := buildDirPath(nodes, 3); got != "a" {
+		t.Errorf("buildDirPath(3) = %q; want \"a\"", got)
+	}
+}
+
+func TestMatchInputRoot_MalformedEntryNames(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("two phase caching test is only on linux")
+	}
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "empty"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "other"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "a"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("f"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a", "f"), []byte("f"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hfs.Close(context.WithoutCancel(ctx))
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-warm HashFS so both cold and fast paths are exercised.
+	if _, err := hfs.Entries(ctx, dir, []path.Path{"empty", "other", "f", "a/f"}); err != nil {
+		t.Fatal(err)
+	}
+
+	emptyDirData, err := blob.FromProtoMessage(digest.SHA256, &rpb.Directory{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileDigest := digest.SHA256.FromBytes([]byte("f")).Proto()
+
+	for _, tc := range []struct {
+		name    string
+		root    *rpb.Directory
+		wantErr string
+	}{
+		{
+			name:    "empty_dir_name",
+			root:    &rpb.Directory{Directories: []*rpb.DirectoryNode{{Name: "", Digest: emptyDirData.Digest().Proto()}}},
+			wantErr: "invalid directory name",
+		},
+		{
+			name:    "dot_dir_name",
+			root:    &rpb.Directory{Directories: []*rpb.DirectoryNode{{Name: ".", Digest: emptyDirData.Digest().Proto()}}},
+			wantErr: "invalid directory name",
+		},
+		{
+			name:    "slash_file_name",
+			root:    &rpb.Directory{Files: []*rpb.FileNode{{Name: "a/f", Digest: fileDigest}}},
+			wantErr: "invalid file name",
+		},
+		{
+			name: "duplicate_file_name",
+			root: &rpb.Directory{Files: []*rpb.FileNode{
+				{Name: "f", Digest: fileDigest},
+				{Name: "f", Digest: fileDigest},
+			}},
+			wantErr: "duplicate entry",
+		},
+		{
+			name: "duplicate_dir_name",
+			root: &rpb.Directory{Directories: []*rpb.DirectoryNode{
+				{Name: "empty", Digest: emptyDirData.Digest().Proto()},
+				{Name: "empty", Digest: emptyDirData.Digest().Proto()},
+			}},
+			wantErr: "duplicate entry",
+		},
+		{
+			name: "non_adjacent_duplicate_dir_name",
+			root: &rpb.Directory{Directories: []*rpb.DirectoryNode{
+				{Name: "empty", Digest: emptyDirData.Digest().Proto()},
+				{Name: "other", Digest: emptyDirData.Digest().Proto()},
+				{Name: "empty", Digest: emptyDirData.Digest().Proto()},
+			}},
+			wantErr: "duplicate entry",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := blob.NewStore()
+			ds.Set(emptyDirData)
+			rootData, err := blob.FromProtoMessage(digest.SHA256, tc.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ds.Set(rootData)
+			reclient := reapitest.New(ctx, t, &reapitest.Fake{})
+			if _, err := reclient.UploadAll(ctx, ds); err != nil {
+				t.Fatal(err)
+			}
+			rt := reapiTwoPhaseCaching{b: &Builder{
+				path:        NewPath(dir, "out/siso"),
+				hashFS:      hfs,
+				reapiclient: reclient,
+			}}
+			if _, err := rt.matchInputRoot(ctx, rootData.Digest()); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("matchInputRoot err = %v; want error containing %q", err, tc.wantErr)
+			}
+			if _, err := rt.matchInputRootCount(ctx, rootData.Digest()); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("matchInputRootCount err = %v; want error containing %q", err, tc.wantErr)
 			}
 		})
 	}

@@ -253,6 +253,15 @@ func (s *Step) Clone() *Step {
 // IDNum is a step identification number.
 func (s *Step) IDNum() int { return s.idnum }
 
+// numInputs returns the step's input count, using matchedInputs when two-phase
+// caching verified the input root without materializing step.cmd.Inputs.
+func (s *Step) numInputs() int {
+	if s.hasMatchedInputs {
+		return s.matchedInputs
+	}
+	return len(s.cmd.Inputs)
+}
+
 // Metrics is the collection of metrics for the step.
 func (s *Step) Metrics() StepMetric {
 	return s.metrics

@@ -258,12 +258,6 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 	return fmt.Errorf("cache miss %d for %s", nactions, lookupKey)
 }
 
-// matchAction checks whether action matches step and returns its input paths.
-func (rt reapiTwoPhaseCaching) matchAction(ctx context.Context, step *Step, action *rpb.Action, localDigest digest.Digest) (inputs []path.Path, outputs *matchedOutputs, retErr error) {
-	inputs, _, outputs, retErr = rt.matchActionInputs(ctx, step, action, localDigest, true)
-	return inputs, outputs, retErr
-}
-
 // matchActionInputs checks whether action matches step. When collectInputs is
 // false, it verifies the input root and returns only the input count without
 // materializing the input path slice.
@@ -343,12 +337,22 @@ var matchPathNodesPool = sync.Pool{
 	},
 }
 
+func isValidNodeName(name string) bool {
+	if name == "" || name == "." || name == ".." || strings.IndexByte(name, '/') >= 0 {
+		return false
+	}
+	if os.PathSeparator != '/' && strings.IndexByte(name, os.PathSeparator) >= 0 {
+		return false
+	}
+	return true
+}
+
 func joinCleanRel(dname, name string) string {
-	if name != "" && name != "." && name != ".." && strings.IndexByte(name, '/') < 0 {
+	if isValidNodeName(name) {
 		if dname == "" {
 			return name
 		}
-		if dname != "." && dname[len(dname)-1] != '/' {
+		if dname != "." && dname[len(dname)-1] != '/' && (os.PathSeparator == '/' || strings.IndexByte(dname, os.PathSeparator) < 0) {
 			return dname + "/" + name
 		}
 	}
@@ -371,7 +375,7 @@ func buildDirPath(nodes []matchPathNode, idx int32) string {
 	clean := true
 	total := len(parts) - 1
 	for _, p := range parts {
-		if p == "" || p == "." || p == ".." || strings.IndexByte(p, '/') >= 0 {
+		if !isValidNodeName(p) {
 			clean = false
 			break
 		}
@@ -443,16 +447,6 @@ func matchOutputs(cmd *execute.Cmd, cmdFiles, cmdDirs []string) (*matchedOutputs
 	return m, nil
 }
 
-func (rt reapiTwoPhaseCaching) matchInputRoot(ctx context.Context, inputRootDigest digest.Digest) ([]path.Path, error) {
-	inputs, _, err := rt.matchInputRootWalk(ctx, inputRootDigest, true)
-	return inputs, err
-}
-
-func (rt reapiTwoPhaseCaching) matchInputRootCount(ctx context.Context, inputRootDigest digest.Digest) (int, error) {
-	_, nInputs, err := rt.matchInputRootWalk(ctx, inputRootDigest, false)
-	return nInputs, err
-}
-
 func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRootDigest digest.Digest, collectInputs bool) ([]path.Path, int, error) {
 	ctx, span := trace.NewSpan(ctx, "twophasecaching-match-input-root")
 	defer span.Close(nil)
@@ -464,13 +458,12 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 	nodes := (*nodesPtr)[:0]
 	defer func() {
 		if cap(nodes) <= maxPooledMatchPathNodes {
-			clear(nodes)
+			clear(nodes[:cap(nodes)])
 			*nodesPtr = nodes[:0]
 			matchPathNodesPool.Put(nodesPtr)
 		}
 	}()
 
-	var segs [][]path.Path
 	var loose, emptyDirs []path.Path
 	var nInputs int
 
@@ -497,8 +490,14 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 		savedNodes := len(nodes)
 		fastOK := state.cur.Valid() && dir.NumSymlinks() == 0
 		if fastOK {
+			var prevFile string
 			for i := range nfiles {
 				name, h, dg, isExec := dir.FileWithHash(i)
+				if i > 0 && name <= prevFile {
+					fastOK = false
+					break
+				}
+				prevFile = name
 				if !state.cur.MatchFile(name, h, dg, isExec) {
 					fastOK = false
 					break
@@ -506,8 +505,14 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 			}
 		}
 		if fastOK {
+			var prevDir string
 			for i := range ndirs {
 				name, h, _ := dir.DirectoryWithHash(i)
+				if i > 0 && name <= prevDir {
+					fastOK = false
+					break
+				}
+				prevDir = name
 				childCur, ok := state.cur.ChildDir(name, h)
 				if !ok {
 					fastOK = false
@@ -522,12 +527,10 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 			if collectInputs {
 				if nfiles > 0 {
 					dname := buildDirPath(nodes, state.pathIdx)
-					lo := len(loose)
 					for i := range nfiles {
 						name, _, _ := dir.File(i)
 						loose = append(loose, path.Path(joinCleanRel(dname, name)))
 					}
-					segs = append(segs, loose[lo:])
 				}
 			} else {
 				nInputs += nfiles
@@ -542,14 +545,11 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 		// symlink-to-directory nodes, or genuine mismatches.
 		nodes = nodes[:savedNodes]
 		dname := buildDirPath(nodes, state.pathIdx)
-		lo := len(loose)
 		matched, err := rt.matchDirEntries(ctx, dname, dir, collectInputs, &loose)
 		if err != nil {
 			return err
 		}
-		if collectInputs {
-			segs = append(segs, loose[lo:])
-		} else {
+		if !collectInputs {
 			nInputs += matched
 		}
 		if ndirs > 0 {
@@ -581,8 +581,7 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 		return nil, nInputs, nil
 	}
 	slices.Sort(emptyDirs)
-	segs = append(segs, slices.Compact(emptyDirs))
-	inputs := slices.Concat(segs...)
+	inputs := append(loose, slices.Compact(emptyDirs)...)
 	return inputs, len(inputs), nil
 }
 
@@ -593,7 +592,13 @@ func (rt reapiTwoPhaseCaching) matchDirEntries(ctx context.Context, dname string
 	m := make(map[path.Path]merkletree.Entry, total)
 	for j := range nfiles {
 		name, dg, isExecutable := dir.File(j)
+		if !isValidNodeName(name) {
+			return 0, fmt.Errorf("invalid file name %q in %q", name, dname)
+		}
 		p := path.Path(joinCleanRel(dname, name))
+		if _, dup := m[p]; dup {
+			return 0, fmt.Errorf("duplicate entry %q in %q", name, dname)
+		}
 		names = append(names, p)
 		m[p] = merkletree.Entry{
 			Name:         p,
@@ -603,7 +608,13 @@ func (rt reapiTwoPhaseCaching) matchDirEntries(ctx context.Context, dname string
 	}
 	for j := range ndirs {
 		name, _ := dir.Directory(j)
+		if !isValidNodeName(name) {
+			return 0, fmt.Errorf("invalid directory name %q in %q", name, dname)
+		}
 		p := path.Path(joinCleanRel(dname, name))
+		if _, dup := m[p]; dup {
+			return 0, fmt.Errorf("duplicate entry %q in %q", name, dname)
+		}
 		names = append(names, p)
 		m[p] = merkletree.Entry{
 			Name: p,
@@ -611,7 +622,13 @@ func (rt reapiTwoPhaseCaching) matchDirEntries(ctx context.Context, dname string
 	}
 	for j := range nsymlinks {
 		name, target := dir.Symlink(j)
+		if !isValidNodeName(name) {
+			return 0, fmt.Errorf("invalid symlink name %q in %q", name, dname)
+		}
 		p := path.Path(joinCleanRel(dname, name))
+		if _, dup := m[p]; dup {
+			return 0, fmt.Errorf("duplicate entry %q in %q", name, dname)
+		}
 		names = append(names, p)
 		m[p] = merkletree.Entry{
 			Name:   p,

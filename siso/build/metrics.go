@@ -343,11 +343,7 @@ func (m *StepMetric) init(ctx context.Context, b *Builder, step *Step, stepStart
 
 func (m *StepMetric) done(ctx context.Context, b *Builder, step *Step, buildStart time.Time) {
 	m.WeightedDuration = IntervalMetric(step.getWeightedDuration())
-	if step.hasMatchedInputs {
-		m.Inputs = step.matchedInputs
-	} else {
-		m.Inputs = len(step.cmd.Inputs)
-	}
+	m.Inputs = step.numInputs()
 
 	seen := make(map[string]bool)
 	var outputs []string
