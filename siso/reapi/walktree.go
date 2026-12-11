@@ -198,9 +198,6 @@ func walkTreeStream[S any](
 	for _, seed := range seeds {
 		addWaiting(seed.digest, seed.item)
 	}
-	if len(waitingOne) == 1 {
-		streamRoot = seeds[0].digest
-	}
 	known := make(map[digest.Digest]cachedDir)
 	var stackBuf [64]S
 	stateStack := stackBuf[:0]
@@ -308,12 +305,62 @@ func walkTreeStream[S any](
 		return nil
 	}
 
+	drainCached := func() error {
+		for len(waitingOne) > 0 {
+			var cachedHits []digest.Digest
+			for sd := range waitingOne {
+				if dir, h, ok := c.loadWalkdirHandle(ctx, sd); ok {
+					if log.V(1) {
+						stats.nhit++
+					}
+					known[sd] = cachedDir{dir: dir, handle: h}
+					cachedHits = append(cachedHits, sd)
+				}
+			}
+			if len(cachedHits) == 0 {
+				return nil
+			}
+			for _, sd := range cachedHits {
+				if err := resolveWaiting(sd, known[sd]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := drainCached(); err != nil {
+		if verr, ok := errors.AsType[visitError](err); ok {
+			return verr.err
+		}
+		return err
+	}
+	if len(waitingOne) == 0 {
+		return nil
+	}
+	if len(waitingOne) == 1 {
+		for sd := range waitingOne {
+			streamRoot = sd
+		}
+	}
+
 	casClient := rpb.NewContentAddressableStorageClient(c.casConn)
 	var pageToken string
+	attempt := 0
 	err := retry.Do(ctx, func() error {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
+		isRetry := attempt > 0
+		attempt++
 		if c.opt.WalkDirStream {
+			if isRetry {
+				if err := drainCached(); err != nil {
+					return err
+				}
+				if len(waitingOne) == 0 {
+					return nil
+				}
+			}
 			return walkTreeGetTree(ctx, c, casClient, streamRoot, &pageToken, waitingOne, known, stats, resolveWaiting)
 		}
 		return walkTreeBatchRead(ctx, c, casClient, waitingOne, known, stats, resolveWaiting)

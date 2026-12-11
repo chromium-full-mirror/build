@@ -833,3 +833,63 @@ func TestWalkTreeRetriesAfterPartialProgress(t *testing.T) {
 		}
 	})
 }
+
+func TestWalkTreeSkipsGetTreeWhenSeedWarmedBeforeStream(t *testing.T) {
+	ctx := t.Context()
+	subA := &rpb.Directory{Files: fileNodes("a.cc")}
+	subB := &rpb.Directory{Files: fileNodes("b.cc")}
+	root := &rpb.Directory{
+		Directories: []*rpb.DirectoryNode{
+			dirNode(t, "a", subA),
+			dirNode(t, "b", subB),
+		},
+	}
+	cas := &treeCAS{trees: map[digest.Digest][]*rpb.GetTreeResponse{
+		dirDigest(t, root): {{Directories: []*rpb.Directory{root, subB}}},
+		dirDigest(t, subA): {{Directories: []*rpb.Directory{subA}}},
+		dirDigest(t, subB): {{Directories: []*rpb.Directory{subB}}},
+	}}
+	cl := newTreeClient(t, cas)
+	// Warm root and b while leaving a uncached by aborting before a is fetched.
+	errStop := errors.New("stop")
+	if err := reapi.WalkTree(ctx, cl, dirDigest(t, root), "", func(name string, _ digest.Digest, dir *reapi.Dir, cs []string) error {
+		if name == "b" {
+			return errStop
+		}
+		for i := range dir.NumDirectories() {
+			cn, _ := dir.Directory(i)
+			cs[i] = cn
+		}
+		return nil
+	}); !errors.Is(err, errStop) {
+		t.Fatalf("priming WalkTree=%v; want %v", err, errStop)
+	}
+	// On the next walk, walkCached queues missing seed "a" (index 0) and then
+	// walks cached sibling "b" (index 1). While visiting "b", warm "a" via a
+	// concurrent walk; walkTreeStream must drain "a" from walkdirCache without
+	// opening an extra GetTree call.
+	var callsAfterWarm int32
+	got, err := walkTreeSummaryHook(ctx, cl, dirDigest(t, root), func(dname string, _ *reapi.Dir) error {
+		if dname == "b" {
+			if _, err := walkTreeSummary(ctx, cl, dirDigest(t, subA)); err != nil {
+				return err
+			}
+			callsAfterWarm = cas.calls.Load()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkTree=%v; want nil", err)
+	}
+	want := map[string]string{
+		"":  `files=[] dirs=["a" "b"] symlinks=[]`,
+		"a": `files=["a.cc"] dirs=[] symlinks=[]`,
+		"b": `files=["b.cc"] dirs=[] symlinks=[]`,
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("WalkTree diff -want +got:\n%s", diff)
+	}
+	if gotCalls := cas.calls.Load(); gotCalls != callsAfterWarm {
+		t.Errorf("GetTree calls after concurrent warm = %d; want %d (0 extra calls)", gotCalls, callsAfterWarm)
+	}
+}

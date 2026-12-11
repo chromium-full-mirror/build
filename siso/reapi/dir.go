@@ -188,9 +188,15 @@ func (d *Dir) String() string {
 	return fmt.Sprint(d.Proto())
 }
 
-// Bytes returns an estimate of the heap that d takes.
+// Bytes returns an estimate of the heap that d takes, including the lazy
+// childDirs weak-pointer table when d has subdirectories.
 func (d *Dir) Bytes() int64 {
-	return 64 + int64(cap(d.buf)) + int64(cap(d.nodes))*int64(unsafe.Sizeof(dirNode{}))
+	n := 64 + int64(cap(d.buf)) + int64(cap(d.nodes))*int64(unsafe.Sizeof(dirNode{}))
+	if d.ndirs > 0 {
+		// childDirLinks header (24) + ptrs slice and boxed weak.Pointer per child (16).
+		n += 24 + int64(d.ndirs)*16
+	}
+	return n
 }
 
 // dirBuilder builds a Dir.
