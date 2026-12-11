@@ -1,0 +1,25 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+rule gen
+   command = python3 ../../tools/gen.py ${out} ${includes}
+
+rule gcc
+   command = python3 ../../tools/deps-gcc.py -I. -o ${out} -MF ${depfile} -c ${in}
+   deps = gcc
+   depfile = ${out}.d
+
+rule msvc
+   command = python3 ../../tools/deps-gcc.py -I. -o ${out} -c ${in}
+   deps = msvc
+
+build gen/dep.h: gen || ../../tools/gen.py
+build gen/dep2.h: gen || ../../tools/gen.py
+build gen/other/other.h: gen || ../../tools/gen.py
+   includes = gen/dep2.h
+build foo.o: gcc ../../base/foo.cc || gen/dep.h gen/dep2.h ../../tools/deps-gcc.py
+build bar.o: gcc ../../base/bar.cc || gen/dep.h gen/dep2.h ../../tools/deps-gcc.py
+build foo.obj: msvc ../../base/foo.cc || gen/dep.h gen/dep2.h ../../tools/deps-gcc.py
+
+build all: phony foo.o bar.o gen/other/other.h

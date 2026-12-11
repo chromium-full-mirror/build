@@ -105,6 +105,12 @@ type StepDef interface {
 	// any missing dependencies found.
 	CheckMissingDeps(context.Context, []sisopath.Path) (known bool, err error)
 
+	// UnreachableGeneratedFunc returns a per-step predicate that reports
+	// whether a path is produced by a non-phony edge in the build graph
+	// that no input of the step leads to, unless the step config lists the
+	// step's missing dependencies as known.
+	UnreachableGeneratedFunc(context.Context) func(sisopath.Path) bool
+
 	// Handle runs a handler for the cmd.
 	Handle(context.Context, *execute.Cmd) error
 
@@ -227,6 +233,12 @@ type Step struct {
 	// Check did not materialize step.cmd.Inputs.
 	matchedInputs    int
 	hasMatchedInputs bool
+
+	// droppedUnreachableGenerated holds the workspace-relative paths of
+	// generated files omitted by scandeps because no input of the step
+	// leads to them. Used only to annotate remote compile failures and
+	// cleared when the step finishes.
+	droppedUnreachableGenerated []sisopath.Path
 }
 
 // Clone creates a shallow clone of the step with a cloned Cmd

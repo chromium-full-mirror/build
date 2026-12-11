@@ -45,14 +45,16 @@ var knownExperiments = map[string]string{
 	// TODO(b/374179435): remove this once BUILD_BROKEN_MISSING_OUTPUTS is removed.
 	"ignore-missing-outputs": "",
 
-	"ignore-missing-targets":       "",
-	"keep-going-handle-error":      "",
-	"keep-going-impure":            "check siso_localexec",
-	"oom-score-adj":                "",
-	"no-fallback":                  "",
-	"prepare-header-only":          "",
-	"racing":                       "",
-	"simulate-remote-cache-misses": "",
+	"ignore-missing-targets":  "",
+	"keep-going-handle-error": "",
+	"keep-going-impure":       "check siso_localexec",
+	"oom-score-adj":           "",
+	"no-fallback":             "",
+	"prepare-header-only":     "",
+	"racing":                  "",
+	// TODO(b/283341125): make default once validated across Chromium platforms.
+	"scandeps-drop-unreachable-generated": "",
+	"simulate-remote-cache-misses":        "",
 
 	"two-phase-caching": "",
 }

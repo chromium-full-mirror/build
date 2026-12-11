@@ -43,12 +43,13 @@ func newTestGraph(tb testing.TB, dir, manifest string) (*Graph, *ninjautil.State
 	graph := &Graph{
 		visited: make(map[*ninjautil.Edge]*build.Edge),
 		globals: &globals{
-			nstate:      state,
-			path:        build.NewPath(dir, "out/Default"),
-			hashFS:      hashFS,
-			stepConfig:  &StepConfig{},
-			targetPaths: make([]path.Path, state.NumNodes()),
-			edgeRules:   make([]edgeRuleHolder, state.NumNodes()),
+			nstate:         state,
+			path:           build.NewPath(dir, "out/Default"),
+			buildDirPrefix: dirPrefix("out/Default"),
+			hashFS:         hashFS,
+			stepConfig:     &StepConfig{},
+			targetPaths:    make([]path.Path, state.NumNodes()),
+			edgeRules:      make([]edgeRuleHolder, state.NumNodes()),
 		},
 	}
 	if err := graph.globals.stepConfig.Init(ctx); err != nil {

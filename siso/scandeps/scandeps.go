@@ -138,6 +138,13 @@ type Request struct {
 
 	// To mitigate scanning that does not terminate.
 	Timeout time.Duration
+
+	// Missing reports whether the scan treats an existing regular file (or
+	// a symlink target resolved while opening it) as missing, so that it
+	// finds neither the file nor the headers that only it includes, and
+	// looks for the file's name in the later dirs. Nil treats no file as
+	// missing.
+	Missing func(path.Path) bool `json:"-"`
 }
 
 // Scan scans C/C++ source/header files for req to get C/C++ dependencies.
@@ -164,6 +171,7 @@ func (s *ScanDeps) Scan(ctx context.Context, workspaceRoot string, req Request) 
 	scanner := s.fs.scanner(ctx, workspaceRoot, s.inputDeps, precomputedTrees)
 	defer scanner.Close()
 	scanner.setMacros(req.Defines)
+	scanner.fsview.missing = req.Missing
 
 	// scanner.addSource is stack, and need to parse include (i.e.
 	// include file by -include on command line) before source file

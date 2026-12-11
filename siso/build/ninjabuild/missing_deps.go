@@ -25,19 +25,243 @@ func (s *StepDef) CheckMissingDeps(ctx context.Context, depInputs []path.Path) (
 	if len(missing) == 0 {
 		return false, nil
 	}
+	outputPath, reason, known := s.knownMissingDeps(ctx)
+	if !known {
+		reason = "unknown"
+	}
+	desc := fmt.Sprintf("deps inputs have no dependencies from %q to %q - %s", outputPath, missing, reason)
+	return known, errors.New(desc)
+}
+
+// knownMissingDeps returns the config path of the step's first output and
+// whether the step config lists that output's missing dependencies as known.
+func (s *StepDef) knownMissingDeps(ctx context.Context) (outputPath, reason string, known bool) {
 	bpath := s.globals.path
-	var outputPath string
 	if len(s.edge.Outputs()) > 0 {
 		out := path.New(bpath.MaybeFromRelative(ctx, s.edge.Outputs()[0].Path()))
 		outputPath = toConfigPath(bpath, out)
 	}
-	reason := "unknown"
-	v, known := s.globals.stepConfig.MissingDeps[outputPath]
-	if known {
-		reason = v
+	reason, known = s.globals.stepConfig.MissingDeps[outputPath]
+	return outputPath, reason, known
+}
+
+// UnreachableGeneratedFunc returns a per-step predicate that reports
+// whether a path is produced by a non-phony edge in the build graph that
+// no input of the step leads to. It returns false for every path on a step
+// whose missing dependencies the step config lists as known.
+func (s *StepDef) UnreachableGeneratedFunc(ctx context.Context) func(path.Path) bool {
+	var reach inputReachability
+	loaded, known := false, false
+	return func(p path.Path) bool {
+		node, ok := s.globals.lookupNodeByTargetPath(ctx, p)
+		if !ok {
+			return false
+		}
+		if edge, ok := node.InEdge(); !ok || edge.IsPhony() {
+			return false
+		}
+		if !loaded {
+			if len(s.globals.stepConfig.MissingDeps) > 0 {
+				_, _, known = s.knownMissingDeps(ctx)
+			}
+			if !known {
+				reach = s.inputReachability()
+			}
+			loaded = true
+		}
+		return !known && !reach.contains(uint32(node.ID()))
 	}
-	desc := fmt.Sprintf("deps inputs have no dependencies from %q to %q - %s", outputPath, missing, reason)
-	return known, errors.New(desc)
+}
+
+// inputReachability holds the generated nodes reachable from a step's
+// direct and indirect inputs. Leaf producer edges (whose inputs are all
+// source files) record their output ids directly instead of occupying
+// slots in closureCache.
+type inputReachability struct {
+	directSlice []uint32
+	directSet   map[uint32]struct{}
+	closures    []bitmap.Bitmap
+}
+
+// addDirect records a directly reachable node id, switching from a small
+// slice to a map once the count grows past linear-scan size.
+func (r *inputReachability) addDirect(id uint32) {
+	if r.directSet != nil {
+		r.directSet[id] = struct{}{}
+		return
+	}
+	if slices.Contains(r.directSlice, id) {
+		return
+	}
+	if len(r.directSlice) < 8 {
+		r.directSlice = append(r.directSlice, id)
+		return
+	}
+	r.directSet = make(map[uint32]struct{}, len(r.directSlice)+1)
+	for _, prev := range r.directSlice {
+		r.directSet[prev] = struct{}{}
+	}
+	r.directSlice = nil
+	r.directSet[id] = struct{}{}
+}
+
+// contains reports whether id is in the step's reachable generated nodes.
+func (r *inputReachability) contains(id uint32) bool {
+	if r.directSet != nil {
+		if _, ok := r.directSet[id]; ok {
+			return true
+		}
+	} else if slices.Contains(r.directSlice, id) {
+		return true
+	}
+	for _, c := range r.closures {
+		if c.Contains(id) {
+			return true
+		}
+	}
+	return false
+}
+
+// inputReachability collects the direct leaf outputs and transitive
+// closures of the edges that produce the step's inputs.
+func (s *StepDef) inputReachability() inputReachability {
+	var reach inputReachability
+	var seenSlice []*ninjautil.Edge
+	var seenSet map[*ninjautil.Edge]struct{}
+	markSeen := func(e *ninjautil.Edge) bool {
+		if seenSet != nil {
+			if _, ok := seenSet[e]; ok {
+				return false
+			}
+			seenSet[e] = struct{}{}
+			return true
+		}
+		if slices.Contains(seenSlice, e) {
+			return false
+		}
+		if len(seenSlice) < 8 {
+			seenSlice = append(seenSlice, e)
+			return true
+		}
+		seenSet = make(map[*ninjautil.Edge]struct{}, len(seenSlice)+1)
+		for _, prev := range seenSlice {
+			seenSet[prev] = struct{}{}
+		}
+		seenSlice = nil
+		seenSet[e] = struct{}{}
+		return true
+	}
+
+	for _, in := range s.edge.Inputs() {
+		producer, ok := in.InEdge()
+		if !ok || !markSeen(producer) {
+			continue
+		}
+		if !hasGeneratedInput(producer) {
+			for _, out := range producer.Outputs() {
+				reach.addDirect(uint32(out.ID()))
+			}
+			continue
+		}
+		reach.closures = append(reach.closures, s.globals.closures.of(producer))
+	}
+	return reach
+}
+
+// hasGeneratedInput reports whether any input of edge is itself produced
+// by an edge in the build graph.
+func hasGeneratedInput(edge *ninjautil.Edge) bool {
+	for _, in := range edge.Inputs() {
+		if _, ok := in.InEdge(); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// closureCache keeps the closures of up to maxClosures edges that produce
+// an input of a step that UnreachableGeneratedFunc checked, and drops the
+// least recently used one to make room. The closure of an edge is its
+// outputs and its transitive inputs.
+type closureCache struct {
+	mu    sync.Mutex
+	m     map[*ninjautil.Edge]*closure
+	clock uint64
+}
+
+// closure is the closure of an edge. nodes is set before ready is closed.
+type closure struct {
+	ready    chan struct{}
+	nodes    bitmap.Bitmap
+	lastUsed uint64
+}
+
+const maxClosures = 256
+
+// of returns the closure of edge. If another goroutine is walking from
+// edge, of waits for its walk. A walk takes the closures that the cache
+// keeps for the edges it reaches, instead of walking their inputs again.
+func (c *closureCache) of(edge *ninjautil.Edge) bitmap.Bitmap {
+	c.mu.Lock()
+	c.clock++
+	if cl, ok := c.m[edge]; ok {
+		cl.lastUsed = c.clock
+		c.mu.Unlock()
+		<-cl.ready
+		return cl.nodes
+	}
+	if c.m == nil {
+		c.m = make(map[*ninjautil.Edge]*closure)
+	}
+	if len(c.m) >= maxClosures {
+		c.evictLocked()
+	}
+	cl := &closure{ready: make(chan struct{}), lastUsed: c.clock}
+	c.m[edge] = cl
+	w := getInputWalker()
+	defer putInputWalker(w)
+	for e, known := range c.m {
+		if known.nodes != nil {
+			w.addKnown(e, known.nodes)
+		}
+	}
+	c.mu.Unlock()
+
+	w.walkFrom(edge)
+	nodes := slices.Clone(w.reached)
+
+	c.mu.Lock()
+	cl.nodes = nodes
+	c.clock++
+	for _, e := range w.reused {
+		if known, ok := c.m[e]; ok {
+			known.lastUsed = c.clock
+		}
+	}
+	c.mu.Unlock()
+	close(cl.ready)
+	return nodes
+}
+
+// evictLocked drops the least recently used closure.
+func (c *closureCache) evictLocked() {
+	var oldest *ninjautil.Edge
+	var oldestUsed uint64
+	for e, cl := range c.m {
+		if oldest == nil || cl.lastUsed < oldestUsed {
+			oldest, oldestUsed = e, cl.lastUsed
+		}
+	}
+	delete(c.m, oldest)
+}
+
+// reset drops all cached closures. Called when the Ninja graph is
+// reloaded so entries from the old graph are not retained.
+func (c *closureCache) reset() {
+	c.mu.Lock()
+	clear(c.m)
+	c.clock = 0
+	c.mu.Unlock()
 }
 
 // missingDeps returns the deps in depInputs that are not direct/indirect
@@ -84,6 +308,13 @@ type inputWalker struct {
 	remaining int           // number of wanted nodes not reached yet
 	reached   bitmap.Bitmap // ids of nodes reached
 	queue     []*ninjautil.Edge
+
+	// known are the closures that walkFrom takes as they are, and
+	// knownOutputs the ids of their edges' first outputs.
+	known        map[*ninjautil.Edge]bitmap.Bitmap
+	knownOutputs bitmap.Bitmap
+	// reused are the edges of the known closures that walkFrom took.
+	reused []*ninjautil.Edge
 }
 
 var inputWalkerPool = sync.Pool{
@@ -101,6 +332,10 @@ func putInputWalker(w *inputWalker) {
 	w.reached.Clear()
 	clear(w.queue)
 	w.queue = w.queue[:0]
+	clear(w.known)
+	w.knownOutputs.Clear()
+	clear(w.reused)
+	w.reused = w.reused[:0]
 	inputWalkerPool.Put(w)
 }
 
@@ -122,6 +357,55 @@ func (w *inputWalker) walk(edge *ninjautil.Edge) bool {
 		w.reachInputs(w.queue[i])
 	}
 	return w.remaining == 0
+}
+
+// addKnown lets walkFrom take nodes as the closure of edge.
+func (w *inputWalker) addKnown(edge *ninjautil.Edge, nodes bitmap.Bitmap) {
+	if w.known == nil {
+		w.known = make(map[*ninjautil.Edge]bitmap.Bitmap)
+	}
+	w.known[edge] = nodes
+	w.knownOutputs.Set(uint32(edge.Outputs()[0].ID()))
+}
+
+// walkFrom reaches the outputs and all the transitive inputs of edge.
+func (w *inputWalker) walkFrom(edge *ninjautil.Edge) {
+	w.enqueue(edge)
+	for i := 0; i < len(w.queue); i++ { //nolint:intrange // reachAllInputs grows the queue
+		w.reachAllInputs(w.queue[i])
+	}
+}
+
+// reachAllInputs reaches the inputs of edge and the closures of the edges
+// that produce them: a known closure at once, any other by enqueuing its
+// edge.
+func (w *inputWalker) reachAllInputs(edge *ninjautil.Edge) {
+	for _, in := range edge.Inputs() {
+		if !w.markReached(in) {
+			continue
+		}
+		producer, ok := in.InEdge()
+		if !ok {
+			continue
+		}
+		if nodes, ok := w.knownClosure(producer); ok {
+			w.reached.Or(nodes)
+			continue
+		}
+		w.enqueue(producer)
+	}
+}
+
+// knownClosure returns the known closure of edge.
+func (w *inputWalker) knownClosure(edge *ninjautil.Edge) (bitmap.Bitmap, bool) {
+	if !w.knownOutputs.Contains(uint32(edge.Outputs()[0].ID())) {
+		return nil, false
+	}
+	nodes, ok := w.known[edge]
+	if ok {
+		w.reused = append(w.reused, edge)
+	}
+	return nodes, ok
 }
 
 // hasReached reports whether walk reached node.

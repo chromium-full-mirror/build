@@ -55,6 +55,9 @@ type fsview struct {
 	// result
 	visited map[path.Path]bool
 
+	// missing is Request.Missing of the scan.
+	missing func(path.Path) bool
+
 	// reuse allocations for pathJoin.
 	pathbuf bytes.Buffer
 }
@@ -71,6 +74,7 @@ func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[stri
 	clear(fv.files)
 	clear(fv.topEnts)
 	clear(fv.visited)
+	fv.missing = nil
 	fv.pathbuf.Reset()
 }
 
@@ -192,6 +196,14 @@ func (fv *fsview) get(ctx context.Context, dir path.Path, name string) (path.Pat
 		fv.visited[incpath] = false
 		return "", nil, err
 	}
+	if fv.missing != nil {
+		for _, sl := range sr.symlinkTargets {
+			if p := path.FromClean(sl); p != incpath && fv.missing(p) {
+				fv.visited[incpath] = false
+				return "", nil, fs.ErrNotExist
+			}
+		}
+	}
 	fv.markVisited(incpath)
 	for _, sl := range sr.symlinkTargets {
 		fv.markVisited(path.FromClean(sl))
@@ -203,6 +215,9 @@ func (fv *fsview) scanFile(ctx context.Context, fname path.Path) (*scanResult, e
 	sr, err := fv.scanResult(ctx, fname)
 	if err != nil {
 		return sr, err
+	}
+	if fv.missing != nil && fv.missing(fname) {
+		return nil, fs.ErrNotExist
 	}
 	sr.mu.Lock()
 	defer sr.mu.Unlock()

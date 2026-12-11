@@ -39,6 +39,10 @@ func (e TooManyFallbackError) Error() string {
 	return fmt.Sprintf("%s fallback %d exceeds limit %d: %v", e.Action, e.Fallbacks, e.Limit, e.Err)
 }
 
+func (e TooManyFallbackError) Unwrap() error {
+	return e.Err
+}
+
 func (b *Builder) remoteClaimFallbackIfAllowed(ctx context.Context, step *Step, err error) (bool, error) {
 	output := step.outputPaths[0]
 	var fallbackReported bool

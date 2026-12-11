@@ -206,7 +206,7 @@ func (depsMSVC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string,
 			clog.Infof(ctx, "scandeps req=%#v", req)
 		}
 		started := time.Now()
-		scanResults, err := b.scanDeps.Scan(ctx, b.path.WorkspaceRoot, req)
+		scanResults, err := scanReachable(ctx, b, step, b.path.WorkspaceRoot, req)
 		if err == nil {
 			ins = path.Strings(scanResults)
 		}

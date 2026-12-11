@@ -21,6 +21,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/scandeps"
 	"go.chromium.org/build/siso/toolsupport/gccutil"
 	"go.chromium.org/build/siso/toolsupport/makeutil"
 	"go.chromium.org/build/siso/toolsupport/msvcutil"
@@ -150,6 +151,54 @@ func depsExpandInputs(ctx context.Context, b *Builder, step *Step) {
 	}
 	clog.Infof(ctx, "deps expands %d -> %d", len(step.cmd.Inputs), len(inputs))
 	step.cmd.Inputs = inputs
+}
+
+// scanReachable scans for req and, when the
+// scandeps-drop-unreachable-generated experiment is enabled, treats generated
+// files in the build dir that no input of the step leads to as missing during
+// the scan. Treating those files as missing prevents finding headers that only
+// they include, skips adding their header-only dirs, and lets scandeps search
+// later -I dirs.
+func scanReachable(ctx context.Context, b *Builder, step *Step, workspaceRoot string, req scandeps.Request) ([]path.Path, error) {
+	step.droppedUnreachableGenerated = nil
+	if !experiments.Enabled("scandeps-drop-unreachable-generated", "scandeps drops unreachable generated files") {
+		return b.scanDeps.Scan(ctx, workspaceRoot, req)
+	}
+	dir := b.path.BaseDir
+	if workspaceRoot != b.path.WorkspaceRoot || dir == "" || dir == "." || string(path.New(dir)) != dir {
+		return b.scanDeps.Scan(ctx, workspaceRoot, req)
+	}
+	prefix := dir + "/"
+	isUnreachable := step.def.UnreachableGeneratedFunc(ctx)
+	var checked map[path.Path]bool
+	var missing []path.Path
+	req.Missing = func(f path.Path) bool {
+		if !strings.HasPrefix(string(f), prefix) {
+			return false
+		}
+		if checked == nil {
+			checked = make(map[path.Path]bool)
+		}
+		unreachable, ok := checked[f]
+		if !ok {
+			unreachable = isUnreachable(f)
+			checked[f] = unreachable
+			if unreachable {
+				missing = append(missing, f)
+			}
+		}
+		return unreachable
+	}
+	scanned, err := b.scanDeps.Scan(ctx, workspaceRoot, req)
+	if err != nil {
+		return nil, err
+	}
+	if len(missing) > 0 {
+		clog.Infof(ctx, "scandeps: %d generated files that no input leads to are missing", len(missing))
+		slices.Sort(missing)
+		step.droppedUnreachableGenerated = missing
+	}
+	return scanned, nil
 }
 
 // ensureExpanded runs depsExpandInputs and dedupInputs once per step.
@@ -489,4 +538,33 @@ func printStderr(step *Step, msg string) {
 		fmt.Fprintf(w, "\n")
 	}
 	fmt.Fprintf(w, "%s\n", msg)
+}
+
+// appendStderr appends msg as a line to step.cmd's stderr buffer while
+// preserving any existing stderr output.
+func appendStderr(step *Step, msg string) {
+	prev := slices.Clone(step.cmd.Stderr())
+	w := step.cmd.StderrWriter()
+	w.Write(prev)
+	if len(prev) > 0 && prev[len(prev)-1] != '\n' {
+		w.WriteByte('\n')
+	}
+	fmt.Fprintf(w, "%s\n", msg)
+}
+
+// formatUnreachableGeneratedNote formats a diagnostic note listing
+// generated files omitted by scandeps because no input of the step leads
+// to them.
+func formatUnreachableGeneratedNote(ctx context.Context, bpath *Path, files []path.Path) string {
+	const maxListed = 5
+	limit := min(len(files), maxListed)
+	rels := make([]string, limit)
+	for i := range limit {
+		rels[i] = bpath.MaybeToRelative(ctx, string(files[i]))
+	}
+	msg := "note: scandeps omitted generated files not reachable from this step's Ninja dependencies: [" + strings.Join(rels, ", ") + "]"
+	if len(files) > maxListed {
+		msg += fmt.Sprintf(" (+%d more)", len(files)-maxListed)
+	}
+	return msg
 }

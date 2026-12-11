@@ -20,6 +20,7 @@ import (
 
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
+	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
@@ -118,6 +119,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 		}
 		// unref for GC to reclaim memory.
 		step.cmd = nil
+		step.droppedUnreachableGenerated = nil
 	}(span)
 
 	stepManifest := b.newStepManifest(ctx, step.def)
@@ -252,6 +254,11 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 	if err != nil {
 		if ctx.Err() != nil {
 			err = fmt.Errorf("ctx err: %w: %w", ctx.Err(), err)
+		}
+		if step.metrics.IsRemote && len(step.droppedUnreachableGenerated) > 0 {
+			if _, ok := errors.AsType[execute.ExitError](err); ok {
+				appendStderr(step, formatUnreachableGeneratedNote(ctx, b.path, step.droppedUnreachableGenerated))
+			}
 		}
 		switch {
 		case errors.Is(err, context.Canceled):

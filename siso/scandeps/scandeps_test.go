@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -151,6 +152,229 @@ func TestScanDeps(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b path.Path) bool { return a < b })); diff != "" {
 		t.Errorf("scandeps diff -want +got:\n%s", diff)
+	}
+}
+
+// TestScanDeps_Missing checks that a scan finds neither the files that
+// Request.Missing reports as missing nor the headers that only they
+// include, and that it looks for a missing file's name in the later dirs.
+func TestScanDeps_Missing(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+
+	for fname, content := range map[string]string{
+		"apps/apps.cc": `
+#include "gen/unreachable.h"
+#include "gen/kept.h"
+#include "gen/nonexistent.h"
+`,
+		"out/gen/unreachable.h": `
+#include "gen/only.h"
+#include "base/static.h"
+`,
+		"out/gen/only.h":             ``,
+		"out/gen/kept.h":             ``,
+		"base/static.h":              ``,
+		"fallback/gen/unreachable.h": ``,
+	} {
+		fname := filepath.Join(dir, fname)
+		if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fname, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{})
+	scan := func(missing ...path.Path) ([]path.Path, []path.Path) {
+		t.Helper()
+		req := Request{
+			Sources: []path.Path{"apps/apps.cc"},
+			Dirs:    []path.Path{"out", "fallback", ""},
+		}
+		var probed []path.Path
+		if len(missing) > 0 {
+			req.Missing = func(f path.Path) bool {
+				probed = append(probed, f)
+				return slices.Contains(missing, f)
+			}
+		}
+		got, err := scanDeps.Scan(ctx, dir, req)
+		if err != nil {
+			t.Fatalf("Scan(missing=%q)=%v; want nil err", missing, err)
+		}
+		return got, probed
+	}
+	check := func(got []path.Path, want, notWant []path.Path) {
+		t.Helper()
+		for _, f := range want {
+			if !slices.Contains(got, f) {
+				t.Errorf("Scan()=%q; want %q in it", got, f)
+			}
+		}
+		for _, f := range notWant {
+			if slices.Contains(got, f) {
+				t.Errorf("Scan()=%q; don't want %q in it", got, f)
+			}
+		}
+	}
+	all := []path.Path{"out/gen/unreachable.h", "out/gen/only.h", "base/static.h", "out/gen/kept.h"}
+	got, _ := scan()
+	check(got, all, []path.Path{"fallback/gen/unreachable.h"})
+	got, probed := scan("out/gen/unreachable.h", "out/gen/nonexistent.h")
+	check(got,
+		[]path.Path{"out/gen/kept.h", "fallback/gen/unreachable.h"},
+		[]path.Path{"out/gen/unreachable.h", "out/gen/only.h", "base/static.h"})
+	if slices.Contains(probed, "out/gen/nonexistent.h") {
+		t.Errorf("Request.Missing was called for non-existent file out/gen/nonexistent.h (probed=%q)", probed)
+	}
+	// The next scan doesn't keep the missing files of the one before.
+	got, _ = scan()
+	check(got, all, nil)
+}
+
+// TestScanDeps_MissingConcurrent exercises concurrent scans where some
+// callers treat a shared header as missing while others scan it, ensuring
+// the shared fs.files cache stays race-free and isolated per scan.
+func TestScanDeps_MissingConcurrent(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+
+	for fname, content := range map[string]string{
+		"apps/apps.cc":          `#include "gen/shared.h"` + "\n",
+		"out/gen/shared.h":      `#include "base/static.h"` + "\n",
+		"base/static.h":         ``,
+		"fallback/gen/shared.h": ``,
+	} {
+		full := filepath.Join(dir, fname)
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+
+	for round := range 5 {
+		scanDeps := New(ctx, hashFS, Options{})
+		var wg sync.WaitGroup
+		for g := range 8 {
+			markMissing := g%2 == 0
+			wg.Go(func() {
+				req := Request{
+					Sources: []path.Path{"apps/apps.cc"},
+					Dirs:    []path.Path{"out", "fallback", ""},
+				}
+				if markMissing {
+					req.Missing = func(f path.Path) bool { return f == "out/gen/shared.h" }
+				}
+				got, err := scanDeps.Scan(ctx, dir, req)
+				if err != nil {
+					t.Errorf("round %d g %d: Scan() err = %v", round, g, err)
+					return
+				}
+				if markMissing {
+					if slices.Contains(got, "out/gen/shared.h") || slices.Contains(got, "base/static.h") {
+						t.Errorf("round %d g %d (missing): got %q; unexpected out/gen/shared.h or base/static.h", round, g, got)
+					}
+					if !slices.Contains(got, "fallback/gen/shared.h") {
+						t.Errorf("round %d g %d (missing): got %q; want fallback/gen/shared.h", round, g, got)
+					}
+					return
+				}
+				if !slices.Contains(got, "out/gen/shared.h") || !slices.Contains(got, "base/static.h") {
+					t.Errorf("round %d g %d (present): got %q; want out/gen/shared.h and base/static.h", round, g, got)
+				}
+				if slices.Contains(got, "fallback/gen/shared.h") {
+					t.Errorf("round %d g %d (present): got %q; unexpected fallback/gen/shared.h", round, g, got)
+				}
+			})
+		}
+		wg.Wait()
+	}
+}
+
+// TestScanDeps_MissingSymlinkTarget checks that a symlink whose resolved
+// target is rejected by Request.Missing is treated as missing (omitting the
+// symlink, its target, and its transitive includes, and falling through to
+// later include dirs) without poisoning a subsequent scan without Missing.
+func TestScanDeps_MissingSymlinkTarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no symlink test on windows")
+	}
+	ctx := t.Context()
+	dir := tempDir(t)
+
+	for fname, content := range map[string]string{
+		"apps/apps.cc": `#include "gen/link.h"
+`,
+		"out/gen/real/unreach.h": `#include "base/only.h"
+`,
+		"base/only.h":         ``,
+		"fallback/gen/link.h": ``,
+	} {
+		fname := filepath.Join(dir, fname)
+		if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fname, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("real/unreach.h", filepath.Join(dir, "out/gen/link.h")); err != nil {
+		t.Fatal(err)
+	}
+
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{})
+
+	got, err := scanDeps.Scan(ctx, dir, Request{
+		Sources: []path.Path{"apps/apps.cc"},
+		Dirs:    []path.Path{"out", "fallback", ""},
+		Missing: func(f path.Path) bool { return f == "out/gen/real/unreach.h" },
+	})
+	if err != nil {
+		t.Fatalf("Scan(missing)=%v; want nil err", err)
+	}
+	for _, unwanted := range []path.Path{"out/gen/link.h", "out/gen/real/unreach.h", "base/only.h"} {
+		if slices.Contains(got, unwanted) {
+			t.Errorf("Scan(missing)=%q; unexpected %q", got, unwanted)
+		}
+	}
+	if !slices.Contains(got, "fallback/gen/link.h") {
+		t.Errorf("Scan(missing)=%q; want fallback/gen/link.h", got)
+	}
+
+	gotPresent, err := scanDeps.Scan(ctx, dir, Request{
+		Sources: []path.Path{"apps/apps.cc"},
+		Dirs:    []path.Path{"out", "fallback", ""},
+	})
+	if err != nil {
+		t.Fatalf("Scan(present)=%v; want nil err", err)
+	}
+	for _, want := range []path.Path{"out/gen/link.h", "out/gen/real/unreach.h", "base/only.h"} {
+		if !slices.Contains(gotPresent, want) {
+			t.Errorf("Scan(present)=%q; want %q", gotPresent, want)
+		}
+	}
+	if slices.Contains(gotPresent, "fallback/gen/link.h") {
+		t.Errorf("Scan(present)=%q; unexpected fallback/gen/link.h", gotPresent)
 	}
 }
 

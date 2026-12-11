@@ -68,6 +68,9 @@ type globals struct {
 	hashFS  *hashfs.HashFS
 	depsLog *DepsLog
 
+	// buildDirPrefix is dirPrefix of path.BaseDir.
+	buildDirPrefix string
+
 	buildConfig *buildconfig.Config
 	stepConfig  *StepConfig
 
@@ -90,6 +93,8 @@ type globals struct {
 	// phonyMemo memoizes phony edge expansions for ExpandedTriggerInputs
 	// and DepsBaseInputs: *ninjautil.Edge -> *phonyMemoEntry.
 	phonyMemo sync.Map
+
+	closures closureCache
 
 	// uncleanTargets are the target paths of the nodes whose path is
 	// not canonical in the manifest (see sharesTargetPath).
@@ -429,6 +434,7 @@ func NewGraph(ctx context.Context, fname string, nstate *ninjautil.State, config
 		globals: &globals{
 			nstate:         nstate,
 			path:           p,
+			buildDirPrefix: dirPrefix(p.BaseDir),
 			hashFS:         hashFS,
 			depsLog:        depsLog,
 			buildConfig:    config,
@@ -572,8 +578,9 @@ func (g *Graph) reset(ctx context.Context) error {
 	g.globals.caseSensitives = make(map[string][]path.Path)
 	g.globals.gnTargets = make(map[*ninjautil.Edge]gnTarget)
 	g.globals.executables = make(map[string]bool)
-	// phony expansions refer to the old graph's edges.
+	// phony expansions and input closures refer to the old graph's edges.
 	g.globals.phonyMemo.Clear()
+	g.globals.closures.reset()
 	g.globals.uncleanTargetsOnce = sync.Once{}
 	g.globals.uncleanTargets = nil
 	g.globals.groupPaths.Store(0)
@@ -825,7 +832,22 @@ func (g *globals) targetPathOf(raw string) path.Path {
 // relative). It doesn't find a node whose path is not clean in build.ninja
 // (e.g. "gen/./x.h").
 func (g *globals) lookupNodeByTargetPath(ctx context.Context, p path.Path) (*ninjautil.Node, bool) {
+	if g.buildDirPrefix != "" {
+		if rel, ok := strings.CutPrefix(string(p), g.buildDirPrefix); ok {
+			return g.nstate.LookupNodeByPath(rel)
+		}
+	}
 	return g.nstate.LookupNodeByPath(g.path.MaybeToRelative(ctx, string(p)))
+}
+
+// dirPrefix returns dir followed by a slash if dir is a clean path other
+// than ".", and "" otherwise. A clean path that starts with it is relative
+// to dir after the prefix, as filepath.Rel would compute.
+func dirPrefix(dir string) string {
+	if dir == "" || dir == "." || string(path.New(dir)) != dir {
+		return ""
+	}
+	return dir + "/"
 }
 
 // Edge returns a new Edge to build target (workspace relative), needed for next.

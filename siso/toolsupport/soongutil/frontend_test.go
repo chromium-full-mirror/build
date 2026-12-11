@@ -75,6 +75,10 @@ func (fakeStepDef) RecordDeps(context.Context, string, time.Time, digest.Digest,
 }
 func (fakeStepDef) RuleFix(context.Context, []string, []string) []byte { return nil }
 
+func (fakeStepDef) UnreachableGeneratedFunc(context.Context) func(path.Path) bool {
+	return func(path.Path) bool { return false }
+}
+
 func getStatus(t *testing.T, buf *bytes.Buffer) *pb.Status {
 	t.Helper()
 	data := buf.Bytes()

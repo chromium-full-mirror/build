@@ -180,6 +180,7 @@ func (fsys *filesystem) scanner(ctx context.Context, workspaceRoot string, input
 }
 
 func (s *scanner) Close() {
+	s.fsview.missing = nil
 	scannerPool.Put(s)
 }
 

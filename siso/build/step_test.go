@@ -20,17 +20,18 @@ import (
 )
 
 type fakeStepDef struct {
-	actionName     string
-	command        string
-	triggerInputs  []path.Path
-	outputs        []path.Path
-	localOutputs   []path.Path
-	pure           bool
-	platform       map[string]string
-	sandbox        map[string]string
-	depfile        path.Path
-	bindings       map[string]string
-	expandedInputs func(context.Context) []path.Path
+	actionName           string
+	command              string
+	triggerInputs        []path.Path
+	outputs              []path.Path
+	localOutputs         []path.Path
+	pure                 bool
+	platform             map[string]string
+	sandbox              map[string]string
+	depfile              path.Path
+	bindings             map[string]string
+	expandedInputs       func(context.Context) []path.Path
+	unreachableGenerated func(path.Path) bool
 }
 
 func (f fakeStepDef) String() string { return fmt.Sprintf("%#v", f) }
@@ -86,6 +87,13 @@ func (fakeStepDef) RemoteInputs() map[path.Path]path.Path { return nil }
 
 func (fakeStepDef) CheckMissingDeps(context.Context, []path.Path) (bool, error) {
 	return false, nil
+}
+
+func (f fakeStepDef) UnreachableGeneratedFunc(context.Context) func(path.Path) bool {
+	if f.unreachableGenerated != nil {
+		return f.unreachableGenerated
+	}
+	return func(path.Path) bool { return false }
 }
 
 func (fakeStepDef) Handle(context.Context, *execute.Cmd) error { return nil }
