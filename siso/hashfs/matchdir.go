@@ -12,19 +12,16 @@ import (
 	"go.chromium.org/build/siso/path"
 )
 
-// DirChild is one expected direct child of a directory, for MatchDir.
-type DirChild struct {
-	// Name is the base name.
-	Name string
-	// Digest is the expected content of a file. Zero for a directory.
-	Digest digest.Digest
-	// IsExecutable is the expected executable bit of a file.
-	IsExecutable bool
-}
-
 // DirCursor is a live, read-only handle to a recorded non-symlink directory
 // in HashFS. It caches no match state; every lookup reads live HashFS
 // directory tables and lock-free published entry metadata.
+//
+// MatchFile and ChildDir only answer "known to match"; returning false covers
+// unloaded, missing, symlink, pending-digest, errored, and mismatched entries,
+// so callers must fall back to HashFS.Entries. A DirCursor pins the *directory
+// it was resolved to: file-level updates under that directory are seen live,
+// while replacing or force-deleting the directory itself is observed on the
+// next lookup from an ancestor.
 type DirCursor struct {
 	d *directory
 }
@@ -77,27 +74,4 @@ func (c DirCursor) ChildDir(name string, h uint32) (DirCursor, bool) {
 		return DirCursor{}, false
 	}
 	return DirCursor{d: ce.directory}, true
-}
-
-// MatchDir reports whether every child in want is recorded directly under
-// the directory fulldir, a full path as returned by MakeFullpath: a file
-// with exactly the given digest and executable bit, or a directory.
-func (hfs *HashFS) MatchDir(ctx context.Context, fulldir string, want []DirChild) bool {
-	cur, ok := hfs.LookupDirCursor(ctx, fulldir)
-	if !ok {
-		return false
-	}
-	for _, w := range want {
-		h := path.HashName(w.Name)
-		if w.Digest.IsZero() {
-			if _, ok := cur.ChildDir(w.Name, h); !ok {
-				return false
-			}
-			continue
-		}
-		if !cur.MatchFile(w.Name, h, w.Digest, w.IsExecutable) {
-			return false
-		}
-	}
-	return true
 }

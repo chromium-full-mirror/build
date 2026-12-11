@@ -32,7 +32,7 @@ import (
 //	l    symlink to a
 func newMatchDirFS(t *testing.T) (*hashfs.HashFS, string) {
 	t.Helper()
-	// MatchDir returns false below a symlink, so the root must not have
+	// LookupDirCursor returns false below a symlink, so the root must not have
 	// a symlink ancestor (e.g. /var/folders on macOS).
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -74,29 +74,55 @@ func loadMatchDirTree(t *testing.T, hfs *hashfs.HashFS, root string) {
 	}
 }
 
-// fileChild returns the DirChild that matches what hashfs records for the
+type dirChild struct {
+	Name         string
+	Digest       digest.Digest
+	IsExecutable bool
+}
+
+func matchDir(ctx context.Context, hfs *hashfs.HashFS, fulldir string, want []dirChild) bool {
+	cur, ok := hfs.LookupDirCursor(ctx, fulldir)
+	if !ok {
+		return false
+	}
+	for _, w := range want {
+		h := path.HashName(w.Name)
+		if w.Digest.IsZero() {
+			if _, ok := cur.ChildDir(w.Name, h); !ok {
+				return false
+			}
+			continue
+		}
+		if !cur.MatchFile(w.Name, h, w.Digest, w.IsExecutable) {
+			return false
+		}
+	}
+	return true
+}
+
+// fileChild returns the dirChild that matches what hashfs records for the
 // file name. The executable bit comes from hashfs, not from the mode the
 // test wrote, because Windows has no executable bits.
-func fileChild(t *testing.T, hfs *hashfs.HashFS, root, name string) hashfs.DirChild {
+func fileChild(t *testing.T, hfs *hashfs.HashFS, root, name string) dirChild {
 	t.Helper()
 	ents, err := hfs.Entries(t.Context(), root, path.Paths([]string{name}))
 	if err != nil || len(ents) != 1 || ents[0].Data.Digest().IsZero() {
 		t.Fatalf("Entries(%q) = %v, %v; want one file", name, ents, err)
 	}
-	return hashfs.DirChild{
+	return dirChild{
 		Name:         filepath.Base(name),
 		Digest:       ents[0].Data.Digest(),
 		IsExecutable: ents[0].IsExecutable,
 	}
 }
 
-func TestMatchDir(t *testing.T) {
+func TestDirCursorMatch(t *testing.T) {
 	ctx := t.Context()
 	hfs, root := newMatchDirFS(t)
-	d := hashfs.DirChild{Name: "d"}
+	d := dirChild{Name: "d"}
 
-	if hfs.MatchDir(ctx, hashfs.MakeFullpath(root, "a"), []hashfs.DirChild{d}) {
-		t.Errorf("MatchDir before anything was loaded = true; want false")
+	if matchDir(ctx, hfs, hashfs.MakeFullpath(root, "a"), []dirChild{d}) {
+		t.Errorf("matchDir before anything was loaded = true; want false")
 	}
 
 	loadMatchDirTree(t, hfs, root)
@@ -109,14 +135,14 @@ func TestMatchDir(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		dir      string // relative to root
-		children []hashfs.DirChild
+		children []dirChild
 		want     bool
 	}{
 		{
 			// e and s are not listed: other children don't matter.
 			name:     "all_match",
 			dir:      "a",
-			children: []hashfs.DirChild{f, g, d},
+			children: []dirChild{f, g, d},
 			want:     true,
 		},
 		{
@@ -130,51 +156,51 @@ func TestMatchDir(t *testing.T) {
 		{
 			name:     "f_with_g_digest",
 			dir:      "a",
-			children: []hashfs.DirChild{{Name: "f", Digest: g.Digest, IsExecutable: f.IsExecutable}},
+			children: []dirChild{{Name: "f", Digest: g.Digest, IsExecutable: f.IsExecutable}},
 		},
 		{
 			name:     "f_executable_bit_flipped",
 			dir:      "a",
-			children: []hashfs.DirChild{{Name: "f", Digest: f.Digest, IsExecutable: !f.IsExecutable}},
+			children: []dirChild{{Name: "f", Digest: f.Digest, IsExecutable: !f.IsExecutable}},
 		},
 		{
 			name:     "g_executable_bit_flipped",
 			dir:      "a",
-			children: []hashfs.DirChild{{Name: "g", Digest: g.Digest, IsExecutable: !g.IsExecutable}},
+			children: []dirChild{{Name: "g", Digest: g.Digest, IsExecutable: !g.IsExecutable}},
 		},
 
 		// A zero digest means "want a directory".
 		{
 			name:     "file_wanted_as_dir",
 			dir:      "a",
-			children: []hashfs.DirChild{{Name: "f"}},
+			children: []dirChild{{Name: "f"}},
 		},
 		{
 			name:     "dir_wanted_as_file",
 			dir:      "a",
-			children: []hashfs.DirChild{{Name: "d", Digest: f.Digest}},
+			children: []dirChild{{Name: "d", Digest: f.Digest}},
 		},
 
-		// MatchDir only says true for loaded files and directories.
+		// DirCursor only says true for loaded files and directories.
 		{
 			name:     "symlink_wanted_as_file",
 			dir:      "a",
-			children: []hashfs.DirChild{{Name: "s", Digest: f.Digest}},
+			children: []dirChild{{Name: "s", Digest: f.Digest}},
 		},
 		{
 			name:     "symlink_wanted_as_dir",
 			dir:      "a",
-			children: []hashfs.DirChild{{Name: "s"}},
+			children: []dirChild{{Name: "s"}},
 		},
 		{
 			name:     "child_recorded_as_missing",
 			dir:      "a",
-			children: []hashfs.DirChild{{Name: "missing", Digest: f.Digest}},
+			children: []dirChild{{Name: "missing", Digest: f.Digest}},
 		},
 		{
 			name:     "child_never_loaded",
 			dir:      "a",
-			children: []hashfs.DirChild{{Name: "never", Digest: f.Digest}},
+			children: []dirChild{{Name: "never", Digest: f.Digest}},
 		},
 
 		// The directory itself must be loaded and not reached through
@@ -182,38 +208,38 @@ func TestMatchDir(t *testing.T) {
 		{
 			name:     "dir_through_symlink",
 			dir:      "l",
-			children: []hashfs.DirChild{f, g, d},
+			children: []dirChild{f, g, d},
 		},
 		{
 			name:     "unknown_dir",
 			dir:      "nope",
-			children: []hashfs.DirChild{f, g, d},
+			children: []dirChild{f, g, d},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fulldir := hashfs.MakeFullpath(root, tc.dir)
-			if got := hfs.MatchDir(ctx, fulldir, tc.children); got != tc.want {
-				t.Errorf("MatchDir(%q, %v) = %t; want %t", fulldir, tc.children, got, tc.want)
+			if got := matchDir(ctx, hfs, fulldir, tc.children); got != tc.want {
+				t.Errorf("matchDir(%q, %v) = %t; want %t", fulldir, tc.children, got, tc.want)
 			}
 		})
 	}
 }
 
-// TestMatchDirAfterMutation checks that changes made through hashfs are
-// seen by the next MatchDir call.
-func TestMatchDirAfterMutation(t *testing.T) {
+// TestDirCursorAfterMutation checks that changes made through hashfs are
+// seen by the next DirCursor lookup.
+func TestDirCursorAfterMutation(t *testing.T) {
 	ctx := t.Context()
 	hfs, root := newMatchDirFS(t)
 	loadMatchDirTree(t, hfs, root)
 	fulldir := hashfs.MakeFullpath(root, "a")
 	oldF := fileChild(t, hfs, root, "a/f")
 	g := fileChild(t, hfs, root, "a/g")
-	d := hashfs.DirChild{Name: "d"}
+	d := dirChild{Name: "d"}
 
-	check := func(name string, children []hashfs.DirChild, want bool) {
+	check := func(name string, children []dirChild, want bool) {
 		t.Helper()
-		if got := hfs.MatchDir(ctx, fulldir, children); got != want {
-			t.Errorf("%s: MatchDir(%q, %v) = %t; want %t", name, fulldir, children, got, want)
+		if got := matchDir(ctx, hfs, fulldir, children); got != want {
+			t.Errorf("%s: matchDir(%q, %v) = %t; want %t", name, fulldir, children, got, want)
 		}
 	}
 
@@ -221,24 +247,24 @@ func TestMatchDirAfterMutation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check("old f after WriteFile", []hashfs.DirChild{oldF}, false)
-	check("new f after WriteFile", []hashfs.DirChild{fileChild(t, hfs, root, "a/f")}, true)
+	check("old f after WriteFile", []dirChild{oldF}, false)
+	check("new f after WriteFile", []dirChild{fileChild(t, hfs, root, "a/f")}, true)
 
 	if err := hfs.RemoveAll(ctx, root, "a/d"); err != nil {
 		t.Fatal(err)
 	}
-	check("d after RemoveAll a/d", []hashfs.DirChild{d}, false)
-	check("g after RemoveAll a/d", []hashfs.DirChild{g}, true)
+	check("d after RemoveAll a/d", []dirChild{d}, false)
+	check("g after RemoveAll a/d", []dirChild{g}, true)
 
 	if err := hfs.RemoveAll(ctx, root, "a"); err != nil {
 		t.Fatal(err)
 	}
-	check("g after RemoveAll a", []hashfs.DirChild{g}, false)
+	check("g after RemoveAll a", []dirChild{g}, false)
 }
 
-// TestMatchDirDigestError checks that MatchDir does not race with a digest
+// TestDirCursorDigestError checks that DirCursor does not race with a digest
 // that fails while it looks at the entry (run with -race).
-func TestMatchDirDigestError(t *testing.T) {
+func TestDirCursorDigestError(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read an unreadable file")
 	}
@@ -262,14 +288,14 @@ func TestMatchDirDigestError(t *testing.T) {
 	}
 
 	fulldir := hashfs.MakeFullpath(root, "a")
-	want := []hashfs.DirChild{{Name: "u", Digest: digest.Digest{Hash: "e", SizeBytes: 1}}}
+	want := []dirChild{{Name: "u", Digest: digest.Digest{Hash: "e", SizeBytes: 1}}}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		// Computes the digest, which fails.
 		hfs.Entries(ctx, root, path.Paths([]string{"a/u"}))
 	}()
-	// Keep calling MatchDir while the digest fails, so that some call
+	// Keep calling matchDir while the digest fails, so that some call
 	// reads the entry right after the failure is recorded.
 	for running := true; running; {
 		select {
@@ -277,12 +303,12 @@ func TestMatchDirDigestError(t *testing.T) {
 			running = false
 		default:
 		}
-		if hfs.MatchDir(ctx, fulldir, want) {
-			t.Fatal("MatchDir = true for a file without digest; want false")
+		if matchDir(ctx, hfs, fulldir, want) {
+			t.Fatal("matchDir = true for a file without digest; want false")
 		}
 	}
-	if hfs.MatchDir(ctx, fulldir, want) {
-		t.Error("MatchDir after a failed digest = true; want false")
+	if matchDir(ctx, hfs, fulldir, want) {
+		t.Error("matchDir after a failed digest = true; want false")
 	}
 }
 
