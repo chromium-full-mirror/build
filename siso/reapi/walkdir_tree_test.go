@@ -10,11 +10,14 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"weak"
 
 	"github.com/google/go-cmp/cmp"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -129,12 +132,15 @@ func TestWalkTreeColdRootWithCachedSharedSubtree(t *testing.T) {
 			if err != nil {
 				t.Fatalf("cold-root walk(d2): %v", err)
 			}
-			want, err := walk(ctx, cl, d2)
-			if err != nil {
-				t.Fatalf("WalkDir(d2): %v", err)
+			want := map[string]string{
+				"":               `files=[] dirs=["shared" "src"] symlinks=[]`,
+				"shared":         `files=[] dirs=["inc"] symlinks=[]`,
+				"shared/inc":     `files=["x.h"] dirs=["sub"] symlinks=[]`,
+				"shared/inc/sub": `files=["y.h"] dirs=[] symlinks=[]`,
+				"src":            `files=["b.cc"] dirs=[] symlinks=[]`,
 			}
 			if diff := cmp.Diff(want, got); diff != "" {
-				t.Errorf("cold-root WalkTree diff -WalkDir +WalkTree:\n%s", diff)
+				t.Errorf("cold-root WalkTree diff -want +got:\n%s", diff)
 			}
 		})
 	}
@@ -218,9 +224,20 @@ func TestWalkTreeRepeatedAndOutOfOrderAndRetry(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WalkTree=%v; want nil", err)
 		}
-		want, err := walk(ctx, cl, dirDigest(t, root))
-		if err != nil {
-			t.Fatalf("WalkDir=%v; want nil", err)
+		q := func(fs ...string) string {
+			return fmt.Sprintf("%q", fs)
+		}
+		big := q(names...)
+		want := map[string]string{
+			"":     "files=" + big + ` dirs=["a0" "b0" "b1" "e0" "e1"] symlinks=[]`,
+			"a0":   "files=" + q(append(slices.Clone(names), "only")...) + ` dirs=["x"] symlinks=[]`,
+			"a0/x": "files=" + big + " dirs=[] symlinks=[]",
+			"b0":   "files=" + big + ` dirs=["x"] symlinks=[]`,
+			"b0/x": "files=" + big + " dirs=[] symlinks=[]",
+			"b1":   "files=" + big + ` dirs=["x"] symlinks=[]`,
+			"b1/x": "files=" + big + " dirs=[] symlinks=[]",
+			"e0":   "files=[] dirs=[] symlinks=[]",
+			"e1":   "files=[] dirs=[] symlinks=[]",
 		}
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("WalkTree diff -want +got:\n%s", diff)
@@ -257,20 +274,32 @@ func TestWalkTreeRepeatedAndOutOfOrderAndRetry(t *testing.T) {
 	t.Run("retry_bad_response", func(t *testing.T) {
 		badResp := &rpb.GetTreeResponse{}
 		badResp.ProtoReflect().SetUnknown(protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.BytesType), 5))
-		sub := &rpb.Directory{Files: fileNodes("file1")}
-		root := &rpb.Directory{Files: fileNodes("file1"), Directories: []*rpb.DirectoryNode{dirNode(t, "subdir1", sub)}}
-		cas := &treeCAS{
-			first: badResp,
-			trees: map[digest.Digest][]*rpb.GetTreeResponse{
-				dirDigest(t, root): {{Directories: []*rpb.Directory{root, sub}}},
-			},
-		}
-		cl := newTreeClient(t, cas)
-		if _, err := walkTreeSummary(ctx, cl, dirDigest(t, root)); err != nil {
-			t.Fatalf("WalkTree=%v; want nil", err)
-		}
-		if got := cas.calls.Load(); got != 2 {
-			t.Errorf("GetTree calls=%d; want 2", got)
+		badDir := &rpb.Directory{}
+		badDir.ProtoReflect().SetUnknown(protowire.AppendTag(nil, 1, protowire.VarintType))
+		for _, tc := range []struct {
+			name  string
+			first *rpb.GetTreeResponse
+		}{
+			{name: "response", first: badResp},
+			{name: "directory", first: &rpb.GetTreeResponse{Directories: []*rpb.Directory{badDir}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sub := &rpb.Directory{Files: fileNodes("file1")}
+				root := &rpb.Directory{Files: fileNodes("file1"), Directories: []*rpb.DirectoryNode{dirNode(t, "subdir1", sub)}}
+				cas := &treeCAS{
+					first: tc.first,
+					trees: map[digest.Digest][]*rpb.GetTreeResponse{
+						dirDigest(t, root): {{Directories: []*rpb.Directory{root, sub}}},
+					},
+				}
+				cl := newTreeClient(t, cas)
+				if _, err := walkTreeSummary(ctx, cl, dirDigest(t, root)); err != nil {
+					t.Fatalf("WalkTree=%v; want nil", err)
+				}
+				if got := cas.calls.Load(); got != 2 {
+					t.Errorf("GetTree calls=%d; want 2", got)
+				}
+			})
 		}
 	})
 
@@ -619,4 +648,188 @@ func TestWalkTreeChildStatesCapped(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestWalkTreeRepeatedDirectoryLater(t *testing.T) {
+	ctx := t.Context()
+	b := &rpb.Directory{Files: fileNodes("file1")}
+	c := &rpb.Directory{Directories: []*rpb.DirectoryNode{dirNode(t, "d", b)}}
+	root := &rpb.Directory{Directories: []*rpb.DirectoryNode{dirNode(t, "b0", b), dirNode(t, "b1", b), dirNode(t, "c", c)}}
+	cas := &treeCAS{trees: map[digest.Digest][]*rpb.GetTreeResponse{
+		dirDigest(t, root): {
+			{Directories: []*rpb.Directory{root, b, c}},
+		},
+	}}
+	cl := newTreeClient(t, cas)
+	want := map[string]string{
+		"":    `files=[] dirs=["b0" "b1" "c"] symlinks=[]`,
+		"b0":  `files=["file1"] dirs=[] symlinks=[]`,
+		"b1":  `files=["file1"] dirs=[] symlinks=[]`,
+		"c":   `files=[] dirs=["d"] symlinks=[]`,
+		"c/d": `files=["file1"] dirs=[] symlinks=[]`,
+	}
+	got, err := walkTreeSummary(ctx, cl, dirDigest(t, root))
+	if err != nil {
+		t.Fatalf("WalkTree=%v; want nil", err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("WalkTree diff -want +got:\n%s", diff)
+	}
+}
+
+func TestWalkTreeLocalCache(t *testing.T) {
+	ctx := t.Context()
+	lc, err := reapi.NewLocalCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := &rpb.Directory{Files: fileNodes("file1"), Symlinks: []*rpb.SymlinkNode{{Name: "link", Target: "file1"}}}
+	root := &rpb.Directory{Files: fileNodes("file1"), Directories: []*rpb.DirectoryNode{dirNode(t, "sub", sub)}}
+	want := map[string]string{
+		"":    `files=["file1"] dirs=["sub"] symlinks=[]`,
+		"sub": `files=["file1"] dirs=[] symlinks=["link"]`,
+	}
+	cas := &treeCAS{trees: map[digest.Digest][]*rpb.GetTreeResponse{
+		dirDigest(t, root): {
+			{Directories: []*rpb.Directory{root, sub}},
+		},
+	}}
+	got, err := walkTreeSummary(ctx, newTreeClientWithOption(t, cas, reapi.Option{WalkDirStream: true, LocalCache: lc}), dirDigest(t, root))
+	if err != nil {
+		t.Fatalf("WalkTree=%v; want nil", err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("WalkTree diff -want +got:\n%s", diff)
+	}
+
+	empty := &treeCAS{}
+	got, err = walkTreeSummary(ctx, newTreeClientWithOption(t, empty, reapi.Option{WalkDirStream: true, LocalCache: lc}), dirDigest(t, root))
+	if err != nil {
+		t.Fatalf("WalkTree from LocalCache=%v; want nil", err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("WalkTree from LocalCache diff -want +got:\n%s", diff)
+	}
+	if n := empty.calls.Load(); n != 0 {
+		t.Errorf("WalkTree from LocalCache called GetTree %d times; want 0", n)
+	}
+}
+
+func TestWalkTreeAfterAbortedWalk(t *testing.T) {
+	ctx := t.Context()
+	cl := reapitest.NewWithOption(ctx, t, &reapitest.Fake{}, reapi.Option{WalkDirStream: true})
+	errAbort := errors.New("abort")
+	for i := range 10 {
+		y := fmt.Sprintf("y%d", i)
+		d1 := uploadTree(ctx, t, cl, fmt.Sprintf("a/x%d", i), "b/"+y)
+		d2 := uploadTree(ctx, t, cl, "c/"+y)
+		err := reapi.WalkTree(ctx, cl, d1, "", func(dname string, _ digest.Digest, dir *reapi.Dir, cs []string) error {
+			if dname == "a" {
+				return errAbort
+			}
+			for j := range dir.NumDirectories() {
+				cn, _ := dir.Directory(j)
+				if dname != "" {
+					cn = dname + "/" + cn
+				}
+				cs[j] = cn
+			}
+			return nil
+		})
+		if !errors.Is(err, errAbort) {
+			t.Fatalf("WalkTree=%v; want %v", err, errAbort)
+		}
+		got, err := walkTreeSummary(ctx, cl, d2)
+		if err != nil {
+			t.Fatalf("WalkTree=%v; want nil", err)
+		}
+		want := map[string]string{
+			"":  `files=[] dirs=["c"] symlinks=[]`,
+			"c": fmt.Sprintf(`files=[%q] dirs=[] symlinks=[]`, y),
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("WalkTree diff -want +got:\n%s", diff)
+		}
+	}
+}
+
+func TestWalkTreeRetriesAfterPartialProgress(t *testing.T) {
+	t.Run("get_tree_mid_stream", func(t *testing.T) {
+		ctx := t.Context()
+		shared := &rpb.Directory{Files: fileNodes("shared.h")}
+		subA := &rpb.Directory{Files: fileNodes("a.cc"), Directories: []*rpb.DirectoryNode{dirNode(t, "s", shared)}}
+		subB := &rpb.Directory{Files: fileNodes("b.cc"), Directories: []*rpb.DirectoryNode{dirNode(t, "s", shared)}}
+		root := &rpb.Directory{
+			Files: fileNodes("root.txt"),
+			Directories: []*rpb.DirectoryNode{
+				dirNode(t, "a", subA),
+				dirNode(t, "b", subB),
+			},
+		}
+		cas := &treeCAS{
+			failAfterPages: 1,
+			trees: map[digest.Digest][]*rpb.GetTreeResponse{
+				dirDigest(t, root): {
+					// Page 1 resolves root and a (leaving a/s and b waiting), then fails.
+					{Directories: []*rpb.Directory{root, subA}, NextPageToken: "page2"},
+					// Page 2 delivers shared (resolves a/s) and b (resolves b and b/s via known/cache).
+					{Directories: []*rpb.Directory{shared, subB}},
+				},
+			},
+		}
+		cl := newTreeClient(t, cas)
+		got, err := walkTreeSummary(ctx, cl, dirDigest(t, root))
+		if err != nil {
+			t.Fatalf("WalkTree=%v; want nil", err)
+		}
+		want := map[string]string{
+			"":    `files=["root.txt"] dirs=["a" "b"] symlinks=[]`,
+			"a":   `files=["a.cc"] dirs=["s"] symlinks=[]`,
+			"a/s": `files=["shared.h"] dirs=[] symlinks=[]`,
+			"b":   `files=["b.cc"] dirs=["s"] symlinks=[]`,
+			"b/s": `files=["shared.h"] dirs=[] symlinks=[]`,
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("WalkTree diff -want +got:\n%s", diff)
+		}
+		if gotCalls := cas.calls.Load(); gotCalls != 2 {
+			t.Errorf("GetTree calls=%d; want 2", gotCalls)
+		}
+		if diff := cmp.Diff([]string{"", "page2"}, cas.pageTokens); diff != "" {
+			t.Errorf("GetTree pageTokens diff -want +got:\n%s", diff)
+		}
+	})
+
+	t.Run("batch_read_second_level_failure", func(t *testing.T) {
+		ctx := t.Context()
+		var batchCalls atomic.Int32
+		failSecondBatch := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			if strings.HasSuffix(method, "/BatchReadBlobs") && batchCalls.Add(1) == 2 {
+				return status.Error(codes.Unavailable, "injected second batch failure")
+			}
+			return invoker(ctx, method, req, reply, cc, opts...)
+		})
+		cl := reapitest.NewWithOption(ctx, t, &reapitest.Fake{}, reapi.Option{WalkDirStream: false}, failSecondBatch)
+		d := uploadTree(ctx, t, cl,
+			"root.txt",
+			"a/a.cc",
+			"a/sub/x.h",
+			"b/b.cc")
+		got, err := walkTreeSummary(ctx, cl, d)
+		if err != nil {
+			t.Fatalf("WalkTree=%v; want nil", err)
+		}
+		want := map[string]string{
+			"":      `files=["root.txt"] dirs=["a" "b"] symlinks=[]`,
+			"a":     `files=["a.cc"] dirs=["sub"] symlinks=[]`,
+			"a/sub": `files=["x.h"] dirs=[] symlinks=[]`,
+			"b":     `files=["b.cc"] dirs=[] symlinks=[]`,
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("WalkTree diff -want +got:\n%s", diff)
+		}
+		if gotCalls := batchCalls.Load(); gotCalls < 3 {
+			t.Errorf("BatchReadBlobs calls=%d; want >= 3 (root, failed children batch, retried children batch)", gotCalls)
+		}
+	})
 }

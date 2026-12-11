@@ -45,9 +45,8 @@ func buildBenchTree(b *testing.B, cl *reapi.Client, nTop, nSub, nFiles int) dige
 	return d
 }
 
-// BenchmarkWalkDirCached measures WalkDir when all directories hit walkdirCache
-// (exercises cachedTreeIter and WalkDir subdir name joining).
-func BenchmarkWalkDirCached(b *testing.B) {
+// BenchmarkWalkTreeCached measures WalkTree when all directories hit walkdirCache.
+func BenchmarkWalkTreeCached(b *testing.B) {
 	ctx := b.Context()
 	cl := reapitest.NewWithOption(ctx, b, &reapitest.Fake{}, reapi.Option{
 		WalkDirStream: true,
@@ -55,7 +54,7 @@ func BenchmarkWalkDirCached(b *testing.B) {
 	d := buildBenchTree(b, cl, 20, 10, 5) // ~223 directories, 1000 files
 	// Warm the cache.
 	var count int
-	if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *reapi.Dir) error {
+	if err := reapi.WalkTree(ctx, cl, d, struct{}{}, func(struct{}, digest.Digest, *reapi.Dir, []struct{}) error {
 		count++
 		return nil
 	}); err != nil {
@@ -64,7 +63,7 @@ func BenchmarkWalkDirCached(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		n := 0
-		if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *reapi.Dir) error {
+		if err := reapi.WalkTree(ctx, cl, d, struct{}{}, func(struct{}, digest.Digest, *reapi.Dir, []struct{}) error {
 			n++
 			return nil
 		}); err != nil {
@@ -76,11 +75,9 @@ func BenchmarkWalkDirCached(b *testing.B) {
 	}
 }
 
-// BenchmarkWalkDirStreamCold measures WalkDir through getTreeIter when
-// walkdirCache is empty at the start of each walk (exercises getTreeIter
-// maps/slices and WalkDir subdir joining). A 1-byte walkdirCache keeps
-// no directory.
-func BenchmarkWalkDirStreamCold(b *testing.B) {
+// BenchmarkWalkTreeStreamCold measures WalkTree when walkdirCache is empty at
+// the start of each walk. A 1-byte walkdirCache keeps no directory.
+func BenchmarkWalkTreeStreamCold(b *testing.B) {
 	ctx := b.Context()
 	cl := reapitest.NewWithOption(ctx, b, &reapitest.Fake{}, reapi.Option{
 		WalkDirStream:     true,
@@ -88,7 +85,7 @@ func BenchmarkWalkDirStreamCold(b *testing.B) {
 	})
 	d := buildBenchTree(b, cl, 10, 10, 5) // ~113 directories, 500 files
 	var count int
-	if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *reapi.Dir) error {
+	if err := reapi.WalkTree(ctx, cl, d, struct{}{}, func(struct{}, digest.Digest, *reapi.Dir, []struct{}) error {
 		count++
 		return nil
 	}); err != nil {
@@ -97,7 +94,7 @@ func BenchmarkWalkDirStreamCold(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		n := 0
-		if err := cl.WalkDir(ctx, d, func(string, digest.Digest, *reapi.Dir) error {
+		if err := reapi.WalkTree(ctx, cl, d, struct{}{}, func(struct{}, digest.Digest, *reapi.Dir, []struct{}) error {
 			n++
 			return nil
 		}); err != nil {

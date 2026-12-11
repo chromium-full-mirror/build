@@ -54,12 +54,19 @@ func testWalkDirSharesCachedDirectories(t *testing.T, stream bool, cacheBytes in
 	walk := func() map[string]*reapi.Dir {
 		t.Helper()
 		dirs := make(map[string]*reapi.Dir)
-		err := cl.WalkDir(ctx, d, func(dname string, _ digest.Digest, dir *reapi.Dir) error {
+		err := reapi.WalkTree(ctx, cl, d, "", func(dname string, _ digest.Digest, dir *reapi.Dir, childStates []string) error {
 			dirs[dname] = dir
+			for i := range dir.NumDirectories() {
+				cn, _ := dir.Directory(i)
+				if dname != "" {
+					cn = dname + "/" + cn
+				}
+				childStates[i] = cn
+			}
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("WalkDir=%v; want nil", err)
+			t.Fatalf("WalkTree=%v; want nil", err)
 		}
 		return dirs
 	}
@@ -111,16 +118,16 @@ func TestWalkDirBoundedCacheEvictsAndRefetches(t *testing.T) {
 				d1 := uploadTree(ctx, t, cl, "t1/f1", "t1/a/f2", "t1/b/f3")
 				d2 := uploadTree(ctx, t, cl, "t2/f1", "t2/a/f2", "t2/b/f3", "t2/c/f4")
 
-				want1, err := walk(ctx, cl, d1)
+				want1, err := walkTreeSummary(ctx, cl, d1)
 				if err != nil {
 					t.Fatalf("first walk(d1)=%v; want nil", err)
 				}
-				if _, err := walk(ctx, cl, d2); err != nil {
+				if _, err := walkTreeSummary(ctx, cl, d2); err != nil {
 					t.Fatalf("walk(d2)=%v; want nil", err)
 				}
 
 				before := spy.reads.Load()
-				got1, err := walk(ctx, cl, d1)
+				got1, err := walkTreeSummary(ctx, cl, d1)
 				if err != nil {
 					t.Fatalf("second walk(d1)=%v; want nil", err)
 				}
@@ -153,14 +160,14 @@ func TestWalkDirCacheUnboundedOption(t *testing.T) {
 	}, spy.dialOptions()...)
 	d1 := uploadTree(ctx, t, cl, "t1/f1", "t1/a/f2")
 	d2 := uploadTree(ctx, t, cl, "t2/f1", "t2/a/f2")
-	if _, err := walk(ctx, cl, d1); err != nil {
+	if _, err := walkTreeSummary(ctx, cl, d1); err != nil {
 		t.Fatalf("walk(d1)=%v; want nil", err)
 	}
-	if _, err := walk(ctx, cl, d2); err != nil {
+	if _, err := walkTreeSummary(ctx, cl, d2); err != nil {
 		t.Fatalf("walk(d2)=%v; want nil", err)
 	}
 	before := spy.reads.Load()
-	if _, err := walk(ctx, cl, d1); err != nil {
+	if _, err := walkTreeSummary(ctx, cl, d1); err != nil {
 		t.Fatalf("second walk(d1)=%v; want nil", err)
 	}
 	if reads := spy.reads.Load() - before; reads != 0 {
@@ -225,10 +232,10 @@ func TestWalkDirCacheStats(t *testing.T) {
 		})
 		d1 := uploadTree(ctx, t, cl, "t1/f1", "t1/a/f2", "t1/b/f3")
 		d2 := uploadTree(ctx, t, cl, "t2/f1", "t2/a/f2", "t2/b/f3", "t2/c/f4")
-		if _, err := walk(ctx, cl, d1); err != nil {
+		if _, err := walkTreeSummary(ctx, cl, d1); err != nil {
 			t.Fatalf("walk(d1)=%v; want nil", err)
 		}
-		if _, err := walk(ctx, cl, d2); err != nil {
+		if _, err := walkTreeSummary(ctx, cl, d2); err != nil {
 			t.Fatalf("walk(d2)=%v; want nil", err)
 		}
 		st := cl.WalkDirCacheStats()
@@ -247,7 +254,7 @@ func TestWalkDirCacheStats(t *testing.T) {
 			WalkDirStream:     true,
 			WalkDirCacheBytes: -1,
 		})
-		if _, err := walk(ctx, cl, d); err != nil {
+		if _, err := walkTreeSummary(ctx, cl, d); err != nil {
 			t.Fatalf("walk=%v; want nil", err)
 		}
 		if st := cl.WalkDirCacheStats(); st != (clockcache.Stats{}) {
@@ -271,17 +278,18 @@ func TestWalkDirOversizedSubtree(t *testing.T) {
 	root := &rpb.Directory{Files: fileNodes("file1"), Directories: []*rpb.DirectoryNode{dirNode(t, "subdir1", sub1), dirNode(t, "subdir2", sub2)}}
 	cas := &treeCAS{trees: map[digest.Digest][]*rpb.GetTreeResponse{
 		dirDigest(t, root): {{Directories: []*rpb.Directory{root, sub1, sub2, sub21}}},
+		dirDigest(t, sub2): {{Directories: []*rpb.Directory{sub2, sub21}}},
 	}}
 	// subdir2 has 60 files, so it is larger than 4096 bytes in the
 	// cache; the other directories fit.
 	cl := newTreeClientWithOption(t, cas, reapi.Option{WalkDirStream: true, WalkDirCacheBytes: 4096})
 
-	want, err := walk(ctx, cl, dirDigest(t, root))
+	want, err := walkTreeSummary(ctx, cl, dirDigest(t, root))
 	if err != nil {
 		t.Fatalf("first walk=%v; want nil", err)
 	}
 	for i := range 2 {
-		got, err := walk(ctx, cl, dirDigest(t, root))
+		got, err := walkTreeSummary(ctx, cl, dirDigest(t, root))
 		if err != nil {
 			t.Fatalf("walk %d=%v; want nil", i, err)
 		}

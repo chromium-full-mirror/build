@@ -34,11 +34,17 @@ import (
 	"go.chromium.org/build/siso/sync/semaphore"
 )
 
-// referenceMatchInputRoot implements matchInputRoot using only WalkDir and
-// HashFS.Entries as an independent equivalence oracle.
+// referenceMatchInputRoot implements matchInputRoot using only CAS Proto reads
+// and HashFS.Entries as an independent equivalence oracle.
 func referenceMatchInputRoot(ctx context.Context, b *Builder, inputRootDigest digest.Digest) ([]path.Path, error) {
 	var inputs, emptyDirs []path.Path
-	err := b.reapiclient.WalkDir(ctx, inputRootDigest, func(dname string, _ digest.Digest, dir *reapi.Dir) error {
+	var walk func(dname string, dd digest.Digest) error
+	walk = func(dname string, dd digest.Digest) error {
+		var pdir rpb.Directory
+		if err := b.reapiclient.Proto(ctx, dd, &pdir); err != nil {
+			return err
+		}
+		dir := reapi.NewDir(&pdir)
 		if dir.IsEmpty() {
 			if dname != "" {
 				emptyDirs = append(emptyDirs, path.Path(dname))
@@ -102,9 +108,16 @@ func referenceMatchInputRoot(ctx context.Context, b *Builder, inputRootDigest di
 				}
 			}
 		}
+		for j := range dir.NumDirectories() {
+			name, sd := dir.Directory(j)
+			subname := filepath.ToSlash(filepath.Join(dname, name))
+			if err := walk(subname, sd); err != nil {
+				return err
+			}
+		}
 		return nil
-	})
-	if err != nil {
+	}
+	if err := walk("", inputRootDigest); err != nil {
 		return nil, err
 	}
 	slices.Sort(emptyDirs)

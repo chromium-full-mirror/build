@@ -6,7 +6,6 @@ package reapi
 
 import (
 	"bytes"
-	"fmt"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -60,57 +59,6 @@ func TestRawTreeResponseParseUnknownFields(t *testing.T) {
 	for i := range want {
 		if !bytes.Equal(resp.dirs[i], want[i]) {
 			t.Errorf("dirs[%d]=%q; want %q", i, resp.dirs[i], want[i])
-		}
-	}
-}
-
-// TestWalkStateRelease checks that release clears a walkState before
-// pooling it, and leaves one with an oversized map unpooled (and so
-// uncleared).
-func TestWalkStateRelease(t *testing.T) {
-	newState := func(n int) *walkState {
-		ws := &walkState{
-			dirs:         make(map[string]digest.Digest),
-			waitingOne:   make(map[digest.Digest]string),
-			waitingExtra: make(map[digest.Digest][]string),
-			known:        make(map[digest.Digest]*Dir),
-		}
-		for i := range n {
-			d := digest.SHA256.FromBytes(fmt.Appendf(nil, "%d", i))
-			ws.dirs[fmt.Sprintf("d%d", i)] = d
-			ws.waitingOne[d] = "x"
-			ws.waitingExtra[d] = []string{"y"}
-			ws.known[d] = &Dir{}
-		}
-		return ws
-	}
-	ws := newState(3)
-	ws.release()
-	if len(ws.dirs) != 0 || len(ws.waitingOne) != 0 || len(ws.waitingExtra) != 0 || len(ws.known) != 0 {
-		t.Errorf("after release: %d dirs, %d waitingOne, %d waitingExtra, %d known; want 0", len(ws.dirs), len(ws.waitingOne), len(ws.waitingExtra), len(ws.known))
-	}
-	ws = newState(maxPooledWalkDirs + 1)
-	ws.release()
-	if len(ws.dirs) != maxPooledWalkDirs+1 {
-		t.Errorf("after release of an oversized state: %d dirs; want %d", len(ws.dirs), maxPooledWalkDirs+1)
-	}
-}
-
-func TestJoinSubdir(t *testing.T) {
-	for _, tc := range []struct {
-		dname, name, want string
-	}{
-		{"", "frameworks", "frameworks"},
-		{"frameworks", "base", "frameworks/base"},
-		{"", ".", "."},
-		{".", "a", "a"},
-		{"a/b", "..", "a"},
-		{"a/b", "c/d", "a/b/c/d"},
-		{"a/", "b", "a/b"},
-		{"a", "", "a"},
-	} {
-		if got := joinSubdir(tc.dname, tc.name); got != tc.want {
-			t.Errorf("joinSubdir(%q, %q) = %q; want %q", tc.dname, tc.name, got, tc.want)
 		}
 	}
 }

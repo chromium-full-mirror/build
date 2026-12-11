@@ -116,11 +116,11 @@ type Option struct {
 	// with WaitExecution to mitigate grpc/network issue.
 	KeepExecStream bool
 
-	// Use GetTree for WalkDir.
+	// Use GetTree for WalkTree.
 	// If false, use BatchReadBlobs instead.
 	WalkDirStream bool
 
-	// WalkDirCacheBytes caps the estimated heap of the WalkDir directory
+	// WalkDirCacheBytes caps the estimated heap of the WalkTree directory
 	// cache. 0 uses 1/20 of GOMEMLIMIT, or no cap if GOMEMLIMIT is unset.
 	// < 0 means no cap.
 	WalkDirCacheBytes int64
@@ -819,7 +819,7 @@ func checkAdvertisedDigestFunctions(fn digest.Function, advertised []rpb.DigestF
 	return fmt.Errorf("digest function %s is not supported by the server's %s capabilities; advertised: %v", fn, capability, advertised)
 }
 
-// WalkDirCacheStats returns the counters of the WalkDir directory cache.
+// WalkDirCacheStats returns the counters of the WalkTree directory cache.
 func (c *Client) WalkDirCacheStats() clockcache.Stats {
 	if c == nil {
 		return clockcache.Stats{}

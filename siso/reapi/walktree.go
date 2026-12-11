@@ -27,8 +27,9 @@ import (
 	"go.chromium.org/build/siso/sync/clockcache"
 )
 
-// WalkTree walks the directory tree rooted at d in pre-order, passing
-// parent-derived state of type S to each directory visit.
+// WalkTree walks the directory tree rooted at d, visiting each parent
+// directory before its children and passing parent-derived state of type S to
+// each directory visit.
 //
 // visit is called once per occurrence of a directory in the tree with its
 // state, digest dd, directory contents dir, and a zero-initialized slice
@@ -173,7 +174,7 @@ func (e visitError) Error() string { return e.err.Error() }
 // walkTreeStream fetches the uncached subtrees listed in seeds via GetTree
 // rooted at streamRoot (narrowed to the sole digest when only one distinct
 // digest is seeded) when WalkDirStream is set, or via BatchReadBlobs, visiting
-// directories in pre-order and traversing cached subtrees inline.
+// each parent before its children and traversing cached subtrees inline.
 func walkTreeStream[S any](
 	ctx context.Context,
 	c *Client,
