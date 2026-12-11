@@ -19,7 +19,11 @@ import (
 )
 
 // numShards is the number of shards. It must be a power of 2.
-const numShards = 64
+//
+// A writer blocks all readers of its shard, so with many more goroutines
+// than shards, inserts of new keys stall lookups of present ones. 1024
+// shards keep that rare on 128+ CPUs, at ~96 KiB per Map.
+const numShards = 1024
 
 // seed is the hash seed of all Maps.
 var seed = maphash.MakeSeed()

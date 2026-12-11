@@ -173,6 +173,67 @@ func BenchmarkLoadOrStore(b *testing.B) {
 	})
 }
 
+// BenchmarkInternParallel interns keys from many goroutines like symtab
+// does: Load, and LoadOrStore on a miss. One in missEvery operations
+// interns a key not seen before, whose insert blocks the readers of its
+// shard.
+func BenchmarkInternParallel(b *testing.B) {
+	hot := keys(100000)
+	freshKeys := func(n int) []string {
+		ks := make([]string, n)
+		for i := range ks {
+			ks[i] = fmt.Sprintf("out/gen/new%d/file%d.h", i%1000, i)
+		}
+		return ks
+	}
+	for _, missEvery := range []int{4, 16, 64} {
+		b.Run(fmt.Sprintf("miss1in%d/sync.Map", missEvery), func(b *testing.B) {
+			fresh := freshKeys(b.N/missEvery + 1)
+			var m sync.Map
+			for _, k := range hot {
+				m.Store(k, k)
+			}
+			var next atomic.Int64
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				i := 0
+				for pb.Next() {
+					k := hot[i%len(hot)]
+					if i%missEvery == 0 {
+						k = fresh[int(next.Add(1)-1)%len(fresh)]
+					}
+					if _, ok := m.Load(k); !ok {
+						m.LoadOrStore(k, k)
+					}
+					i++
+				}
+			})
+		})
+		b.Run(fmt.Sprintf("miss1in%d/shardmap", missEvery), func(b *testing.B) {
+			fresh := freshKeys(b.N/missEvery + 1)
+			var m Map[string, string]
+			for _, k := range hot {
+				m.Store(k, k)
+			}
+			var next atomic.Int64
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				i := 0
+				for pb.Next() {
+					k := hot[i%len(hot)]
+					if i%missEvery == 0 {
+						k = fresh[int(next.Add(1)-1)%len(fresh)]
+					}
+					if _, ok := m.Load(k); !ok {
+						m.LoadOrStore(k, k)
+					}
+					i++
+				}
+			})
+		})
+	}
+}
+
 // BenchmarkLoadParallel loads present keys from many goroutines.
 func BenchmarkLoadParallel(b *testing.B) {
 	ks := keys(100000)
