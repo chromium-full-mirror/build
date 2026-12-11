@@ -97,7 +97,8 @@ type entry struct {
 	unreferenced atomic.Bool   // created by updateDir and not yet referenced
 	// metaState publishes ready immutable match metadata (0=not ready/err/symlink,
 	// 1=ready non-exec file, 2=ready exec file, 3=ready dir). Once non-zero,
-	// d, err, target, directory and mode's executable bit never change on this entry.
+	// d, err, target, and mode's executable bit never change on this entry, and
+	// directory is fixed before the entry is visible in a parent dirTable.
 	metaState atomic.Uint32
 	directory *directory
 }
@@ -110,22 +111,22 @@ const (
 
 // publishMetaState sets metaState before e is published into a directory.
 func (e *entry) publishMetaState() {
-	if e.err != nil || e.target != "" {
-		return
-	}
-	if e.directory != nil {
-		if e.d.IsZero() {
-			e.metaState.Store(metaReadyDir)
+	var state uint32
+	if e.err == nil && e.target == "" {
+		switch {
+		case e.directory != nil:
+			if e.d.IsZero() {
+				state = metaReadyDir
+			}
+		case !e.d.IsZero():
+			if e.mode&0111 != 0 {
+				state = metaReadyFileExec
+			} else {
+				state = metaReadyFile
+			}
 		}
-		return
 	}
-	if !e.d.IsZero() {
-		if e.mode&0111 != 0 {
-			e.metaState.Store(metaReadyFileExec)
-		} else {
-			e.metaState.Store(metaReadyFile)
-		}
-	}
+	e.metaState.Store(state)
 }
 
 // publishFileReadyLocked transitions metaState from 0 to ready file under e.mu.

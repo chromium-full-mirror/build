@@ -7,6 +7,7 @@ package hashfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -554,5 +555,79 @@ func TestState_MtimeOnly_GeneratedWithoutDigest(t *testing.T) {
 	}
 	if _, ok := StateMap(digest.SHA256, hfs.State(t.Context()))[f.src]; ok {
 		t.Errorf("entry for %s is kept; want invalidated", f.src)
+	}
+}
+
+type zeroModTimeFileInfo struct {
+	syntheticEntryFileInfo
+}
+
+func (zeroModTimeFileInfo) ModTime() time.Time { return time.Time{} }
+
+type zeroModTimeFSMonitor struct{}
+
+func (zeroModTimeFSMonitor) ClockToken(context.Context) (string, error) { return "c:1:1", nil }
+
+func (m zeroModTimeFSMonitor) Scan(_ context.Context, _ string) (FileInfoer, error) { return m, nil }
+
+func (zeroModTimeFSMonitor) FileInfo(_ context.Context, ent *pb.Entry) (fs.FileInfo, error) {
+	return zeroModTimeFileInfo{syntheticEntryFileInfo{ent: proto.Clone(ent).(*pb.Entry)}}, nil
+}
+
+// TestSetState_ZeroModTimeNotExistDoesNotPublishMetaState checks that when
+// FSMonitor returns a zero ModTime and handleNoLocal/initNotExist records
+// fs.ErrNotExist, the stored entry keeps metaState == 0 so DirCursor does not
+// treat the missing entry as a live match.
+func TestSetState_ZeroModTimeNotExistDoesNotPublishMetaState(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "a"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a/f"), []byte("hello"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stateFile := filepath.Join(dir, ".siso_fs_state")
+
+	hfs1, err := New(ctx, Option{StateFile: stateFile, FSMonitor: zeroModTimeFSMonitor{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ents, err := hfs1.Entries(ctx, dir, []path.Path{"a/f"})
+	if err != nil || len(ents) != 1 {
+		t.Fatalf("Entries(a/f) = %v, %v; want 1 entry", ents, err)
+	}
+	dg := ents[0].Data.Digest()
+	if err := hfs1.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	hfs2, err := New(ctx, Option{StateFile: stateFile, FSMonitor: zeroModTimeFSMonitor{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hfs2.Close(context.WithoutCancel(ctx)) })
+	if err := hfs2.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cur, ok := hfs2.LookupDirCursor(ctx, MakeFullpath(dir, "a"))
+	if !ok {
+		t.Fatalf("LookupDirCursor(a) = false; want true (directory a must be populated by SetState)")
+	}
+	ce, ok := cur.d.child("f")
+	if !ok {
+		t.Fatalf("directory a has no child f; want fs.ErrNotExist entry from zero-mtime SetState")
+	}
+	if !errors.Is(ce.err, fs.ErrNotExist) {
+		t.Fatalf("child f err = %v; want %v", ce.err, fs.ErrNotExist)
+	}
+	if got := ce.metaState.Load(); got != 0 {
+		t.Errorf("child f metaState = %d; want 0", got)
+	}
+	if cur.MatchFile("f", path.HashName("f"), dg, false) {
+		t.Error("MatchFile(f) = true for fs.ErrNotExist entry from zero-mtime SetState; want false")
 	}
 }
