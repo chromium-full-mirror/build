@@ -47,6 +47,20 @@ func writeSymlinks(tb testing.TB, dir string, links ...[2]string) {
 	}
 }
 
+// runConcurrently runs f(0)..f(n-1) in parallel starting together.
+func runConcurrently(n int, f func(i int)) {
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range n {
+		wg.Go(func() {
+			<-start
+			f(i)
+		})
+	}
+	close(start)
+	wg.Wait()
+}
+
 func newTestHashFS(tb testing.TB) *hashfs.HashFS {
 	tb.Helper()
 	ctx := tb.Context()
@@ -182,10 +196,12 @@ func TestCmdDigestInputGroups(t *testing.T) {
 			wantHits: 1,
 		},
 		{
-			name:     "own_input_under_group_dir",
-			inputs:   []path.Path{"src/a.cc", path.Path(tc + "/extra.txt")},
-			groups:   []InputGroup{tcGroup},
-			wantHits: 0,
+			// extra.txt splits the group: its subdirs are spliced.
+			name:        "own_input_under_group_dir",
+			inputs:      []path.Path{"src/a.cc", path.Path(tc + "/extra.txt")},
+			groups:      []InputGroup{tcGroup},
+			wantHits:    1,
+			wantPartial: 1,
 		},
 		{
 			// src/c.cc is in the src group's dir but not a member, so
@@ -197,8 +213,9 @@ func TestCmdDigestInputGroups(t *testing.T) {
 			wantPartial: 1,
 		},
 		{
-			// lib/inc/z.h is found only among the entries of lib/, so
-			// lib-inc is dropped in the entry loop.
+			// lib/inc/z.h is found only among the entries of lib/. It
+			// splits lib-inc, whose paths are all in lib/inc, so no
+			// subtree of it is left.
 			name:        "own_dir_input_above_second_group_dir",
 			inputs:      []path.Path{"src/a.cc", "lib/"},
 			groups:      []InputGroup{libInc, tcGroup},
@@ -213,12 +230,13 @@ func TestCmdDigestInputGroups(t *testing.T) {
 			wantHits: 0,
 		},
 		{
-			// the toolchain group would be dropped, but it has
-			// symlinks, so the key falls back.
-			name:     "dropped_group_with_symlink",
-			inputs:   []path.Path{"src/a.cc", path.Path(tc + "/extra.txt")},
-			groups:   []InputGroup{tcGroup, libInc},
-			wantHits: 0,
+			// the toolchain group, which has symlinks, is split.
+			name:        "split_group_with_symlink",
+			inputs:      []path.Path{"src/a.cc", path.Path(tc + "/extra.txt")},
+			groups:      []InputGroup{tcGroup, libInc},
+			wantHits:    1,
+			wantPartial: 1,
+			wantSpliced: []any{"toolchain", "lib-inc"},
 		},
 		{
 			name:     "own_dir_input_above_group",
@@ -228,11 +246,12 @@ func TestCmdDigestInputGroups(t *testing.T) {
 		},
 		{
 			// Entries expands the directory target to its files, and
-			// extra.txt is not a group member.
-			name:     "own_dir_target_above_group",
-			inputs:   []path.Path{"src/a.cc", "prebuilts/clang/"},
-			groups:   []InputGroup{tcGroup},
-			wantHits: 0,
+			// extra.txt is not a group member, so the group is split.
+			name:        "own_dir_target_above_group",
+			inputs:      []path.Path{"src/a.cc", "prebuilts/clang/"},
+			groups:      []InputGroup{tcGroup},
+			wantHits:    1,
+			wantPartial: 1,
 		},
 		{
 			// the tree doesn't follow a symlink without entries
@@ -628,6 +647,108 @@ func TestSymlinkStackUnder(t *testing.T) {
 	}
 }
 
+// TestSubdirTreeSymlinkUnderSymlink checks that subdirTree doesn't use a
+// subdir with a symlink under another symlink, which Build moves into
+// the target dir of the other symlink, from where its target leaves the
+// subdir. newSubtree rejects such a group, but HashFS may have changed
+// since.
+func TestSubdirTreeSymlinkUnderSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses symlinks")
+	}
+	ctx := t.Context()
+	dir := t.TempDir()
+	writeFiles(t, dir, "tc/other/s/x.h", "tc/c/z.h")
+	writeSymlinks(t, dir, [2]string{"../b", "tc/sub/a/link"}, [2]string{"../../other", "tc/sub/b/to_other"})
+	members := []path.Path{"tc/c/z.h", "tc/sub/a/link", "tc/sub/a/link/to_other", "tc/sub/b/to_other/s/x.h"}
+	gt := &groupSubtree{dir: "tc", members: members}
+	gc := NewInputGroupCache("")
+	c := &Cmd{WorkspaceRoot: dir, WorkDir: ".", HashFS: newTestHashFS(t)}
+	d, ok, err := gc.subdirTree(ctx, c, gt, "tc/sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Errorf("subdirTree=%s, true; want false", d)
+	}
+}
+
+// TestSubdirTreeCanceled checks that a subdir examined with a canceled
+// context returns ctx's error and is not cached, so a later live call
+// succeeds.
+func TestSubdirTreeCanceled(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	members := []path.Path{"tc/sub/a.h", "tc/sub/b.h"}
+	writeFiles(t, dir, members...)
+	gt := &groupSubtree{dir: "tc", members: members}
+	gc := NewInputGroupCache("")
+	c := &Cmd{WorkspaceRoot: dir, WorkDir: ".", HashFS: newTestHashFS(t)}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if d, ok, err := gc.subdirTree(cctx, c, gt, "tc/sub"); !d.IsZero() || ok || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled: subdirTree=%s, %t, %v; want zero, false, %v", d, ok, err, context.Canceled)
+	}
+	d, ok, err := gc.subdirTree(ctx, c, gt, "tc/sub")
+	if err != nil || !ok || d.IsZero() {
+		t.Fatalf("live: subdirTree=%s, %t, %v; want non-zero, true, nil", d, ok, err)
+	}
+	// second live call hits the cached entry.
+	if d2, ok2, err2 := gc.subdirTree(ctx, c, gt, "tc/sub"); err2 != nil || !ok2 || d2 != d {
+		t.Errorf("cached: subdirTree=%s, %t, %v; want %s, true, nil", d2, ok2, err2, d)
+	}
+}
+
+// TestInputGroupCacheTreeNamesCap checks that concurrent new subtrees
+// don't hold more than maxGroupTreeNames names.
+func TestInputGroupCacheTreeNamesCap(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const n, size = 24, 100
+	var all []path.Path
+	groups := make([]InputGroup, n)
+	for i := range groups {
+		var ps []path.Path
+		for f := range size {
+			ps = append(ps, path.Path(fmt.Sprintf("g%02d/d%d/f%03d.h", i, f%4, f)))
+		}
+		all = append(all, ps...)
+		groups[i] = InputGroup{Key: i, Name: fmt.Sprintf("g%02d", i), Paths: ps}
+	}
+	writeFiles(t, dir, all...)
+	t.Run("subtree", func(t *testing.T) {
+		gc := NewInputGroupCache("")
+		c := &Cmd{WorkspaceRoot: dir, WorkDir: ".", HashFS: newTestHashFS(t)}
+		// room for one group.
+		gc.treeNames.Store(maxGroupTreeNames - size)
+		runConcurrently(n, func(i int) {
+			if _, err := gc.subtree(ctx, c, groups[i]); err != nil {
+				t.Error(err)
+			}
+		})
+		if got := gc.treeNames.Load(); got != maxGroupTreeNames {
+			t.Errorf("treeNames=%d; want %d", got, maxGroupTreeNames)
+		}
+	})
+	t.Run("subdirTree", func(t *testing.T) {
+		gc := NewInputGroupCache("")
+		c := &Cmd{WorkspaceRoot: dir, WorkDir: ".", HashFS: newTestHashFS(t)}
+		gt := &groupSubtree{dir: ".", members: slices.Sorted(slices.Values(all))}
+		for range 20 {
+			gc.treeNames.Store(maxGroupTreeNames - 1)
+			gt.subs.Clear()
+			runConcurrently(n, func(i int) {
+				if _, _, err := gc.subdirTree(ctx, c, gt, path.Path(fmt.Sprintf("g%02d", i))); err != nil {
+					t.Error(err)
+				}
+			})
+			if got := gc.treeNames.Load(); got != maxGroupTreeNames {
+				t.Fatalf("treeNames=%d; want %d", got, maxGroupTreeNames)
+			}
+		}
+	})
+}
+
 func TestCommonDir(t *testing.T) {
 	for _, tc := range []struct{ a, b, want string }{
 		{"a/b/c", "a/b/c", "a/b/c"},
@@ -712,7 +833,7 @@ func BenchmarkDigestInputGroups(b *testing.B) {
 	gc := NewInputGroupCache("")
 	// a cache in which the group is unusable.
 	excluded := NewInputGroupCache(path.Path(tc))
-	for _, mode := range []string{"flat", "groups", "fallback", "partial", "dropped_symlink"} {
+	for _, mode := range []string{"flat", "groups", "fallback", "partial", "split_symlink"} {
 		b.Run(mode, func(b *testing.B) {
 			b.ReportAllocs()
 			i := 0
@@ -742,8 +863,8 @@ func BenchmarkDigestInputGroups(b *testing.B) {
 					c.Inputs = []path.Path{srcs[i%(len(srcs)/2)]}
 					c.InputGroups = []InputGroup{group, inc}
 					c.InputGroupCache = gc
-				case "dropped_symlink":
-					// extra.txt drops tc-link, which has a
+				case "split_symlink":
+					// extra.txt splits tc-link, which has a
 					// symlink; the source is in inc.
 					c.Inputs = []path.Path{srcs[len(srcs)/2+i%(len(srcs)/2)], path.Path(tc + "/extra.txt")}
 					c.InputGroups = []InputGroup{tcLink, inc}

@@ -582,7 +582,7 @@ func (c *Cmd) DigestWithInputGroups(ctx context.Context) (actionDigest digest.Di
 		return digest.Digest{}, false, nil
 	}
 	started := time.Now()
-	inputRootDigest, spliced, mode, err := c.inputRootDigestWithGroups(ctx, gc)
+	inputRootDigest, spliced, mode, err := c.inputRootDigestWithGroups(ctx, gc, &gc.action)
 	if err != nil {
 		return digest.Digest{}, false, err
 	}
@@ -674,7 +674,7 @@ func (c *Cmd) inputRootDigest(ctx context.Context, ds *blob.Store) (digest.Diges
 		return c.inputRootDigestFlat(ctx, ds)
 	}
 	if gc := c.InputGroupCache; ds == nil && gc != nil && !gc.Broken() {
-		d, spliced, mode, err := c.inputRootDigestWithGroups(ctx, gc)
+		d, spliced, mode, err := c.inputRootDigestWithGroups(ctx, gc, &gc.key)
 		if err != nil {
 			return digest.Digest{}, err
 		}

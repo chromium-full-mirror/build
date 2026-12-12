@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	stdpath "path"
 	"path/filepath"
@@ -39,7 +40,8 @@ type InputGroup struct {
 	Paths []path.Path
 }
 
-// groupSubtree is the Merkle subtree of an InputGroup. It is immutable.
+// groupSubtree is the Merkle subtree of an InputGroup. It is immutable,
+// except for the subdir subtrees it caches.
 type groupSubtree struct {
 	// dir is the deepest directory that contains all entries of the group.
 	dir path.Path
@@ -48,8 +50,21 @@ type groupSubtree struct {
 	// names are the entry names of the group, relative to the workspace
 	// root.
 	names map[path.Path]struct{}
-	// hasSymlink is true if the group has a symlink entry.
-	hasSymlink bool
+	// members are the names, sorted.
+	members []path.Path
+
+	// subs caches the subtrees of subdirs of dir (subdirTree): it maps
+	// a subdir to its *subdirDigest.
+	subs sync.Map
+}
+
+// subdirDigest is the subtree of a subdir of a group dir.
+type subdirDigest struct {
+	mu sync.Mutex
+	// done is true once the subdir was examined with a live context.
+	done bool
+	// digest is zero if the subtree can't be used.
+	digest digest.Digest
 }
 
 // groupTree caches the groupSubtree of an InputGroup.
@@ -99,8 +114,6 @@ type InputGroupCache struct {
 	// key are the counters of the two-phase cache lookup keys, and
 	// action those of the action digests of remote cache lookups.
 	key, action groupStats
-
-	logged atomic.Int64
 }
 
 // spliceMode tells how a digest spliced its groups. Lookup keys and
@@ -109,10 +122,13 @@ type InputGroupCache struct {
 type spliceMode uint8
 
 const (
-	// splicePartial is set if some groups weren't spliced.
+	// splicePartial is set if some groups weren't spliced, or split.
 	splicePartial spliceMode = 1 << iota
 	// spliceCanonicalized is set if CanonicalizeDir moved own entries.
 	spliceCanonicalized
+	// spliceSymlinkDir is set if the tree merges own entries under an
+	// own symlink into its target dir.
+	spliceSymlinkDir
 )
 
 // groupUse is a group spliced in a mode.
@@ -146,6 +162,40 @@ type groupStats struct {
 	// and expanded those of them whose inputs were expanded later.
 	steps    atomic.Int64
 	expanded atomic.Int64
+	// reasons counts, per reason, the digests that didn't use groups
+	// (fallbacks) or split a group: string -> *atomic.Int64.
+	reasons sync.Map
+}
+
+// countReason counts a digest with reason and returns the count.
+func (s *groupStats) countReason(reason string) int64 {
+	v, ok := s.reasons.Load(reason)
+	if !ok {
+		v, _ = s.reasons.LoadOrStore(reason, new(atomic.Int64))
+	}
+	return v.(*atomic.Int64).Add(1)
+}
+
+// reasonCounts returns the reason counts, as "reason=count" sorted by
+// count and reason.
+func (s *groupStats) reasonCounts() []string {
+	type rc struct {
+		reason string
+		n      int64
+	}
+	var rcs []rc
+	s.reasons.Range(func(k, v any) bool {
+		rcs = append(rcs, rc{k.(string), v.(*atomic.Int64).Load()})
+		return true
+	})
+	slices.SortFunc(rcs, func(a, b rc) int {
+		return cmp.Or(cmp.Compare(b.n, a.n), cmp.Compare(a.reason, b.reason))
+	})
+	out := make([]string, 0, len(rcs))
+	for _, r := range rcs {
+		out = append(out, fmt.Sprintf("%s=%d", r.reason, r.n))
+	}
+	return out
 }
 
 // groupUses returns the verification state of group key in mode.
@@ -260,6 +310,7 @@ func (gc *InputGroupCache) SkipUnusable(groups []InputGroup) bool {
 	for _, g := range groups {
 		if gc.Unusable(g.Key) {
 			gc.key.fallbacks.Add(1)
+			gc.key.countReason("unusable_group")
 			return true
 		}
 	}
@@ -313,7 +364,7 @@ func (gc *InputGroupCache) CountActionExpanded() {
 type InputGroupStats struct {
 	// Spliced and Fallbacks count the digests with groups that used
 	// the group subtrees, or not. Partial counts the spliced digests
-	// that used only some of their groups.
+	// that didn't use all of their groups, or split one.
 	Spliced, Partial, Fallbacks int64
 	// Verified and Mismatches count the verified digests, and those
 	// that differed from the flat digest.
@@ -339,15 +390,18 @@ func (gc *InputGroupCache) ActionStats() InputGroupStats {
 // mismatch), for example
 //
 //	input groups: keys=97012 spliced=96990 partial=12 fallbacks=22 verified=391 mismatches=0 off=false
-//	action input groups: steps=4766 expanded=12 digests=4766 spliced=4766 partial=0 fallbacks=0 verified=30 mismatches=0 off=false
+//	action input groups: steps=4766 expanded=12 digests=4766 spliced=4766 partial=12 fallbacks=0 verified=30 mismatches=0 off=false reasons: split=12
 //
-// where keys and digests = spliced + fallbacks. The lookup key line is
-// logged if there were keys, the action line if there were steps or
-// digests.
+// where keys and digests = spliced + fallbacks, and reasons counts the
+// fallbacks and splits by reason. The lookup key line is logged if there
+// were keys, the action line if there were steps or digests.
 func (gc *InputGroupCache) LogStats(ctx context.Context) {
-	logLine := func(st InputGroupStats, format string, args ...any) {
+	logLine := func(st InputGroupStats, s *groupStats, format string, args ...any) {
 		msg := fmt.Sprintf(format, args...) + fmt.Sprintf(" spliced=%d partial=%d fallbacks=%d verified=%d mismatches=%d off=%t",
 			st.Spliced, st.Partial, st.Fallbacks, st.Verified, st.Mismatches, gc.Broken())
+		if rcs := s.reasonCounts(); len(rcs) > 0 {
+			msg += " reasons: " + strings.Join(rcs, " ")
+		}
 		if st.Mismatches > 0 {
 			clog.Errorf(ctx, "%s", msg)
 			return
@@ -355,10 +409,10 @@ func (gc *InputGroupCache) LogStats(ctx context.Context) {
 		clog.Infof(ctx, "%s", msg)
 	}
 	if st := gc.Stats(); st.Spliced+st.Fallbacks > 0 {
-		logLine(st, "input groups: keys=%d", st.Spliced+st.Fallbacks)
+		logLine(st, &gc.key, "input groups: keys=%d", st.Spliced+st.Fallbacks)
 	}
 	if st := gc.ActionStats(); st.Steps+st.Spliced+st.Fallbacks > 0 {
-		logLine(st, "action input groups: steps=%d expanded=%d digests=%d", st.Steps, st.Expanded, st.Spliced+st.Fallbacks)
+		logLine(st, &gc.action, "action input groups: steps=%d expanded=%d digests=%d", st.Steps, st.Expanded, st.Spliced+st.Fallbacks)
 	}
 }
 
@@ -382,15 +436,51 @@ func (gc *InputGroupCache) subtree(ctx context.Context, c *Cmd, g InputGroup) (*
 		return nil, err
 	}
 	gt.done = true
+	if err == nil && !addBudget(&gc.treeNames, int64(len(st.names)), maxGroupTreeNames) {
+		err = fmt.Errorf("too many cached group names")
+	}
 	if err != nil {
 		gt.unusable.Store(true)
 		clog.Infof(ctx, "input group %s (%d paths): not used as subtree: %v", g.Name, len(g.Paths), err)
 		return nil, nil
 	}
 	gt.st = st
-	gc.treeNames.Add(int64(len(st.names)))
 	clog.Infof(ctx, "input group %s: %d paths -> subtree %s %s", g.Name, len(g.Paths), st.dir, st.digest)
 	return st, nil
+}
+
+// addBudget adds n to counter unless that would exceed limit.
+func addBudget(counter *atomic.Int64, n, limit int64) bool {
+	for {
+		cur := counter.Load()
+		if cur+n > limit {
+			return false
+		}
+		if counter.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+// loadOrStoreCapped returns the entry for key in m, inserting makeVal()
+// if absent unless adding 1 to counter would exceed limit.
+func loadOrStoreCapped[K comparable, V any](m *sync.Map, key K, counter *atomic.Int64, limit int64, makeVal func() V) (V, bool) {
+	if v, ok := m.Load(key); ok {
+		return v.(V), true
+	}
+	if !addBudget(counter, 1, limit) {
+		// unless another caller just added it.
+		if v, ok := m.Load(key); ok {
+			return v.(V), true
+		}
+		var zero V
+		return zero, false
+	}
+	v, loaded := m.LoadOrStore(key, makeVal())
+	if loaded {
+		counter.Add(-1)
+	}
+	return v.(V), true
 }
 
 // GroupDir returns the deepest directory that contains every path strictly
@@ -486,62 +576,91 @@ func (gc *InputGroupCache) newSubtree(ctx context.Context, c *Cmd, g InputGroup)
 	if gc.treeNames.Load()+int64(len(g.Paths)) > maxGroupTreeNames {
 		return nil, fmt.Errorf("too many cached group names")
 	}
-	ents, err := c.HashFS.Entries(ctx, c.WorkspaceRoot, g.Paths)
+	d, members, unusable, err := buildSubtree(ctx, c, path.Path(dir), g.Paths)
 	if err != nil {
 		return nil, err
 	}
+	if unusable != nil {
+		return nil, unusable
+	}
+	return newGroupSubtree(path.Path(dir), d, members), nil
+}
+
+// newGroupSubtree returns the groupSubtree of dir with digest d and the
+// sorted entry names members.
+func newGroupSubtree(dir path.Path, d digest.Digest, members []path.Path) *groupSubtree {
+	names := make(map[path.Path]struct{}, len(members))
+	for _, m := range members {
+		names[m] = struct{}{}
+	}
+	return &groupSubtree{dir: dir, digest: d, names: names, members: members}
+}
+
+// buildSubtree returns the digest of the Merkle subtree of dir with the
+// entries of paths, and the entry names, sorted and without duplicates.
+// It returns why the entries can't be a subtree (unusable) if there is
+// none, one isn't clean or under dir, a symlink is under another one
+// (symlinkStack) or its target leaves dir (symlinkStaysIn), or a dir
+// doesn't exist for Stat (but for Entries), like the flat inputs of an
+// action digest. err is an error of HashFS, ctx or the tree.
+func buildSubtree(ctx context.Context, c *Cmd, dir path.Path, paths []path.Path) (d digest.Digest, members []path.Path, unusable, err error) {
+	ents, err := c.HashFS.Entries(ctx, c.WorkspaceRoot, paths)
+	if err != nil {
+		return digest.Digest{}, nil, nil, err
+	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		// entries may be missing.
+		return digest.Digest{}, nil, nil, err
 	}
 	if len(ents) == 0 {
-		return nil, fmt.Errorf("no entries")
+		return digest.Digest{}, nil, fmt.Errorf("no entries"), nil
 	}
 	// Set entries in name order, like the flat computation.
 	sortEntriesByName(ents)
-	prefix := dir + "/"
-	names := make(map[path.Path]struct{}, len(ents))
-	hasSymlink := false
+	prefix := string(dir) + "/"
+	members = make([]path.Path, 0, len(ents))
 	var links symlinkStack
 	t := merkletree.NewPooled(c.HashFS.DigestFunction(), nil)
 	defer t.Release()
 	for _, e := range ents {
 		name := string(e.Name)
 		if stdpath.Clean(name) != name {
-			return nil, fmt.Errorf("not clean entry %q", name)
+			return digest.Digest{}, nil, fmt.Errorf("not clean entry %q", name), nil
 		}
 		rel, ok := strings.CutPrefix(name, prefix)
 		if !ok {
-			return nil, fmt.Errorf("entry %q not under %q", name, dir)
+			return digest.Digest{}, nil, fmt.Errorf("entry %q not under %q", name, dir), nil
 		}
 		if e.IsDir() {
-			// Entries may return a dir that HashFS knows but that
-			// doesn't exist, which Stat, and so the flat inputs of an
-			// action digest, don't have.
 			if _, err := c.HashFS.Stat(ctx, c.WorkspaceRoot, e.Name); err != nil {
-				return nil, fmt.Errorf("dir %q: %w", name, err)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return digest.Digest{}, nil, nil, ctxErr
+				}
+				return digest.Digest{}, nil, fmt.Errorf("dir %q: %w", name, err), nil
 			}
 		}
 		if e.IsSymlink() {
 			if l := links.under(rel); l != "" {
-				return nil, fmt.Errorf("symlink %q under symlink %q", name, prefix+l)
+				return digest.Digest{}, nil, fmt.Errorf("symlink %q under symlink %q", name, prefix+l), nil
 			}
 			if !symlinkStaysIn(stdpath.Dir(rel), e.Target) {
-				return nil, fmt.Errorf("symlink %q -> %q leaves %q", name, e.Target, dir)
+				return digest.Digest{}, nil, fmt.Errorf("symlink %q -> %q leaves %q", name, e.Target, dir), nil
 			}
-			hasSymlink = true
 		}
-		names[e.Name] = struct{}{}
+		// ents are sorted by name, and so are members.
+		if len(members) == 0 || members[len(members)-1] != e.Name {
+			members = append(members, e.Name)
+		}
 		e.Name = path.Path(rel)
-		err := t.Set(e)
-		if err != nil {
-			return nil, fmt.Errorf("set %q: %w", name, err)
+		if err := t.Set(e); err != nil {
+			return digest.Digest{}, nil, nil, fmt.Errorf("set %q: %w", name, err)
 		}
 	}
-	d, err := t.Build(ctx)
+	d, err = t.Build(ctx)
 	if err != nil {
-		return nil, err
+		return digest.Digest{}, nil, nil, err
 	}
-	return &groupSubtree{dir: path.Path(dir), digest: d, names: names, hasSymlink: hasSymlink}, nil
+	return d, members, nil, nil
 }
 
 // pathsOverlap reports whether a and b are equal or one is under the other.
@@ -570,11 +689,17 @@ func CommonDir(a, b string) string {
 
 // inputRootDigestWithGroups computes the input root digest of c (without a
 // blob store) using the subtrees of c.InputGroups in gc. spliced are the
-// groups whose subtrees it used: all of them, only some of them (partial),
-// or none if a group or the step's own inputs don't allow it, in which
-// case the caller computes the digest from the flat inputs.
-func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache) (d digest.Digest, spliced []InputGroup, mode spliceMode, err error) {
+// groups whose subtrees, or subtrees of whose subdirs (splicePartial), it
+// used, or none if a group or the step's own inputs don't allow it, in
+// which case the caller computes the digest from the flat inputs. It
+// counts the reasons in s.
+//
+// If a group dir holds an own input that is not a member, the group is
+// split (splitGroup): the members in the dirs from the group dir down to
+// such inputs become own entries, and the other subdirs are spliced.
+func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache, s *groupStats) (d digest.Digest, spliced []InputGroup, mode spliceMode, err error) {
 	if len(c.TreeInputs) > 0 || c.RemoteChroot() || len(c.RemoteInputs) > 0 || c.UseSystemInput {
+		c.groupsNotUsed(ctx, s, "unsupported_cmd", "tree inputs, remote chroot, remote inputs or system inputs")
 		return digest.Digest{}, nil, 0, nil
 	}
 	// cdir is the dir to which canonicalizeDir moves the entries under
@@ -594,48 +719,24 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 			return digest.Digest{}, nil, 0, err
 		}
 		if gt == nil {
+			c.groupsNotUsed(ctx, s, "unusable_group", "group %s is unusable", g.Name)
 			return digest.Digest{}, nil, 0, nil
 		}
 		for _, o := range gts {
 			if pathsOverlap(o.dir, gt.dir) {
-				c.logGroupNotUsed(ctx, gc, "overlapping groups %s and %s", o.dir, gt.dir)
+				c.groupsNotUsed(ctx, s, "overlapping_groups", "overlapping groups %s and %s", o.dir, gt.dir)
 				return digest.Digest{}, nil, 0, nil
 			}
 		}
 		if c.WorkDir.HasPrefix(gt.dir) {
-			c.logGroupNotUsed(ctx, gc, "workdir %s in group dir %s", c.WorkDir, gt.dir)
+			c.groupsNotUsed(ctx, s, "workdir_in_group", "workdir %s in group dir %s", c.WorkDir, gt.dir)
 			return digest.Digest{}, nil, 0, nil
 		}
 		if cdir != "" && (gt.dir.HasPrefix(c.WorkDir) || pathsOverlap(gt.dir, cdir)) {
-			c.logGroupNotUsed(ctx, gc, "group dir %s overlaps canonicalized workdir %s -> %s", gt.dir, c.WorkDir, cdir)
+			c.groupsNotUsed(ctx, s, "canonicalize_dir", "group dir %s overlaps canonicalized workdir %s -> %s", gt.dir, c.WorkDir, cdir)
 			return digest.Digest{}, nil, 0, nil
 		}
 		gts = append(gts, gt)
-	}
-	// A group whose dir holds an own input that is not a member is
-	// dropped, and its paths become own inputs. Check the inputs first,
-	// and their entries (e.g. of directories and symlinks) below.
-	drop := make([]bool, len(gts))
-	ndrop := 0
-	// inGroupDir reports whether p is at or under a group dir, and drops
-	// that group if p is not a member.
-	inGroupDir := func(p path.Path) bool {
-		i := groupIndexAt(gts, p)
-		if i < 0 {
-			return false
-		}
-		if _, in := gts[i].names[p]; !in && !drop[i] {
-			drop[i] = true
-			ndrop++
-			c.logGroupDropped(ctx, gc, c.InputGroups[i], "input %s in group dir %s", p, gts[i].dir)
-		}
-		return true
-	}
-	for _, p := range c.AllInputs() {
-		inGroupDir(p)
-	}
-	if ndrop > 0 {
-		return c.withoutGroups(ctx, gc, gts, drop, ndrop)
 	}
 	buf, err := c.inputTree(ctx)
 	if err != nil {
@@ -643,33 +744,69 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 	}
 	defer putEntriesBuf(buf)
 	ents := *buf
-	// Drop own entries that are in a group.
+	// Drop own entries that are group members, and collect, per group,
+	// the own entries in the group dir that aren't members.
 	kept := ents[:0]
+	nonMembers := make([][]path.Path, len(gts))
 	for _, e := range ents {
 		if n := string(e.Name); stdpath.Clean(n) != n {
 			// may reach into a group dir via "..".
-			c.logGroupNotUsed(ctx, gc, "unclean input %s", e.Name)
+			c.groupsNotUsed(ctx, s, "unclean_input", "unclean input %s", e.Name)
 			return digest.Digest{}, nil, 0, nil
 		}
-		if inGroupDir(e.Name) {
-			continue
+		if i := groupIndexAt(gts, e.Name); i >= 0 {
+			if _, ok := gts[i].names[e.Name]; ok {
+				continue
+			}
+			nonMembers[i] = append(nonMembers[i], e.Name)
 		}
 		kept = append(kept, e)
 	}
-	if ndrop > 0 {
-		return c.withoutGroups(ctx, gc, gts, drop, ndrop)
+	subtrees := make([]merkletree.TreeEntry, 0, len(gts))
+	var flat []path.Path
+	var splitMsg string
+	for i, gt := range gts {
+		if len(nonMembers[i]) == 0 {
+			subtrees = append(subtrees, merkletree.TreeEntry{Name: gt.dir, Digest: gt.digest})
+			spliced = append(spliced, c.InputGroups[i])
+			continue
+		}
+		subs, fl, err := gc.splitGroup(ctx, c, gt, nonMembers[i])
+		if err != nil {
+			return digest.Digest{}, nil, 0, err
+		}
+		if splitMsg == "" {
+			splitMsg = fmt.Sprintf("group %s: input %s in group dir %s: %d subtrees, %d own paths", c.InputGroups[i].Name, nonMembers[i][0], gt.dir, len(subs), len(fl))
+		}
+		mode |= splicePartial
+		flat = append(flat, fl...)
+		if len(subs) > 0 {
+			subtrees = append(subtrees, subs...)
+			spliced = append(spliced, c.InputGroups[i])
+		}
+	}
+	if len(spliced) == 0 {
+		c.groupsNotUsed(ctx, s, "no_subtree", "no subtree left after splitting the groups")
+		return digest.Digest{}, nil, 0, nil
+	}
+	if len(flat) > 0 {
+		fents, err := c.HashFS.Entries(ctx, c.WorkspaceRoot, flat)
+		if err != nil {
+			return digest.Digest{}, nil, 0, fmt.Errorf("failed to get entries of split groups for %s: %w", c, err)
+		}
+		kept = mergeEntriesByName(kept, fents)
 	}
 	if cdir != "" {
 		kept = c.canonicalizeEntries(cdir, kept)
 	}
-	subtrees := make([]merkletree.TreeEntry, 0, len(gts))
-	for _, gt := range gts {
-		subtrees = append(subtrees, merkletree.TreeEntry{Name: gt.dir, Digest: gt.digest})
-	}
 	if slices.ContainsFunc(kept, merkletree.Entry.IsSymlink) {
-		if reason := symlinkConflict(kept, subtrees); reason != "" {
-			c.logGroupNotUsed(ctx, gc, "%s", reason)
+		reason, resolved := symlinkConflict(kept, subtrees)
+		if reason != "" {
+			c.groupsNotUsed(ctx, s, "symlink", "%s", reason)
 			return digest.Digest{}, nil, 0, nil
+		}
+		if resolved {
+			mode |= spliceSymlinkDir
 		}
 	}
 	d, err = treeDigest(ctx, c.HashFS.DigestFunction(), subtrees, kept, nil)
@@ -679,21 +816,130 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 	if cdir != "" {
 		mode |= spliceCanonicalized
 	}
-	return d, c.InputGroups, mode, nil
+	if splitMsg != "" {
+		c.groupSplit(ctx, s, splitMsg)
+	}
+	return d, spliced, mode, nil
+}
+
+// mergeEntriesByName returns the entries of kept, sorted by name, and
+// ents, which have other names, in name order. The entries of kept keep
+// their order, which decides between entries with the same name.
+func mergeEntriesByName(kept, ents []merkletree.Entry) []merkletree.Entry {
+	sortEntriesByName(ents)
+	merged := make([]merkletree.Entry, 0, len(kept)+len(ents))
+	i := 0
+	for _, e := range ents {
+		for i < len(kept) && kept[i].Name < e.Name {
+			merged = append(merged, kept[i])
+			i++
+		}
+		merged = append(merged, e)
+	}
+	return append(merged, kept[i:]...)
+}
+
+// memberRange returns the range of the sorted members that are under dir.
+func memberRange(members []path.Path, dir path.Path) (lo, hi int) {
+	prefix := string(dir) + "/"
+	// "0" is the byte after "/".
+	end := string(dir) + "0"
+	lo, _ = slices.BinarySearch(members, path.Path(prefix))
+	hi, _ = slices.BinarySearch(members[lo:], path.Path(end))
+	return lo, lo + hi
+}
+
+// splitGroup splits the group of gt for the own entries nonMembers in its
+// dir that aren't members. The dirs from the group dir down to each of
+// them, and they themselves, are split: their direct members are returned
+// as own paths (flat), and their other subdirs as subtrees, each with the
+// members under it (subdirTree). No own entry is in such a subdir, so the
+// input root is the same as with all group paths as own entries. A subdir
+// whose subtree can't be used is also returned as own paths.
+func (gc *InputGroupCache) splitGroup(ctx context.Context, c *Cmd, gt *groupSubtree, nonMembers []path.Path) (subs []merkletree.TreeEntry, flat []path.Path, err error) {
+	split := make(map[path.Path]bool)
+	for _, p := range nonMembers {
+		for !split[p] {
+			split[p] = true
+			if p == gt.dir {
+				break
+			}
+			p = p.Dir()
+		}
+	}
+	for _, d := range slices.Sorted(maps.Keys(split)) {
+		lo, hi := memberRange(gt.members, d)
+		for i := lo; i < hi; {
+			m := gt.members[i]
+			name, _, inSubdir := strings.Cut(string(m)[len(d)+1:], "/")
+			if !inSubdir {
+				flat = append(flat, m)
+				i++
+				continue
+			}
+			child := path.Path(string(d) + "/" + name)
+			_, chi := memberRange(gt.members[i:hi], child)
+			chi += i
+			if !split[child] {
+				dg, ok, err := gc.subdirTree(ctx, c, gt, child)
+				if err != nil {
+					return nil, nil, err
+				}
+				if ok {
+					subs = append(subs, merkletree.TreeEntry{Name: child, Digest: dg})
+				} else {
+					flat = append(flat, gt.members[i:chi]...)
+				}
+			}
+			i = chi
+		}
+	}
+	return subs, flat, nil
+}
+
+// subdirTree returns the digest of the subtree of dir, a subdir of the
+// group dir of gt, with the members under it, computed once per build.
+// It returns false if the members can't be a subtree (buildSubtree), or
+// gc holds too many names.
+func (gc *InputGroupCache) subdirTree(ctx context.Context, c *Cmd, gt *groupSubtree, dir path.Path) (digest.Digest, bool, error) {
+	s, ok := loadOrStoreCapped(&gt.subs, dir, &gc.treeNames, maxGroupTreeNames, func() *subdirDigest { return &subdirDigest{} })
+	if !ok {
+		return digest.Digest{}, false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return s.digest, !s.digest.IsZero(), nil
+	}
+	lo, hi := memberRange(gt.members, dir)
+	d, _, _, err := buildSubtree(ctx, c, dir, gt.members[lo:hi])
+	if err != nil {
+		// not cached; with a canceled ctx, entries may be missing.
+		return digest.Digest{}, false, err
+	}
+	s.done, s.digest = true, d
+	return d, !d.IsZero(), nil
 }
 
 // symlinkConflict returns why the own symlink entries in kept can't be
-// used with the subtrees, or "" if they can. kept are the own entries
-// with the names they have in the tree, i.e. after canonicalizeDir.
+// used with the subtrees, or "" if they can. kept are the own entries,
+// also the members of split groups, with the names they have in the tree,
+// i.e. after canonicalizeDir. resolved reports whether the tree merges
+// the entries under an own symlink into its target dir.
 //
-// The Merkle tree merges the entries under a symlink into its target dir
-// (resolveSymlinkDir), which may be in a subtree, so no own entry and no
-// subtree may be at or under an own symlink. An own entry with the
-// symlink's name that isn't a symlink, such as the working dir, would
-// also make the tree resolve it, or drop the symlink, depending on the
-// order of the entries. Otherwise, the symlink is a node like any other
-// and the tree doesn't follow it.
-func symlinkConflict(kept []merkletree.Entry, subtrees []merkletree.TreeEntry) string {
+// Build merges the entries under a symlink into its target dir
+// (resolveSymlinkDir) and visits the dirs in the order they were added to
+// the tree, which differs with the subtrees. So no subtree may be at or
+// under an own symlink, and no own entry with its name may be other than
+// a symlink, such as the working dir: the tree would resolve the symlink
+// or drop it, depending on the order of the two entries. Without entries
+// under it, the symlink is a node like any other. With entries under it,
+// its target dir must not overlap a subtree, and no own symlink may be at
+// or above the target dir, which Build may move again, or under the
+// target dir or the symlink, which the move would change or which Build
+// may resolve before or after the move. Then Build moves only own
+// entries, between dirs without symlinks, and the order doesn't matter.
+func symlinkConflict(kept []merkletree.Entry, subtrees []merkletree.TreeEntry) (reason string, resolved bool) {
 	names := slices.Clone(kept)
 	// canonicalizeDir changes the order, and the order of entries with
 	// the same name doesn't matter here.
@@ -707,62 +953,53 @@ func symlinkConflict(kept []merkletree.Entry, subtrees []merkletree.TreeEntry) s
 	for _, l := range links {
 		for _, st := range subtrees {
 			if st.Name.HasPrefix(l.Name) {
-				return fmt.Sprintf("symlink input %s: subtree %s under it", l.Name, st.Name)
+				return fmt.Sprintf("symlink input %s: subtree %s under it", l.Name, st.Name), false
 			}
 		}
 		// The names with l.Name as prefix sort from l.Name up to
 		// l.Name+"0", and "0" is the byte after "/".
 		lo, _ := slices.BinarySearchFunc(names, l.Name, func(e merkletree.Entry, n path.Path) int { return cmp.Compare(e.Name, n) })
 		end := l.Name + "0"
+		var under path.Path
 		for _, e := range names[lo:] {
 			if e.Name >= end {
 				break
 			}
 			if e.Name == l.Name {
 				if !e.IsSymlink() {
-					return fmt.Sprintf("symlink input %s: input with its name", l.Name)
+					return fmt.Sprintf("symlink input %s: input with its name", l.Name), false
 				}
 				continue
 			}
 			if !e.Name.HasPrefix(l.Name) {
 				continue
 			}
-			return fmt.Sprintf("symlink input %s: input %s under it", l.Name, e.Name)
+			if e.IsSymlink() {
+				return fmt.Sprintf("symlink input %s: symlink %s under it", l.Name, e.Name), false
+			}
+			under = e.Name
 		}
-	}
-	return ""
-}
-
-// withoutGroups computes the digest with the groups marked in drop added
-// to the own inputs, and the others spliced. spliced are the groups whose
-// subtrees it used, so it is partial if not empty. It falls back (nil
-// spliced) if all groups are dropped, or a dropped group has a symlink.
-func (c *Cmd) withoutGroups(ctx context.Context, gc *InputGroupCache, gts []*groupSubtree, drop []bool, ndrop int) (d digest.Digest, spliced []InputGroup, mode spliceMode, err error) {
-	if ndrop == len(c.InputGroups) {
-		c.logGroupNotUsed(ctx, gc, "no usable group")
-		return digest.Digest{}, nil, 0, nil
-	}
-	var dropped, kept []InputGroup
-	for i, g := range c.InputGroups {
-		if !drop[i] {
-			kept = append(kept, g)
+		if under == "" {
 			continue
 		}
-		if gts[i].hasSymlink {
-			c.logGroupNotUsed(ctx, gc, "dropped group %s has a symlink", g.Name)
-			return digest.Digest{}, nil, 0, nil
+		resolved = true
+		dir := l.Name.Dir()
+		if !symlinkStaysIn(string(dir), l.Target) {
+			return fmt.Sprintf("symlink input %s: input %s under it, target %q leaves the tree or is its root", l.Name, under, l.Target), false
 		}
-		dropped = append(dropped, g)
+		real := path.Path(stdpath.Join(string(dir), l.Target))
+		for _, st := range subtrees {
+			if pathsOverlap(st.Name, real) {
+				return fmt.Sprintf("symlink input %s: input %s under it, target %s overlaps subtree %s", l.Name, under, real, st.Name), false
+			}
+		}
+		for _, e := range links {
+			if pathsOverlap(real, e.Name) {
+				return fmt.Sprintf("symlink input %s: input %s under it, target %s overlaps symlink %s", l.Name, under, real, e.Name), false
+			}
+		}
 	}
-	fc := *c
-	fc.InputGroups = dropped
-	fc.Inputs = fc.flattenInputGroups()
-	fc.InputGroups = kept
-	d, spliced, mode, err = fc.inputRootDigestWithGroups(ctx, gc)
-	if len(spliced) > 0 {
-		mode |= splicePartial
-	}
-	return d, spliced, mode, err
+	return "", resolved
 }
 
 // groupIndexAt returns the index of the group in gts whose dir p is at or
@@ -776,19 +1013,23 @@ func groupIndexAt(gts []*groupSubtree, p path.Path) int {
 	return -1
 }
 
-// logGroupNotUsed logs why the groups of c are not used, for the first
-// 100 log lines of gc.
-func (c *Cmd) logGroupNotUsed(ctx context.Context, gc *InputGroupCache, format string, args ...any) {
-	if gc.logged.Add(1) <= 100 {
-		clog.Infof(ctx, "input groups not used for %s: %s", c, fmt.Sprintf(format, args...))
+// maxReasonLogs is the number of log lines per reason and use of a
+// group cache.
+const maxReasonLogs = 10
+
+// groupsNotUsed counts in s why the groups of c are not used, by reason,
+// and logs it for the first maxReasonLogs times per reason.
+func (c *Cmd) groupsNotUsed(ctx context.Context, s *groupStats, reason, format string, args ...any) {
+	if s.countReason(reason) <= maxReasonLogs {
+		clog.Infof(ctx, "input groups not used for %s: %s: %s", c, reason, fmt.Sprintf(format, args...))
 	}
 }
 
-// logGroupDropped logs why group g of c is not used while the others may
-// be, for the first 100 log lines of gc.
-func (c *Cmd) logGroupDropped(ctx context.Context, gc *InputGroupCache, g InputGroup, format string, args ...any) {
-	if gc.logged.Add(1) <= 100 {
-		clog.Infof(ctx, "input group %s not used for %s: %s", g.Name, c, fmt.Sprintf(format, args...))
+// groupSplit counts in s a digest of c that split groups (msg tells the
+// first), and logs it for the first maxReasonLogs times.
+func (c *Cmd) groupSplit(ctx context.Context, s *groupStats, msg string) {
+	if s.countReason("split") <= maxReasonLogs {
+		clog.Infof(ctx, "input groups split for %s: %s", c, msg)
 	}
 }
 

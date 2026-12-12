@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -445,7 +446,9 @@ func TestInputGroupCacheUnusable(t *testing.T) {
 // BenchmarkActionDigestInputGroups compares the action digest of a
 // header-abi-dumper like step (a source, a tool, a 1,218-file header
 // group and an 8,000-file toolchain group) from the flat inputs (Digest)
-// with DigestWithInputGroups.
+// with DigestWithInputGroups. In the split mode, the header group also
+// has a path in lib64, so its dir holds the tool and its library, and it
+// is split.
 func BenchmarkActionDigestInputGroups(b *testing.B) {
 	ctx := b.Context()
 	dir := b.TempDir()
@@ -468,8 +471,11 @@ func BenchmarkActionDigestInputGroups(b *testing.B) {
 		b.Fatal(err)
 	}
 	groups := []InputGroup{{Key: "headers", Paths: headers}, {Key: "tc", Paths: tc}}
+	stddef := path.Path("prebuilts/clang-tools/linux-x86/lib64/clang/21/include/stddef.h")
+	writeFiles(b, dir, stddef)
+	splitGroups := []InputGroup{{Key: "headers-split", Paths: append(slices.Clone(headers), stddef)}, {Key: "tc", Paths: tc}}
 	gc := NewInputGroupCache("out")
-	for _, mode := range []string{"flat", "groups"} {
+	for _, mode := range []string{"flat", "groups", "split"} {
 		b.Run(mode, func(b *testing.B) {
 			b.ReportAllocs()
 			i := 0
@@ -489,9 +495,12 @@ func BenchmarkActionDigestInputGroups(b *testing.B) {
 					if _, err := c.Digest(ctx, nil); err != nil {
 						b.Fatal(err)
 					}
-				case "groups":
+				case "groups", "split":
 					c.Inputs = append([]path.Path{src}, tools...)
 					c.InputGroups, c.InputGroupCache = groups, gc
+					if mode == "split" {
+						c.InputGroups = splitGroups
+					}
 					if _, ok, err := c.DigestWithInputGroups(ctx); err != nil || !ok {
 						b.Fatalf("DigestWithInputGroups: %t, %v", ok, err)
 					}
@@ -499,5 +508,142 @@ func BenchmarkActionDigestInputGroups(b *testing.B) {
 				i++
 			}
 		})
+	}
+}
+
+// TestDigestWithInputGroupsSAbiDumpLike checks a header-abi-dumper like
+// step: the tool and its libraries (one a symlink) are own inputs in the
+// dir of the clang-tools header group, and the step has own headers
+// through a dir symlink. The header group is split and the toolchain
+// group spliced, and the digest is the flat one.
+func TestDigestWithInputGroupsSAbiDumpLike(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses symlinks")
+	}
+	ctx := t.Context()
+	dir := t.TempDir()
+	const ct path.Path = "prebuilts/clang-tools/linux-x86"
+	var headers, tc []path.Path
+	for i := range 12 {
+		headers = append(headers, path.Path(fmt.Sprintf("%s/clang-headers/d%d/h%d.h", ct, i%3, i)))
+		tc = append(tc, path.Path(fmt.Sprintf("prebuilts/clang/host/linux-x86/clang-r1/include/d%d/h%d.h", i%3, i)))
+	}
+	// a header group path outside clang-headers, so the group dir is
+	// clang-tools/linux-x86.
+	headers = append(headers, ct+"/lib64/clang/21/include/stddef.h")
+	guiTarget := []path.Path{"frameworks/native/libs/gui/include/gui/A.h", "frameworks/native/libs/gui/include/gui/B.h"}
+	files := slices.Concat(headers, tc, guiTarget, []path.Path{"external/x/a.cpp", ct + "/bin/header-abi-dumper", ct + "/lib64/libc++.so.1"})
+	writeFiles(t, dir, files...)
+	writeSymlinks(t, dir,
+		[2]string{"libc++.so.1", string(ct) + "/lib64/libc++.so"},
+		[2]string{"../libs/gui/include/gui", "frameworks/native/include/gui"},
+		[2]string{"A.h", "frameworks/native/libs/gui/include/gui/link"},
+		// a symlink that leaves its dir in the header group.
+		[2]string{"../../clang-headers/d0", string(ct) + "/lib64/clang/d0link"},
+	)
+	headersLink := append(slices.Clone(headers), ct+"/lib64/clang/d0link")
+	// with a path through the symlink.
+	headersThrough := append(slices.Clone(headersLink), ct+"/lib64/clang/d0link/h0.h")
+	hashFS := newTestHashFS(t)
+	own := []path.Path{"external/x/a.cpp", ct + "/bin/header-abi-dumper", ct + "/lib64/libc++.so", ct + "/lib64/libc++.so.1",
+		"frameworks/native/include/gui", "frameworks/native/include/gui/A.h", guiTarget[0], guiTarget[1]}
+	for _, tt := range []struct {
+		name    string
+		own     []path.Path
+		headers []path.Path
+		ok      bool
+	}{
+		{name: "split", own: own, headers: headers, ok: true},
+		{name: "split_symlink_leaving_subdir", own: own, headers: headersLink, ok: true},
+		// d0link is an own entry then, and the tree would merge
+		// h0.h into the spliced clang-headers.
+		{name: "split_symlink_leaving_subdir_with_path_through", own: own, headers: headersThrough},
+		{
+			// the dir symlink has a symlink under it.
+			name:    "symlink_under_dir_symlink",
+			own:     append(slices.Clone(own), "frameworks/native/include/gui/link"),
+			headers: headers,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			groups := []InputGroup{{Key: tt.name + "headers", Name: "headers", Paths: tt.headers}, {Key: "tc", Name: "tc", Paths: tc}}
+			newCmd := func() *Cmd {
+				return &Cmd{ID: "abi", Args: []string{string(ct) + "/bin/header-abi-dumper"}, WorkspaceRoot: dir, WorkDir: ".", Pure: true, HashFS: hashFS}
+			}
+			fc := newCmd()
+			fc.Inputs = slices.Concat(tt.own, tt.headers, tc)
+			want, err := fc.Digest(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gc := NewInputGroupCache("out")
+			c := newCmd()
+			c.Inputs, c.InputGroups, c.InputGroupCache = slices.Clone(tt.own), groups, gc
+			got, ok, err := c.DigestWithInputGroups(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok != tt.ok {
+				t.Fatalf("spliced=%t; want %t (reasons %q)", ok, tt.ok, gc.action.reasonCounts())
+			}
+			if !ok {
+				if rc := gc.action.reasonCounts(); !slices.Equal(rc, []string{"symlink=1"}) {
+					t.Errorf("reasons %q; want symlink=1", rc)
+				}
+				return
+			}
+			if got != want {
+				t.Errorf("digest %s; want flat %s", got, want)
+			}
+			if st := gc.ActionStats(); st.Spliced != 1 || st.Partial != 1 {
+				t.Errorf("stats %+v; want spliced=partial=1", st)
+			}
+			if rc := gc.action.reasonCounts(); !slices.Equal(rc, []string{"split=1"}) {
+				t.Errorf("reasons %q; want split=1", rc)
+			}
+			if keys := len(c.GroupSplice().Groups); keys != 2 {
+				t.Errorf("%d groups spliced; want 2", keys)
+			}
+			// the gui symlink has entries under it.
+			if mode := c.GroupSplice().mode; mode != splicePartial|spliceSymlinkDir {
+				t.Errorf("splice mode %b; want partial and symlink dir", mode)
+			}
+		})
+	}
+}
+
+// TestSplitGroupRemovedMembers checks that a split group doesn't splice a
+// subdir whose members were removed after the group subtree was built.
+func TestSplitGroupRemovedMembers(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	group := InputGroup{Key: "tc", Name: "tc", Paths: []path.Path{"tc/a/x.h", "tc/b/y.h"}}
+	writeFiles(t, dir, "src/a.cc", "tc/a/x.h", "tc/b/y.h", "tc/extra.txt")
+	hashFS := newTestHashFS(t)
+	gc := NewInputGroupCache("")
+	newCmd := func(inputs ...path.Path) *Cmd {
+		return &Cmd{ID: "cc", Args: []string{"cc"}, WorkspaceRoot: dir, WorkDir: ".", Pure: true, HashFS: hashFS, Inputs: inputs}
+	}
+	c := newCmd("src/a.cc")
+	c.InputGroups, c.InputGroupCache = []InputGroup{group}, gc
+	if _, ok, err := c.DigestWithInputGroups(ctx); err != nil || !ok {
+		t.Fatalf("DigestWithInputGroups=%t, %v; want spliced", ok, err)
+	}
+	if err := hashFS.Remove(ctx, dir, "tc/b/y.h"); err != nil {
+		t.Fatal(err)
+	}
+	// tc/extra.txt splits the group.
+	c = newCmd("src/a.cc", "tc/extra.txt")
+	c.InputGroups, c.InputGroupCache = []InputGroup{group}, gc
+	got, ok, err := c.DigestWithInputGroups(ctx)
+	if err != nil || !ok {
+		t.Fatalf("DigestWithInputGroups=%t, %v; want spliced", ok, err)
+	}
+	want, err := newCmd("src/a.cc", "tc/extra.txt", "tc/a/x.h", "tc/b/y.h").Digest(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Errorf("digest %s; want flat %s", got, want)
 	}
 }

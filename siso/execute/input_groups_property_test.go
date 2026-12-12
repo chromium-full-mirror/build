@@ -260,6 +260,10 @@ func inputGroupsPropertySeed(ctx context.Context, seed int64) (hits, fallbacks, 
 			}
 		}
 	}
+	// an own dir symlink to a dir outside the group dir, used with a
+	// path through it.
+	symlink("../other", "src/otherlink")
+	otherThrough := []string{"src/otherlink", "src/otherlink/x.h", "other/x.h"}
 	rnd.Shuffle(len(groupFiles), func(i, j int) { groupFiles[i], groupFiles[j] = groupFiles[j], groupFiles[i] })
 
 	if setupErr != nil {
@@ -285,7 +289,7 @@ func inputGroupsPropertySeed(ctx context.Context, seed int64) (hits, fallbacks, 
 		}
 		inputs = append(inputs, "src/a.cc")
 		for k := rnd.Intn(5); k > 0; k-- {
-			switch rnd.Intn(10) {
+			switch rnd.Intn(11) {
 			case 0:
 				pick(groupFiles)
 			case 1:
@@ -303,9 +307,12 @@ func inputGroupsPropertySeed(ctx context.Context, seed int64) (hits, fallbacks, 
 				pick(ownThrough)
 				pick(ownThrough)
 			case 6:
-				pick(chains)
-				pick(chains)
+				pick(otherThrough)
+				pick(otherThrough)
 			case 7:
+				pick(chains)
+				pick(chains)
+			case 8:
 				pick(outs)
 				pick(outs)
 				if preLink && rnd.Intn(2) == 0 {

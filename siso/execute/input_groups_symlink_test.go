@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi/merkletree"
 )
 
 // symlinkCase is a workspace with own symlink inputs for
@@ -216,4 +217,126 @@ func TestInputGroupsOwnSymlinks(t *testing.T) {
 			spliced: true,
 		},
 	}...))
+}
+
+// TestInputGroupsOwnSymlinksWithEntries checks own symlinks with entries
+// under them, which the tree merges into their target dirs, with split
+// groups: chained symlinks, symlinks under the target dir, and
+// canonicalizeDir.
+func TestInputGroupsOwnSymlinksWithEntries(t *testing.T) {
+	files, tc := tcGroupFiles()
+	groups := []InputGroup{tc}
+	g := InputGroup{Key: "g", Name: "g", Paths: []path.Path{"g/a.h", "g/sub2/c.h"}}
+	bgrp := InputGroup{Key: "bgrp", Name: "bgrp", Paths: []path.Path{"b/grp/m1.h", "b/grp/m2.h"}}
+	// a group with chained symlinks, split by tc2/extra.txt. tc2/c/z.h
+	// is a member only through them.
+	tc2 := InputGroup{Key: "tc2", Name: "tc2", Paths: []path.Path{"tc2/a/link1", "tc2/a/link1/sub/z.h", "tc2/b/sub", "tc2/c/x.h", "tc2/c/y.h", "tc2/d/e.h"}}
+	testSymlinkCases(t, []symlinkCase{
+		{
+			// a/link resolves to pre, a strict ancestor of the
+			// spliced subtree pre/tc.
+			name:   "symlink_target_above_group",
+			files:  []path.Path{"src/a.cc", "pre/tc/a.h", "pre/tc/b.h", "pre/tc/extra.h"},
+			links:  [][2]string{{"../pre", "a/link"}},
+			inputs: []path.Path{"src/a.cc", "a/link", "a/link/tc/extra.h"},
+			groups: []InputGroup{{Key: "pretc", Name: "pretc", Paths: []path.Path{"pre/tc/a.h", "pre/tc/b.h"}}},
+		},
+		{
+			// a/link/sub/extra.h is merged into b/sub, which is a
+			// symlink to the group dir.
+			name:   "symlink_under_target",
+			files:  append(slices.Clone(files), "g/a.h", "g/sub2/c.h", "g/extra.h"),
+			links:  [][2]string{{"../b", "a/link"}, {"../g", "b/sub"}},
+			inputs: []path.Path{"src/a.cc", "a/link", "a/link/sub/extra.h", "b/sub"},
+			groups: []InputGroup{g},
+		},
+		{
+			// the subtree b/grp makes the tree visit b before a.
+			name:   "symlink_under_target_visited_first",
+			files:  append(slices.Clone(files), "b/grp/m1.h", "b/grp/m2.h", "b/target/t.h", "other/s.h"),
+			links:  [][2]string{{"../b/target", "a/link"}, {"../../other", "b/target/s"}},
+			inputs: []path.Path{"src/a.cc", "a/link", "a/link/s/s.h", "b/target/s"},
+			groups: []InputGroup{bgrp},
+		},
+		{
+			name:   "target_under_symlink",
+			files:  append(slices.Clone(files), "other/sub/y.h"),
+			links:  [][2]string{{"../b/sub", "a/link"}, {"../other", "b"}},
+			inputs: []path.Path{"src/a.cc", "a/link", "a/link/y.h", "b"},
+			groups: groups,
+		},
+		{
+			// the subtree z/grp makes the tree visit z before a, so
+			// it resolves z/b only if a is merged into it first.
+			name:   "target_under_symlink_visited_first",
+			files:  append(slices.Clone(files), "z/grp/m1.h", "z/grp/m2.h", "other/sub/f.h"),
+			links:  [][2]string{{"../z/b/sub", "a/link"}, {"../other", "z/b"}},
+			inputs: []path.Path{"src/a.cc", "a/link", "a/link/f.h", "z/b"},
+			groups: []InputGroup{{Key: "zgrp", Name: "zgrp", Paths: []path.Path{"z/grp/m1.h", "z/grp/m2.h"}}},
+		},
+		{
+			name:   "target_is_parent",
+			files:  files,
+			links:  [][2]string{{".", "src/self"}},
+			inputs: []path.Path{"src/a.cc", "src/self", "src/self/a.cc"},
+			groups: groups,
+		},
+		{
+			// the split group's symlinks leave their subdirs, so
+			// they are own entries, and chain.
+			name:   "split_group_chained_symlinks",
+			files:  append(slices.Clone(files), "tc2/c/x.h", "tc2/c/y.h", "tc2/c/z.h", "tc2/d/e.h", "tc2/extra.txt"),
+			links:  [][2]string{{"../b", "tc2/a/link1"}, {"../c", "tc2/b/sub"}},
+			inputs: []path.Path{"src/a.cc", "tc2/extra.txt"},
+			groups: []InputGroup{tc2},
+		},
+		{
+			// the target is outside the groups, also after
+			// canonicalizeDir.
+			name:         "canonicalized_symlink_target_outside_groups",
+			files:        append(slices.Clone(files), "out/x/sub/extra.h", "other/extra.h"),
+			links:        [][2]string{{"../../other", "out/Release/sub"}},
+			workDir:      "out/Release",
+			canonicalize: true,
+			inputs:       []path.Path{"src/a.cc", "out/Release/sub", "out/x/sub/extra.h"},
+			groups:       groups,
+			spliced:      true,
+		},
+		{
+			name:    "symlink_target_outside_groups",
+			files:   append(slices.Clone(files), "other/y.h"),
+			links:   [][2]string{{"../other", "src/olink"}},
+			inputs:  []path.Path{"src/a.cc", "src/olink", "src/olink/y.h", "other/x.h"},
+			groups:  groups,
+			spliced: true,
+		},
+	})
+}
+
+// TestSymlinkConflictTarget checks that an own symlink with an entry
+// under it is only resolved if its target stays in the tree
+// (symlinkStaysIn), also for a drive-relative target on Windows.
+func TestSymlinkConflictTarget(t *testing.T) {
+	for _, tc := range []struct {
+		target string
+		ok     bool
+	}{
+		{target: "../other", ok: true},
+		{target: "../../x", ok: false},
+		{target: "..", ok: false},
+		{target: "/abs", ok: false},
+		{target: `..\x`, ok: false},
+		// a plain name elsewhere.
+		{target: "C:x", ok: runtime.GOOS != "windows"},
+	} {
+		kept := []merkletree.Entry{
+			{Name: "src/a.cc"},
+			{Name: "src/l", Target: tc.target},
+			{Name: "src/l/f.h"},
+		}
+		reason, resolved := symlinkConflict(kept, nil)
+		if ok := reason == ""; ok != tc.ok || ok != resolved {
+			t.Errorf("target %q: symlinkConflict=%q, %t; want ok=%t", tc.target, reason, resolved, tc.ok)
+		}
+	}
 }

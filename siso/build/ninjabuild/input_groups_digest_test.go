@@ -149,9 +149,10 @@ build obj/f.o: cc ../../src/a.cc | tc hdrsx
 			spliced = append(spliced, out)
 		}
 	}
-	// c.o has two groups in the same dir and e.o an own input in the
-	// group dir that isn't in the group. d.o has an own symlink input.
-	if want := []string{"obj/a.o", "obj/b.o", "obj/d.o", "obj/f.o"}; !slices.Equal(spliced, want) {
+	// c.o has two groups in the same dir. d.o has an own symlink input,
+	// and e.o an own input in the group dir that isn't in the group, so
+	// the group is split.
+	if want := []string{"obj/a.o", "obj/b.o", "obj/d.o", "obj/e.o", "obj/f.o"}; !slices.Equal(spliced, want) {
 		t.Errorf("subtrees used for %q; want %q", spliced, want)
 	}
 }

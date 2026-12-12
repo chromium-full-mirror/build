@@ -365,7 +365,7 @@ func TestActionInputGroups(t *testing.T) {
 	t.Run("partial", func(t *testing.T) {
 		skipIfVerifyAll(t)
 		// An own input in the dir of the header group that isn't in
-		// the group: only the toolchain group is spliced.
+		// the group: the header group is split.
 		store := &lookupStore{}
 		b := at.newBuilder(t, store)
 		headers := at.headers

@@ -134,9 +134,9 @@ func TestComputeLookupKeyVerifiesInputGroups(t *testing.T) {
 	t.Run("fallbacks_dont_use_first_verifications", func(t *testing.T) {
 		skipIfVerifyAll(t)
 		rt, gc := newRT("")
-		// An own input in the group dir that is not a member makes the
-		// digest fall back to the flat computation.
-		fown := []path.Path{"src/a.cc", "prebuilts/clang/lib/extra.txt"}
+		// An own input that isn't clean makes the digest fall back
+		// to the flat computation.
+		fown := []path.Path{"src/a.cc", "src/../src/b.h"}
 		fdef := groupStepDef{own: fown, groups: []execute.InputGroup{group}, flat: append(append([]path.Path{}, fown...), toolchain...)}
 		fwant := flatKey(fdef.flat)
 		for i := range 20 {
