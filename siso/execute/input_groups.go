@@ -242,7 +242,11 @@ func (s *groupStats) shouldVerify(spliced []InputGroup, mode spliceMode) bool {
 	if s.digests.Add(1)%verifyGroupKeysEvery == 0 {
 		verify = true
 	}
-	for _, g := range spliced {
+	for i, g := range spliced {
+		if slices.ContainsFunc(spliced[:i], func(o InputGroup) bool { return o.Key == g.Key }) {
+			// groups with the same key count once.
+			continue
+		}
 		u := s.groupUses(g.Key, mode)
 		if u.n.Add(1) <= verifyFirstGroupUses || !u.confirmed.Load() {
 			verify = true
@@ -1076,6 +1080,10 @@ func (gc *InputGroupCache) dropSubsetGroups(groups []InputGroup, gts []*groupSub
 // containsGroup reports whether outer has all entries of inner, memoized
 // per pair (up to maxGroupPairs pairs).
 func (gc *InputGroupCache) containsGroup(outer, inner *groupSubtree) bool {
+	if outer == inner {
+		// groups with the same key.
+		return true
+	}
 	if len(inner.names) > len(outer.names) || !inner.dir.HasPrefix(outer.dir) {
 		return false
 	}

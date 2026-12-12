@@ -952,6 +952,38 @@ func TestShouldVerifyKeyPerMode(t *testing.T) {
 	}
 }
 
+// TestInputGroupsSameKey checks that a step with two groups with the same
+// key, as interned groups can be, splices one of them, and that they
+// count once toward the verification of the first keys.
+func TestInputGroupsSameKey(t *testing.T) {
+	saved := verifyInputGroups
+	verifyInputGroups = false
+	t.Cleanup(func() { verifyInputGroups = saved })
+	ctx := t.Context()
+	dir := t.TempDir()
+	writeFiles(t, dir, "src/a.cc", "tc/a/x.h", "tc/b/y.h")
+	hashFS := newTestHashFS(t)
+	gc := NewInputGroupCache("")
+	group := InputGroup{Key: "tc", Name: "tc", Paths: []path.Path{"tc/a/x.h", "tc/b/y.h"}}
+	for i := range verifyFirstGroupUses + 1 {
+		c := &Cmd{ID: "cc", Args: []string{"cc"}, WorkspaceRoot: dir, WorkDir: ".", Pure: true, HashFS: hashFS, Inputs: []path.Path{"src/a.cc"}, InputGroups: []InputGroup{group, group}, InputGroupCache: gc}
+		if _, err := c.Digest(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		s := c.GroupSplice()
+		if s.mode != spliceSubset {
+			t.Fatalf("key %d: splice mode %b; want subset", i, s.mode)
+		}
+		if got, want := gc.ShouldVerifyKey(s), i < verifyFirstGroupUses; got != want {
+			t.Errorf("key %d: ShouldVerifyKey=%t; want %t", i, got, want)
+		}
+		gc.KeyVerified(s)
+	}
+	if n := gc.pairs.Load(); n != 0 {
+		t.Errorf("%d group pairs cached; want 0", n)
+	}
+}
+
 // TestInputGroupsNestedReason checks that the lookup keys and action
 // digests that splice a nested group are counted as nested.
 func TestInputGroupsNestedReason(t *testing.T) {

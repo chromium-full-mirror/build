@@ -134,7 +134,7 @@ func (g *globals) appendNestedGroups(ctx context.Context, n *nestedGroups, visit
 			continue
 		}
 		g.markPhonyVisited(visited, sub.entry)
-		groups = append(groups, execute.InputGroup{Key: sub.edge, Name: string(sub.target), Paths: sub.entry.group, Nested: true})
+		groups = append(groups, execute.InputGroup{Key: sub.entry.groupKey, Name: string(sub.target), Paths: sub.entry.group, Nested: true})
 	}
 	return g.appendNestedRest(ctx, n, visited, seen, inputs), groups
 }

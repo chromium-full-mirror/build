@@ -861,6 +861,162 @@ build obj/3.o: cc ../../src/c.cc | W3 P
 	}
 }
 
+// TestPhonyGroup_internIdentical checks that phony edges expanding to the
+// same sorted path set (such as Soong's cc_dedup_implicits_* wrappers that
+// differ only in order-only inputs or input order) share one group key
+// across direct and nested 2PC and action-digest paths, usable checks,
+// and concurrent lookups, while charging groupPaths only once.
+func TestPhonyGroup_internIdentical(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses posix paths")
+	}
+	setMinInputGroupPaths(t, 2)
+	const manifest = `rule cc
+  command = clang -c $in -o $out
+rule gen
+  command = gen $out
+build gen/a.h: gen ../../src/a.in
+build gen/b.h: gen ../../src/b.in
+build tc: phony ../../prebuilts/clang/bin/clang ../../prebuilts/clang/lib/x.so
+build glibc: phony ../../prebuilts/gcc/include/stdio.h ../../prebuilts/gcc/include/stdlib.h
+build cc_dedup_1: phony tc glibc || gen/a.h
+build cc_dedup_2: phony tc glibc || gen/b.h
+build cc_dedup_rev: phony glibc tc
+build wrap_1: phony gen/a.h cc_dedup_1
+build wrap_2: phony gen/b.h cc_dedup_2
+build obj/a.o: cc ../../src/a.cc | cc_dedup_1
+build obj/b.o: cc ../../src/b.cc | cc_dedup_2
+build obj/c.o: cc ../../src/c.cc | cc_dedup_rev
+build obj/w1.o: cc ../../src/a.cc | wrap_1
+build obj/w2.o: cc ../../src/b.cc | wrap_2
+build obj/both.o: cc ../../src/a.cc | cc_dedup_1 cc_dedup_2
+build obj/tc.o: cc ../../src/a.cc | tc
+`
+	files := []string{
+		"src/a.in", "src/b.in", "src/a.cc", "src/b.cc", "src/c.cc",
+		"out/Default/gen/a.h", "out/Default/gen/b.h",
+		"prebuilts/clang/bin/clang", "prebuilts/clang/lib/x.so",
+		"prebuilts/gcc/include/stdio.h", "prebuilts/gcc/include/stdlib.h",
+	}
+	rules := []*StepRule{{Name: "cc", ActionName: "^cc$"}}
+	eg := newExpandedGroupsGraph(t, manifest, files, rules, nil)
+	gc := execute.NewInputGroupCache("out/Default")
+	var firstKey any
+	for _, out := range []string{"obj/a.o", "obj/b.o", "obj/c.o", "obj/w1.o", "obj/w2.o"} {
+		r := checkExpandedGroups(t, eg, gc, out, nil)
+		if len(r.groups) != 1 {
+			t.Fatalf("%s: expanded got %d groups %v; want 1", out, len(r.groups), r.names())
+		}
+		if firstKey == nil {
+			firstKey = r.groups[0].Key
+		} else if r.groups[0].Key != firstKey {
+			t.Errorf("%s: expanded group key %v != first key %v; want interned key", out, r.groups[0].Key, firstKey)
+		}
+		tr := checkTriggerGroups(t, eg, gc, out)
+		if len(tr.groups) != 1 {
+			t.Fatalf("%s: trigger got %d groups %v; want 1", out, len(tr.groups), tr.names())
+		}
+		if tr.groups[0].Key != firstKey {
+			t.Errorf("%s: trigger group key %v != first key %v; want interned key", out, tr.groups[0].Key, firstKey)
+		}
+	}
+	if firstKey == phonyEdge(t, eg.state, "cc_dedup_2") {
+		t.Fatalf("firstKey unexpectedly equals cc_dedup_2 edge")
+	}
+	// usable receives the interned key, so rejecting firstKey rejects
+	// cc_dedup_2 directly and when nested.
+	rejectFirst := func(key any) bool { return key != firstKey }
+	for _, out := range []string{"obj/b.o", "obj/w2.o"} {
+		r := checkExpandedGroups(t, eg, gc, out, rejectFirst)
+		if len(r.groups) != 0 {
+			t.Errorf("%s with rejectFirst: got groups %v; want none", out, r.names())
+		}
+		for _, p := range []path.Path{
+			"prebuilts/clang/bin/clang", "prebuilts/clang/lib/x.so",
+			"prebuilts/gcc/include/stdio.h", "prebuilts/gcc/include/stdlib.h",
+		} {
+			if !slices.Contains(r.own, p) {
+				t.Errorf("%s with rejectFirst: own %q missing %s", out, r.own, p)
+			}
+		}
+	}
+	// A step with both interned wrappers drops one as a same-key subset.
+	for _, check := range []struct {
+		name string
+		fn   func() nestedGroupsStep
+	}{
+		{"trigger", func() nestedGroupsStep { return checkTriggerGroups(t, eg, gc, "obj/both.o") }},
+		{"expanded", func() nestedGroupsStep { return checkExpandedGroups(t, eg, gc, "obj/both.o", nil) }},
+	} {
+		r := check.fn()
+		if len(r.groups) != 2 || r.groups[0].Key != firstKey || r.groups[1].Key != firstKey {
+			t.Errorf("obj/both.o (%s): groups %v; want 2 groups with interned key", check.name, r.groups)
+		}
+		if !r.spliced {
+			t.Errorf("obj/both.o (%s): spliced=false; want true", check.name)
+		}
+	}
+	if got := eg.graph.globals.groupPaths.Load(); got != 4 {
+		t.Errorf("groupPaths = %d; want 4 (counted once for identical wrappers)", got)
+	}
+	// A distinct path set gets its own key and charges groupPaths.
+	tcExp := checkExpandedGroups(t, eg, gc, "obj/tc.o", nil)
+	tcTrig := checkTriggerGroups(t, eg, gc, "obj/tc.o")
+	if len(tcExp.groups) != 1 || tcExp.groups[0].Key == firstKey {
+		t.Errorf("obj/tc.o expanded: groups %v; want distinct key from %v", tcExp.groups, firstKey)
+	}
+	if len(tcTrig.groups) != 1 || tcTrig.groups[0].Key != tcExp.groups[0].Key {
+		t.Errorf("obj/tc.o trigger: groups %v; want same key as expanded %v", tcTrig.groups, tcExp.groups)
+	}
+	if got := eg.graph.globals.groupPaths.Load(); got != 6 {
+		t.Errorf("groupPaths = %d; want 6 after distinct tc group", got)
+	}
+	if st := gc.ActionStats(); st.Fallbacks != 0 || st.Spliced != 7 {
+		t.Errorf("stats %+v; want 7 spliced, 0 fallbacks", st)
+	}
+
+	t.Run("concurrent", func(t *testing.T) {
+		ctx := t.Context()
+		eg2 := newExpandedGroupsGraph(t, manifest, files, rules, nil)
+		outs := []string{"obj/a.o", "obj/b.o", "obj/c.o", "obj/w1.o", "obj/w2.o"}
+		defs := make([]*StepDef, len(outs))
+		for i, out := range outs {
+			defs[i] = eg2.stepDef(t, out)
+		}
+		const n = 20
+		keys := make([]any, n)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				<-start
+				s := defs[i%len(defs)]
+				var groups []execute.InputGroup
+				if i%2 == 0 {
+					_, groups = s.ExpandedTriggerInputGroups(ctx)
+				} else {
+					_, groups = s.ExpandedInputGroups(ctx, nil)
+				}
+				if len(groups) != 1 {
+					t.Errorf("%s: got %d groups; want 1", outs[i%len(defs)], len(groups))
+					return
+				}
+				keys[i] = groups[0].Key
+			})
+		}
+		close(start)
+		wg.Wait()
+		for i := 1; i < n; i++ {
+			if keys[i] != keys[0] {
+				t.Errorf("goroutine %d key %v != goroutine 0 key %v", i, keys[i], keys[0])
+			}
+		}
+		if got := eg2.graph.globals.groupPaths.Load(); got != 4 {
+			t.Errorf("concurrent groupPaths = %d; want 4", got)
+		}
+	})
+}
+
 // TestExpandedInputGroups_nestedRandom is TestExpandedTriggerInputGroups_nestedRandom
 // for ExpandedInputGroups, with the rules of randomNestedManifest and a
 // usable that rejects one phony edge per graph.

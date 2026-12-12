@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash/maphash"
 	"io/fs"
 	"iter"
 	"maps"
@@ -653,7 +654,7 @@ func (s *StepDef) expandTriggerInputs(ctx context.Context, minGroup int) ([]path
 					// all paths of these edges are in the group, so
 					// later phony inputs skip them.
 					globals.markPhonyVisited(visited, e)
-					groups = append(groups, execute.InputGroup{Key: inEdge, Name: string(p), Paths: paths})
+					groups = append(groups, execute.InputGroup{Key: e.groupKey, Name: string(p), Paths: paths})
 					continue
 				}
 				if n := globals.nestedGroupsOf(e, minGroup); n != nil {
@@ -685,12 +686,13 @@ func takeGroupBudget(counter *atomic.Int64, n int64) bool {
 	}
 }
 
-// phonyGroup returns the paths of the full expansion of e.edge in
-// replacePhony order if it can be an input group: it has at least minGroup
+// phonyGroup returns the paths of the full expansion of e.edge, sorted
+// and deduplicated, if it can be an input group: it has at least minGroup
 // paths, none of them generated or an empty phony target, none of its
 // paths and nested phony targets is the target path of another node too,
 // and the paths have a common directory (execute.GroupDir). Otherwise it
-// returns nil. It is computed once per edge.
+// returns nil. It is computed once per edge, and edges with the same
+// paths share one path list and group key.
 func (g *globals) phonyGroup(e *phonyMemoEntry, minGroup int) []path.Path {
 	e.groupOnce.Do(func() {
 		n, dir, ok := g.groupCandidate(e, make(map[*ninjautil.Edge]bool), "")
@@ -709,14 +711,45 @@ func (g *globals) phonyGroup(e *phonyMemoEntry, minGroup int) []path.Path {
 		if _, err := execute.GroupDir(paths); err != nil {
 			return
 		}
+		slices.Sort(paths)
+		paths = slices.Clip(paths)
+		h := hashGroupPaths(paths)
+		g.groupInternMu.Lock()
+		defer g.groupInternMu.Unlock()
+		for _, cand := range g.groupIntern[h] {
+			if slices.Equal(paths, cand.group) {
+				e.group = cand.group
+				e.groupKey = cand.groupKey
+				return
+			}
+		}
 		// Unlike the memo, group path lists are flat, so bound their
 		// total like execute's group subtrees.
 		if !takeGroupBudget(&g.groupPaths, int64(len(paths))) {
 			return
 		}
-		e.group = slices.Clip(paths)
+		e.group = paths
+		e.groupKey = e.edge
+		if g.groupIntern == nil {
+			g.groupIntern = make(map[uint64][]*phonyMemoEntry)
+		}
+		g.groupIntern[h] = append(g.groupIntern[h], e)
 	})
 	return e.group
+}
+
+// groupPathsSeed is the seed of hashGroupPaths.
+var groupPathsSeed = maphash.MakeSeed()
+
+// hashGroupPaths hashes the sorted path list.
+func hashGroupPaths(paths []path.Path) uint64 {
+	var h maphash.Hash
+	h.SetSeed(groupPathsSeed)
+	for _, p := range paths {
+		h.WriteString(string(p))
+		h.WriteByte(0)
+	}
+	return h.Sum64()
 }
 
 // sharesTargetPath reports whether another node may have the target path
@@ -893,8 +926,11 @@ type phonyMemoEntry struct {
 	exp  *phonyExpansion
 
 	groupOnce sync.Once
-	// group is the result of phonyGroup.
-	group []path.Path
+	// group and groupKey are the result of phonyGroup. group is sorted
+	// and deduplicated; phonies with identical path sets share group and
+	// groupKey.
+	group    []path.Path
+	groupKey *ninjautil.Edge
 
 	expandedOnce sync.Once
 	// expanded is the result of expandedGroupOf.
@@ -1010,7 +1046,7 @@ func (s *StepDef) ruleInputIn(targets []path.Path) bool {
 // (expandedGroupOf, and no exclusion or rule input of s affects them).
 // Otherwise it returns nil.
 func (s *StepDef) usableExpandedGroup(ctx context.Context, e *phonyMemoEntry, usable func(key any) bool) *expandedGroup {
-	if usable != nil && !usable(e.edge) {
+	if usable != nil && !usable(e.groupKey) {
 		return nil
 	}
 	x := s.globals.expandedGroupOf(ctx, e)
@@ -1032,7 +1068,7 @@ func (s *StepDef) appendExpandedGroup(e *phonyMemoEntry, x *expandedGroup, name 
 	}
 	// ExpandInputs adds the input_deps of these paths.
 	inputs = append(inputs, x.inputDepsPaths...)
-	groups = append(groups, execute.InputGroup{Key: e.edge, Name: string(name), Paths: e.group, Nested: nested})
+	groups = append(groups, execute.InputGroup{Key: e.groupKey, Name: string(name), Paths: e.group, Nested: nested})
 	return inputs, groups
 }
 
