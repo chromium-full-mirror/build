@@ -503,44 +503,6 @@ func isDriveLetter(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-func splitTwoSegmentRootState(name string, prefixLen int) (vol, tail string, ok bool) {
-	if len(name) <= prefixLen || name[prefixLen] == '/' {
-		return "", "", false
-	}
-	seg1, after1, hasSeg2 := strings.Cut(name[prefixLen:], "/")
-	if seg1 == "" || seg1 == "." || seg1 == ".." || !hasSeg2 {
-		return "", "", false
-	}
-	seg2, _, _ := strings.Cut(after1, "/")
-	if seg2 == "" || seg2 == "." || seg2 == ".." {
-		return "", "", false
-	}
-	volEnd := prefixLen + len(seg1) + 1 + len(seg2)
-	return name[:volEnd], name[volEnd:], true
-}
-
-func splitStateRootWindows(name string) (vol, tail string, isDrive, ok bool) {
-	if len(name) >= 2 && isDriveLetter(name[0]) && name[1] == ':' {
-		return name[:2], name[2:], true, true
-	}
-	if strings.HasPrefix(name, "//?/") || strings.HasPrefix(name, "//./") {
-		rest := name[4:]
-		if len(rest) >= 2 && isDriveLetter(rest[0]) && rest[1] == ':' {
-			return name[:6], name[6:], true, true
-		}
-		if len(rest) >= 4 && strings.EqualFold(rest[:4], "UNC/") {
-			vol, tail, ok := splitTwoSegmentRootState(name, 8)
-			return vol, tail, false, ok
-		}
-		return "", "", false, false
-	}
-	if strings.HasPrefix(name, "//") {
-		vol, tail, ok := splitTwoSegmentRootState(name, 2)
-		return vol, tail, false, ok
-	}
-	return "", "", false, false
-}
-
 func needsCleanStateName(name, goos string) bool {
 	n := len(name)
 	if n == 0 {
@@ -604,34 +566,31 @@ func cleanStateNameForOS(name, goos string) string {
 	if goos != "windows" {
 		return stdpath.Clean(name)
 	}
-	if vol, tail, isDrive, ok := splitStateRootWindows(name); ok {
-		if tail == "" {
-			return name
+	if root, rest, isAbs := splitSlashRootForOS(name, goos); isAbs {
+		if rest == "" {
+			return root
 		}
-		cleaned := stdpath.Clean(tail)
-		if !isDrive && cleaned == "/" {
-			return vol
+		cleaned := stdpath.Clean("/" + rest)
+		if cleaned == "/" {
+			return root
 		}
-		if cleaned == tail {
-			return name
+		if strings.HasSuffix(root, "/") {
+			return root + cleaned[1:]
 		}
-		return vol + cleaned
+		return root + cleaned
 	}
 	return stdpath.Clean(name)
 }
 
 func parentStateDir(name, goos string) (string, bool) {
 	if goos == "windows" {
-		if vol, tail, isDrive, ok := splitStateRootWindows(name); ok {
-			if tail == "" || tail == "/" {
+		if root, rest, isAbs := splitSlashRootForOS(name, goos); isAbs && root != "/" {
+			if rest == "" {
 				return "", false
 			}
 			i := strings.LastIndexByte(name, '/')
-			if i <= len(vol) {
-				if isDrive && i == len(vol) {
-					return name[:len(vol)+1], true
-				}
-				return vol, true
+			if i <= len(root) {
+				return root, true
 			}
 			return name[:i], true
 		}

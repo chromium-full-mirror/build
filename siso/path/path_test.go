@@ -218,6 +218,27 @@ func TestHasPrefix(t *testing.T) {
 		{"foo/bar", "foo/b", false},
 		{"out/Debug/obj/foo.o", "out/Debug", true},
 		{"out/Debug/obj/foo.o", "out/Debu", false},
+		// Root prefixes match descendants at their root boundary.
+		{"/a/b", "/", true},
+		{"/", "/", true},
+		{"//server/share", "/", false},
+		{"//server/share", "//", true},
+		{"///a", "//", false},
+		{"C:/ws/out", "C:", true},
+		{"C:/ws/out", "C:/", true},
+		{"C:", "C:/", true},
+		{"C:/", "C:", true},
+		{"C:foo", "C:/", false},
+		{"D:/ws/out", "C:/", false},
+		{"//?/C:/sub", "//?/C:", true},
+		{"//?/C:/sub", "//?/C:/", true},
+		{"//server/share/sub", "//server/share", true},
+		{"//server/share/sub", "//server/share/", true},
+		{"//?/UNC/server/share/sub", "//?/UNC/server/share/", true},
+		{"//server/share/sub/a", "//server/share/sub/", false},
+		{"//?/foo/bar/sub", "//?/foo/bar/", false},
+		{"//./foo/bar/sub", "//./foo/bar/", false},
+		{"//?/UNC/sub", "//?/UNC/", false},
 	}
 	for _, tt := range tests {
 		got := tt.path.HasPrefix(tt.prefix)
@@ -240,6 +261,16 @@ func TestTrimPrefix(t *testing.T) {
 		{"foo/bar", "", "foo/bar"},
 		{"", "", ""},
 		{"out/Debug/obj/foo.o", "out/Debug", "obj/foo.o"},
+		{"/a/b", "/", "a/b"},
+		{"/", "/", ""},
+		{"//server/share", "//", "server/share"},
+		{"C:/ws/out", "C:/", "ws/out"},
+		{"C:", "C:/", ""},
+		{"//?/C:/sub", "//?/C:/", "sub"},
+		{"//server/share/sub", "//server/share/", "sub"},
+		{"///a/b", "/", "a/b"},
+		{"C://ws/out", "C:/", "ws/out"},
+		{"//server/share//sub", "//server/share/", "sub"},
 	}
 	for _, tt := range tests {
 		got := tt.path.TrimPrefix(tt.prefix)

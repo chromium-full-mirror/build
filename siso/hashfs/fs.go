@@ -559,7 +559,7 @@ func (hfs *HashFS) dirLookup(ctx context.Context, root string, fname path.Path) 
 	if needPathClean(root, string(fname)) {
 		return hfs.directory.lookup(ctx, path.JoinRoot(root, fname))
 	}
-	e, _, _, ok := hfs.directory.lookup(ctx, path.Path(root))
+	e, resolvedRoot, _, ok := hfs.directory.lookup(ctx, path.Path(root))
 	if !ok {
 		return nil, fname, nil, false
 	}
@@ -571,11 +571,11 @@ func (hfs *HashFS) dirLookup(ctx context.Context, root string, fname path.Path) 
 		return e, fname, dir, true
 	}
 	if resolved != "" {
-		resolvedName := resolved
-		if !resolved.IsAbs() {
-			resolvedName = path.JoinRoot(root, resolved)
+		base := string(resolvedRoot)
+		if base != "" && !strings.HasSuffix(base, "/") {
+			base += "/"
 		}
-		return hfs.directory.lookup(ctx, resolvedName)
+		return hfs.directory.lookup(ctx, path.Path(base+string(fname)))
 	}
 	return nil, fname, nil, false
 }
@@ -810,13 +810,16 @@ func (hfs *HashFS) statHit(ctx context.Context, root string, fname path.Path, e 
 
 func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullname path.Path, opts statOpts, tracer *statTracer) (*entry, error) {
 	// check again for racing singlefight statNewEntry.
-	e, fname, dir, ok := hfs.dirLookup(ctx, root, fname)
+	e, resolvedFname, dir, ok := hfs.dirLookup(ctx, root, fname)
 	tracer.record("dirLookup")
 	if log.V(1) {
-		clog.Infof(ctx, "stat @%s -> %s", root, fname)
+		clog.Infof(ctx, "stat @%s -> %s", root, resolvedFname)
 	}
 	if ok {
-		return hfs.statHit(ctx, root, fname, e, opts, tracer)
+		return hfs.statHit(ctx, root, resolvedFname, e, opts, tracer)
+	}
+	if resolvedFname != fname {
+		fullname = makeFullpath(root, resolvedFname)
 	}
 	e = newLocalEntry()
 	if opts.inReaddir {
@@ -831,7 +834,7 @@ func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullnam
 		return e, e.err
 	}
 	var err error
-	if dir != nil {
+	if dir != nil && !isSyntheticRootPrefix(string(fullname)) && !isFilesystemRoot(string(fullname)) {
 		// Base name is a single element, so store never follows a symlink here.
 		e, _, err = dir.storeProbe(ctx, fullname.Base(), e)
 	} else {

@@ -191,14 +191,46 @@ func (p Path) Ext() string {
 	return stdpath.Ext(string(p))
 }
 
+// isTrailingSlashRoot reports whether s is a Windows drive or UNC share root
+// with a trailing slash ("C:/", "//?/C:/", "//server/share/",
+// "//?/UNC/server/share/").
+func isTrailingSlashRoot(s string) bool {
+	if len(s) == 0 || s[len(s)-1] != '/' {
+		return false
+	}
+	trimmed := s[:len(s)-1]
+	if len(trimmed) == 2 && isDriveLetter(trimmed[0]) && trimmed[1] == ':' {
+		return true
+	}
+	if !isUNCRoot(trimmed) {
+		return false
+	}
+	after := trimmed[2:]
+	if len(after) >= 2 && (after[0] == '?' || after[0] == '.') && after[1] == '/' {
+		if len(after) == 4 && isDriveLetter(after[2]) && after[3] == ':' {
+			return true
+		}
+		if len(after) <= 6 || !strings.EqualFold(after[2:5], "UNC") || after[5] != '/' {
+			return false
+		}
+		after = after[6:]
+	}
+	seg1, seg2, ok := strings.Cut(after, "/")
+	return ok && seg1 != "" && seg2 != "" && !strings.Contains(seg2, "/")
+}
+
 // HasPrefix reports whether p starts with prefix at a segment boundary.
 //
-// prefix must itself be a clean Path, so a trailing-slash prefix such as
-// "foo/" never matches: a clean Path has no trailing slash.
+// prefix must itself be a clean Path, so a non-root trailing-slash prefix such
+// as "foo/" never matches. Root paths ("/", "//", "C:/", "//?/C:/",
+// "//server/share/") match their descendants.
 //
 //	HasPrefix("foo/bar", "foo")    = true
 //	HasPrefix("foobar", "foo")    = false
 //	HasPrefix("foo/bar", "foo/")  = false
+//	HasPrefix("/a/b", "/")        = true
+//	HasPrefix("//s/sh", "//")     = true
+//	HasPrefix("C:/a", "C:/")      = true
 //	HasPrefix("foo", "foo")       = true
 //	HasPrefix("foo", "")          = true
 func (p Path) HasPrefix(prefix Path) bool {
@@ -207,6 +239,15 @@ func (p Path) HasPrefix(prefix Path) bool {
 	}
 	s := string(p)
 	pre := string(prefix)
+	if pre == "/" {
+		return len(s) > 0 && s[0] == '/' && !isUNCRoot(s)
+	}
+	if pre == "//" {
+		return isUNCRoot(s)
+	}
+	if isTrailingSlashRoot(pre) {
+		pre = pre[:len(pre)-1]
+	}
 	if !strings.HasPrefix(s, pre) {
 		return false
 	}
@@ -227,11 +268,17 @@ func (p Path) TrimPrefix(prefix Path) Path {
 	}
 	s := string(p)
 	pre := string(prefix)
+	if pre == "/" || pre == "//" {
+		return Path(strings.TrimLeft(s[len(pre):], "/"))
+	}
+	if isTrailingSlashRoot(pre) {
+		pre = pre[:len(pre)-1]
+	}
 	if len(s) == len(pre) {
 		return ""
 	}
-	// Skip the separator after the prefix.
-	return Path(s[len(pre)+1:])
+	// Skip separator(s) after the prefix.
+	return Path(strings.TrimLeft(s[len(pre)+1:], "/"))
 }
 
 // Rel returns a relative path from base to p.

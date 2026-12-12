@@ -35,6 +35,8 @@ func TestCleanStateNameForOS(t *testing.T) {
 		{"//?/C:/..", "windows", "//?/C:/"},
 		{"//?/UNC/server/share/a/../b", "windows", "//?/UNC/server/share/b"},
 		{"//?/UNC/server/share/", "windows", "//?/UNC/server/share"},
+		{"//?/Volume{1234}/x/../y", "windows", "//?/Volume{1234}/y"},
+		{"//./pipe/x/y", "windows", "//./pipe/x/y"},
 		{"///foo/bar", "windows", "/foo/bar"},
 	} {
 		if got := cleanStateNameForOS(tc.in, tc.goos); got != tc.want {

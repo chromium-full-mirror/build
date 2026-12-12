@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -54,16 +53,9 @@ func (d *directory) String() string {
 	return fmt.Sprintf("&directory{%p}", d)
 }
 
-// path elements of filepath.
-// defer allocation for lookup, but pass elems for store.
 type pathElements struct {
 	origFname path.Path
-
-	// number of elements processed.
-	n int
-
-	// elements processed. maybe empty for lookup
-	elems []string
+	prefix    string
 }
 
 // lookup fname in directory and returns an entry of the fname,
@@ -71,6 +63,7 @@ type pathElements struct {
 // and bool indicates file exists or not.
 func (d *directory) lookup(ctx context.Context, fname path.Path) (*entry, path.Path, *directory, bool) {
 	// expect d.isRoot == true
+	fname = normalizeTreePath(fname)
 	for range maxSymlinks {
 		e, dir, resolved, ok := d.lookupEntry(ctx, fname)
 		if e != nil || dir != nil {
@@ -100,11 +93,12 @@ func (d *directory) lookupEntry(ctx context.Context, fname path.Path) (*entry, *
 	// A directory target is named with a trailing slash ("gen/"); path
 	// components never contain one, so it maps to the same entry as the
 	// bare name.
-	fname = path.Path(strings.TrimRight(string(fname), "/"))
+	fname = normalizeTreePath(path.Path(strings.TrimRight(string(fname), "/")))
 	pe := pathElements{
 		origFname: fname,
 	}
-	s := string(fname)
+	full := string(fname)
+	s := full
 	for s != "" {
 		s = strings.TrimPrefix(s, "/")
 		elem, rest, ok := strings.Cut(s, "/")
@@ -115,8 +109,11 @@ func (d *directory) lookupEntry(ctx context.Context, fname path.Path) (*entry, *
 			}
 			return e, d, "", true
 		}
+		pe.prefix = full[:len(full)-len(rest)-1]
+		if runtime.GOOS == "windows" && elem == "" && pe.prefix == "/" && isUNCRootPrefix(full) {
+			pe.prefix = "//"
+		}
 		s = rest
-		pe.n++
 		subdir, target, missing := resolveNextDir(ctx, d, lookupNextDir, pe, elem, s)
 		if subdir == nil {
 			if missing {
@@ -155,6 +152,7 @@ func (d *directory) storeProbe(ctx context.Context, fname path.Path, e *entry) (
 }
 
 func (d *directory) storeWith(ctx context.Context, fname path.Path, e *entry, opts storeOpts) (*entry, path.Path, error) {
+	fname = normalizeTreePath(fname)
 	for range maxSymlinks {
 		ent, resolved, err := d.storeEntry(ctx, fname, e, opts)
 		if resolved != "" {
@@ -339,24 +337,29 @@ func canRetryDirRace(cur, e *entry) bool {
 func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, opts storeOpts) (*entry, path.Path, error) {
 	// Store a directory target named with a trailing slash ("gen/") under
 	// the bare name, the same key lookupEntry resolves it to.
-	fname = path.Path(strings.TrimRight(string(fname), "/"))
+	fname = normalizeTreePath(path.Path(strings.TrimRight(string(fname), "/")))
+	fromRoot := d.isRoot
 	pe := pathElements{
 		origFname: fname,
-		elems:     make([]string, 0, strings.Count(string(fname), "/")+1),
 	}
 	if log.V(8) {
 		clog.Infof(ctx, "store %s %v", pe.origFname, e)
-	}
-	if strings.HasPrefix(string(fname), "/") {
-		// Slash-rooted only: a drive-absolute path keeps its drive as
-		// elems[0], which the Windows branch below suffixes.
-		pe.elems = append(pe.elems, "/")
 	}
 	notExist := errors.Is(e.getErr(), fs.ErrNotExist)
 	nextDir := func(ctx context.Context, d *directory, pe pathElements, elem string) (*directory, string, bool) {
 		return storeNextDir(ctx, d, pe, elem, notExist, opts.isProbe)
 	}
-	s := string(fname)
+	full := string(fname)
+	if full != "" && fromRoot && (isSyntheticRootPrefix(full) || isFilesystemRoot(full)) {
+		if opts.isProbe || e.getErr() != nil {
+			if e.getErr() != nil || e.getDir() == nil {
+				return e, "", nil
+			}
+		} else if e.getDir() == nil {
+			return nil, "", fmt.Errorf("cannot store non-directory at root %q", pe.origFname)
+		}
+	}
+	s := full
 	for s != "" {
 		s = strings.TrimPrefix(s, "/")
 		elem, rest, ok := strings.Cut(s, "/")
@@ -404,8 +407,10 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, o
 				}
 			}
 		}
-		pe.n++
-		pe.elems = append(pe.elems, elem)
+		pe.prefix = full[:len(full)-len(rest)-1]
+		if runtime.GOOS == "windows" && elem == "" && pe.prefix == "/" && isUNCRootPrefix(full) {
+			pe.prefix = "//"
+		}
 		s = rest
 		subdir, resolved, missing := resolveNextDir(ctx, d, nextDir, pe, elem, s)
 		if subdir == nil {
@@ -434,37 +439,7 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, o
 func resolveNextDir(ctx context.Context, d *directory, next func(context.Context, *directory, pathElements, string) (*directory, string, bool), pe pathElements, elem, rest string) (*directory, string, bool) {
 	nextDir, target, missing := next(ctx, d, pe, elem)
 	if target != "" {
-		if len(pe.elems) != pe.n {
-			// reconstruct elems for lookup
-			pe.elems = make([]string, 0, pe.n+1)
-			origStr := string(pe.origFname)
-			if strings.HasPrefix(origStr, "/") {
-				// Slash-rooted only (see storeEntry).
-				pe.elems = append(pe.elems, "/")
-			}
-			s := origStr
-			for range pe.n - 1 {
-				s = strings.TrimPrefix(s, "/")
-				elem, rest, _ := strings.Cut(s, "/")
-				pe.elems = append(pe.elems, elem)
-				s = rest
-			}
-			if runtime.GOOS == "windows" && !strings.HasSuffix(pe.elems[0], `\`) {
-				// elems[0] is drive letter. e.g. "C:"
-				pe.elems[0] += `\`
-			}
-			pe.elems = append(pe.elems, elem)
-		}
-		if filepath.IsAbs(target) {
-			resolved := filepath.ToSlash(filepath.Join(target, rest))
-			if log.V(1) {
-				clog.Infof(ctx, "resolve symlink -> %s", resolved)
-			}
-			return nil, resolved, false
-		}
-		pe.elems[len(pe.elems)-1] = target
-		pe.elems = append(pe.elems, rest)
-		resolved := filepath.ToSlash(filepath.Join(pe.elems...))
+		resolved := string(resolveSymlinkClean(pe.prefix, target, rest))
 		if log.V(1) {
 			clog.Infof(ctx, "resolve symlink -> %s", resolved)
 		}
@@ -554,15 +529,21 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		}
 	}
 	// create intermediate dir of elem.
+	return storeNewIntermediateDir(ctx, d, pe, elem, notExistEntry, isProbe,
+		isSyntheticRootPrefix(pe.prefix), isFilesystemRoot(pe.prefix), osPathFromSlashPrefix)
+}
+
+func storeNewIntermediateDir(ctx context.Context, d *directory, pe pathElements, elem string, notExistEntry, isProbe, isSynthetic, isRootPrefix bool, toOSPath func(string) string) (*directory, string, bool) {
 	mtime := time.Now()
-	if runtime.GOOS == "windows" && !strings.HasSuffix(pe.elems[0], `\`) {
-		// elems[0] is drive letter. e.g "c:"
-		pe.elems[0] += `\`
-	}
-	fullname := filepath.Join(pe.elems...)
-	dfi, err := os.Lstat(fullname)
+	var fullname string
+	var dfi fs.FileInfo
+	var err error
 	onDisk := false
-	if err == nil {
+	if !isSynthetic {
+		fullname = toOSPath(pe.prefix)
+		dfi, err = os.Lstat(fullname)
+	}
+	if dfi != nil && err == nil {
 		mtime = dfi.ModTime()
 		switch {
 		case dfi.IsDir():
@@ -589,6 +570,9 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 			return nil, "", false
 		}
 	}
+	if notExistEntry && isRootPrefix && !isSynthetic && err != nil {
+		return nil, "", true
+	}
 	if !notExistEntry {
 		err = nil
 	}
@@ -598,7 +582,7 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		mtime:     mtime,
 		diskProbe: err != nil,
 	}
-	newDent.initLocalReady(err != nil || onDisk)
+	newDent.initLocalReady(err != nil || onDisk || isRootPrefix)
 	if newDent.err == nil {
 		// don't set directory.mtime for intermediate dir.
 		// mtime will be updated by updateDir

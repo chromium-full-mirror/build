@@ -1,0 +1,188 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+package hashfs
+
+import (
+	stdpath "path"
+	"runtime"
+	"strings"
+
+	"go.chromium.org/build/siso/path"
+)
+
+func isDrivePrefix(s string) bool {
+	return len(s) == 2 && s[1] == ':' && isDriveLetter(s[0])
+}
+
+func isUNCRootPrefix(p string) bool {
+	return len(p) >= 2 && p[0] == '/' && p[1] == '/' && (len(p) == 2 || p[2] != '/')
+}
+
+func normalizeTreePath(fname path.Path) path.Path {
+	return normalizeTreePathForOS(fname, runtime.GOOS)
+}
+
+func normalizeTreePathForOS(fname path.Path, goos string) path.Path {
+	s := string(fname)
+	if strings.HasPrefix(s, "//") && (goos != "windows" || !isUNCRootPrefix(s)) {
+		return path.Path("/" + strings.TrimLeft(s, "/"))
+	}
+	return fname
+}
+
+func splitSlashRootForOS(s, goos string) (root, rest string, isAbs bool) {
+	if goos == "windows" {
+		if isUNCRootPrefix(s) {
+			after := s[2:]
+			if after == "" {
+				return "//", "", true
+			}
+			if len(after) >= 4 && (after[0] == '?' || after[0] == '.') && after[1] == '/' &&
+				isDrivePrefix(after[2:4]) && (len(after) == 4 || after[4] == '/') {
+				if len(s) == 6 {
+					return s + "/", "", true
+				}
+				return s[:7], strings.TrimLeft(s[7:], "/"), true
+			}
+			if len(after) >= 5 && (after[0] == '?' || after[0] == '.') && after[1] == '/' &&
+				strings.EqualFold(after[2:5], "UNC") && (len(after) == 5 || after[5] == '/') {
+				if len(s) == 7 {
+					return s[:7], "", true
+				}
+				return splitTwoSegmentRoot(s, 7, 8)
+			}
+			return splitTwoSegmentRoot(s, 2, 2)
+		}
+		if len(s) >= 3 && isDriveLetter(s[0]) && s[1] == ':' && s[2] == '/' {
+			return s[:3], strings.TrimLeft(s[3:], "/"), true
+		}
+	}
+	if len(s) > 0 && s[0] == '/' {
+		return "/", strings.TrimLeft(s, "/"), true
+	}
+	return "", s, false
+}
+
+func splitTwoSegmentRoot(s string, rootEnd, pos int) (root, rest string, isAbs bool) {
+	rem := s[pos:]
+	for range 2 {
+		if rem == "" {
+			return s[:rootEnd], "", true
+		}
+		seg, after, hasSlash := strings.Cut(rem, "/")
+		if seg == "" {
+			if strings.TrimLeft(after, "/") == "" {
+				return s[:rootEnd], "", true
+			}
+			return s[:rootEnd], rem, true
+		}
+		rootEnd = pos + len(seg)
+		if !hasSlash {
+			return s[:rootEnd], "", true
+		}
+		pos = rootEnd + 1
+		rem = after
+	}
+	return s[:rootEnd], strings.TrimLeft(rem, "/"), true
+}
+
+func isFilesystemRoot(prefix string) bool {
+	return isFilesystemRootForOS(prefix, runtime.GOOS)
+}
+
+func isFilesystemRootForOS(prefix, goos string) bool {
+	if prefix == "" {
+		return true
+	}
+	if goos == "windows" && isDrivePrefix(prefix) {
+		return true
+	}
+	_, rest, ok := splitSlashRootForOS(prefix, goos)
+	return ok && rest == ""
+}
+
+// isSyntheticRootPrefix reports whether prefix is a virtual root container
+// that cannot be Lstat-ed directly (Windows UNC container prefixes like "//",
+// "//srv", "//?/UNC", "//?/UNC/srv").
+func isSyntheticRootPrefix(prefix string) bool {
+	return isSyntheticRootPrefixForOS(prefix, runtime.GOOS)
+}
+
+func isSyntheticRootPrefixForOS(prefix, goos string) bool {
+	if prefix == "" {
+		return true
+	}
+	if goos != "windows" || !isUNCRootPrefix(prefix) {
+		return false
+	}
+	p := strings.TrimRight(prefix[2:], "/")
+	if p == "" {
+		return true
+	}
+	if len(p) >= 5 && (p[0] == '?' || p[0] == '.') && p[1] == '/' &&
+		strings.EqualFold(p[2:5], "UNC") && (len(p) == 5 || p[5] == '/') {
+		rem := strings.TrimPrefix(p[5:], "/")
+		return rem == "" || !strings.Contains(rem, "/")
+	}
+	return !strings.Contains(p, "/")
+}
+
+func osPathFromSlashPrefix(prefix string) string {
+	return osPathFromSlashPrefixForOS(prefix, runtime.GOOS)
+}
+
+func osPathFromSlashPrefixForOS(prefix, goos string) string {
+	if goos != "windows" {
+		return prefix
+	}
+	curPath := strings.ReplaceAll(prefix, "/", `\`)
+	if isDrivePrefix(curPath) {
+		curPath += `\`
+	} else if len(curPath) == 6 && (strings.HasPrefix(curPath, `\\?\`) || strings.HasPrefix(curPath, `\\.\`)) && isDrivePrefix(curPath[4:]) {
+		curPath += `\`
+	}
+	return curPath
+}
+
+func resolveSymlinkClean(prefix, target, rest string) path.Path {
+	return resolveSymlinkCleanForOS(prefix, target, rest, runtime.GOOS)
+}
+
+func resolveSymlinkCleanForOS(prefix, target, rest, goos string) path.Path {
+	p, t, r := prefix, target, rest
+	if goos == "windows" {
+		p = strings.ReplaceAll(p, `\`, "/")
+		t = strings.ReplaceAll(t, `\`, "/")
+		r = strings.ReplaceAll(r, `\`, "/")
+	}
+	root, rem, isAbs := splitSlashRootForOS(t, goos)
+	if goos == "windows" && isAbs && root == "/" && !strings.HasPrefix(t, "//") {
+		// On Windows, a rooted target without a drive ("\dir") inherits the
+		// link's drive or UNC share root instead of dropping it to "/dir".
+		if prefixRoot, _, prefixAbs := splitSlashRootForOS(p, goos); prefixAbs && prefixRoot != "/" && !isSyntheticRootPrefixForOS(prefixRoot, goos) {
+			root = prefixRoot
+		}
+	}
+	var baseRest string
+	if isAbs {
+		t = rem
+	} else {
+		var prefixRest string
+		root, prefixRest, isAbs = splitSlashRootForOS(p, goos)
+		if !isAbs {
+			base := string(path.Path(strings.TrimRight(p, "/")).Dir())
+			return path.Path(stdpath.Join(base, t, r))
+		}
+		baseRest = stdpath.Dir(stdpath.Clean("/" + prefixRest))
+	}
+	sub := stdpath.Join("/", baseRest, t, r)
+	if sub == "/" {
+		return path.Path(root)
+	}
+	if strings.HasSuffix(root, "/") {
+		return path.Path(root + sub[1:])
+	}
+	return path.Path(root + sub)
+}
