@@ -1956,16 +1956,16 @@ const (
 )
 
 type ancestorStep struct {
-	nextDir                            *directory
-	target                             string
-	dropped, droppedDir, markedPresent bool
-	act                                ancestorAction
+	nextDir                                             *directory
+	target                                              string
+	dropped, droppedDir, markedPresent, preserveMissing bool
+	act                                                 ancestorAction
 }
 
 type ancestorResolution struct {
 	resolved                          path.Path
 	dropped, droppedDirs, presentDirs []string
-	ok                                bool
+	preserveMissing, ok               bool
 }
 
 func (hfs *HashFS) checkAncestor(ctx context.Context, d *directory, elem string, dent *entry, prefix, rest, cleanRoot string, verifiedDirs map[string]struct{}) ancestorStep {
@@ -2047,7 +2047,7 @@ func (hfs *HashFS) checkAncestor(ctx context.Context, d *directory, elem string,
 		if dent != nil {
 			return dropNonDir(ancestorRestart, diskTarget)
 		}
-		return ancestorStep{target: diskTarget, act: ancestorRestart}
+		return ancestorStep{target: diskTarget, preserveMissing: cleanRoot == "" || !isAtOrAbove(prefix, cleanRoot), act: ancestorRestart}
 	default:
 		if isDir {
 			hasDotDot := hasDotDotSegment(rest)
@@ -2061,7 +2061,7 @@ func (hfs *HashFS) checkAncestor(ctx context.Context, d *directory, elem string,
 				if hasDotDot || dent.isAbsentDir() {
 					return ancestorStep{act: ancestorAbort}
 				}
-				return ancestorStep{nextDir: dent.getDir(), act: ancestorContinue}
+				return ancestorStep{nextDir: dent.getDir(), preserveMissing: true, act: ancestorContinue}
 			default:
 				return ancestorStep{act: ancestorRestart}
 			}
@@ -2074,6 +2074,10 @@ func (hfs *HashFS) checkAncestor(ctx context.Context, d *directory, elem string,
 }
 
 func (hfs *HashFS) invalidateStaleSymlinkAncestors(ctx context.Context, root string, fullname path.Path, verifiedDirs map[string]struct{}) ancestorResolution {
+	return hfs.invalidateStaleSymlinkAncestorsWith(ctx, root, fullname, verifiedDirs, false)
+}
+
+func (hfs *HashFS) invalidateStaleSymlinkAncestorsWith(ctx context.Context, root string, fullname path.Path, verifiedDirs map[string]struct{}, clearPendingNegative bool) ancestorResolution {
 	norm := normalizeTreePath(fullname)
 	fname := path.Path(trimTrailingSlash(string(norm)))
 	if fname == "" {
@@ -2139,11 +2143,12 @@ func (hfs *HashFS) invalidateStaleSymlinkAncestors(ctx context.Context, root str
 					dent = loadedDent
 					switch {
 					case dent.getErr() != nil:
-						if !dent.isLocalReady() {
+						if !dent.isLocalReady() && !clearPendingNegative {
 							return finish(true)
 						}
 					case dent.isSymlink():
 						if dent.isProtectedOutput() {
+							res.preserveMissing = true
 							symlinksFollowed++
 							if symlinksFollowed > maxSymlinks {
 								return finish(false)
@@ -2192,6 +2197,9 @@ func (hfs *HashFS) invalidateStaleSymlinkAncestors(ctx context.Context, root str
 			}
 			if step.markedPresent {
 				res.presentDirs = append(res.presentDirs, prefix)
+			}
+			if step.preserveMissing || step.dropped {
+				res.preserveMissing = true
 			}
 			if step.target != "" {
 				symlinksFollowed++
@@ -3184,88 +3192,55 @@ func (hfs *HashFS) RetrieveUpdateEntriesFromLocal(ctx context.Context, root stri
 	defer span.Close(nil)
 
 	ents := make([]UpdateEntry, 0, len(fnames))
-	// invalidate hashfs cache for all fnames and its missing parents.
-	// Keep track of visited parent directories to avoid redundant Lstat/Stat/delete operations.
-	visitedDirs := make(map[path.Path]struct{})
+	verifiedDirs := make(map[string]struct{})
+	var invalidatePaths, clearLabels, clearDirs []string
+	defer func() {
+		hfs.flushInvalidations(invalidatePaths, clearLabels, clearDirs)
+	}()
 	for _, fname := range fnames {
-		// Check context before modifying hashfs.  In racing mode
-		// the context may be canceled when the remote side wins,
-		// and proceeding with a canceled context would delete
-		// hashfs entries (via directory.delete below) without being
-		// able to re-create them (Lstat/Stat will fail on the
-		// canceled context), orphaning entries from concurrent steps.
 		if ctx.Err() != nil {
 			return ents
 		}
-		fullname := makeFullpath(root, fname)
-		lfi, err := hfs.OS.Lstat(ctx, string(fullname))
-		if errors.Is(err, fs.ErrNotExist) {
-			clog.Warningf(ctx, "missing local %s: %v", fname, err)
-			// The path itself is gone on disk, so any cached subtree under it is
-			// stale and must go - force-remove it. The child-preserving delete is
-			// only correct for ancestor negative-cache clearing below (where the
-			// parent still exists on disk); here it would early-return on a
-			// populated directory and leave deleted children reachable.
-			hfs.directory.deleteForce(ctx, fullname)
-			continue
-		} else if err != nil {
-			// Lstat failed for a reason other than ErrNotExist
-			// (e.g. context canceled). We can't determine the
-			// on-disk state, so skip this file without modifying
-			// hashfs to avoid orphaning entries from concurrent
-			// steps that share the same parent directory.
+		fullname := path.Path(trimTrailingSlash(string(normalizeTreePath(makeFullpath(root, fname)))))
+		lfi, err := hfs.OS.Lstat(ctx, osPathFromSlashPrefix(string(fullname)))
+		missing := isNotExistOrNotDir(err)
+		if err != nil && !missing {
 			clog.Warningf(ctx, "failed to access local %s: %v", fname, err)
 			continue
 		}
-		if !lfi.IsDir() {
-			// The path is now a regular file. Force-remove any stale entry,
-			// including a cached directory subtree, so it can be re-recorded as
-			// the file; the child-preserving delete would leave the stale
-			// directory behind (ReadFile would then fail with "no src").
-			hfs.directory.deleteForce(ctx, fullname)
+		res := hfs.invalidateStaleSymlinkAncestorsWith(ctx, root, fullname, verifiedDirs, !missing)
+		if recordAncestorInvalidation(res, fullname, &invalidatePaths, &clearLabels, &clearDirs) {
+			clear(verifiedDirs)
 		}
-		// clear negative cache in parent directories
-		pathname := path.Path(filepath.ToSlash(filepath.Dir(string(fullname))))
-		for {
-			// Skip if the directory has already been processed in this call.
-			if _, ok := visitedDirs[pathname]; ok {
-				break
+		if res.ok && !isFilesystemRoot(string(res.resolved)) {
+			if e, resolved, dir, ok := hfs.directory.lookup(ctx, res.resolved); ok && e != nil && dir != nil && resolved == res.resolved {
+				switch {
+				case missing && res.preserveMissing:
+					hfs.dropLocalReadyAbsent(ctx, e, resolved, dir, &invalidatePaths, &clearLabels, &clearDirs)
+				case missing || !lfi.IsDir() || e.getDir() == nil:
+					if dir.deleteChildIf(entryBaseName(resolved), e) {
+						if e.getDir() != nil {
+							clearDirs = append(clearDirs, string(resolved))
+						} else {
+							clearLabels = append(clearLabels, string(resolved))
+						}
+					}
+				}
 			}
-			_, lerr := hfs.OS.Lstat(ctx, string(pathname))
-			if lerr != nil {
-				// Can't determine on-disk state (context
-				// canceled, permission error, etc). Stop
-				// clearing to avoid incorrectly deleting
-				// hashfs directory entries, which would
-				// orphan children from concurrent steps.
-				break
-			}
-			_, err = hfs.Stat(ctx, "", pathname)
-			visitedDirs[pathname] = struct{}{}
-			if errors.Is(err, lerr) {
-				// if err matches with local err,
-				// no need to invalidate hashfs dir.
-				break
-			}
-			// Clearing a parent's stale negative cache; delete never evicts a
-			// directory node (a concurrent step may have recorded, or be recording,
-			// a sibling under it), only a non-directory (negative) entry.
-			hfs.directory.delete(ctx, pathname)
-			parent := path.Path(filepath.ToSlash(filepath.Dir(string(pathname))))
-			if parent == pathname || parent == "/" || parent == "" || parent == "." {
-				// nothing to do more.
-				break
-			}
-			pathname = parent
 		}
-		ent := UpdateEntry{
+		invalidatePaths = append(invalidatePaths, string(res.resolved), string(fullname))
+		if missing {
+			clog.Warningf(ctx, "missing local %s: %v", fname, err)
+			continue
+		}
+		hfs.clearAbsentAncestorsPair(fullname, res.resolved)
+		ents = append(ents, UpdateEntry{
 			Name:    fname,
 			Size:    lfi.Size(),
 			Mode:    lfi.Mode(),
 			ModTime: lfi.ModTime(),
 			IsLocal: true,
-		}
-		ents = append(ents, ent)
+		})
 	}
 	// capture hashfs for all fnames after all missing entries, parents
 	// are invalidated in the above loop.
@@ -3275,6 +3250,9 @@ func (hfs *HashFS) RetrieveUpdateEntriesFromLocal(ctx context.Context, root stri
 	// Update replaces this entry, so digesting it here would just be a
 	// duplicate open+read of a file Update digests again.
 	for i, ent := range ents {
+		if ctx.Err() != nil {
+			return ents[:i]
+		}
 		fi, err := hfs.stat(ctx, root, ent.Name, statOpts{needCompute: false})
 		if err != nil {
 			clog.Warningf(ctx, "failed to stat after invalidate %s: %v", ent.Name, err)
