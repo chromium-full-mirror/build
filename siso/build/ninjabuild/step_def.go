@@ -601,7 +601,8 @@ func (s *StepDef) ExpandedTriggerInputs(ctx context.Context) []path.Path {
 }
 
 // minInputGroupPaths is the minimum size of a phony expansion that
-// ExpandedTriggerInputGroups returns as an input group (var for tests).
+// ExpandedTriggerInputGroups and ExpandedInputGroups return as an input
+// group (var for tests).
 var minInputGroupPaths = 512
 
 // ExpandedTriggerInputGroups is like ExpandedTriggerInputs, but returns the
@@ -612,7 +613,8 @@ func (s *StepDef) ExpandedTriggerInputGroups(ctx context.Context) (own []path.Pa
 	return s.expandTriggerInputs(ctx, minInputGroupPaths)
 }
 
-// noInputGroups as minGroup of expandTriggerInputs disables input groups.
+// noInputGroups as minGroup of expandTriggerInputs and expandedInputs
+// disables input groups.
 const noInputGroups = math.MaxInt
 
 // expandTriggerInputs returns the trigger inputs of the step with phony
@@ -875,6 +877,141 @@ type phonyMemoEntry struct {
 	groupOnce sync.Once
 	// group is the result of phonyGroup.
 	group []path.Path
+
+	expandedOnce sync.Once
+	// expanded is the result of expandedGroupOf.
+	expanded *expandedGroup
+}
+
+// expandedGroup tells how ExpandedInputs treats the paths of a group
+// (phonyGroup).
+type expandedGroup struct {
+	// ok is true if ExpandedInputs keeps the group paths as they are,
+	// except that it drops the paths that don't exist, unless its rule
+	// excludes one of them (StepDef.groupExcluded): no path is a label,
+	// a phony target or the output of an edge, which it would drop or
+	// replace.
+	ok bool
+	// phonyTargets are the sorted targets of the phony edges in the group
+	// (without the group's own target), which replacePhony marks seen,
+	// or nil if there are none.
+	phonyTargets []path.Path
+	// inputDepsPaths are the group paths with input_deps, for which
+	// StepConfig.ExpandInputs adds more paths.
+	inputDepsPaths []path.Path
+	// excluded memoizes, per ExcludeInputPatterns joined by "\x00",
+	// whether a group path matches one of them.
+	excluded sync.Map
+}
+
+// expandedGroupOf returns how ExpandedInputs treats the paths of the
+// group of e, which must have one. It is computed once per edge.
+func (g *globals) expandedGroupOf(ctx context.Context, e *phonyMemoEntry) *expandedGroup {
+	e.expandedOnce.Do(func() {
+		x := &expandedGroup{}
+		e.expanded = x
+		var inputDepsPaths []path.Path
+		for _, p := range e.group {
+			// ":" marks a label in StepConfig.ExpandInputs.
+			if strings.Contains(string(p), ":") || g.phony[string(p)] {
+				return
+			}
+			// ExpandedInputs looks up the node like this, and
+			// replaces or adds to the outputs of edges with rules.
+			if node, ok := g.lookupNodeByTargetPath(ctx, p); ok {
+				if _, ok := node.InEdge(); ok {
+					return
+				}
+			}
+			if _, ok := g.stepConfig.InputDeps[toConfigPath(g.path, p)]; ok {
+				inputDepsPaths = append(inputDepsPaths, p)
+			}
+		}
+		visited := make(map[*ninjautil.Edge]bool)
+		var walk func(e *phonyMemoEntry)
+		walk = func(e *phonyMemoEntry) {
+			if e == nil || visited[e.edge] {
+				return
+			}
+			visited[e.edge] = true
+			for _, sub := range g.phonyExpansionOf(e).subs {
+				x.phonyTargets = append(x.phonyTargets, sub.target)
+				walk(sub.entry)
+			}
+		}
+		walk(e)
+		slices.Sort(x.phonyTargets)
+		x.phonyTargets = slices.Clip(slices.Compact(x.phonyTargets))
+		x.inputDepsPaths = inputDepsPaths
+		x.ok = true
+	})
+	return e.expanded
+}
+
+// groupExcluded reports whether the rule of s excludes a path of the
+// group with paths and x.
+func (s *StepDef) groupExcluded(x *expandedGroup, paths []path.Path) bool {
+	excludes := s.rule.ExcludeInputPatterns
+	if len(excludes) == 0 {
+		return false
+	}
+	key := strings.Join(excludes, "\x00")
+	if v, ok := x.excluded.Load(key); ok {
+		return v.(bool)
+	}
+	ms := excludeMatchers(excludes)
+	excluded := slices.ContainsFunc(paths, func(p path.Path) bool {
+		return slices.ContainsFunc(ms, func(m func(string) bool) bool { return m(string(p)) })
+	})
+	x.excluded.Store(key, excluded)
+	return excluded
+}
+
+// ruleInputIn reports whether an input of the rule of s is one of
+// targets. ExpandedInputs marks the rule inputs seen, so it wouldn't
+// expand such a phony target.
+func (s *StepDef) ruleInputIn(targets []path.Path) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	for _, rp := range s.rule.Inputs {
+		if slices.Contains(targets, path.Path(rp)) {
+			return true
+		}
+	}
+	return false
+}
+
+// usableExpandedGroup returns the expandedGroup of e if
+// ExpandedInputGroups of s can return the group of e: usable allows it
+// (if not nil), and ExpandedInputs would keep its paths as they are
+// (expandedGroupOf, and no exclusion or rule input of s affects them).
+// Otherwise it returns nil.
+func (s *StepDef) usableExpandedGroup(ctx context.Context, e *phonyMemoEntry, usable func(key any) bool) *expandedGroup {
+	if usable != nil && !usable(e.edge) {
+		return nil
+	}
+	x := s.globals.expandedGroupOf(ctx, e)
+	if !x.ok || s.groupExcluded(x, e.group) || s.ruleInputIn(x.phonyTargets) {
+		return nil
+	}
+	return x
+}
+
+// appendExpandedGroup appends the group of e, accepted by
+// usableExpandedGroup with x, to groups, and the paths that ExpandInputs
+// adds for its input_deps to inputs.
+func (s *StepDef) appendExpandedGroup(e *phonyMemoEntry, x *expandedGroup, name path.Path, visited map[*ninjautil.Edge]bool, seen map[path.Path]bool, inputs []path.Path, groups []execute.InputGroup) ([]path.Path, []execute.InputGroup) {
+	// replacePhony would mark the phony edges visited and their targets
+	// seen. Their paths are not marked seen; that only dedups.
+	s.globals.markPhonyVisited(visited, e)
+	for _, t := range x.phonyTargets {
+		seen[t] = true
+	}
+	// ExpandInputs adds the input_deps of these paths.
+	inputs = append(inputs, x.inputDepsPaths...)
+	groups = append(groups, execute.InputGroup{Key: e.edge, Name: string(name), Paths: e.group})
+	return inputs, groups
 }
 
 // mergePhonyExpansion appends the inputs of the non-empty phony edge to
@@ -1163,6 +1300,36 @@ func fixInputs(ctx context.Context, stepDef *StepDef, inputs []path.Path, exclud
 		return inputs
 	}
 	rm := make(map[path.Path]bool)
+	for i, m := range excludeMatchers(excludes) {
+		for _, in := range inputs {
+			if m(string(in)) {
+				rm[in] = true
+				if stepDef.rule.Debug {
+					clog.Infof(ctx, "fix exclude %s by %s", in, excludes[i])
+				}
+			}
+		}
+	}
+	if len(rm) == 0 {
+		return inputs
+	}
+	r := make([]path.Path, 0, len(inputs)-len(rm))
+	for _, in := range inputs {
+		if rm[in] {
+			continue
+		}
+		r = append(r, in)
+	}
+	if stepDef.rule.Debug {
+		clog.Infof(ctx, "fixed inputs=%d excludes=%d -> inputs=%d", len(inputs), len(excludes), len(r))
+	}
+	return r
+}
+
+// excludeMatchers returns the matchers of the exclude_input_patterns
+// excludes, in the same order.
+func excludeMatchers(excludes []string) []func(in string) bool {
+	ms := make([]func(in string) bool, 0, len(excludes))
 	for _, e := range excludes {
 		var m func(in string) bool
 		if !strings.Contains(e, "/") {
@@ -1190,29 +1357,9 @@ func fixInputs(ctx context.Context, stepDef *StepDef, inputs []path.Path, exclud
 				return ok
 			}
 		}
-		for _, in := range inputs {
-			if m(string(in)) {
-				rm[in] = true
-				if stepDef.rule.Debug {
-					clog.Infof(ctx, "fix exclude %s by %s", in, e)
-				}
-			}
-		}
+		ms = append(ms, m)
 	}
-	if len(rm) == 0 {
-		return inputs
-	}
-	r := make([]path.Path, 0, len(inputs)-len(rm))
-	for _, in := range inputs {
-		if rm[in] {
-			continue
-		}
-		r = append(r, in)
-	}
-	if stepDef.rule.Debug {
-		clog.Infof(ctx, "fixed inputs=%d excludes=%d -> inputs=%d", len(inputs), len(excludes), len(r))
-	}
-	return r
+	return ms
 }
 
 // ExpandedCaseSensitives returns expanded filenames if platform is case-sensitive.
@@ -1366,6 +1513,28 @@ func putDedupSet(dedup map[path.Path]bool, n int) {
 func (s *StepDef) ExpandedInputs(ctx context.Context) []path.Path {
 	ctx, span := trace.NewSpan(ctx, "stepdef-expanded-inputs")
 	defer span.Close(nil)
+	inputs, _ := s.expandedInputs(ctx, noInputGroups, nil)
+	return inputs
+}
+
+// ExpandedInputGroups is like ExpandedInputs, but returns the expansions
+// of large phony inputs of source files as input groups, if
+// ExpandedInputs would keep all their paths as they are (see
+// expandedGroupOf). The paths of own and groups together, without the
+// paths that don't exist, are the same set as those of ExpandedInputs.
+// own may also contain group paths. usable, if not nil, tells whether a
+// group with the key may be used; if not, its paths are in own.
+func (s *StepDef) ExpandedInputGroups(ctx context.Context, usable func(key any) bool) (own []path.Path, groups []execute.InputGroup) {
+	ctx, span := trace.NewSpan(ctx, "stepdef-expanded-input-groups")
+	defer span.Close(nil)
+	return s.expandedInputs(ctx, minInputGroupPaths, usable)
+}
+
+// expandedInputs implements ExpandedInputs and ExpandedInputGroups. Like
+// expandTriggerInputs, it returns the phony inputs that phonyGroup
+// accepts (unless minGroup is noInputGroups) as groups if
+// expandedGroupOf and the step's rule allow it.
+func (s *StepDef) expandedInputs(ctx context.Context, minGroup int, usable func(key any) bool) ([]path.Path, []execute.InputGroup) {
 
 	if s.rule.Debug {
 		clog.Infof(ctx, "expanded inputs")
@@ -1436,12 +1605,22 @@ func (s *StepDef) ExpandedInputs(ctx context.Context) []path.Path {
 		}
 		// and need to expand inputs for toolchain input etc.
 	}
+	var groups []execute.InputGroup
 	if len(phonyEdges) > 0 {
 		visited := make(map[*ninjautil.Edge]bool)
 		for _, inEdge := range phonyEdges {
 			// replace phony inputs here before ExpandInput,
 			// since ExpandInputs removes non-exist inputs.
 			p := globals.targetPath(inEdge.Outputs()[0])
+			if minGroup != noInputGroups && !s.rule.Debug && len(inEdge.TriggerInputs()) > 0 && !visited[inEdge] {
+				e := globals.phonyMemoEntry(inEdge)
+				if globals.phonyGroup(e, minGroup) != nil {
+					if x := s.usableExpandedGroup(ctx, e, usable); x != nil {
+						inputs, groups = s.appendExpandedGroup(e, x, p, visited, seen, inputs, groups)
+						continue
+					}
+				}
+			}
 			inputs = replacePhony(ctx, globals, visited, seen, p, inEdge, s.rule.Debug, inputs)
 		}
 	}
@@ -1540,12 +1719,12 @@ func (s *StepDef) ExpandedInputs(ctx context.Context) []path.Path {
 	if changed {
 		result := make([]path.Path, len(newInputsPaths))
 		copy(result, newInputsPaths)
-		return result
+		return result, groups
 	}
 	if s.rule.Debug {
 		clog.Infof(ctx, "expanded inputs -> %d", len(newInputsPaths))
 	}
-	return newInputsPaths
+	return newInputsPaths, groups
 }
 
 // expandPhony appends the inputs of the phony edge to inputs like
