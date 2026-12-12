@@ -1023,7 +1023,7 @@ func (s *StepDef) usableExpandedGroup(ctx context.Context, e *phonyMemoEntry, us
 // appendExpandedGroup appends the group of e, accepted by
 // usableExpandedGroup with x, to groups, and the paths that ExpandInputs
 // adds for its input_deps to inputs.
-func (s *StepDef) appendExpandedGroup(e *phonyMemoEntry, x *expandedGroup, name path.Path, visited map[*ninjautil.Edge]bool, seen map[path.Path]bool, inputs []path.Path, groups []execute.InputGroup) ([]path.Path, []execute.InputGroup) {
+func (s *StepDef) appendExpandedGroup(e *phonyMemoEntry, x *expandedGroup, name path.Path, nested bool, visited map[*ninjautil.Edge]bool, seen map[path.Path]bool, inputs []path.Path, groups []execute.InputGroup) ([]path.Path, []execute.InputGroup) {
 	// replacePhony would mark the phony edges visited and their targets
 	// seen. Their paths are not marked seen; that only dedups.
 	s.globals.markPhonyVisited(visited, e)
@@ -1032,7 +1032,7 @@ func (s *StepDef) appendExpandedGroup(e *phonyMemoEntry, x *expandedGroup, name 
 	}
 	// ExpandInputs adds the input_deps of these paths.
 	inputs = append(inputs, x.inputDepsPaths...)
-	groups = append(groups, execute.InputGroup{Key: e.edge, Name: string(name), Paths: e.group})
+	groups = append(groups, execute.InputGroup{Key: e.edge, Name: string(name), Paths: e.group, Nested: nested})
 	return inputs, groups
 }
 
@@ -1540,12 +1540,13 @@ func (s *StepDef) ExpandedInputs(ctx context.Context) []path.Path {
 }
 
 // ExpandedInputGroups is like ExpandedInputs, but returns the expansions
-// of large phony inputs of source files as input groups, if
-// ExpandedInputs would keep all their paths as they are (see
-// expandedGroupOf). The paths of own and groups together, without the
-// paths that don't exist, are the same set as those of ExpandedInputs.
-// own may also contain group paths. usable, if not nil, tells whether a
-// group with the key may be used; if not, its paths are in own.
+// of large phony inputs of source files, also those nested in other phony
+// inputs, as input groups if ExpandedInputs would keep all their paths as
+// they are (see expandedGroupOf). The paths of own and groups together,
+// without the paths that don't exist, are the same set as those of
+// ExpandedInputs. own may also contain group paths. usable, if not nil,
+// tells whether a group with the key may be used; if not, its paths are
+// in own.
 func (s *StepDef) ExpandedInputGroups(ctx context.Context, usable func(key any) bool) (own []path.Path, groups []execute.InputGroup) {
 	ctx, span := trace.NewSpan(ctx, "stepdef-expanded-input-groups")
 	defer span.Close(nil)
@@ -1554,8 +1555,8 @@ func (s *StepDef) ExpandedInputGroups(ctx context.Context, usable func(key any) 
 
 // expandedInputs implements ExpandedInputs and ExpandedInputGroups. Like
 // expandTriggerInputs, it returns the phony inputs that phonyGroup
-// accepts (unless minGroup is noInputGroups) as groups if
-// expandedGroupOf and the step's rule allow it.
+// accepts, and those nested in other phony inputs (unless minGroup is
+// noInputGroups), as groups if usableExpandedGroup allows it.
 func (s *StepDef) expandedInputs(ctx context.Context, minGroup int, usable func(key any) bool) ([]path.Path, []execute.InputGroup) {
 
 	if s.rule.Debug {
@@ -1638,9 +1639,12 @@ func (s *StepDef) expandedInputs(ctx context.Context, minGroup int, usable func(
 				e := globals.phonyMemoEntry(inEdge)
 				if globals.phonyGroup(e, minGroup) != nil {
 					if x := s.usableExpandedGroup(ctx, e, usable); x != nil {
-						inputs, groups = s.appendExpandedGroup(e, x, p, visited, seen, inputs, groups)
+						inputs, groups = s.appendExpandedGroup(e, x, p, false, visited, seen, inputs, groups)
 						continue
 					}
+				} else if n := globals.nestedGroupsOf(e, minGroup); n != nil && !s.ruleInputIn(n.targets) {
+					inputs, groups = s.appendNestedExpandedGroups(ctx, n, usable, visited, seen, inputs, groups)
+					continue
 				}
 			}
 			inputs = replacePhony(ctx, globals, visited, seen, p, inEdge, s.rule.Debug, inputs)

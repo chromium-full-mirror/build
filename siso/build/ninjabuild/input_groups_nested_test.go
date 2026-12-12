@@ -49,24 +49,66 @@ build obj/g.o: cc ../../src/c.cc ../Default/tc2 | samepath
 build obj/h.o: cc ../../src/c.cc | cc_dedup_implicits_1 cc_dedup_implicits_2
 build cc_dedup_implicits_3: phony tc tcsmall gen/a.h
 build obj/i.o: cc ../../src/c.cc | cc_dedup_implicits_3
+rule ccin
+  command = clang -i $in -o $out
+rule ccin2
+  command = clang -j $in -o $out
+rule ccx
+  command = clang -x $in -o $out
+rule rr
+  command = touch $out
+build obj/r1.o: ccin ../../src/c.cc | cc_dedup_implicits_1
+build obj/r2.o: ccin2 ../../src/c.cc | cc_dedup_implicits_1
+build obj/r3.o: ccx ../../src/c.cc | cc_dedup_implicits_1
+build obj/r.stamp: rr ../../src/r.c cc_dedup_implicits_1 tcsmall
+build obj/k.o: cc ../../src/c.cc | wrap obj/r.stamp
 `
+
+// ccDedupRules are the rules of ccDedupManifest for ExpandedInputGroups.
+var ccDedupRules = []*StepRule{
+	{Name: "cc", ActionName: "^cc$"},
+	// the rule input is the target of a phony edge in tc.
+	{Name: "ccin", ActionName: "^ccin$", Inputs: []string{"out/Default/tcsmall"}},
+	// the rule input is tc.
+	{Name: "ccin2", ActionName: "^ccin2$", Inputs: []string{"out/Default/tc"}},
+	// excludes a path of tc.
+	{Name: "ccx", ActionName: "^ccx$", ExcludeInputPatterns: []string{"*.so"}},
+	// replaces obj/r.stamp with its inputs, among them phony targets
+	// in the expansion of wrap.
+	{Name: "rr", ActionName: "^rr$", Replace: true},
+}
+
+// ccDedupInputDeps has input_deps for a path of tc.
+var ccDedupInputDeps = map[string][]string{"tc/bin/clang": {"src/dep.so"}}
 
 var ccDedupFiles = []string{
 	"src/a.in", "src/b.in", "src/a.cc", "src/b.cc", "src/c.cc", "src/x.h",
+	"src/r.c", "src/dep.so", "out/Default/obj/r.stamp",
 	"tc/bin/clang", "tc/lib/x.so", "tc/include/d.h", "tc/include/sub/e.h",
 	"tc2/a.h", "tc2/b.h",
 	"out/Default/gen/a.h", "out/Default/gen/b.h",
 	// the empty phony target exists as a file.
 	"out/Default/empty",
+	// files at phony targets, which ExpandedInputs doesn't add once
+	// it saw them.
+	"out/Default/cc_dedup_implicits_1", "out/Default/tcsmall",
 }
 
 // ccDedupTCPaths are the paths of the toolchain phony tc.
 var ccDedupTCPaths = []path.Path{"tc/bin/clang", "tc/lib/x.so", "tc/include/d.h", "tc/include/sub/e.h"}
 
-// nestedGroupsStep is the result of checkTriggerGroups for a step.
+// nestedGroupsStep is the result of checkTriggerGroups and
+// checkExpandedGroups for a step.
 type nestedGroupsStep struct {
-	own    []path.Path
-	groups []execute.InputGroup
+	own     []path.Path
+	groups  []execute.InputGroup
+	spliced bool
+}
+
+func rejectEdge(name string) func(any) bool {
+	return func(key any) bool {
+		return key.(*ninjautil.Edge).Outputs()[0].Path() != name
+	}
 }
 
 // names returns the names of the groups, with "+nested" for nested ones.
@@ -108,7 +150,7 @@ func checkTriggerGroups(t *testing.T, eg *expandedGroupsGraph, gc *execute.Input
 		//goanalyzer:ignore rawstring failure message format
 		t.Fatalf("%s: lookup key digest with groups %s; want flat %s\nown %q\ngroups %v\nflat %q", out, gotDigest, wantDigest, own, groups, flat)
 	}
-	return nestedGroupsStep{own: own, groups: groups}
+	return nestedGroupsStep{own: own, groups: groups, spliced: len(c.GroupSplice().Groups) > 0}
 }
 
 // TestExpandedTriggerInputGroups_nested checks that the two-phase cache
@@ -278,8 +320,11 @@ func TestExpandedTriggerInputGroups_nestedConcurrent(t *testing.T) {
 // returns a manifest with steps "t<i>" that use phony edges of sources in
 // a few dirs (groups), wrappers of generated files, sources and other
 // phony edges, empty phony edges and nodes with the target path of other
-// nodes, also as order-only inputs. Some files don't exist.
-func randomNestedManifest(t *testing.T, rnd *rand.Rand, dir string, nsteps int) string {
+// nodes, also as order-only inputs. Some files don't exist. It also
+// returns rules for the steps: with a phony target or a group path as
+// rule input, with an exclusion, and a replace rule for the generated
+// files.
+func randomNestedManifest(t *testing.T, rnd *rand.Rand, dir string, nsteps int) (string, []*StepRule) {
 	t.Helper()
 	write := func(f string) {
 		writeTestFile(t, dir, f, f)
@@ -296,8 +341,14 @@ func randomNestedManifest(t *testing.T, rnd *rand.Rand, dir string, nsteps int) 
 		}
 	}
 	var b strings.Builder
-	b.WriteString(`rule r
-  command = x
+	b.WriteString(`rule r0
+  command = x0
+rule r1
+  command = x1
+rule r2
+  command = x2
+rule r3
+  command = x3
 rule gen
   command = gen $out
 `)
@@ -397,9 +448,16 @@ rule gen
 		if rnd.Intn(2) == 0 {
 			oo = " || " + ref()
 		}
-		fmt.Fprintf(&b, "build t%d: r %s | %s%s\n", i, src(), strings.Join(ins, " "), oo)
+		fmt.Fprintf(&b, "build t%d: r%d %s | %s%s\n", i, rnd.Intn(4), src(), strings.Join(ins, " "), oo)
 	}
-	return b.String()
+	rules := []*StepRule{
+		{Name: "r0", ActionName: "^r0$"},
+		{Name: "r1", ActionName: "^r1$", Inputs: []string{"out/Default/" + phony(rnd.Intn(nphony))}},
+		{Name: "r2", ActionName: "^r2$", ExcludeInputPatterns: []string{"*f1.h"}},
+		{Name: "r3", ActionName: "^r3$", Inputs: []string{srcs[rnd.Intn(len(srcs))]}},
+		{Name: "gen", ActionName: "^gen$", Replace: true},
+	}
+	return b.String(), rules
 }
 
 // nestedGroupsSeeds returns the number of seeds of the random nested
@@ -416,35 +474,55 @@ func nestedGroupsSeeds(t *testing.T) int64 {
 	return seeds
 }
 
-// TestExpandedTriggerInputGroups_nestedRandom checks on random graphs, with
-// the steps expanded in random order on one graph, that the paths of the
-// own inputs and groups of ExpandedTriggerInputGroups are those of
-// ExpandedTriggerInputs, and the lookup keys are the same.
-func TestExpandedTriggerInputGroups_nestedRandom(t *testing.T) {
+func runNestedRandomTest(t *testing.T, expanded bool) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("uses posix paths")
 	}
 	setMinInputGroupPaths(t, 2)
-	var nested, steps int
+	var nested, spliced, steps int
 	for seed := int64(1); seed <= nestedGroupsSeeds(t); seed++ {
 		ok := t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
 			rnd := rand.New(rand.NewSource(seed))
 			// removed when the seed is done.
 			dir := t.TempDir()
 			const nsteps = 30
-			manifest := randomNestedManifest(t, rnd, dir, nsteps)
-			eg := newExpandedGroupsGraphIn(t, dir, manifest, nil, nil)
+			manifest, rules := randomNestedManifest(t, rnd, dir, nsteps)
+			var eg *expandedGroupsGraph
+			var usable func(any) bool
+			if expanded {
+				eg = newExpandedGroupsGraphIn(t, dir, manifest, rules, map[string][]string{"tc/x/f0.h": {"hd/f5.h"}})
+				for i := range 6 {
+					// sets the edge rules of the generated files, as the
+					// build would.
+					eg.stepDef(t, fmt.Sprintf("gen/g%d.h", i))
+				}
+				usable = rejectEdge(fmt.Sprintf("ph%d", rnd.Intn(24)))
+			} else {
+				eg = newExpandedGroupsGraphIn(t, dir, manifest, nil, nil)
+			}
 			gc := execute.NewInputGroupCache("out/Default")
 			for _, i := range rnd.Perm(nsteps) {
 				out := fmt.Sprintf("t%d", i)
 				ok := t.Run(out, func(t *testing.T) {
-					r := checkTriggerGroups(t, eg, gc, out)
+					var r nestedGroupsStep
+					if expanded {
+						r = checkExpandedGroups(t, eg, gc, out, usable)
+					} else {
+						r = checkTriggerGroups(t, eg, gc, out)
+					}
 					steps++
 					if slices.ContainsFunc(r.groups, func(g execute.InputGroup) bool { return g.Nested }) {
 						nested++
 					}
+					if r.spliced {
+						spliced++
+					}
 				})
 				if !ok {
+					if expanded {
+						t.Fatalf("manifest:\n%s\nrules %+v", manifest, rules)
+					}
 					t.Fatalf("manifest:\n%s", manifest)
 				}
 			}
@@ -453,10 +531,21 @@ func TestExpandedTriggerInputGroups_nestedRandom(t *testing.T) {
 			break
 		}
 	}
-	t.Logf("%d steps, %d with nested groups", steps, nested)
+	t.Logf("%d steps, %d with nested groups, %d spliced", steps, nested, spliced)
 	if !t.Failed() && nested < steps/10 {
 		t.Errorf("%d of %d steps with nested groups; want >= 10%%", nested, steps)
 	}
+	if !t.Failed() && spliced == 0 {
+		t.Errorf("0 of %d steps spliced; want > 0", steps)
+	}
+}
+
+// TestExpandedTriggerInputGroups_nestedRandom checks on random graphs, with
+// the steps expanded in random order on one graph, that the paths of the
+// own inputs and groups of ExpandedTriggerInputGroups are those of
+// ExpandedTriggerInputs, and the lookup keys are the same.
+func TestExpandedTriggerInputGroups_nestedRandom(t *testing.T) {
+	runNestedRandomTest(t, false)
 }
 
 // BenchmarkExpandedTriggerInputGroups_nested compares ExpandedTriggerInputs
@@ -504,4 +593,277 @@ rule gen
 			}
 		}
 	})
+}
+
+// checkExpandedGroups checks that the paths of the own inputs and groups
+// of ExpandedInputGroups of the step are the same set as ExpandedInputs,
+// without those that don't exist, and that DigestWithInputGroups, if it
+// splices, gives the flat action digest.
+func checkExpandedGroups(t *testing.T, eg *expandedGroupsGraph, gc *execute.InputGroupCache, out string, usable func(key any) bool) nestedGroupsStep {
+	t.Helper()
+	ctx := t.Context()
+	s := eg.stepDef(t, out)
+	flat := s.ExpandedInputs(ctx)
+	own, groups := s.ExpandedInputGroups(ctx, usable)
+	// Both may have paths that don't exist, e.g. from replace rules,
+	// and the group paths aren't marked seen for them.
+	assertSamePathSet(t, out, flat, own, groups, eg.dir)
+	if len(groups) == 0 {
+		return nestedGroupsStep{own: own}
+	}
+	fc := eg.newCmd(ctx, s, out, false)
+	fc.Inputs = flat
+	wantDigest, err := fc.Digest(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := eg.newCmd(ctx, s, out, false)
+	c.Inputs, c.InputGroups, c.InputGroupCache = own, groups, gc
+	gotDigest, ok, err := c.DigestWithInputGroups(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok && gotDigest != wantDigest {
+		//goanalyzer:ignore rawstring failure message format
+		t.Fatalf("%s: action digest with groups %s; want flat %s\nown %q\ngroups %v\nflat %q", out, gotDigest, wantDigest, own, groups, flat)
+	}
+	return nestedGroupsStep{own: own, groups: groups, spliced: ok}
+}
+
+// TestExpandedInputGroups_nested checks that the action digests of remote
+// cache lookups use the groups in phony inputs that aren't groups
+// themselves, with the per-group checks of ExpandedInputGroups, and give
+// the flat digest.
+func TestExpandedInputGroups_nested(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses posix paths")
+	}
+	setMinInputGroupPaths(t, 2)
+	eg := newExpandedGroupsGraph(t, ccDedupManifest, ccDedupFiles, ccDedupRules, ccDedupInputDeps)
+	// sets the edge rule of obj/r.stamp, as the build would.
+	eg.stepDef(t, "obj/r.stamp")
+	gc := execute.NewInputGroupCache("out/Default")
+	for _, tc := range []struct {
+		name   string
+		out    string
+		usable func(key any) bool
+		groups []string
+	}{
+		{out: "obj/a.o", groups: []string{"out/Default/tc+nested"}},
+		{out: "obj/b.o", groups: []string{"out/Default/tc+nested"}},
+		{out: "obj/c.o", groups: []string{"out/Default/tc"}},
+		{out: "obj/d.o", groups: []string{"out/Default/tc+nested"}},
+		{out: "obj/e.o", groups: []string{"out/Default/tc+nested"}},
+		{out: "obj/f.o", groups: []string{"out/Default/tc+nested"}},
+		{out: "obj/g.o"},
+		{out: "obj/h.o", groups: []string{"out/Default/tc+nested"}},
+		{out: "obj/i.o", groups: []string{"out/Default/tc+nested"}},
+		// tc is expanded as ExpandedInputs would.
+		{out: "obj/r1.o"},
+		// ExpandedInputs doesn't expand tc.
+		{out: "obj/r2.o"},
+		{out: "obj/r3.o"},
+		{name: "a.o_unusable", out: "obj/a.o", usable: rejectEdge("tc")},
+		// replacing obj/r.stamp doesn't add the phony targets in the
+		// expansion of wrap.
+		{out: "obj/k.o", groups: []string{"out/Default/tc+nested"}},
+	} {
+		name := tc.name
+		if name == "" {
+			name = tc.out
+		}
+		t.Run(name, func(t *testing.T) {
+			r := checkExpandedGroups(t, eg, gc, tc.out, tc.usable)
+			if diff := cmp.Diff(tc.groups, r.names()); diff != "" {
+				t.Errorf("groups (-want +got):\n%s", diff)
+			}
+			if len(r.groups) > 0 {
+				for _, p := range ccDedupTCPaths {
+					// ExpandInputs adds the input_deps of
+					// tc/bin/clang in own.
+					if p != "tc/bin/clang" && slices.Contains(r.own, p) {
+						t.Errorf("own %q has group path %s", r.own, p)
+					}
+				}
+				if !slices.Contains(r.own, "src/dep.so") {
+					t.Errorf("own %q doesn't have the input_deps of tc/bin/clang", r.own)
+				}
+			}
+		})
+	}
+	if st := gc.ActionStats(); st.Fallbacks != 0 || st.Spliced != 9 {
+		t.Errorf("stats %+v; want 9 spliced", st)
+	}
+}
+
+// TestExpandedInputGroups_nestedOverlapWithDirect checks the sAbiDump shape
+// where a step has a direct outer group and a wrapper phony holding a nested
+// group whose dir lies inside the outer group's dir (both subset and
+// non-subset overlap). Both splice with zero fallbacks and match the flat
+// action digest.
+func TestExpandedInputGroups_nestedOverlapWithDirect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses posix paths")
+	}
+	setMinInputGroupPaths(t, 2)
+	const manifest = `rule cc
+  command = clang -c $in -o $out
+rule gen
+  command = gen $out
+build gen/a.h: gen ../../src/a.in
+build gen/b.h: gen ../../src/b.in
+build tc: phony ../../tc/bin/clang ../../tc/lib/x.so ../../tc/include/c++/v1/vector ../../tc/include/c++/v1/string
+build libcxx_sub: phony ../../tc/include/c++/v1/vector ../../tc/include/c++/v1/string
+build libcxx_extra: phony ../../tc/include/c++/v1/vector ../../tc/include/c++/v1/extra.h
+build wrap_sub: phony gen/a.h libcxx_sub
+build wrap_extra: phony gen/b.h libcxx_extra
+build obj/sub.sdump: cc ../../src/a.cc | tc wrap_sub
+build obj/extra.sdump: cc ../../src/b.cc | tc wrap_extra
+`
+	files := []string{
+		"src/a.in", "src/b.in", "src/a.cc", "src/b.cc",
+		"out/Default/gen/a.h", "out/Default/gen/b.h",
+		"tc/bin/clang", "tc/lib/x.so",
+		"tc/include/c++/v1/vector", "tc/include/c++/v1/string", "tc/include/c++/v1/extra.h",
+	}
+	rules := []*StepRule{{Name: "cc", ActionName: "^cc$"}}
+	eg := newExpandedGroupsGraph(t, manifest, files, rules, nil)
+	gc := execute.NewInputGroupCache("out/Default")
+	for _, tc := range []struct {
+		out    string
+		groups []string
+	}{
+		{out: "obj/sub.sdump", groups: []string{"out/Default/tc", "out/Default/libcxx_sub+nested"}},
+		{out: "obj/extra.sdump", groups: []string{"out/Default/tc", "out/Default/libcxx_extra+nested"}},
+	} {
+		t.Run(tc.out, func(t *testing.T) {
+			r := checkExpandedGroups(t, eg, gc, tc.out, nil)
+			if diff := cmp.Diff(tc.groups, r.names()); diff != "" {
+				t.Errorf("groups (-want +got):\n%s", diff)
+			}
+		})
+	}
+	if st := gc.ActionStats(); st.Fallbacks != 0 || st.Spliced != 2 {
+		t.Errorf("stats %+v; want 2 spliced, 0 fallbacks", st)
+	}
+}
+
+// TestExpandedInputGroups_nestedShadowed checks a wrapper with a nested
+// group G1 and a phony S that is also in G1: if the step can't use G1,
+// and ExpandedInputs doesn't reach S through G1 (here because P, between
+// them, is an input of the step, or of its rule), S is expanded where the
+// wrapper has it.
+func TestExpandedInputGroups_nestedShadowed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses posix paths")
+	}
+	setMinInputGroupPaths(t, 4)
+	const manifest = `rule cc
+  command = clang -c $in -o $out
+rule ccx
+  command = clang -c $in -o $out
+rule ccin
+  command = clang -c $in -o $out
+rule ccin2
+  command = clang -c $in -o $out
+rule gen
+  command = gen $out
+build gen/x.h: gen ../../src/x.in
+build S: phony ../../tc/a1.h ../../tc/a2.h
+build P: phony S ../../tc/p.h
+build G1: phony P ../../tc/b.h
+build G2: phony ../../hd/h1.h ../../hd/h2.h ../../hd/h3.h ../../hd/h4.h
+build W: phony gen/x.h G1 S
+build W2: phony gen/x.h G1 S G2
+build s1 s2: phony ../../tc/m1.h ../../tc/m2.h
+build G3: phony s1 ../../tc/m3.h ../../tc/m4.h
+build W3: phony gen/x.h G3 s2
+build obj/usable.o: cc ../../src/c.cc | W P
+build obj/exclude.o: ccx ../../src/c.cc | W P
+build obj/digest.o: ccx ../../src/c.cc | W2 P
+build obj/digest_rule.o: ccin ../../src/c.cc | W2
+build obj/rule.o: ccin ../../src/c.cc | W
+build obj/multi.o: ccin2 ../../src/c.cc | W3
+`
+	files := []string{
+		"src/x.in", "src/c.cc", "out/Default/gen/x.h",
+		"tc/a1.h", "tc/a2.h", "tc/p.h", "tc/b.h", "tc/m1.h", "tc/m2.h", "tc/m3.h", "tc/m4.h",
+		"hd/h1.h", "hd/h2.h", "hd/h3.h", "hd/h4.h",
+	}
+	rules := []*StepRule{
+		{Name: "cc", ActionName: "^cc$"},
+		{Name: "ccx", ActionName: "^ccx$", ExcludeInputPatterns: []string{"*p.h"}},
+		{Name: "ccin", ActionName: "^ccin$", Inputs: []string{"out/Default/P"}},
+		{Name: "ccin2", ActionName: "^ccin2$", Inputs: []string{"out/Default/s1"}},
+	}
+	eg := newExpandedGroupsGraph(t, manifest, files, rules, nil)
+	gc := execute.NewInputGroupCache("out/Default")
+	for _, tc := range []struct {
+		out    string
+		usable func(key any) bool
+		groups []string
+	}{
+		{out: "obj/usable.o", usable: rejectEdge("G1")},
+		{out: "obj/exclude.o"},
+		{out: "obj/digest.o", groups: []string{"out/Default/G2+nested"}},
+		{out: "obj/digest_rule.o", groups: []string{"out/Default/G2+nested"}},
+		{out: "obj/rule.o"},
+		{out: "obj/multi.o"},
+	} {
+		t.Run(tc.out, func(t *testing.T) {
+			r := checkExpandedGroups(t, eg, gc, tc.out, tc.usable)
+			if diff := cmp.Diff(tc.groups, r.names()); diff != "" {
+				t.Errorf("groups (-want +got):\n%s", diff)
+			}
+		})
+	}
+	if st := gc.ActionStats(); st.Fallbacks != 0 || st.Spliced != 2 {
+		t.Errorf("stats %+v; want 2 spliced, 0 fallbacks", st)
+	}
+}
+
+// TestExpandedInputGroups_nestedMultiOutputEmpty checks a wrapper with an
+// empty phony of two outputs, one of which the step also has: replacePhony
+// stats the output through which it first reaches the phony, which
+// depends on the step's other inputs, so the wrapper is expanded as
+// before.
+func TestExpandedInputGroups_nestedMultiOutputEmpty(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses posix paths")
+	}
+	setMinInputGroupPaths(t, 4)
+	const manifest = `rule cc
+  command = clang -c $in -o $out
+build tc: phony ../../tc/a.h ../../tc/b.h ../../tc/c.h ../../tc/d.h
+build e1 e2: phony
+build f1 f2: phony
+build g1 g2: phony
+build P: phony g1
+build W1: phony tc e1 e2
+build W2: phony tc f2
+build W3: phony tc P g2
+build obj/1.o: cc ../../src/c.cc | W1 e1
+build obj/2.o: cc ../../src/c.cc | W2 f2
+build obj/3.o: cc ../../src/c.cc | W3 P
+`
+	files := []string{
+		"src/c.cc", "tc/a.h", "tc/b.h", "tc/c.h", "tc/d.h",
+		// only e2 and f1 exist, and both g1 and g2.
+		"out/Default/e2", "out/Default/f1", "out/Default/g1", "out/Default/g2",
+	}
+	rules := []*StepRule{{Name: "cc", ActionName: "^cc$"}}
+	eg := newExpandedGroupsGraph(t, manifest, files, rules, nil)
+	gc := execute.NewInputGroupCache("out/Default")
+	for _, out := range []string{"obj/1.o", "obj/2.o", "obj/3.o"} {
+		t.Run(out, func(t *testing.T) {
+			checkExpandedGroups(t, eg, gc, out, nil)
+		})
+	}
+}
+
+// TestExpandedInputGroups_nestedRandom is TestExpandedTriggerInputGroups_nestedRandom
+// for ExpandedInputGroups, with the rules of randomNestedManifest and a
+// usable that rejects one phony edge per graph.
+func TestExpandedInputGroups_nestedRandom(t *testing.T) {
+	runNestedRandomTest(t, true)
 }

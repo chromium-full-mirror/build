@@ -26,12 +26,19 @@ type nestedGroups struct {
 	// edges are the other non-empty phony edges in the expansion, with
 	// the edge itself.
 	edges []*ninjautil.Edge
-	// targets are the targets of the phony edges in the expansion
-	// that are not in groups, and those of groups.
+	// targets are the targets of the non-shadowed phony edges in the
+	// expansion that are not in groups, and those of groups.
 	targets []path.Path
 	// empties are the empty phony edges in the expansion, whose targets
 	// replacePhony appends if they exist.
 	empties []phonySub
+	// shadowed are the phony edges in the expansion that are in an
+	// earlier group or reached through another of their targets before.
+	// replacePhony would only mark their targets seen, unless the step
+	// doesn't use the group and a step input stops replacePhony from
+	// reaching them in the group: e.g. W: G1 S with G1 -> P -> S, for a
+	// step with inputs W and P that can't use G1.
+	shadowed []phonySub
 	// paths are the leaves of edges in replacePhony order, without
 	// duplicates.
 	paths []path.Path
@@ -51,7 +58,7 @@ func (g *globals) nestedGroupsOf(e *phonyMemoEntry, minGroup int) *nestedGroups 
 			return
 		}
 		// bound the memo like the group path lists.
-		size := int64(len(n.paths) + len(n.targets) + len(n.edges))
+		size := int64(len(n.paths) + len(n.targets) + len(n.edges) + len(n.shadowed))
 		if !takeGroupBudget(&g.nestedPaths, size) {
 			return
 		}
@@ -59,6 +66,7 @@ func (g *globals) nestedGroupsOf(e *phonyMemoEntry, minGroup int) *nestedGroups 
 		n.edges = slices.Clip(n.edges)
 		n.targets = slices.Clip(n.targets)
 		n.empties = slices.Clip(n.empties)
+		n.shadowed = slices.Clip(n.shadowed)
 		n.paths = slices.Clip(n.paths)
 		e.nested = n
 	})
@@ -92,11 +100,11 @@ func (g *globals) collectNested(e *phonyMemoEntry, minGroup int, visited map[*ni
 			continue
 		}
 		seen[sub.target] = true
-		n.targets = append(n.targets, sub.target)
 		if visited[sub.edge] {
-			// in a group.
+			n.shadowed = append(n.shadowed, sub)
 			continue
 		}
+		n.targets = append(n.targets, sub.target)
 		switch {
 		case sub.entry == nil:
 			if len(sub.edge.Outputs()) > 1 {
@@ -133,7 +141,9 @@ func (g *globals) appendNestedGroups(ctx context.Context, n *nestedGroups, visit
 
 // appendNestedRest appends the paths of n not in seen and the empty phony
 // targets of n that exist and are not visited yet to inputs. It marks the
-// edges of n visited and its phony targets seen, as replacePhony would.
+// edges of n visited and its phony targets seen, as replacePhony would,
+// and expands the shadowed edges of n whose targets are not seen yet
+// with replacePhony, which only marks them seen if they are visited.
 // With its groups, the paths of inputs and groups together are then the
 // same set as with replacePhony, since visited edges are already expanded
 // or in groups, and seen paths in inputs, or the targets of such edges.
@@ -148,5 +158,41 @@ func (g *globals) appendNestedRest(ctx context.Context, n *nestedGroups, visited
 	for _, sub := range n.empties {
 		inputs = replacePhony(ctx, g, visited, seen, sub.target, sub.edge, false, inputs)
 	}
+	for _, sub := range n.shadowed {
+		if seen[sub.target] {
+			continue
+		}
+		seen[sub.target] = true
+		if !visited[sub.edge] {
+			inputs = expandPhony(ctx, g, visited, seen, sub.target, sub.edge, false, inputs)
+		}
+	}
 	return inputs
+}
+
+// appendNestedExpandedGroups is appendNestedGroups for ExpandedInputGroups,
+// with the checks of usableExpandedGroup per group. It expands the groups
+// that s can't use with replacePhony, as ExpandedInputs would.
+func (s *StepDef) appendNestedExpandedGroups(ctx context.Context, n *nestedGroups, usable func(key any) bool, visited map[*ninjautil.Edge]bool, seen map[path.Path]bool, inputs []path.Path, groups []execute.InputGroup) ([]path.Path, []execute.InputGroup) {
+	var flat []phonySub
+	for _, sub := range n.groups {
+		if visited[sub.edge] {
+			continue
+		}
+		x := s.usableExpandedGroup(ctx, sub.entry, usable)
+		if x == nil {
+			flat = append(flat, sub)
+			continue
+		}
+		inputs, groups = s.appendExpandedGroup(sub.entry, x, sub.target, true, visited, seen, inputs, groups)
+	}
+	// Expand rejected groups as replacePhony would. If it doesn't reach
+	// a sub-phony in such a group, because a step input is a phony
+	// between them, appendNestedRest expands the sub-phony if the
+	// wrapper has it too (shadowed).
+	for _, sub := range flat {
+		inputs = expandPhony(ctx, s.globals, visited, seen, sub.target, sub.edge, false, inputs)
+	}
+	inputs = s.globals.appendNestedRest(ctx, n, visited, seen, inputs)
+	return inputs, groups
 }
