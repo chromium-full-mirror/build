@@ -6,6 +6,7 @@ package hashfs
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/base64"
@@ -17,6 +18,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -24,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	log "github.com/golang/glog"
@@ -451,14 +454,28 @@ type entryState struct {
 	ftype string // valid if "dir","symlink" or "file"
 	e     entry  // file entry data
 
-	mtimeOnly     bool // if file has no digest (e.g. statted, but not read).
-	prevGenerated bool // if file is generated output of build step.
-	tainted       bool // if file is generated, but modified locally.
+	kind          uint8 // pb.Entry_Kind (0..3)
+	mtimeOnly     bool  // if file has no digest (e.g. statted, but not read).
+	prevGenerated bool  // if file is generated output of build step.
+	tainted       bool  // if file is generated, but modified locally.
+	replaceStale  bool  // canReplaceStaleLocal already checked outputLocal == false.
+	deferRemove   bool  // stale on-disk dir removal deferred until children are removed.
+}
+
+type dirByDepth struct {
+	depth int
+	idx   int
 }
 
 // initialEntryStates initializes file entries from *pb.State and local disk.
 type initialEntryStates struct {
-	alloc []entryState
+	alloc               []entryState
+	dirsByDepth         []dirByDepth
+	hasBlockedDirs      atomic.Bool
+	blockedDirsMu       sync.RWMutex
+	blockedDirs         map[string]struct{}
+	maxBlockedDirLen    int
+	hasDeferredRemovals atomic.Bool
 
 	missingDigests []string // missing digests in *pb.State
 	missingOutputs []string // missing outputs in *pb.State
@@ -482,62 +499,533 @@ type initialEntryStates struct {
 	dirty atomic.Bool
 }
 
+func isDriveLetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func splitTwoSegmentRootState(name string, prefixLen int) (vol, tail string, ok bool) {
+	if len(name) <= prefixLen || name[prefixLen] == '/' {
+		return "", "", false
+	}
+	seg1, after1, hasSeg2 := strings.Cut(name[prefixLen:], "/")
+	if seg1 == "" || seg1 == "." || seg1 == ".." || !hasSeg2 {
+		return "", "", false
+	}
+	seg2, _, _ := strings.Cut(after1, "/")
+	if seg2 == "" || seg2 == "." || seg2 == ".." {
+		return "", "", false
+	}
+	volEnd := prefixLen + len(seg1) + 1 + len(seg2)
+	return name[:volEnd], name[volEnd:], true
+}
+
+func splitStateRootWindows(name string) (vol, tail string, isDrive, ok bool) {
+	if len(name) >= 2 && isDriveLetter(name[0]) && name[1] == ':' {
+		return name[:2], name[2:], true, true
+	}
+	if strings.HasPrefix(name, "//?/") || strings.HasPrefix(name, "//./") {
+		rest := name[4:]
+		if len(rest) >= 2 && isDriveLetter(rest[0]) && rest[1] == ':' {
+			return name[:6], name[6:], true, true
+		}
+		if len(rest) >= 4 && strings.EqualFold(rest[:4], "UNC/") {
+			vol, tail, ok := splitTwoSegmentRootState(name, 8)
+			return vol, tail, false, ok
+		}
+		return "", "", false, false
+	}
+	if strings.HasPrefix(name, "//") {
+		vol, tail, ok := splitTwoSegmentRootState(name, 2)
+		return vol, tail, false, ok
+	}
+	return "", "", false, false
+}
+
+func needsCleanStateName(name, goos string) bool {
+	n := len(name)
+	if n == 0 {
+		return false
+	}
+	rest := name
+	if goos == "windows" {
+		if strings.HasPrefix(name, "//") {
+			if n == 2 || name[2] == '/' || name[2] == '?' || name[2] == '.' {
+				return true
+			}
+			rest = name[2:]
+		} else if n >= 3 && isDriveLetter(name[0]) && name[1] == ':' && name[2] == '.' {
+			return true
+		}
+	}
+	if len(rest) > 1 && rest[len(rest)-1] == '/' {
+		if goos != "windows" || n != 3 || name[1] != ':' || !isDriveLetter(name[0]) {
+			return true
+		}
+	}
+	if name[0] == '.' && (n == 1 || name[1] == '/' || (name[1] == '.' && (n == 2 || name[2] == '/'))) {
+		return true
+	}
+	if goos == "windows" && strings.IndexByte(rest, '\\') >= 0 {
+		return true
+	}
+	if strings.Contains(rest, "//") {
+		return true
+	}
+	for s := rest; ; {
+		i := strings.Index(s, "/.")
+		if i < 0 {
+			return false
+		}
+		after := s[i+2:]
+		if after == "" || after[0] == '/' || (after[0] == '.' && (len(after) == 1 || after[1] == '/')) {
+			return true
+		}
+		s = after
+	}
+}
+
+func cleanStateNameForOS(name, goos string) string {
+	if !needsCleanStateName(name, goos) {
+		return name
+	}
+	if goos == "windows" {
+		if !strings.HasPrefix(name, `\\`) {
+			name = strings.TrimPrefix(name, `\`)
+		}
+		if strings.IndexByte(name, '\\') >= 0 {
+			name = strings.ReplaceAll(name, `\`, "/")
+		}
+	} else {
+		name = filepath.ToSlash(name)
+	}
+	if name == "" {
+		return ""
+	}
+	if goos != "windows" {
+		return stdpath.Clean(name)
+	}
+	if vol, tail, isDrive, ok := splitStateRootWindows(name); ok {
+		if tail == "" {
+			return name
+		}
+		cleaned := stdpath.Clean(tail)
+		if !isDrive && cleaned == "/" {
+			return vol
+		}
+		if cleaned == tail {
+			return name
+		}
+		return vol + cleaned
+	}
+	return stdpath.Clean(name)
+}
+
+func parentStateDir(name, goos string) (string, bool) {
+	if goos == "windows" {
+		if vol, tail, isDrive, ok := splitStateRootWindows(name); ok {
+			if tail == "" || tail == "/" {
+				return "", false
+			}
+			i := strings.LastIndexByte(name, '/')
+			if i <= len(vol) {
+				if isDrive && i == len(vol) {
+					return name[:len(vol)+1], true
+				}
+				return vol, true
+			}
+			return name[:i], true
+		}
+	}
+	i := strings.LastIndexByte(name, '/')
+	if i < 0 {
+		return "", false
+	}
+	if i == 0 {
+		if name == "/" {
+			return "", false
+		}
+		return "/", true
+	}
+	return name[:i], true
+}
+
+func pathDepth(name string) int {
+	return strings.Count(strings.TrimSuffix(name, "/"), "/")
+}
+
+func isDirNotEmptyErr(err error) bool {
+	if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		const errorDirNotEmpty = syscall.Errno(145)
+		return errors.Is(err, errorDirNotEmpty)
+	}
+	return false
+}
+
+func blockedDirKey(name, goos string) string {
+	if goos == "windows" {
+		return strings.ToUpper(name)
+	}
+	return name
+}
+
+func (ies *initialEntryStates) blockDir(name string) {
+	ies.blockDirForOS(name, runtime.GOOS)
+}
+
+func (ies *initialEntryStates) blockDirForOS(name, goos string) {
+	key := blockedDirKey(name, goos)
+	ies.blockedDirsMu.Lock()
+	if ies.blockedDirs == nil {
+		ies.blockedDirs = make(map[string]struct{})
+	}
+	ies.blockedDirs[key] = struct{}{}
+	if len(key) > ies.maxBlockedDirLen {
+		ies.maxBlockedDirLen = len(key)
+	}
+	ies.blockedDirsMu.Unlock()
+	ies.hasBlockedDirs.Store(true)
+}
+
+func hasBlockedAncestorInMap(blocked map[string]struct{}, maxLen int, name, goos string) bool {
+	if len(blocked) == 0 || maxLen == 0 {
+		return false
+	}
+	key := blockedDirKey(name, goos)
+	limit := min(len(key), maxLen+1)
+	for i := strings.LastIndexByte(key[:limit], '/'); i >= 0; i = strings.LastIndexByte(key[:i], '/') {
+		var prefix string
+		switch {
+		case i == 0:
+			prefix = "/"
+		case goos == "windows" && i == 2 && key[1] == ':' && isDriveLetter(key[0]):
+			prefix = key[:3]
+		default:
+			prefix = key[:i]
+		}
+		if prefix != key {
+			if _, ok := blocked[prefix]; ok {
+				return true
+			}
+		}
+		if i == 0 {
+			break
+		}
+	}
+	return false
+}
+
+func (ies *initialEntryStates) hasBlockedAncestor(name string) bool {
+	if !ies.hasBlockedDirs.Load() {
+		return false
+	}
+	ies.blockedDirsMu.RLock()
+	defer ies.blockedDirsMu.RUnlock()
+	return hasBlockedAncestorInMap(ies.blockedDirs, ies.maxBlockedDirLen, name, runtime.GOOS)
+}
+
 // prepare prepares alloc/missingDigests/missingOutputs from state.
 func (ies *initialEntryStates) prepare(ctx context.Context, state *pb.State) {
+	ies.prepareForOS(ctx, state, runtime.GOOS)
+}
+
+func advanceNonDirStack(stack *[]string, name string, onBlock func(string)) {
+	st := *stack
+	for len(st) > 0 {
+		p := st[len(st)-1]
+		if p == "/" {
+			if len(name) > 1 && name[0] == '/' {
+				onBlock(p)
+				st = st[:len(st)-1]
+				continue
+			}
+			if name == "/" {
+				break
+			}
+			st = st[:len(st)-1]
+			continue
+		}
+		if len(name) > len(p) && strings.HasPrefix(name, p) {
+			c := name[len(p)]
+			if c == '/' {
+				onBlock(p)
+				st = st[:len(st)-1]
+				continue
+			}
+			if c < '/' {
+				break
+			}
+		} else if name == p {
+			break
+		}
+		st = st[:len(st)-1]
+	}
+	*stack = st
+}
+
+type prepareChunkResult struct {
+	dirsByDepth  []dirByDepth
+	blocked      []string
+	tailStack    []string
+	firstName    string
+	lastName     string
+	firstRawName string
+	lastRawName  string
+	ndirs        int
+	sorted       bool
+	rawSorted    bool
+}
+
+func (ies *initialEntryStates) prepareRange(ctx context.Context, entries []*pb.Entry, lo, hi int, goos string) prepareChunkResult {
+	res := prepareChunkResult{sorted: true, rawSorted: true}
+	useSortedStack := goos != "windows"
+	var prevName, prevRawName string
+	for i := lo; i < hi; i++ {
+		ent := entries[i]
+		s := &ies.alloc[i]
+		rawName := ent.Name
+		name := cleanStateNameForOS(rawName, goos)
+		ent.Name = name
+		kind := EntryKind(ent)
+		s.ent = ent
+		s.kind = uint8(kind)
+		s.mtimeOnly = kind == pb.Entry_KIND_FILE && ent.GetDigest().GetHash() == ""
+		if kind == pb.Entry_KIND_DIR {
+			res.dirsByDepth = append(res.dirsByDepth, dirByDepth{
+				depth: pathDepth(name),
+				idx:   i,
+			})
+		}
+		if i == lo {
+			res.firstName = name
+			res.firstRawName = rawName
+		} else {
+			if name < prevName {
+				res.sorted = false
+				useSortedStack = false
+				if name == rawName && prevName == prevRawName {
+					res.rawSorted = false
+				}
+			}
+			if res.rawSorted && (name != rawName || prevName != prevRawName) && rawName < prevRawName {
+				res.rawSorted = false
+			}
+		}
+		prevName = name
+		prevRawName = rawName
+		if useSortedStack {
+			advanceNonDirStack(&res.tailStack, name, func(p string) {
+				res.blocked = append(res.blocked, p)
+			})
+			if kind != pb.Entry_KIND_DIR && name != "" && (len(res.tailStack) == 0 || res.tailStack[len(res.tailStack)-1] != name) {
+				res.tailStack = append(res.tailStack, name)
+			}
+		}
+		if ies.ignore(ctx, name) {
+			clog.Infof(ctx, "ignore %q", name)
+			continue
+		}
+		if kind == pb.Entry_KIND_DIR {
+			res.ndirs++
+		}
+	}
+	res.lastName = prevName
+	res.lastRawName = prevRawName
+	return res
+}
+
+func (ies *initialEntryStates) prepareForOS(ctx context.Context, state *pb.State, goos string) {
 	started := time.Now()
 	ies.missingDigests = state.MissingDigests
 	ies.missingOutputs = state.MissingOutputs
-	ndirs := 0
-	ies.alloc = make([]entryState, len(state.Entries))
+	n := len(state.Entries)
+	ies.alloc = make([]entryState, n)
 
-	for i, ent := range state.Entries {
-		s := &ies.alloc[i]
-		if runtime.GOOS == "windows" {
-			ent.Name = strings.TrimPrefix(ent.Name, `\`)
+	const minParallelEntries = 16384
+	nworkers := 1
+	if n >= minParallelEntries*2 {
+		nworkers = min(runtime.GOMAXPROCS(0), n/minParallelEntries)
+	}
+	results := make([]prepareChunkResult, nworkers)
+	if nworkers == 1 {
+		results[0] = ies.prepareRange(ctx, state.Entries, 0, n, goos)
+	} else {
+		chunkSize := (n + nworkers - 1) / nworkers
+		var wg sync.WaitGroup
+		for w := range nworkers {
+			lo := w * chunkSize
+			hi := min(lo+chunkSize, n)
+			if lo >= hi {
+				results[w].sorted = true
+				results[w].rawSorted = true
+				continue
+			}
+			wg.Add(1)
+			go func(w, lo, hi int) {
+				defer wg.Done()
+				results[w] = ies.prepareRange(ctx, state.Entries, lo, hi, goos)
+			}(w, lo, hi)
 		}
-		ent.Name = filepath.ToSlash(ent.Name)
-		s.ent = ent
-		s.mtimeOnly = EntryKind(ent) == pb.Entry_KIND_FILE && ent.GetDigest().GetHash() == ""
-		if ies.ignore(ctx, ent.Name) {
-			clog.Infof(ctx, "ignore %q", ent.Name)
+		wg.Wait()
+	}
+
+	ndirs := 0
+	sorted := true
+	rawSorted := true
+	var carryStack []string
+	var prevLast, prevRawLast string
+	hasPrev := false
+	chunkSize := (n + nworkers - 1) / nworkers
+	for w := range results {
+		r := &results[w]
+		ndirs += r.ndirs
+		ies.dirsByDepth = append(ies.dirsByDepth, r.dirsByDepth...)
+		if !r.sorted {
+			sorted = false
+		}
+		if !r.rawSorted {
+			rawSorted = false
+		}
+		lo := w * chunkSize
+		hi := min(lo+chunkSize, n)
+		if lo >= hi {
 			continue
 		}
-
-		if EntryKind(ent) == pb.Entry_KIND_DIR {
-			ndirs++
+		if hasPrev {
+			if r.firstName < prevLast {
+				sorted = false
+			}
+			if r.firstRawName < prevRawLast {
+				rawSorted = false
+			}
+		}
+		prevLast = r.lastName
+		prevRawLast = r.lastRawName
+		hasPrev = true
+		if sorted && goos != "windows" {
+			for i := lo; i < hi && len(carryStack) > 0; i++ {
+				advanceNonDirStack(&carryStack, ies.alloc[i].ent.Name, func(p string) {
+					ies.blockDirForOS(p, goos)
+				})
+			}
+			for _, p := range r.blocked {
+				ies.blockDirForOS(p, goos)
+			}
+			carryStack = append(carryStack, r.tailStack...)
 		}
 	}
-	clog.Infof(ctx, "initial entryState init %d (dirs=%d) %s", len(state.Entries), ndirs, time.Since(started))
+	if (sorted && goos == "windows") || (rawSorted && !sorted) {
+		ancestors := make(map[string]struct{})
+		var lastParent string
+		for i := range ies.alloc {
+			name := ies.alloc[i].ent.Name
+			if parent, ok := parentStateDir(name, goos); ok && parent != lastParent {
+				lastParent = parent
+				parentKey := blockedDirKey(parent, goos)
+				for p, ok := parentKey, true; ok; p, ok = parentStateDir(p, goos) {
+					if _, seen := ancestors[p]; seen {
+						break
+					}
+					ancestors[p] = struct{}{}
+				}
+			}
+		}
+		for i := range ies.alloc {
+			es := &ies.alloc[i]
+			if es.kind != uint8(pb.Entry_KIND_DIR) {
+				if _, ok := ancestors[blockedDirKey(es.ent.Name, goos)]; ok {
+					ies.blockDirForOS(es.ent.Name, goos)
+				}
+			}
+		}
+	}
+	slices.SortFunc(ies.dirsByDepth, func(a, b dirByDepth) int {
+		if c := cmp.Compare(a.depth, b.depth); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
+	clog.Infof(ctx, "initial entryState init %d (dirs=%d) %s", n, ndirs, time.Since(started))
 }
 
 // updateFromDisk updates file entries from *pb.State and local disk
 // and returns previouslyGeneratedFiles and taintedFiles.
 func (ies *initialEntryStates) updateFromDisk(ctx context.Context) ([]path.Path, []string, error) {
 	started := time.Now()
-	eg, ctx := errgroup.WithContext(ctx)
-	// Split the entries into one contiguous chunk per worker instead of starting a goroutine
-	// per entry, which costs more than the stat itself for states with many entries.
 	nworkers := runtime.GOMAXPROCS(0)
-	for chunk := range slices.Chunk(ies.alloc, max(1, (len(ies.alloc)+nworkers-1)/nworkers)) {
-		eg.Go(func() error {
-			for i := range chunk {
-				if i%1000 == 0 {
-					select {
-					case <-ctx.Done():
-						return context.Cause(ctx)
-					default:
+	runBatch := func(n int, fn func(gctx context.Context, i int) error) error {
+		switch n {
+		case 0:
+			return nil
+		case 1:
+			if err := ctx.Err(); err != nil {
+				return context.Cause(ctx)
+			}
+			return fn(ctx, 0)
+		}
+		eg, gctx := errgroup.WithContext(ctx)
+		chunkSize := max(1, (n+nworkers-1)/nworkers)
+		for start := 0; start < n; start += chunkSize {
+			end := min(start+chunkSize, n)
+			eg.Go(func() error {
+				for i := start; i < end; i++ {
+					if (i-start)%1000 == 0 {
+						if err := gctx.Err(); err != nil {
+							return context.Cause(gctx)
+						}
+					}
+					if err := fn(gctx, i); err != nil {
+						return err
 					}
 				}
-				if err := ies.updateEntryFromDisk(ctx, &chunk[i]); err != nil {
-					return err
+				return nil
+			})
+		}
+		return eg.Wait()
+	}
+	for start := 0; start < len(ies.dirsByDepth); {
+		depth := ies.dirsByDepth[start].depth
+		end := start + 1
+		for end < len(ies.dirsByDepth) && ies.dirsByDepth[end].depth == depth {
+			end++
+		}
+		run := ies.dirsByDepth[start:end]
+		if err := runBatch(len(run), func(gctx context.Context, i int) error {
+			return ies.updateEntryFromDisk(gctx, &ies.alloc[run[i].idx])
+		}); err != nil {
+			return nil, nil, err
+		}
+		start = end
+	}
+	if err := runBatch(len(ies.alloc), func(gctx context.Context, i int) error {
+		if ies.alloc[i].kind == uint8(pb.Entry_KIND_DIR) {
+			return nil
+		}
+		return ies.updateEntryFromDisk(gctx, &ies.alloc[i])
+	}); err != nil {
+		return nil, nil, err
+	}
+	if ies.hasDeferredRemovals.Load() {
+		checked := 0
+		for _, d := range slices.Backward(ies.dirsByDepth) {
+			es := &ies.alloc[d.idx]
+			if !es.deferRemove {
+				continue
+			}
+			if checked%1000 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, context.Cause(ctx)
 				}
 			}
-			return nil
-		})
-	}
-	err := eg.Wait()
-	if err != nil {
-		return nil, nil, err
+			checked++
+			if err := os.Remove(es.ent.Name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				clog.Warningf(ctx, "failed to remove stale old local dir %q: %v", es.ent.Name, err)
+				es.ftype = ""
+				ies.ninvalidate.Add(1)
+			}
+		}
 	}
 	var previouslyGeneratedFiles []path.Path
 	var taintedFiles []string
@@ -557,6 +1045,13 @@ func (ies *initialEntryStates) updateFromDisk(ctx context.Context) ([]path.Path,
 
 // updateEntryFromDisk updates entry in es from *pb.Entry and local disk.
 func (ies *initialEntryStates) updateEntryFromDisk(ctx context.Context, es *entryState) error {
+	if ies.hasBlockedAncestor(es.ent.Name) {
+		es.ftype = ""
+		ies.ninvalidate.Add(1)
+		ies.dirty.Store(true)
+		clog.Warningf(ctx, "invalidate %q: blocked by non-dir ancestor", es.ent.Name)
+		return nil
+	}
 	fi, err := ies.fsm.FileInfo(ctx, es.ent)
 	if errors.Is(err, fs.ErrNotExist) {
 		ies.initNotExist(ctx, es)
@@ -656,7 +1151,7 @@ func (ies *initialEntryStates) initStateEntry(ctx context.Context, es *entryStat
 	var dir *directory
 	var src blob.Source
 	entDigest := toDigest(es.ent.Digest)
-	switch EntryKind(es.ent) {
+	switch pb.Entry_Kind(es.kind) {
 	case pb.Entry_KIND_FILE:
 		es.ftype = "file"
 		switch {
@@ -704,9 +1199,23 @@ func (ies *initialEntryStates) initStateEntry(ctx context.Context, es *entryStat
 	es.prevGenerated = len(es.e.cmdhash) > 0
 }
 
+func (ies *initialEntryStates) canReplaceStaleLocal(ctx context.Context, es *entryState) bool {
+	if es.et != entryAfterLocal || !es.prevGenerated || es.ent.Local || ies.outputLocal(ctx, es.ent.Name) {
+		return false
+	}
+	es.replaceStale = true
+	return true
+}
+
 // initDir initializes es as dir.
 func (ies *initialEntryStates) initDir(ctx context.Context, es *entryState, fi fs.FileInfo) bool {
-	if !fi.IsDir() {
+	if fi.Mode().Type() != fs.ModeDir {
+		if ies.canReplaceStaleLocal(ctx, es) {
+			// let handleAfterLocal remove the stale local entry
+			return true
+		}
+		ies.blockDir(es.ent.Name)
+		es.prevGenerated = false
 		es.ftype = ""
 		clog.Warningf(ctx, "entry is dir, but local is not dir %q: mode=%s", es.ent.Name, fi.Mode())
 		ies.nfail.Add(1)
@@ -725,6 +1234,10 @@ func (ies *initialEntryStates) initDir(ctx context.Context, es *entryState, fi f
 func (ies *initialEntryStates) initSymlink(ctx context.Context, es *entryState) bool {
 	t, err := os.Readlink(es.ent.Name)
 	if err != nil {
+		if ies.canReplaceStaleLocal(ctx, es) {
+			// let handleAfterLocal remove the stale local entry
+			return true
+		}
 		es.ftype = ""
 		clog.Warningf(ctx, "failed to readlink %q: %v", es.ent.Name, err)
 		ies.nfail.Add(1)
@@ -732,6 +1245,10 @@ func (ies *initialEntryStates) initSymlink(ctx context.Context, es *entryState) 
 		return false
 	}
 	if t != es.e.target {
+		if ies.canReplaceStaleLocal(ctx, es) {
+			// let handleAfterLocal remove the stale local entry
+			return true
+		}
 		es.ftype = ""
 		clog.Warningf(ctx, "invalidate symlink %q: target:%q->%q", es.ent.Name, es.e.target, t)
 		ies.ninvalidate.Add(1)
@@ -742,6 +1259,9 @@ func (ies *initialEntryStates) initSymlink(ctx context.Context, es *entryState) 
 	if es.et != entryEqLocal {
 		if log.V(1) {
 			clog.Warningf(ctx, "symlnk target match %q: state=%v->%v", es.ent.Name, es.et, entryEqLocal)
+		}
+		if es.et == entryAfterLocal {
+			es.e.initLocalReady(true)
 		}
 		es.et = entryEqLocal
 	}
@@ -880,7 +1400,7 @@ func (ies *initialEntryStates) handleAfterLocal(ctx context.Context, es *entrySt
 		clog.Warningf(ctx, "old local source %s %q: state:%s disk:%s", es.ftype, es.ent.Name, es.e.mtime, fi.ModTime())
 		return nil
 	}
-	isOutputLocal := ies.outputLocal(ctx, es.ent.Name)
+	isOutputLocal := !es.replaceStale && ies.outputLocal(ctx, es.ent.Name)
 	clog.Infof(ctx, "old local %s %q: state:%s disk:%s cmdhash:%s local:%t outputLocal:%t", es.ftype, es.ent.Name, es.e.mtime, fi.ModTime(), base64.StdEncoding.EncodeToString(es.e.cmdhash), es.ent.Local, isOutputLocal)
 	if es.ent.Local || isOutputLocal {
 		// output file that was produced locally or is needed on the disk is stale.
@@ -892,7 +1412,20 @@ func (ies *initialEntryStates) handleAfterLocal(ctx context.Context, es *entrySt
 	// local file would be stale.
 	// TODO: flush instead of removing local?
 	err := os.Remove(es.ent.Name)
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if es.kind == uint8(pb.Entry_KIND_DIR) {
+			diskIsDir := fi.Mode().Type() == fs.ModeDir
+			if diskIsDir && isDirNotEmptyErr(err) {
+				// Retry bottom-up after stale children are removed.
+				es.deferRemove = true
+				ies.hasDeferredRemovals.Store(true)
+				return nil
+			}
+			if !diskIsDir {
+				ies.blockDir(es.ent.Name)
+				es.prevGenerated = false
+			}
+		}
 		clog.Warningf(ctx, "failed to remove stale old local file %q: %v", es.ent.Name, err)
 		es.ftype = ""
 		ies.ninvalidate.Add(1)
@@ -1655,6 +2188,7 @@ func loadJournal(ctx context.Context, fn digest.Function, fname string, state *p
 	for k := range m {
 		keys = append(keys, k)
 	}
+	// prepareForOS relies on journal-merged states being name-sorted.
 	sort.Strings(keys)
 	state.Entries = make([]*pb.Entry, 0, len(keys))
 	for _, k := range keys {

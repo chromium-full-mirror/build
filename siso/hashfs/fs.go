@@ -2032,6 +2032,7 @@ func newEntryFromUpdate(ent UpdateEntry) *entry {
 		cmdhash:     ent.CmdHash,
 		edgehash:    ent.EdgeHash,
 		action:      ent.Action,
+		local:       ent.IsLocal,
 		updatedTime: ent.UpdatedTime,
 		isChanged:   ent.IsChanged,
 	}
@@ -2042,19 +2043,13 @@ func newEntryFromUpdate(ent UpdateEntry) *entry {
 			e.mode |= 0111
 		}
 		e.size = ent.Entry.Data.Digest().SizeBytes
-		e.local = ent.IsLocal
 		e.src = ent.Entry.Data
 		e.d = ent.Entry.Data.Digest()
 	case ent.Entry.Target != "":
 		e.mode |= fs.ModeSymlink
-		e.local = true
 		e.target = ent.Entry.Target
 	default: // directory
 		e.mode |= fs.ModeDir
-		// Respect IsLocal like the regular-file case: a remote dir output
-		// (output_local=false) lives only in CAS and must reload as
-		// build-without-bytes, not as a missing output-needed file.
-		e.local = ent.IsLocal
 		e.directory = &directory{}
 	}
 	e.publishMetaState()

@@ -16,9 +16,13 @@ import (
 	"io/fs"
 	mathrand "math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1262,6 +1266,770 @@ func TestState_LocalOnlyEntryAfterLocalNotDeleted(t *testing.T) {
 	}
 }
 
+func reloadStateHashFS(ctx context.Context, t *testing.T, st *pb.State, opt hashfs.Option) *hashfs.HashFS {
+	t.Helper()
+	hfs, err := hashfs.New(ctx, opt)
+	if err != nil {
+		t.Fatalf("New reloaded: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Errorf("reloaded.Close: %v", err)
+		}
+	})
+	if err := hfs.SetState(ctx, st); err != nil {
+		t.Fatalf("SetState: %v", err)
+	}
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+	return hfs
+}
+
+func checkFlushedSymlink(ctx context.Context, hfs *hashfs.HashFS, dir string, rel path.Path, wantTarget string, wantCmdHash []byte) error {
+	fi, err := hfs.Stat(ctx, dir, rel)
+	if err != nil {
+		return fmt.Errorf("Stat(%q) after reload: %w", rel, err)
+	}
+	if got := fi.Target(); got != wantTarget {
+		return fmt.Errorf("Stat(%q).Target() = %q, want %q", rel, got, wantTarget)
+	}
+	if got := string(fi.CmdHash()); got != string(wantCmdHash) {
+		return fmt.Errorf("Stat(%q).CmdHash() = %q, want %q", rel, got, wantCmdHash)
+	}
+	if err := hfs.Flush(ctx, dir, []path.Path{rel}); err != nil {
+		return fmt.Errorf("Flush(%q): %w", rel, err)
+	}
+	gotTarget, err := os.Readlink(filepath.Join(dir, string(rel)))
+	if err != nil {
+		return fmt.Errorf("Readlink(%q) after Flush: %w", rel, err)
+	}
+	if gotTarget != wantTarget {
+		return fmt.Errorf("Readlink(%q) = %q, want %q", rel, gotTarget, wantTarget)
+	}
+	return nil
+}
+
+func checkPendingRemoteTree(ctx context.Context, hfs *hashfs.HashFS, dir string, dirs, files []path.Path, wantCmdHash []byte) error {
+	for _, d := range dirs {
+		fi, err := hfs.Stat(ctx, dir, d)
+		if err != nil {
+			return fmt.Errorf("Stat(%q): %w", d, err)
+		}
+		if !fi.IsDir() || string(fi.CmdHash()) != string(wantCmdHash) {
+			return fmt.Errorf("Stat(%q) isDir=%v cmdhash=%q, want dir %q", d, fi.IsDir(), fi.CmdHash(), wantCmdHash)
+		}
+	}
+	for _, f := range files {
+		fi, err := hfs.Stat(ctx, dir, f)
+		if err != nil {
+			return fmt.Errorf("Stat(%q): %w", f, err)
+		}
+		if fi.IsDir() || string(fi.CmdHash()) != string(wantCmdHash) {
+			return fmt.Errorf("Stat(%q) isDir=%v cmdhash=%q, want file %q", f, fi.IsDir(), fi.CmdHash(), wantCmdHash)
+		}
+	}
+	return nil
+}
+
+func symlinkUpdateEntry(rel path.Path, target string, mtime time.Time, cmdhash []byte, isLocal bool) hashfs.UpdateEntry {
+	return hashfs.UpdateEntry{
+		Name:        rel,
+		Entry:       &merkletree.Entry{Name: rel, Target: target},
+		Mode:        0o644 | fs.ModeSymlink,
+		ModTime:     mtime,
+		UpdatedTime: mtime,
+		CmdHash:     cmdhash,
+		IsChanged:   true,
+		IsLocal:     isLocal,
+	}
+}
+
+func makeRemoteDirState(ctx context.Context, t *testing.T, dirs, files []path.Path, savedTime time.Time, cmdhash []byte, action digest.Digest) (string, *pb.State) {
+	t.Helper()
+	dir, hfs := newTestHashFS(t, hashfs.Option{})
+	entries := make([]hashfs.UpdateEntry, 0, len(dirs)+len(files))
+	for _, d := range dirs {
+		entries = append(entries, hashfs.UpdateEntry{
+			Name:        d,
+			Entry:       &merkletree.Entry{Name: d},
+			Mode:        0o755 | fs.ModeDir,
+			ModTime:     savedTime,
+			UpdatedTime: savedTime,
+			CmdHash:     cmdhash,
+			Action:      action,
+			IsChanged:   true,
+			IsLocal:     false,
+		})
+	}
+	for _, f := range files {
+		data := blob.FromBytes(digest.SHA256, string(f), []byte(fmt.Sprintf("remote-%s", f)))
+		entries = append(entries, hashfs.UpdateEntry{
+			Name:        f,
+			Entry:       &merkletree.Entry{Name: f, Data: data},
+			Mode:        0o644,
+			ModTime:     savedTime,
+			UpdatedTime: savedTime,
+			CmdHash:     cmdhash,
+			Action:      action,
+			IsChanged:   true,
+			IsLocal:     false,
+		})
+	}
+	if err := hfs.Update(ctx, dir, entries); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	return dir, hfs.State(ctx)
+}
+
+func writePastFile(t *testing.T, p, body string, mtime time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writePastSymlink(t *testing.T, target, p string, mtime time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := lchtimes(p, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mkdirPast(t *testing.T, p string, mtime time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestState_PendingRemoteSymlinkMissingOnDisk(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no symlink on windows")
+	}
+	linkRel := path.New("out/link")
+	cmdhash := []byte("remote-link-cmd")
+
+	for _, tc := range []struct {
+		name        string
+		outputLocal bool
+	}{
+		{name: "output_local_false", outputLocal: false},
+		{name: "output_local_true_drops_missing", outputLocal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir, hfs := newTestHashFS(t, hashfs.Option{})
+			past := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+			if err := hfs.Update(ctx, dir, []hashfs.UpdateEntry{
+				symlinkUpdateEntry(linkRel, "target.1", past, cmdhash, false),
+			}); err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			reloaded := reloadStateHashFS(ctx, t, hfs.State(ctx), hashfs.Option{
+				OutputLocal: func(context.Context, string) bool { return tc.outputLocal },
+			})
+			if tc.outputLocal {
+				if _, err := reloaded.Stat(ctx, dir, linkRel); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("Stat(%q) with OutputLocal=true = %v, want ErrNotExist", linkRel, err)
+				}
+				return
+			}
+			if err := checkFlushedSymlink(ctx, reloaded, dir, linkRel, "target.1", cmdhash); err != nil {
+				t.Errorf("checkFlushedSymlink: %v", err)
+			}
+		})
+	}
+}
+
+func TestState_PendingRemoteSymlinkReplacesStaleOnDisk(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no symlink on windows")
+	}
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	savedTime := past.Add(time.Second)
+	cmdhash := []byte("remote-link-cmd")
+
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, abs string)
+	}{
+		{name: "stale_symlink", setup: func(t *testing.T, abs string) { writePastSymlink(t, "old_target", abs, past) }},
+		{name: "stale_file", setup: func(t *testing.T, abs string) { writePastFile(t, abs, "old", past) }},
+		{name: "stale_empty_dir", setup: func(t *testing.T, abs string) { mkdirPast(t, abs, past) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir, hfs := newTestHashFS(t, hashfs.Option{})
+			rel := path.New("out/link")
+			abs := filepath.Join(dir, string(rel))
+			tc.setup(t, abs)
+
+			if err := hfs.Update(ctx, dir, []hashfs.UpdateEntry{
+				symlinkUpdateEntry(rel, "new_target", savedTime, cmdhash, false),
+			}); err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			reloaded := reloadStateHashFS(ctx, t, hfs.State(ctx), hashfs.Option{
+				OutputLocal: func(context.Context, string) bool { return false },
+			})
+			if _, err := os.Lstat(abs); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("Lstat(%q) after reload = %v, want ErrNotExist", rel, err)
+			}
+			if err := checkFlushedSymlink(ctx, reloaded, dir, rel, "new_target", cmdhash); err != nil {
+				t.Errorf("checkFlushedSymlink: %v", err)
+			}
+		})
+	}
+
+	t.Run("stale_nonempty_dir_invalidated", func(t *testing.T) {
+		ctx := t.Context()
+		dir, hfs := newTestHashFS(t, hashfs.Option{})
+		rel := path.New("out/link")
+		abs := filepath.Join(dir, string(rel))
+		untracked := filepath.Join(abs, "keep.txt")
+		writePastFile(t, untracked, "keep", past)
+		if err := os.Chtimes(abs, past, past); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := hfs.Update(ctx, dir, []hashfs.UpdateEntry{
+			symlinkUpdateEntry(rel, "new_target", savedTime, cmdhash, false),
+		}); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		reloaded := reloadStateHashFS(ctx, t, hfs.State(ctx), hashfs.Option{
+			OutputLocal: func(context.Context, string) bool { return false },
+		})
+		if got, err := os.ReadFile(untracked); err != nil || string(got) != "keep" {
+			t.Fatalf("untracked file (%q, %v); want (\"keep\", nil)", got, err)
+		}
+		fi, err := reloaded.Stat(ctx, dir, rel)
+		if err != nil {
+			t.Fatalf("Stat(%q): %v", rel, err)
+		}
+		if !fi.IsDir() || len(fi.CmdHash()) != 0 {
+			t.Errorf("Stat(%q): isDir=%v cmdhash=%q; want dir with empty cmdhash", rel, fi.IsDir(), fi.CmdHash())
+		}
+	})
+}
+
+func TestState_MatchedOnDiskSymlinkIsLocalReady(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no symlink on windows")
+	}
+	ctx := t.Context()
+	dir, hfs := newTestHashFS(t, hashfs.Option{})
+	linkRel := path.New("out/link")
+	linkAbs := filepath.Join(dir, string(linkRel))
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	writePastSymlink(t, "target.0", linkAbs, past)
+	savedTime := past.Add(time.Second)
+
+	if err := hfs.Update(ctx, dir, []hashfs.UpdateEntry{
+		symlinkUpdateEntry(linkRel, "target.0", savedTime, []byte("local-link-cmd"), true),
+	}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	reloaded := reloadStateHashFS(ctx, t, hfs.State(ctx), hashfs.Option{})
+
+	if err := os.Remove(linkAbs); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.Flush(ctx, dir, []path.Path{linkRel}); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if _, err := os.Lstat(linkAbs); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Lstat(%q) after remove+Flush = %v, want ErrNotExist (reloaded symlink was left pending)", linkRel, err)
+	}
+}
+
+func TestState_PendingRemoteDirReplacesStaleEntry(t *testing.T) {
+	cmdhash := []byte("remote-dir-cmd")
+	action := blob.FromBytes(digest.SHA256, "action", []byte("remote-dir-action")).Digest()
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	savedTime := past.Add(time.Second)
+
+	for _, tc := range []struct {
+		name      string
+		dirs      []path.Path
+		files     []path.Path
+		skipOnWin bool
+		setup     func(t *testing.T, dir, abs string) []string
+		flushDir  bool
+	}{
+		{
+			name:     "empty_file",
+			dirs:     []path.Path{"out/d"},
+			setup:    func(t *testing.T, _, abs string) []string { writePastFile(t, abs, "stale", past); return nil },
+			flushDir: true,
+		},
+		{
+			name:      "empty_symlink",
+			dirs:      []path.Path{"out/d"},
+			skipOnWin: true,
+			setup:     func(t *testing.T, _, abs string) []string { writePastSymlink(t, "old_target", abs, past); return nil },
+			flushDir:  true,
+		},
+		{
+			name:  "populated_file",
+			dirs:  []path.Path{"out/d", "out/d/sub"},
+			files: []path.Path{"out/d/m00", "out/d/m01", "out/d/sub/n00", "out/d/sub/n01"},
+			setup: func(t *testing.T, _, abs string) []string { writePastFile(t, abs, "stale", past); return nil },
+		},
+		{
+			name:      "populated_symlink",
+			dirs:      []path.Path{"out/d", "out/d/sub"},
+			files:     []path.Path{"out/d/m00", "out/d/m01", "out/d/sub/n00", "out/d/sub/n01"},
+			skipOnWin: true,
+			setup: func(t *testing.T, dir, abs string) []string {
+				unrelated := []string{filepath.Join(dir, "out/other/m00"), filepath.Join(dir, "out/other/sub/n00")}
+				for _, p := range unrelated {
+					writePastFile(t, p, "keep-unrelated", past)
+				}
+				writePastSymlink(t, "other", abs, past)
+				return unrelated
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skipOnWin && runtime.GOOS == "windows" {
+				t.Skip("no symlink on windows")
+			}
+			ctx := t.Context()
+			dir, st := makeRemoteDirState(ctx, t, tc.dirs, tc.files, savedTime, cmdhash, action)
+			abs := filepath.Join(dir, "out/d")
+			unrelated := tc.setup(t, dir, abs)
+
+			reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
+				OutputLocal: func(context.Context, string) bool { return false },
+			})
+			if _, err := os.Lstat(abs); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("Lstat(out/d) = %v, want ErrNotExist", err)
+			}
+			for _, p := range unrelated {
+				if got, err := os.ReadFile(p); err != nil || string(got) != "keep-unrelated" {
+					t.Errorf("unrelated file %q = (%q, %v), want (\"keep-unrelated\", nil)", p, got, err)
+				}
+			}
+			if err := checkPendingRemoteTree(ctx, reloaded, dir, tc.dirs, tc.files, cmdhash); err != nil {
+				t.Errorf("checkPendingRemoteTree: %v", err)
+			}
+			if tc.flushDir {
+				if err := reloaded.Flush(ctx, dir, []path.Path{"out/d"}); err != nil {
+					t.Fatalf("Flush(out/d): %v", err)
+				}
+				lfi, err := os.Lstat(abs)
+				if err != nil || !lfi.IsDir() {
+					t.Errorf("Lstat(out/d) after Flush = (%v, %v), want dir", lfi, err)
+				}
+			}
+		})
+	}
+}
+
+func TestState_PendingRemoteDirOutputLocalPreservesStaleFile(t *testing.T) {
+	ctx := t.Context()
+	cmdhash := []byte("remote-dir-cmd")
+	action := blob.FromBytes(digest.SHA256, "action", []byte("remote-dir-action")).Digest()
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	savedTime := past.Add(time.Second)
+
+	rel := path.New("out/d")
+	dir, st := makeRemoteDirState(ctx, t, []path.Path{rel}, nil, savedTime, cmdhash, action)
+	abs := filepath.Join(dir, string(rel))
+	writePastFile(t, abs, "keep", past)
+
+	reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
+		OutputLocal: func(context.Context, string) bool { return true },
+	})
+	lfi, err := os.Lstat(abs)
+	if err != nil || !lfi.Mode().IsRegular() {
+		t.Fatalf("Lstat(%q) after reload = (%v, %v), want regular file", rel, lfi, err)
+	}
+	fi, err := reloaded.Stat(ctx, dir, rel)
+	if err != nil {
+		t.Fatalf("Stat(%q): %v", rel, err)
+	}
+	if fi.IsDir() {
+		t.Errorf("Stat(%q).IsDir() = true, want false (stale entry invalidated)", rel)
+	}
+}
+
+func TestState_PendingRemoteDirReplacesStaleNonEmptyDir(t *testing.T) {
+	cmdhash := []byte("remote-dir-cmd")
+	action := blob.FromBytes(digest.SHA256, "action", []byte("remote-dir-action")).Digest()
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	savedTime := past.Add(time.Second)
+	dirs := []path.Path{"out/d", "out/d/sub"}
+	files := []path.Path{"out/d/m00", "out/d/sub/n00"}
+
+	t.Run("tracked_children", func(t *testing.T) {
+		ctx := t.Context()
+		dir, st := makeRemoteDirState(ctx, t, dirs, files, savedTime, cmdhash, action)
+		for _, f := range files {
+			writePastFile(t, filepath.Join(dir, string(f)), "stale-disk", past)
+		}
+		for _, d := range []string{"out/d/sub", "out/d"} {
+			if err := os.Chtimes(filepath.Join(dir, d), past, past); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
+			OutputLocal: func(context.Context, string) bool { return false },
+		})
+		if _, err := os.Lstat(filepath.Join(dir, "out/d")); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Lstat(out/d) = %v, want ErrNotExist", err)
+		}
+		if err := checkPendingRemoteTree(ctx, reloaded, dir, dirs, files, cmdhash); err != nil {
+			t.Errorf("checkPendingRemoteTree: %v", err)
+		}
+	})
+
+	t.Run("untracked_child_preserved", func(t *testing.T) {
+		ctx := t.Context()
+		dir, st := makeRemoteDirState(ctx, t, []path.Path{"out/d"}, []path.Path{"out/d/m00"}, savedTime, cmdhash, action)
+		staleFile := filepath.Join(dir, "out/d/m00")
+		keepFile := filepath.Join(dir, "out/d/keep.txt")
+		writePastFile(t, staleFile, "disk", past)
+		writePastFile(t, keepFile, "disk", past)
+		if err := os.Chtimes(filepath.Join(dir, "out/d"), past, past); err != nil {
+			t.Fatal(err)
+		}
+
+		reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
+			OutputLocal: func(context.Context, string) bool { return false },
+		})
+		if _, err := os.Lstat(staleFile); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Lstat(out/d/m00) = %v, want ErrNotExist", err)
+		}
+		if got, err := os.ReadFile(keepFile); err != nil || string(got) != "disk" {
+			t.Fatalf("untracked file (%q, %v); want (\"disk\", nil)", got, err)
+		}
+		fiDir, err := reloaded.Stat(ctx, dir, "out/d")
+		if err != nil {
+			t.Fatalf("Stat(out/d): %v", err)
+		}
+		if len(fiDir.CmdHash()) != 0 {
+			t.Errorf("Stat(out/d).CmdHash() = %q, want empty (dir invalidated due to untracked child)", fiDir.CmdHash())
+		}
+		fiChild, err := reloaded.Stat(ctx, dir, "out/d/m00")
+		if err != nil {
+			t.Fatalf("Stat(out/d/m00): %v", err)
+		}
+		if string(fiChild.CmdHash()) != string(cmdhash) {
+			t.Errorf("Stat(out/d/m00).CmdHash() = %q, want %q", fiChild.CmdHash(), cmdhash)
+		}
+	})
+
+	t.Run("stale_dir_already_removed_before_pass4", func(t *testing.T) {
+		ctx := t.Context()
+		dir, st := makeRemoteDirState(ctx, t, []path.Path{"out/d"}, []path.Path{"out/d/m00"}, savedTime, cmdhash, action)
+		dirAbs := filepath.Join(dir, "out/d")
+		fileAbs := filepath.Join(dir, "out/d/m00")
+		writePastFile(t, fileAbs, "stale", past)
+		if err := os.Chtimes(dirAbs, past, past); err != nil {
+			t.Fatal(err)
+		}
+		st.LastChecked = "tok"
+		mon := onceHook(filepath.ToSlash(fileAbs), true, func() error {
+			return os.RemoveAll(dirAbs)
+		})
+		reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
+			OutputLocal: func(context.Context, string) bool { return false },
+			FSMonitor:   mon,
+		})
+		if err := checkPendingRemoteTree(ctx, reloaded, dir, []path.Path{"out/d"}, []path.Path{"out/d/m00"}, cmdhash); err != nil {
+			t.Errorf("checkPendingRemoteTree: %v", err)
+		}
+	})
+}
+
+type hookFSMonitor struct {
+	onFileInfo func(ent *pb.Entry) (fs.FileInfo, error)
+}
+
+func (m hookFSMonitor) ClockToken(context.Context) (string, error) { return "tok", nil }
+func (m hookFSMonitor) Scan(context.Context, string) (hashfs.FileInfoer, error) {
+	return m, nil
+}
+func (m hookFSMonitor) FileInfo(_ context.Context, ent *pb.Entry) (fs.FileInfo, error) {
+	return m.onFileInfo(ent)
+}
+
+func onceHook(target string, notExist bool, fn func() error) hookFSMonitor {
+	var triggered atomic.Bool
+	return hookFSMonitor{onFileInfo: func(ent *pb.Entry) (fs.FileInfo, error) {
+		if ent.Name == target && triggered.CompareAndSwap(false, true) {
+			if err := fn(); err != nil {
+				return nil, err
+			}
+			if notExist {
+				return nil, fs.ErrNotExist
+			}
+		}
+		return os.Lstat(ent.Name)
+	}}
+}
+
+type modeOverrideFileInfo struct {
+	fs.FileInfo
+	mode fs.FileMode
+}
+
+func (fi modeOverrideFileInfo) Mode() fs.FileMode { return fi.mode }
+
+func TestState_BlockedNonDirAncestorSkipsDescendants(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no symlink on windows")
+	}
+	cmdhash := []byte("remote-dir-cmd")
+	action := blob.FromBytes(digest.SHA256, "action", []byte("remote-dir-action")).Digest()
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	savedTime := past.Add(time.Second)
+	dirs := []path.Path{"out/d", "out/d/sub"}
+	files := []path.Path{"out/d/m00", "out/d/sub/n00"}
+
+	for _, tc := range []struct {
+		name        string
+		linkMtime   time.Time
+		outputLocal func(dir, name string) bool
+	}{
+		{"current_mtime_symlink", savedTime, func(string, string) bool { return false }},
+		{"output_local_mismatch", past, func(dir, name string) bool { return name == filepath.ToSlash(filepath.Join(dir, "out/d")) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir, st := makeRemoteDirState(ctx, t, dirs, files, savedTime, cmdhash, action)
+			unrelated := []string{filepath.Join(dir, "out/other/m00"), filepath.Join(dir, "out/other/sub/n00")}
+			for _, p := range unrelated {
+				writePastFile(t, p, "keep-unrelated", past)
+			}
+			linkAbs := filepath.Join(dir, "out/d")
+			writePastSymlink(t, "other", linkAbs, tc.linkMtime)
+			reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
+				OutputLocal: func(_ context.Context, name string) bool { return tc.outputLocal(dir, name) },
+			})
+			if target, err := os.Readlink(linkAbs); err != nil || target != "other" {
+				t.Fatalf("Readlink(out/d) = (%q, %v), want (\"other\", nil)", target, err)
+			}
+			for _, p := range unrelated {
+				if got, err := os.ReadFile(p); err != nil || string(got) != "keep-unrelated" {
+					t.Errorf("ReadFile(%q) = (%q, %v), want (\"keep-unrelated\", nil)", p, got, err)
+				}
+			}
+			if fi, err := reloaded.Stat(ctx, dir, "out/d"); err != nil || fi.Mode()&fs.ModeSymlink == 0 || len(fi.CmdHash()) != 0 {
+				t.Errorf("Stat(out/d) = (%v, %v), want invalidated symlink", fi, err)
+			}
+			if fiChild, err := reloaded.Stat(ctx, dir, "out/d/m00"); err != nil || len(fiChild.CmdHash()) != 0 {
+				t.Errorf("Stat(out/d/m00) = (%v, %v), want empty cmdhash", fiChild, err)
+			}
+			prevGen := reloaded.PreviouslyGeneratedFiles()
+			for _, rel := range []string{"out/d", "out/d/m00", "out/d/sub"} {
+				if slices.Contains(prevGen, path.JoinRoot(dir, path.Path(rel))) {
+					t.Errorf("PreviouslyGeneratedFiles() unexpectedly contains blocked %q", rel)
+				}
+			}
+		})
+	}
+}
+
+func TestState_ReloadSafetyAndCanonicalPaths(t *testing.T) {
+	cmdhash := []byte("remote-dir-cmd")
+	action := blob.FromBytes(digest.SHA256, "action", []byte("remote-dir-action")).Digest()
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	savedTime := past.Add(time.Second)
+	outputLocalFalse := func(context.Context, string) bool { return false }
+
+	t.Run("uncleaned_and_deep_dir_names", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no symlink on windows")
+		}
+		ctx := t.Context()
+		dir, st := makeRemoteDirState(ctx, t, []path.Path{"out/d", "out/d/sub"}, []path.Path{"out/d/m00"}, savedTime, cmdhash, action)
+		dirPrefix := filepath.ToSlash(filepath.Join(dir, "out/d"))
+		for _, ent := range st.Entries {
+			if ent.Name == dirPrefix {
+				ent.Name = dirPrefix + "/x/..//"
+			}
+		}
+		st.Entries = append(st.Entries, &pb.Entry{
+			Id:      &pb.FileID{ModTime: savedTime.UnixNano()},
+			Name:    filepath.ToSlash(dir) + "/" + strings.Repeat("a/", 50000) + "deep",
+			CmdHash: cmdhash,
+			Kind:    pb.Entry_KIND_DIR,
+		})
+		unrelated := filepath.Join(dir, "out/other/m00")
+		writePastFile(t, unrelated, "keep-unrelated", past)
+		writePastSymlink(t, "other", filepath.Join(dir, "out/d"), past)
+		reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{OutputLocal: outputLocalFalse})
+		if got, err := os.ReadFile(unrelated); err != nil || string(got) != "keep-unrelated" {
+			t.Errorf("ReadFile(%q) = (%q, %v), want (\"keep-unrelated\", nil)", unrelated, got, err)
+		}
+		if err := checkPendingRemoteTree(ctx, reloaded, dir, []path.Path{"out/d", "out/d/sub"}, []path.Path{"out/d/m00"}, cmdhash); err != nil {
+			t.Errorf("checkPendingRemoteTree: %v", err)
+		}
+	})
+
+	t.Run("unix_double_slash_canonicalized", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no symlink on windows")
+		}
+		ctx := t.Context()
+		dir, st := makeRemoteDirState(ctx, t, []path.Path{"out/d"}, []path.Path{"out/d/m00"}, savedTime, cmdhash, action)
+		dirKey := filepath.ToSlash(filepath.Join(dir, "out/d"))
+		for _, ent := range st.Entries {
+			if ent.Name == dirKey {
+				ent.Name = "/" + ent.Name
+			}
+		}
+		unrelated := filepath.Join(dir, "out/other/m00")
+		writePastFile(t, unrelated, "keep", past)
+		writePastSymlink(t, "other", filepath.Join(dir, "out/d"), savedTime)
+		reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{OutputLocal: outputLocalFalse})
+		if got, err := os.ReadFile(unrelated); err != nil || string(got) != "keep" {
+			t.Errorf("ReadFile(%q) = (%q, %v), want (\"keep\", nil)", unrelated, got, err)
+		}
+		if fi, err := reloaded.Stat(ctx, dir, "out/d/m00"); err != nil || len(fi.CmdHash()) != 0 {
+			t.Errorf("Stat(out/d/m00) = (%v, %v); want empty cmdhash", fi, err)
+		}
+		prevGen := reloaded.PreviouslyGeneratedFiles()
+		for _, rel := range []string{"out/d", "out/d/m00"} {
+			if slices.Contains(prevGen, path.JoinRoot(dir, path.Path(rel))) {
+				t.Errorf("PreviouslyGeneratedFiles() unexpectedly contains blocked %q", rel)
+			}
+		}
+	})
+
+	t.Run("journal_replay_non_dir_ancestor", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no symlink on windows")
+		}
+		ctx := t.Context()
+		dir, st := makeRemoteDirState(ctx, t, []path.Path{"out/d", "out/d/sub"}, []path.Path{"out/d/m00"}, savedTime, cmdhash, action)
+		dirAbs := filepath.ToSlash(filepath.Join(dir, "out/d"))
+		for _, ent := range st.Entries {
+			if ent.Name == dirAbs {
+				ent.Kind = pb.Entry_KIND_SYMLINK
+				ent.Target = "other"
+				ent.Local = true
+			}
+		}
+		mkdirPast(t, filepath.Join(dir, "out/other/sub"), past)
+		unrelated := filepath.Join(dir, "out/other/m00")
+		writePastFile(t, unrelated, "keep", past)
+		writePastSymlink(t, "other", filepath.Join(dir, "out/d"), savedTime)
+		reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{OutputLocal: outputLocalFalse})
+		if got, err := os.ReadFile(unrelated); err != nil || string(got) != "keep" {
+			t.Errorf("ReadFile(%q) = (%q, %v), want (\"keep\", nil)", unrelated, got, err)
+		}
+		if fi, err := os.Lstat(filepath.Join(dir, "out/other/sub")); err != nil || !fi.IsDir() {
+			t.Errorf("Lstat(out/other/sub) = (%v, %v); want dir", fi, err)
+		}
+		if fi, err := reloaded.Stat(ctx, dir, "out/d"); err != nil || fi.Mode()&fs.ModeSymlink == 0 || fi.Target() != "other" {
+			t.Errorf("Stat(out/d) = (%v, %v); want symlink -> other", fi, err)
+		}
+		prevGen := reloaded.PreviouslyGeneratedFiles()
+		for _, rel := range []string{"out/d/m00", "out/d/sub"} {
+			if slices.Contains(prevGen, path.JoinRoot(dir, path.Path(rel))) {
+				t.Errorf("PreviouslyGeneratedFiles() unexpectedly contains blocked descendant %q", rel)
+			}
+		}
+	})
+
+	t.Run("irregular_dir_junction_blocked", func(t *testing.T) {
+		ctx := t.Context()
+		dir, st := makeRemoteDirState(ctx, t, []path.Path{"out/d"}, []path.Path{"out/d/m00"}, savedTime, cmdhash, action)
+		dirAbs := filepath.Join(dir, "out/d")
+		fileAbs := filepath.Join(dir, "out/d/m00")
+		writePastFile(t, fileAbs, "disk-content", past)
+		if err := os.Chtimes(dirAbs, savedTime, savedTime); err != nil {
+			t.Fatal(err)
+		}
+		dirKey := filepath.ToSlash(dirAbs)
+		st.LastChecked = "tok"
+		mon := hookFSMonitor{onFileInfo: func(ent *pb.Entry) (fs.FileInfo, error) {
+			fi, err := os.Lstat(ent.Name)
+			if err == nil && ent.Name == dirKey {
+				return modeOverrideFileInfo{FileInfo: fi, mode: fs.ModeDir | fs.ModeIrregular | 0o755}, nil
+			}
+			return fi, err
+		}}
+		reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{OutputLocal: outputLocalFalse, FSMonitor: mon})
+		if got, err := os.ReadFile(fileAbs); err != nil || string(got) != "disk-content" {
+			t.Errorf("ReadFile(%q) = (%q, %v), want (\"disk-content\", nil)", fileAbs, got, err)
+		}
+		if fi, err := os.Lstat(fileAbs); err != nil || !fi.ModTime().Equal(past) {
+			t.Errorf("Lstat(out/d/m00) mtime = (%v, %v); want untouched %v", fi, err, past)
+		}
+		if fi, err := reloaded.Stat(ctx, dir, "out/d"); err != nil || len(fi.CmdHash()) != 0 {
+			t.Errorf("Stat(out/d) = (%v, %v); want invalidated dir", fi, err)
+		}
+		if fi, err := reloaded.Stat(ctx, dir, "out/d/m00"); err != nil || len(fi.CmdHash()) != 0 {
+			t.Errorf("Stat(out/d/m00) = (%v, %v); want empty cmdhash", fi, err)
+		}
+		prevGen := reloaded.PreviouslyGeneratedFiles()
+		for _, rel := range []string{"out/d", "out/d/m00"} {
+			if slices.Contains(prevGen, path.JoinRoot(dir, path.Path(rel))) {
+				t.Errorf("PreviouslyGeneratedFiles() unexpectedly contains blocked junction %q", rel)
+			}
+		}
+	})
+
+	t.Run("windows_ntfs_junction_blocked", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("windows NTFS junction test")
+		}
+		ctx := t.Context()
+		dir, st := makeRemoteDirState(ctx, t, []path.Path{"out/d"}, []path.Path{"out/d/m00"}, savedTime, cmdhash, action)
+		targetDir := filepath.Join(dir, "out/other")
+		unrelated := filepath.Join(targetDir, "m00")
+		writePastFile(t, unrelated, "keep-unrelated", past)
+		linkAbs := filepath.Join(dir, "out/d")
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", linkAbs, targetDir).CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J failed: %v\n%s", err, out)
+		}
+		reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{OutputLocal: outputLocalFalse})
+		if got, err := os.ReadFile(unrelated); err != nil || string(got) != "keep-unrelated" {
+			t.Errorf("ReadFile(%q) = (%q, %v), want (\"keep-unrelated\", nil)", unrelated, got, err)
+		}
+		gotState := reloaded.State(ctx)
+		for _, rel := range []string{"out/d", "out/d/m00"} {
+			want := filepath.ToSlash(filepath.Join(dir, rel))
+			for _, ent := range gotState.Entries {
+				if strings.EqualFold(filepath.ToSlash(ent.Name), want) {
+					t.Errorf("State(ctx).Entries unexpectedly contains blocked junction entry %q", ent.Name)
+				}
+			}
+		}
+		if fi, err := reloaded.Stat(ctx, dir, "out/d/m00"); err == nil && len(fi.CmdHash()) != 0 {
+			t.Errorf("Stat(out/d/m00) = (%v, nil); want error or empty cmdhash", fi)
+		}
+		prevGen := reloaded.PreviouslyGeneratedFiles()
+		for _, rel := range []string{"out/d", "out/d/m00"} {
+			if slices.Contains(prevGen, path.JoinRoot(dir, path.Path(rel))) {
+				t.Errorf("PreviouslyGeneratedFiles() unexpectedly contains blocked junction %q", rel)
+			}
+		}
+	})
+}
+
 // TestState_DirOutput_ReloadPreservesCmdHash verifies that after save/load of a
 // directory output's state, every entry (root dir, subdir, inner files) is
 // present and still carries the CmdHash marking it a generated output.
@@ -1943,6 +2711,37 @@ func BenchmarkCompression(b *testing.B) {
 // HashFS, as build startup does.
 func BenchmarkSetStateLoad(b *testing.B) {
 	state := createLargeBenchmarkState(b, 400000)
+	ctx := b.Context()
+	b.ReportAllocs()
+	var keep *hashfs.HashFS
+	for b.Loop() {
+		hfs, err := hashfs.New(ctx, hashfs.Option{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := hfs.SetState(ctx, state); err != nil {
+			b.Fatal(err)
+		}
+		if err := hfs.WaitReady(ctx); err != nil {
+			b.Fatal(err)
+		}
+		keep = hfs
+	}
+	runtime.KeepAlive(keep)
+}
+
+// BenchmarkSetStateLoadBFS measures SetState on entries in breadth-first order,
+// matching the order HashFS.State writes to .siso_fs_state.
+func BenchmarkSetStateLoadBFS(b *testing.B) {
+	state := createLargeBenchmarkState(b, 400000)
+	sort.Slice(state.Entries, func(i, j int) bool {
+		a, b := state.Entries[i].Name, state.Entries[j].Name
+		da, db := strings.Count(a, "/"), strings.Count(b, "/")
+		if da != db {
+			return da < db
+		}
+		return a < b
+	})
 	ctx := b.Context()
 	b.ReportAllocs()
 	var keep *hashfs.HashFS
