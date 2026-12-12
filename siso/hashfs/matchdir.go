@@ -38,7 +38,7 @@ func (hfs *HashFS) LookupDirCursor(ctx context.Context, fulldir string) (DirCurs
 	if !ok || e == nil || string(fname) != fulldir {
 		return DirCursor{}, false
 	}
-	if e.metaState.Load() == metaReadyDir {
+	if e.metaState.Load() == metaReadyDir && !e.isAbsentDir() {
 		return DirCursor{d: e.directory}, true
 	}
 	return DirCursor{}, false
@@ -70,7 +70,7 @@ func (c DirCursor) ChildDir(name string, h uint32) (DirCursor, bool) {
 	if !ok {
 		return DirCursor{}, false
 	}
-	if ce.metaState.Load() != metaReadyDir {
+	if ce.metaState.Load() != metaReadyDir || ce.isAbsentDir() {
 		return DirCursor{}, false
 	}
 	return DirCursor{d: ce.directory}, true

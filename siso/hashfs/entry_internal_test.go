@@ -175,7 +175,7 @@ func TestUpdateDir_ConcurrentClonedEntry(t *testing.T) {
 	for _, ent := range []*entry{orig, clone} {
 		wg.Go(func() {
 			<-start
-			ent.updateDir(ctx, hfs, dir)
+			ent.updateDir(ctx, hfs, dir, dir, false)
 		})
 	}
 	close(start)

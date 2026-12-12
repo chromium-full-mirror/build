@@ -26,6 +26,12 @@ func putCachedEntry(t *testing.T, root *directory, fname path.Path, e *entry) {
 		s = strings.TrimPrefix(s, "/")
 		elem, rest, ok := strings.Cut(s, "/")
 		if !ok {
+			if sub := e.getDir(); sub != nil && sub.absent == nil && d.absent != nil {
+				sub.absent = d.absent
+				if sub.isAbsentOnDisk() {
+					d.absent.dirs.Add(1)
+				}
+			}
 			d.deleteChild(s)
 			d.loadOrStoreChild(s, e)
 			return
@@ -37,7 +43,7 @@ func putCachedEntry(t *testing.T, root *directory, fname path.Path, e *entry) {
 			}
 			d = sub
 		} else {
-			sub := &directory{}
+			sub := &directory{absent: d.absent}
 			dent := &entry{mode: 0o755 | fs.ModeDir, directory: sub}
 			dent.initLocalReady(true)
 			d.deleteChild(elem)
@@ -197,6 +203,42 @@ func TestNormalizeTreePath(t *testing.T) {
 	} {
 		if got := normalizeTreePathForOS(tc.in, tc.goos); got != tc.want {
 			t.Errorf("normalizeTreePathForOS(%q, %q) = %q; want %q", tc.in, tc.goos, got, tc.want)
+		}
+	}
+}
+
+func TestTrimTrailingSlash(t *testing.T) {
+	for _, tc := range []struct {
+		in, goos, want string
+	}{
+		{"/a/b", "linux", "/a/b"},
+		{"/a/b/", "linux", "/a/b"},
+		{"/a/b///", "linux", "/a/b"},
+		{"/", "linux", "/"},
+		{"///", "linux", "/"},
+		{"//", "windows", "//"},
+		{"C:/", "windows", "C:/"},
+		{"C:///", "windows", "C:/"},
+		{"C:/a/b/", "windows", "C:/a/b"},
+		{"//?/C:/", "windows", "//?/C:/"},
+		{"//?/C:/a/", "windows", "//?/C:/a"},
+		{"//srv/shr/", "windows", "//srv/shr/"},
+		{"//srv/shr/a/", "windows", "//srv/shr/a"},
+	} {
+		if got := trimTrailingSlashForOS(tc.in, tc.goos); got != tc.want {
+			t.Errorf("trimTrailingSlashForOS(%q, %q) = %q; want %q", tc.in, tc.goos, got, tc.want)
+		}
+	}
+	for _, tc := range []struct{ in, goos string }{
+		{"/a/b", "linux"},
+		{"/a/b/", "linux"},
+		{"/", "linux"},
+		{"C:/a/b", "windows"},
+		{"C:/", "windows"},
+		{"//srv/shr/a", "windows"},
+	} {
+		if allocs := testing.AllocsPerRun(10, func() { _ = trimTrailingSlashForOS(tc.in, tc.goos) }); allocs != 0 {
+			t.Errorf("trimTrailingSlashForOS(%q, %q) allocs = %v; want 0", tc.in, tc.goos, allocs)
 		}
 	}
 }
@@ -511,7 +553,7 @@ func TestStoreNextDir_MissingRootPrefixDoesNotCachePositiveDir(t *testing.T) {
 
 		root := &directory{isRoot: true}
 		pe := pathElements{origFname: tc.origFname, prefix: tc.prefix}
-		sub, target, missing := storeNewIntermediateDir(ctx, root, pe, tc.elem, true, true, isSynthetic, isRootPrefix, func(string) string {
+		sub, target, missing := storeNewIntermediateDir(ctx, root, pe, tc.elem, true, false, storeOpts{isProbe: true}, isSynthetic, isRootPrefix, func(string) string {
 			return missingOnDisk
 		})
 		if sub != nil || target != "" || !missing {
@@ -521,7 +563,7 @@ func TestStoreNextDir_MissingRootPrefixDoesNotCachePositiveDir(t *testing.T) {
 			t.Errorf("negative probe cached %q = %v; want absent", tc.elem, ent)
 		}
 
-		sub, target, missing = storeNewIntermediateDir(ctx, root, pe, tc.elem, false, false, isSynthetic, isRootPrefix, func(string) string {
+		sub, target, missing = storeNewIntermediateDir(ctx, root, pe, tc.elem, false, false, storeOpts{}, isSynthetic, isRootPrefix, func(string) string {
 			return missingOnDisk
 		})
 		if sub == nil || target != "" || missing {
@@ -580,14 +622,15 @@ func TestStoreNextDir_UNCRootPrefixSkipsNegativeCache(t *testing.T) {
 		{"//?/UNC", "UNC"},
 		{"//?/UNC/nonexistent-unc-server-siso-test", "nonexistent-unc-server-siso-test"},
 	} {
-		root := &directory{isRoot: true}
+		var absent absentTracker
+		root := &directory{isRoot: true, absent: &absent}
 		pe := pathElements{
 			origFname: "//nonexistent-unc-server-siso-test/share/ws/missing.txt",
 			prefix:    tc.prefix,
 		}
-		sub, target, missing := storeNextDir(ctx, root, pe, tc.elem, true, true)
-		if sub == nil || target != "" || missing {
-			t.Fatalf("storeNextDir(%q) = (%v, %q, %t), want non-nil dir", tc.prefix, sub, target, missing)
+		sub, target, missing := storeNextDir(ctx, root, pe, tc.elem, true, false, storeOpts{isProbe: true})
+		if sub == nil || target != "" || missing || sub.isAbsentOnDisk() || absent.dirs.Load() != 0 {
+			t.Fatalf("storeNextDir(%q) = (%v, %q, %t, absent=%t, count=%d), want non-nil present dir", tc.prefix, sub, target, missing, sub != nil && sub.isAbsentOnDisk(), absent.dirs.Load())
 		}
 		ent, ok := root.child(tc.elem)
 		if !ok || ent.getErr() != nil || ent.getDir() == nil || !ent.isLocalReady() {

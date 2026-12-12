@@ -280,7 +280,6 @@ func (d *directory) loadOrStoreChild(name string, e *entry) (actual *entry, load
 		return actual, true
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	s, cur := d.find(name)
 	switch {
 	case s == nil:
@@ -288,7 +287,15 @@ func (d *directory) loadOrStoreChild(name string, e *entry) (actual *entry, load
 	case cur == deletedChild:
 		d.setLocked(s, cur, e)
 	default:
+		d.mu.Unlock()
 		return cur, true
+	}
+	d.mu.Unlock()
+	if entryMayBePrunable(e) {
+		d.markAbsentDirty()
+	}
+	if sub := e.getDir(); sub != nil && d.presentGen.Load()&dirDetachedBit != 0 {
+		sub.detachSubtree()
 	}
 	return e, false
 }
@@ -297,12 +304,22 @@ func (d *directory) loadOrStoreChild(name string, e *entry) (actual *entry, load
 // reports whether it did.
 func (d *directory) swapChild(name string, old, newEntry *entry) bool {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	s, cur := d.find(name)
 	if s == nil || cur == deletedChild || cur != old {
+		d.mu.Unlock()
 		return false
 	}
 	d.setLocked(s, cur, newEntry)
+	d.mu.Unlock()
+	if entryMayBePrunable(newEntry) {
+		d.markAbsentDirty()
+	}
+	if sub := cur.getDir(); sub != nil && sub != newEntry.getDir() {
+		sub.detachSubtree()
+	}
+	if sub := newEntry.getDir(); sub != nil && d.presentGen.Load()&dirDetachedBit != 0 {
+		sub.detachSubtree()
+	}
 	return true
 }
 
@@ -310,24 +327,58 @@ func (d *directory) swapChild(name string, old, newEntry *entry) bool {
 // whether it did.
 func (d *directory) deleteChildIf(name string, old *entry) bool {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	s, cur := d.find(name)
 	if s == nil || cur == deletedChild || cur != old {
+		d.mu.Unlock()
 		return false
 	}
 	d.setLocked(s, cur, deletedChild)
+	d.mu.Unlock()
+	if sub := cur.getDir(); sub != nil {
+		sub.detachSubtree()
+	}
 	return true
 }
 
 // deleteChild deletes the child entry name.
 func (d *directory) deleteChild(name string) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	s, cur := d.find(name)
 	if s == nil || cur == deletedChild {
+		d.mu.Unlock()
 		return
 	}
 	d.setLocked(s, cur, deletedChild)
+	d.mu.Unlock()
+	if sub := cur.getDir(); sub != nil {
+		sub.detachSubtree()
+	}
+}
+
+func forEachSlot(slots []dirSlot, inOrder bool, fn func(name string, e *entry) bool) bool {
+	for i := range slots {
+		s := &slots[i]
+		e := s.e.Load()
+		if e == nil {
+			if inOrder {
+				return true
+			}
+			continue
+		}
+		if e != deletedChild && !fn(s.name, e) {
+			return false
+		}
+	}
+	return true
+}
+
+// forEachChild calls fn for each child in d until fn returns false, reporting whether all children were visited.
+func (d *directory) forEachChild(fn func(name string, e *entry) bool) bool {
+	mid := d.mid.Load()
+	if t := d.large.Load(); t != nil {
+		return forEachSlot(t.slots, false, fn)
+	}
+	return forEachSlot(d.inline[:], true, fn) && (mid == nil || forEachSlot(mid[:], true, fn))
 }
 
 // children returns a snapshot of the children, in no particular order.

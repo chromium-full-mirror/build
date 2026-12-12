@@ -388,14 +388,39 @@ func (e *entry) getUpdatedTime() time.Time {
 	return e.updatedTime
 }
 
-func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname string) []string {
+func isNotExistOrNotDir(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname string, preserveGenerated bool) []string {
+	dname, origDname = trimTrailingSlash(dname), trimTrailingSlash(origDname)
 	dir := e.directory
 	dir.updateMu.Lock()
 	defer dir.updateMu.Unlock()
 	defer e.entryErrLogged.Store(false)
-	d, err := os.Open(dname)
+	markAbsent := func() {
+		if !e.isLocalDir() {
+			return
+		}
+		if hfs.markDirAbsent(ctx, path.Path(dname), dir, preserveGenerated) {
+			hfs.invalidateDirInputCachePair(path.Path(dname), path.Path(origDname))
+		}
+	}
+	osDname := osPathFromSlashPrefix(dname)
+	lfi, err := hfs.OS.Lstat(ctx, osDname)
+	if err != nil || !lfi.IsDir() {
+		if isMissingDirOnDisk(lfi, err) {
+			markAbsent()
+		} else {
+			clog.Warningf(ctx, "updateDir %s: lstat %v", dname, err)
+		}
+		return nil
+	}
+	d, err := os.Open(osDname)
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
+		if isNotExistOrNotDir(err) {
+			markAbsent()
+		} else {
 			clog.Warningf(ctx, "updateDir %s: open %v", dname, err)
 		}
 		return nil
@@ -408,19 +433,32 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname string) []stri
 	}
 	if !fi.IsDir() {
 		clog.Warningf(ctx, "updateDir %s: is not dir?", dname)
+		markAbsent()
 		return nil
 	}
-	if fi.ModTime().Equal(dir.mtime) {
+	prevMtime, epoch := dir.getMtimeAndEpoch()
+	if fi.ModTime().Equal(prevMtime) && dir.bumpGenIfPresent() {
+		if hfs.hasAbsentTracking() {
+			hfs.clearAbsentAncestorsResolved(path.Path(dname), path.Path(origDname))
+		}
 		if log.V(1) {
 			clog.Infof(ctx, "updateDir %s: up-to-date %s", dname, e.getMtime())
 		}
 		return nil
 	}
+	if dir.recordPresent() {
+		hfs.invalidateDirInputCachePair(path.Path(dname), path.Path(origDname))
+	}
+	hfs.clearAbsentAncestorsResolved(path.Path(dname), path.Path(origDname))
 	started := time.Now()
 	names, err := d.Readdirnames(-1)
 	if err != nil {
 		clog.Warningf(ctx, "updateDir %s: readdirnames %v", dname, err)
 		return nil
+	}
+	childOpts := statOpts{inReaddir: true, preserveGenerated: preserveGenerated}
+	if origDname != "" && origDname != dname {
+		childOpts.origRoot = origDname
 	}
 	if hfs.OnCog() {
 		var wg sync.WaitGroup
@@ -436,7 +474,7 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname string) []stri
 			}
 			wg.Go(func() {
 				// update entry in e.directory.
-				_, err := hfs.stat(ctx, dname, path.Path(name), statOpts{inReaddir: true})
+				_, err := hfs.stat(ctx, dname, path.Path(name), childOpts)
 				if err != nil {
 					clog.Warningf(ctx, "updateDir stat %s: %v", name, err)
 				}
@@ -455,20 +493,46 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname string) []stri
 				continue
 			}
 			// update entry in e.directory.
-			_, err := hfs.stat(ctx, dname, path.Path(name), statOpts{inReaddir: true})
+			_, err := hfs.stat(ctx, dname, path.Path(name), childOpts)
 			if err != nil {
 				clog.Warningf(ctx, "updateDir stat %s: %v", name, err)
 			}
 		}
 	}
-	clog.Infof(ctx, "updateDir mtime %s %d %s -> %s: %s", dname, len(names), dir.mtime, fi.ModTime(), time.Since(started))
-	dir.mtime = fi.ModTime()
-	// if local dir is updated after hashfs update, update hashfs mtime.
-	e.mu.Lock()
-	if e.mtime.Before(dir.mtime) {
-		e.mtime = dir.mtime
+	var present map[string]struct{}
+	for _, c := range dir.children() {
+		name, ee := c.name, c.e
+		if !ee.isLocalDir() || (ee.directory.isAbsentOnDisk() && !ee.directory.hasPrunableLocalEntries(preserveGenerated)) {
+			continue
+		}
+		if present == nil {
+			present = make(map[string]struct{}, len(names))
+			for _, n := range names {
+				present[n] = struct{}{}
+			}
+		}
+		if _, ok := present[name]; ok {
+			continue
+		}
+		child := path.Path(dname).Join(name)
+		if hfs.markDirAbsent(ctx, child, ee.directory, preserveGenerated) {
+			var origChild path.Path
+			if origDname != "" && origDname != dname {
+				origChild = path.Path(origDname).Join(name)
+			}
+			hfs.invalidateDirInputCachePair(child, origChild)
+		}
 	}
-	e.mu.Unlock()
+	dirMtime := fi.ModTime()
+	clog.Infof(ctx, "updateDir mtime %s %d %s -> %s: %s", dname, len(names), prevMtime, dirMtime, time.Since(started))
+	if dir.setMtimeIfEpoch(epoch, dirMtime) {
+		// if local dir is updated after hashfs update, update hashfs mtime.
+		e.mu.Lock()
+		if e.mtime.Before(dirMtime) {
+			e.mtime = dirMtime
+		}
+		e.mu.Unlock()
+	}
 	return names
 }
 
@@ -478,6 +542,37 @@ func (e *entry) getDir() *directory {
 		return nil
 	}
 	return e.directory
+}
+
+// isBuildWithoutBytes reports whether e is a remote output living in CAS.
+func (e *entry) isBuildWithoutBytes() bool {
+	if e == nil {
+		return false
+	}
+	return !e.local && len(e.cmdhash) > 0 && !e.action.IsZero()
+}
+
+// isProtectedOutput reports whether e is a pending remote output or a
+// build-without-bytes directory that must not be pruned when missing on disk.
+func (e *entry) isProtectedOutput() bool {
+	if e == nil {
+		return false
+	}
+	return (e.isDirectory() && e.isBuildWithoutBytes()) || !e.isLocalReady()
+}
+
+func (e *entry) isLocalDir() bool {
+	return e.getDir() != nil && !e.isProtectedOutput()
+}
+
+func (e *entry) isAbsentOnDisk() bool {
+	d := e.getDir()
+	return d != nil && d.isAbsentOnDisk() && !e.isProtectedOutput()
+}
+
+// isAbsentDir reports whether e is an empty anchored directory missing on disk.
+func (e *entry) isAbsentDir() bool {
+	return e.isAbsentOnDisk() && !e.directory.hasLiveEntries()
 }
 
 // isGenerated reports whether this entry is owned by a build step.
@@ -514,7 +609,7 @@ func (e *entry) isSymlink() bool {
 	return e.target != ""
 }
 
-func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, timeout time.Duration) (retErr error) {
+func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, timeout time.Duration, onFlushed func()) (retErr error) {
 	defer func() {
 		if retErr != nil {
 			// flush failed, so may need to flush again.
@@ -524,6 +619,9 @@ func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, timeou
 			default:
 			}
 			return
+		}
+		if onFlushed != nil {
+			onFlushed()
 		}
 		// flush successfully completed.
 		close(e.lready)
@@ -628,29 +726,49 @@ func mkdirAllForFlush(ctx context.Context, dir string, osfs *osfs.OSFS) error {
 	}
 }
 
+func ensureDirForFlush(ctx context.Context, fname string, osfs *osfs.OSFS) error {
+	if fi, err := osfs.Lstat(ctx, fname); err == nil && fi.IsDir() {
+		return nil
+	}
+	staleAncestorMu.Lock()
+	if fi, err := osfs.Lstat(ctx, fname); err == nil {
+		if fi.IsDir() {
+			staleAncestorMu.Unlock()
+			return nil
+		}
+		if rerr := removeStaleForFlush(ctx, fname, "a non-directory", osfs); rerr != nil {
+			staleAncestorMu.Unlock()
+			return rerr
+		}
+	}
+	err := osfs.MkdirAll(ctx, fname, 0755)
+	staleAncestorMu.Unlock()
+	if err == nil {
+		return nil
+	}
+	return mkdirAllForFlush(ctx, fname, osfs)
+}
+
 // flushDir ensures a directory exists on disk with the correct mtime.
 func (e *entry) flushDir(ctx context.Context, fname string, osfs *osfs.OSFS) error {
 	mtime := e.getMtime()
 	fi, err := osfs.Lstat(ctx, fname)
 	if err == nil && fi.IsDir() && fi.ModTime().Equal(mtime) {
+		e.directory.recordPresent()
 		if log.V(1) {
 			clog.Infof(ctx, "flush dir %s: already exist", fname)
 		}
 		return nil
 	}
-	if err == nil && !fi.IsDir() {
-		// A stale file/symlink from a previous build is in the way;
-		// MkdirAll can't replace it, so remove it first.
-		if rerr := removeStaleForFlush(ctx, fname, "a non-directory", osfs); rerr != nil {
-			return rerr
-		}
-	}
-	err = mkdirAllForFlush(ctx, fname, osfs)
+	err = ensureDirForFlush(ctx, fname, osfs)
 	if err != nil {
 		clog.Infof(ctx, "flush dir %s: %v", fname, err)
 	} else {
 		err = osfs.Chtimes(ctx, fname, time.Time{}, mtime)
 		clog.Infof(ctx, "flush dir chtime %s %v: %v", fname, mtime, err)
+		if err == nil {
+			e.directory.recordPresent()
+		}
 	}
 	return err
 }

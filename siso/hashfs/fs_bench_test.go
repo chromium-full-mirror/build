@@ -65,7 +65,7 @@ func BenchmarkFlushBuf(b *testing.B) {
 				buf[0] = byte(i)
 				mtime = mtime.Add(time.Second)
 				i++
-				if err := newEntry(fname, buf, mtime).flush(ctx, fname, ofs, time.Minute); err != nil {
+				if err := newEntry(fname, buf, mtime).flush(ctx, fname, ofs, time.Minute, nil); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -90,7 +90,7 @@ func BenchmarkFlushBuf(b *testing.B) {
 					i++
 					e := newEntry(fname, buf, mtime)
 					e.inPlace = inPlace
-					if err := e.flush(ctx, fname, ofs, time.Minute); err != nil {
+					if err := e.flush(ctx, fname, ofs, time.Minute, nil); err != nil {
 						b.Fatal(err)
 					}
 					// Remove so the next iteration is a fresh create. This cost is
@@ -276,7 +276,7 @@ func BenchmarkCopyImpl(b *testing.B) {
 					d:      data.Digest(),
 					mtime:  mtime,
 				}
-				return e.flush(ctx, dst, ofs, time.Minute)
+				return e.flush(ctx, dst, ofs, time.Minute, nil)
 			})
 		})
 		b.Run(fmt.Sprintf("shell_hardlink/%s", size.name), func(b *testing.B) {

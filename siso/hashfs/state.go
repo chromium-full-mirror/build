@@ -1919,6 +1919,12 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 				}
 			}
 			if e.isDirectory() {
+				if e.isAbsentOnDisk() {
+					if e.directory.hasLiveEntries() {
+						dirs = append(dirs, d{name: name, dir: e.directory})
+					}
+					continue
+				}
 				// TODO(b/253541407): record mtime for other directory?
 				dirs = append(dirs, d{name: name, dir: e.directory})
 			}

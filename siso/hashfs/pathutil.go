@@ -32,6 +32,30 @@ func normalizeTreePathForOS(fname path.Path, goos string) path.Path {
 	return fname
 }
 
+func trimTrailingSlash(p string) string {
+	return trimTrailingSlashForOS(p, runtime.GOOS)
+}
+
+func trimTrailingSlashForOS(p, goos string) string {
+	if !strings.HasSuffix(p, "/") {
+		return p
+	}
+	trimmed := strings.TrimRight(p, "/")
+	if trimmed == "" {
+		if goos == "windows" && p == "//" {
+			return "//"
+		}
+		return "/"
+	}
+	if goos == "windows" {
+		withSlash := p[:len(trimmed)+1]
+		if isFilesystemRootForOS(withSlash, goos) {
+			return withSlash
+		}
+	}
+	return trimmed
+}
+
 func splitSlashRootForOS(s, goos string) (root, rest string, isAbs bool) {
 	if goos == "windows" {
 		if isUNCRootPrefix(s) {
