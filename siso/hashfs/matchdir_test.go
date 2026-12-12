@@ -1013,3 +1013,34 @@ func TestUpdate_LocalMissingEntryZeroModTime(t *testing.T) {
 		t.Errorf("absent/f CmdHash() = %q; want %q", fi.CmdHash(), cmdhash)
 	}
 }
+
+func TestDirCursor_DetachedDirectory(t *testing.T) {
+	ctx := t.Context()
+	hfs, root := newMatchDirFS(t)
+	loadMatchDirTree(t, hfs, root)
+	f := fileChild(t, hfs, root, "a/f")
+
+	aFull := hashfs.MakeFullpath(root, "a")
+	aCur, ok := hfs.LookupDirCursor(ctx, aFull)
+	if !ok {
+		t.Fatalf("LookupDirCursor(%q) = false; want true", aFull)
+	}
+	if !aCur.MatchFile("f", path.HashName("f"), f.Digest, f.IsExecutable) {
+		t.Fatal("MatchFile(f) before eviction = false; want true")
+	}
+	if _, ok := aCur.ChildDir("d", path.HashName("d")); !ok {
+		t.Fatal("ChildDir(d) before eviction = false; want true")
+	}
+
+	hfs.ForgetOutputs(ctx, root, []path.Path{"a"})
+
+	if aCur.MatchFile("f", path.HashName("f"), f.Digest, f.IsExecutable) {
+		t.Error("MatchFile(f) on detached cursor = true; want false")
+	}
+	if _, ok := aCur.ChildDir("d", path.HashName("d")); ok {
+		t.Error("ChildDir(d) on detached cursor = true; want false")
+	}
+	if _, ok := hfs.LookupDirCursor(ctx, aFull); ok {
+		t.Error("LookupDirCursor after ForgetOutputs = true; want false")
+	}
+}

@@ -6,6 +6,7 @@ package hashfs
 
 import (
 	"math/bits"
+	"slices"
 	"sync/atomic"
 
 	"go.chromium.org/build/siso/path"
@@ -15,7 +16,10 @@ import (
 // *entry. They are read far more often than changed, by every lookup that
 // passes through the directory, from all threads at once and mostly
 // through the same top directories. So reads take no lock and write no
-// shared memory; changes are serialized by d.mu, a leaf lock.
+// shared memory; changes are serialized by d.mu. Most operations hold only
+// a single directory's d.mu; evictDirIfUnprotected acquires d.mu strictly
+// top-down (parent before child in BFS order) to detach an unprotected
+// subtree atomically.
 //
 // A directory keeps its first inlineChildren children in d.inline, the
 // next midChildren in *d.mid, and once these are full, all its children in
@@ -276,10 +280,25 @@ func (d *directory) childHash(name string, h uint32) (*entry, bool) {
 // loadOrStoreChild returns the child entry name if present, with loaded
 // true. Otherwise it stores and returns e, with loaded false.
 func (d *directory) loadOrStoreChild(name string, e *entry) (actual *entry, loaded bool) {
+	actual, loaded, _ = d.tryLoadOrStoreChild(name, e)
+	return actual, loaded
+}
+
+func (d *directory) tryLoadOrStoreChild(name string, e *entry) (actual *entry, loaded, evicted bool) {
+	if d.isDetached() {
+		return nil, false, true
+	}
 	if actual, loaded = d.child(name); loaded {
-		return actual, true
+		if d.isDetached() {
+			return nil, false, true
+		}
+		return actual, true, false
 	}
 	d.mu.Lock()
+	if d.isDetached() {
+		d.mu.Unlock()
+		return nil, false, true
+	}
 	s, cur := d.find(name)
 	switch {
 	case s == nil:
@@ -288,26 +307,32 @@ func (d *directory) loadOrStoreChild(name string, e *entry) (actual *entry, load
 		d.setLocked(s, cur, e)
 	default:
 		d.mu.Unlock()
-		return cur, true
+		return cur, true, false
 	}
 	d.mu.Unlock()
 	if entryMayBePrunable(e) {
 		d.markAbsentDirty()
 	}
-	if sub := e.getDir(); sub != nil && d.presentGen.Load()&dirDetachedBit != 0 {
-		sub.detachSubtree()
-	}
-	return e, false
+	return e, false, false
 }
 
 // swapChild replaces the child entry name with newEntry if it is old, and
 // reports whether it did.
 func (d *directory) swapChild(name string, old, newEntry *entry) bool {
+	swapped, _ := d.trySwapChild(name, old, newEntry)
+	return swapped
+}
+
+func (d *directory) trySwapChild(name string, old, newEntry *entry) (swapped, evicted bool) {
 	d.mu.Lock()
+	if d.isDetached() {
+		d.mu.Unlock()
+		return false, true
+	}
 	s, cur := d.find(name)
 	if s == nil || cur == deletedChild || cur != old {
 		d.mu.Unlock()
-		return false
+		return false, false
 	}
 	d.setLocked(s, cur, newEntry)
 	d.mu.Unlock()
@@ -315,18 +340,19 @@ func (d *directory) swapChild(name string, old, newEntry *entry) bool {
 		d.markAbsentDirty()
 	}
 	if sub := cur.getDir(); sub != nil && sub != newEntry.getDir() {
-		sub.detachSubtree()
+		sub.evictSubtree()
 	}
-	if sub := newEntry.getDir(); sub != nil && d.presentGen.Load()&dirDetachedBit != 0 {
-		sub.detachSubtree()
-	}
-	return true
+	return true, false
 }
 
 // deleteChildIf deletes the child entry name if it is old, and reports
 // whether it did.
 func (d *directory) deleteChildIf(name string, old *entry) bool {
 	d.mu.Lock()
+	if d.isDetached() {
+		d.mu.Unlock()
+		return false
+	}
 	s, cur := d.find(name)
 	if s == nil || cur == deletedChild || cur != old {
 		d.mu.Unlock()
@@ -335,14 +361,101 @@ func (d *directory) deleteChildIf(name string, old *entry) bool {
 	d.setLocked(s, cur, deletedChild)
 	d.mu.Unlock()
 	if sub := cur.getDir(); sub != nil {
-		sub.detachSubtree()
+		sub.evictSubtree()
 	}
 	return true
+}
+
+func (d *directory) evictSubtree() {
+	d.mu.Lock()
+	d.detachAndClearAbsent()
+	d.mu.Unlock()
+	d.forEachChild(func(_ string, e *entry) bool {
+		if sub := e.getDir(); sub != nil {
+			sub.evictSubtree()
+		}
+		return true
+	})
+}
+
+type evictDirResult int
+
+const (
+	evictDone evictDirResult = iota
+	evictProtected
+	evictMismatch
+)
+
+// evictDirIfUnprotected atomically detaches dent from d if no entry in its
+// subtree is protected and sub's generation still matches gen.
+func (d *directory) evictDirIfUnprotected(elem string, dent *entry, gen uint64) evictDirResult {
+	if dent == nil || dent.isProtectedOutput() {
+		return evictProtected
+	}
+	sub := dent.getDir()
+	if sub == nil || gen&dirDetachedBit != 0 {
+		return evictMismatch
+	}
+	d.mu.Lock()
+	if d.isDetached() {
+		d.mu.Unlock()
+		return evictMismatch
+	}
+	s, cur := d.find(elem)
+	if s == nil || cur == deletedChild || cur != dent {
+		d.mu.Unlock()
+		return evictMismatch
+	}
+	locked := make([]*directory, 0, 4)
+	unlockAll := func() {
+		for _, dir := range slices.Backward(locked) {
+			dir.mu.Unlock()
+		}
+		d.mu.Unlock()
+	}
+	queue := []*directory{sub}
+	for len(queue) > 0 {
+		curDir := queue[0]
+		queue = queue[1:]
+		curDir.mu.Lock()
+		locked = append(locked, curDir)
+		if curDir.isDetached() {
+			unlockAll()
+			return evictMismatch
+		}
+		ok := curDir.forEachChild(func(_ string, ee *entry) bool {
+			if ee.isProtectedOutput() {
+				return false
+			}
+			if childDir := ee.getDir(); childDir != nil {
+				queue = append(queue, childDir)
+			}
+			return true
+		})
+		if !ok {
+			unlockAll()
+			return evictProtected
+		}
+	}
+	if !sub.detachIfGen(gen) {
+		unlockAll()
+		return evictMismatch
+	}
+	d.setLocked(s, cur, deletedChild)
+	for _, dir := range locked {
+		dir.detachAndClearAbsent()
+	}
+	unlockAll()
+	return evictDone
 }
 
 // deleteChild deletes the child entry name.
 func (d *directory) deleteChild(name string) {
 	d.mu.Lock()
+	if d.isDetached() {
+		d.mu.Unlock()
+		return
+	}
 	s, cur := d.find(name)
 	if s == nil || cur == deletedChild {
 		d.mu.Unlock()
@@ -351,7 +464,7 @@ func (d *directory) deleteChild(name string) {
 	d.setLocked(s, cur, deletedChild)
 	d.mu.Unlock()
 	if sub := cur.getDir(); sub != nil {
-		sub.detachSubtree()
+		sub.evictSubtree()
 	}
 }
 

@@ -80,6 +80,10 @@ func (d *directory) setMtimeIfEpoch(epoch uint64, mtime time.Time) bool {
 	return true
 }
 
+func (d *directory) isDetached() bool {
+	return d.presentGen.Load()&dirDetachedBit != 0
+}
+
 func (d *directory) isAbsentOnDisk() bool {
 	return d.presentGen.Load()&dirAbsentBit != 0
 }
@@ -118,6 +122,8 @@ func entryMayBePrunable(e *entry) bool {
 	return true
 }
 
+var errDirEvicted = errors.New("hashfs directory evicted")
+
 func (d *directory) markAbsentIfGen(gen uint64) (changed, ok bool) {
 	if gen&dirDetachedBit != 0 {
 		return false, false
@@ -149,6 +155,9 @@ func (d *directory) bumpPresent(clearAbsent bool) bool {
 	for {
 		noCheckers := d.absent != nil && d.absent.checkers.Load() == 0
 		cur := d.presentGen.Load()
+		if cur&dirDetachedBit != 0 {
+			return false
+		}
 		wasAbsent := cur&dirAbsentBit != 0
 		if wasAbsent && !clearAbsent {
 			return false
@@ -156,7 +165,7 @@ func (d *directory) bumpPresent(clearAbsent bool) bool {
 		if !wasAbsent && noCheckers {
 			return !clearAbsent
 		}
-		if d.presentGen.CompareAndSwap(cur, (cur&dirDetachedBit)|((cur+1)&dirGenMask)) {
+		if d.presentGen.CompareAndSwap(cur, (cur+1)&dirGenMask) {
 			if wasAbsent && d.absent != nil {
 				d.absent.dirs.Add(-1)
 			}
@@ -168,28 +177,35 @@ func (d *directory) bumpPresent(clearAbsent bool) bool {
 func (d *directory) recordPresent() bool    { return d.bumpPresent(true) }
 func (d *directory) bumpGenIfPresent() bool { return d.bumpPresent(false) }
 
-func (d *directory) detachSubtree() {
+func (d *directory) detachIfGen(gen uint64) bool {
+	if gen&dirDetachedBit != 0 {
+		return false
+	}
+	for {
+		cur := d.presentGen.Load()
+		if cur&dirDetachedBit != 0 || cur&dirGenMask != gen&dirGenMask {
+			return false
+		}
+		if d.presentGen.CompareAndSwap(cur, cur|dirDetachedBit) {
+			return true
+		}
+	}
+}
+
+func (d *directory) detachAndClearAbsent() {
 	for {
 		cur := d.presentGen.Load()
 		if cur&dirDetachedBit != 0 && cur&(dirAbsentBit|dirPrunedCleanBit) == 0 {
-			break
+			return
 		}
-		next := (cur | dirDetachedBit) &^ (dirAbsentBit | dirPrunedCleanBit)
-		if d.presentGen.CompareAndSwap(cur, next) {
+		if d.presentGen.CompareAndSwap(cur, (cur|dirDetachedBit)&^(dirAbsentBit|dirPrunedCleanBit)) {
 			if cur&dirAbsentBit != 0 && d.absent != nil {
 				d.absent.dirs.Add(-1)
 			}
-			break
+			return
 		}
 	}
-	d.forEachChild(func(_ string, e *entry) bool {
-		if sub := e.getDir(); sub != nil {
-			sub.detachSubtree()
-		}
-		return true
-	})
 }
-
 func (d *directory) hasPendingEntries() bool {
 	return !d.forEachChild(func(_ string, ee *entry) bool {
 		if ee.getErr() != nil {
@@ -298,14 +314,14 @@ func (d *directory) lookupEntry(ctx context.Context, fname path.Path) (*entry, *
 			pe.prefix = "//"
 		}
 		s = rest
-		subdir, target, missing := resolveNextDir(ctx, d, lookupNextDir, pe, elem, s)
-		if subdir == nil {
-			if missing {
+		r := resolveNextDir(ctx, d, lookupNextDir, pe, elem, s)
+		if r.dir == nil {
+			if r.missing {
 				return missingEntry, nil, "", true
 			}
-			return nil, nil, path.Path(target), false
+			return nil, nil, path.Path(r.target), false
 		}
-		d = subdir
+		d = r.dir
 	}
 	if log.V(1) {
 		clog.Infof(ctx, "lookup %s fname empty", pe.origFname)
@@ -349,10 +365,23 @@ func (d *directory) storeWith(ctx context.Context, fname path.Path, e *entry, op
 	if opts.isProbe {
 		e.diskProbe = true
 	}
-	for range maxSymlinks {
+	origFname := fname
+	for symlinks := 0; symlinks < maxSymlinks; {
 		ent, resolved, err := d.storeEntry(ctx, fname, e, opts)
+		if errors.Is(err, errDirEvicted) {
+			if d.isDetached() || opts.isProbe {
+				return nil, fname, errDirEvicted
+			}
+			if ctx.Err() != nil {
+				return nil, fname, ctx.Err()
+			}
+			fname = origFname
+			symlinks = 0
+			continue
+		}
 		if resolved != "" {
 			fname = resolved
+			symlinks++
 			continue
 		}
 		return ent, fname, err
@@ -598,14 +627,28 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, o
 		s = strings.TrimPrefix(s, "/")
 		elem, rest, ok := strings.Cut(s, "/")
 		if !ok {
+			if d.isDetached() {
+				return nil, "", errDirEvicted
+			}
 			if opts.isProbe && localEntry && !d.isRoot && !d.bumpGenIfPresent() {
+				if d.isDetached() {
+					return nil, "", errDirEvicted
+				}
 				return nil, "", fs.ErrNotExist
 			}
-			if sub := e.getDir(); sub != nil && sub.absent == nil && d.absent != nil {
-				sub.absent = d.absent
+			if sub := e.getDir(); sub != nil {
+				if sub.isDetached() {
+					e = e.clone()
+					e.directory = &directory{absent: d.absent}
+				} else if sub.absent == nil && d.absent != nil {
+					sub.absent = d.absent
+				}
 			}
 			for {
-				ee, loaded := d.loadOrStoreChild(s, e)
+				ee, loaded, evicted := d.tryLoadOrStoreChild(s, e)
+				if evicted {
+					return nil, "", errDirEvicted
+				}
 				if !loaded {
 					if opts.isProbe && localEntry && !d.isRoot && d.isAbsentOnDisk() {
 						d.deleteChildIf(s, e)
@@ -627,14 +670,32 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, o
 				result, keep := shouldKeep(ctx, pe.origFname, ee, e, opts)
 				if keep {
 					markStoredDirPresent(localEntry, true, e, result, pe.origFname, opts)
+					if cur, ok := d.child(s); !ok || cur != ee {
+						continue
+					}
+					if d.isDetached() {
+						return nil, "", errDirEvicted
+					}
+					if resDir := result.getDir(); resDir != nil && resDir.isDetached() {
+						continue
+					}
 					return result, "", nil
 				}
-				if sub := result.getDir(); sub != nil && sub.absent == nil && d.absent != nil {
-					sub.absent = d.absent
+				if sub := result.getDir(); sub != nil {
+					if sub.isDetached() {
+						continue
+					}
+					if sub.absent == nil && d.absent != nil {
+						sub.absent = d.absent
+					}
 				}
 
 				// result should be new value for fname.
-				if d.swapChild(s, ee, result) {
+				swapped, evicted := d.trySwapChild(s, ee, result)
+				if evicted {
+					return nil, "", errDirEvicted
+				}
+				if swapped {
 					if opts.isProbe && localEntry && !d.isRoot && d.isAbsentOnDisk() {
 						d.deleteChildIf(s, result)
 						return nil, "", fs.ErrNotExist
@@ -647,18 +708,18 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, o
 					continue
 				}
 				cur, exists := d.child(s)
-				if exists && (isUnchangedClone(ee, cur) || (result.getDir() != nil && canRetryDirRace(cur, e)) || cur.diskProbe || isExecUpgrade(ee, cur)) {
+				if !exists {
+					// ee was concurrently removed while we were replacing it; retry.
 					continue
 				}
-				var curEntry any
-				if exists {
-					curEntry = cur
+				if isUnchangedClone(ee, cur) || (result.getDir() != nil && canRetryDirRace(cur, e)) || cur.diskProbe || isExecUpgrade(ee, cur) {
+					continue
 				}
 				return nil, "", storeRaceError{
 					fname:     path.Path(s),
 					prevEntry: ee,
 					entry:     result,
-					curEntry:  curEntry,
+					curEntry:  cur,
 					exists:    exists,
 				}
 			}
@@ -668,86 +729,85 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, o
 			pe.prefix = "//"
 		}
 		s = rest
-		subdir, target, missing, createdDent := storeNextDirWithAncestors(ctx, d, pe, elem, notExist, localEntry, opts)
-		if createdDent != nil {
-			markAncestorsDirty(ancestors, createdDent)
+		r := storeNextDir(ctx, d, pe, elem, notExist, localEntry, opts)
+		if r.createdDent != nil {
+			markAncestorsDirty(ancestors, r.createdDent)
 		}
-		if target != "" {
-			resolved := resolveSymlinkClean(pe.prefix, target, s)
+		if r.evicted {
+			return nil, "", errDirEvicted
+		}
+		if r.target != "" {
+			resolved := resolveSymlinkClean(pe.prefix, r.target, s)
 			if log.V(1) {
 				clog.Infof(ctx, "resolve symlink -> %s", resolved)
 			}
 			return nil, resolved, nil
 		}
-		if subdir == nil {
-			if missing {
+		if r.dir == nil {
+			if r.missing {
 				return missingEntry, "", nil
 			}
 			if opts.isProbe && localEntry {
 				return nil, "", fs.ErrNotExist
 			}
-			return nil, "", fmt.Errorf("store resolve next dir %s failed: %s", elem, pe.origFname)
+			return nil, "", notDirResolveError(fmt.Sprintf("store resolve next dir %s failed: %s", elem, pe.origFname))
 		}
 		if !d.isRoot {
 			ancestors = append(ancestors, d)
 		}
-		d = subdir
+		d = r.dir
 	}
 	return nil, "", fmt.Errorf("bad fname? %q", pe.origFname)
 }
 
+type notDirResolveError string
+
+func (e notDirResolveError) Error() string { return string(e) }
+
+type nextDirResult struct {
+	dir         *directory
+	target      string
+	createdDent *entry
+	missing     bool
+	evicted     bool
+}
+
 // resolveNextDir resolves a dir named `elem` by calling `next`.
-// `next` will return *directory if `elem` entry is directory.
-// `next` will return string if `elem` entry is symlink.
-// `next` will return (nil, "", true) if `elem` is recorded as not found.
-// `next` will return (nil, "", false) if `elem` is not recorded.
-// resolveNextDir returns directory if resolved `elem` is directory.
-// resolveNextDir returns resolved path name as string if resolved `elem` is symlink.
-// resolveNextDir returns true if the next dir entry is recorded as not found.
-// resolveNextDir returns (nil, "", false) if `elem` is not recorded.
-func resolveNextDir(ctx context.Context, d *directory, next func(context.Context, *directory, pathElements, string) (*directory, string, bool), pe pathElements, elem, rest string) (*directory, string, bool) {
-	nextDir, target, missing := next(ctx, d, pe, elem)
-	if target != "" {
-		resolved := string(resolveSymlinkClean(pe.prefix, target, rest))
+func resolveNextDir(ctx context.Context, d *directory, next func(context.Context, *directory, pathElements, string) nextDirResult, pe pathElements, elem, rest string) nextDirResult {
+	r := next(ctx, d, pe, elem)
+	if r.evicted {
+		return r
+	}
+	if r.target != "" {
+		resolved := string(resolveSymlinkClean(pe.prefix, r.target, rest))
 		if log.V(1) {
 			clog.Infof(ctx, "resolve symlink -> %s", resolved)
 		}
-		return nil, resolved, false
+		return nextDirResult{target: resolved, createdDent: r.createdDent}
 	}
-	if nextDir != nil {
-		return nextDir, "", false
-	}
-	if nextDir == nil && target == "" && missing {
-		return nil, "", true
+	if r.dir != nil || r.missing {
+		return r
 	}
 	if log.V(1) {
 		clog.Warningf(ctx, "resolve next %q not recorded yet for %q", elem, pe.origFname)
 	}
-	return nil, "", false
+	return nextDirResult{}
 }
 
 // next for lookup case.
-func lookupNextDir(ctx context.Context, d *directory, pe pathElements, elem string) (*directory, string, bool) {
+func lookupNextDir(ctx context.Context, d *directory, pe pathElements, elem string) nextDirResult {
 	dent, ok := d.child(elem)
-	if !ok {
-		return nil, "", false
+	if !ok || dent == nil {
+		return nextDirResult{}
 	}
-	if dent != nil {
-		err := dent.getErr()
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, "", true
-		}
-		if err != nil {
-			return nil, "", false
-		}
-		target := dent.target
-		subdir := dent.getDir()
-		if subdir == nil && target == "" {
-			return nil, "", false
-		}
-		return subdir, target, false
+	err := dent.getErr()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nextDirResult{missing: true}
 	}
-	return nil, "", false
+	if err != nil {
+		return nextDirResult{}
+	}
+	return nextDirResult{dir: dent.getDir(), target: dent.target}
 }
 
 func verifyAndRecordPresent(subdir *directory, prefix string, opts storeOpts) bool {
@@ -769,19 +829,20 @@ func verifyAndRecordPresent(subdir *directory, prefix string, opts storeOpts) bo
 // next for store case.
 // storeNextDir will create next dir entry if needed.
 // storeNextDir will not create next dir if notExistEntry is true and entry has ErrNotExist.
-func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem string, notExistEntry, localEntry bool, opts storeOpts) (*directory, string, bool) {
-	sub, target, missing, _ := storeNextDirWithAncestors(ctx, d, pe, elem, notExistEntry, localEntry, opts)
-	return sub, target, missing
-}
-
-func storeNextDirWithAncestors(ctx context.Context, d *directory, pe pathElements, elem string, notExistEntry, localEntry bool, opts storeOpts) (*directory, string, bool, *entry) {
+func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem string, notExistEntry, localEntry bool, opts storeOpts) nextDirResult {
+	if d.isDetached() {
+		return nextDirResult{evicted: true}
+	}
 	if dent, ok := d.child(elem); ok {
 		var err error
 		if dent != nil {
 			err = dent.getErr()
 		}
 		if notExistEntry && dent != nil && errors.Is(err, fs.ErrNotExist) {
-			return nil, "", true, nil
+			if d.isDetached() {
+				return nextDirResult{evicted: true}
+			}
+			return nextDirResult{missing: true}
 		}
 		if dent != nil && err == nil {
 			target := dent.target
@@ -797,22 +858,42 @@ func storeNextDirWithAncestors(ctx context.Context, d *directory, pe pathElement
 				clog.Infof(ctx, "store %s subdir0 %s -> %s (%v)", lv.origFname, lv.elem, lv.d, lv.dent)
 			}
 			if subdir == nil && target == "" {
+				if d.isDetached() {
+					return nextDirResult{evicted: true}
+				}
 				if log.V(9) {
 					clog.Infof(ctx, "store %s no dir, no symlink", pe.origFname)
 				}
-				return nil, "", false, nil
+				return nextDirResult{}
 			}
-			if subdir != nil && localEntry {
-				if !verifyAndRecordPresent(subdir, pe.prefix, opts) {
-					return nil, "", false, nil
+			if subdir != nil {
+				if subdir.isDetached() || d.isDetached() {
+					return nextDirResult{evicted: true}
 				}
+				if localEntry && !verifyAndRecordPresent(subdir, pe.prefix, opts) {
+					if subdir.isDetached() {
+						return nextDirResult{evicted: true}
+					}
+					return nextDirResult{}
+				}
+				if subdir.isDetached() {
+					return nextDirResult{evicted: true}
+				}
+			} else if d.isDetached() {
+				return nextDirResult{evicted: true}
 			}
-			return subdir, target, false, nil
+			return nextDirResult{dir: subdir, target: target}
 		}
 		if opts.isProbe && dent != nil && errors.Is(err, fs.ErrNotExist) && !dent.diskProbe {
-			return nil, "", true, nil
+			if d.isDetached() {
+				return nextDirResult{evicted: true}
+			}
+			return nextDirResult{missing: true}
 		}
 		deleted := d.deleteChildIf(elem, dent)
+		if d.isDetached() {
+			return nextDirResult{evicted: true}
+		}
 		if log.V(9) {
 			// lv is to reduce the number of memory allocations when variables are escaping to heap.
 			lv := struct {
@@ -824,16 +905,11 @@ func storeNextDirWithAncestors(ctx context.Context, d *directory, pe pathElement
 		}
 	}
 	// create intermediate dir of elem.
-	return storeNewIntermediateDirEntry(ctx, d, pe, elem, notExistEntry, localEntry, opts,
+	return storeNewIntermediateDir(ctx, d, pe, elem, notExistEntry, localEntry, opts,
 		isSyntheticRootPrefix(pe.prefix), isFilesystemRoot(pe.prefix), osPathFromSlashPrefix)
 }
 
-func storeNewIntermediateDir(ctx context.Context, d *directory, pe pathElements, elem string, notExistEntry, localEntry bool, opts storeOpts, isSynthetic, isRootPrefix bool, toOSPath func(string) string) (*directory, string, bool) {
-	sub, target, missing, _ := storeNewIntermediateDirEntry(ctx, d, pe, elem, notExistEntry, localEntry, opts, isSynthetic, isRootPrefix, toOSPath)
-	return sub, target, missing
-}
-
-func storeNewIntermediateDirEntry(ctx context.Context, d *directory, pe pathElements, elem string, notExistEntry, localEntry bool, opts storeOpts, isSynthetic, isRootPrefix bool, toOSPath func(string) string) (*directory, string, bool, *entry) {
+func storeNewIntermediateDir(ctx context.Context, d *directory, pe pathElements, elem string, notExistEntry, localEntry bool, opts storeOpts, isSynthetic, isRootPrefix bool, toOSPath func(string) string) nextDirResult {
 	mtime := time.Now()
 	var fullname string
 	var dfi fs.FileInfo
@@ -852,7 +928,7 @@ func storeNewIntermediateDirEntry(ctx context.Context, d *directory, pe pathElem
 			target, err := os.Readlink(fullname)
 			if err != nil {
 				clog.Warningf(ctx, "readlink %s: %v", fullname, err)
-				return nil, "", false, nil
+				return nextDirResult{}
 			}
 			newDent := &entry{
 				mode:   0644 | fs.ModeSymlink,
@@ -860,18 +936,21 @@ func storeNewIntermediateDirEntry(ctx context.Context, d *directory, pe pathElem
 				target: target,
 			}
 			newDent.initLocalReady(true)
-			dent, _ := d.loadOrStoreChild(elem, newDent)
+			dent, _, evicted := d.tryLoadOrStoreChild(elem, newDent)
+			if evicted {
+				return nextDirResult{evicted: true}
+			}
 			if dent.mode != newDent.mode || dent.target != newDent.target {
 				clog.Warningf(ctx, "store %s symlink dir: race? store %s %s / loaded %s %s", pe.origFname, newDent.mode, newDent.target, dent.mode, dent.target)
 			}
-			return nil, target, false, dent
+			return nextDirResult{target: target, createdDent: dent}
 		default:
 			clog.Warningf(ctx, "unexpected mode %s: %s", fullname, dfi.Mode().Type())
-			return nil, "", false, nil
+			return nextDirResult{}
 		}
 	}
 	if notExistEntry && isRootPrefix && !isSynthetic && err != nil {
-		return nil, "", true, nil
+		return nextDirResult{missing: true}
 	}
 	if !notExistEntry {
 		err = nil
@@ -900,10 +979,13 @@ func storeNewIntermediateDirEntry(ctx context.Context, d *directory, pe pathElem
 	}
 	// TODO: store newDent.err=fs.ErrNotExist when notExistEntry and err=fs.ErrNotExist?
 	var dent *entry
-	won := false
+	var won, evicted, missing bool
 	for {
 		var loaded bool
-		dent, loaded = d.loadOrStoreChild(elem, newDent)
+		dent, loaded, evicted = d.tryLoadOrStoreChild(elem, newDent)
+		if evicted {
+			break
+		}
 		if !loaded {
 			won = true
 			break
@@ -914,17 +996,20 @@ func storeNewIntermediateDirEntry(ctx context.Context, d *directory, pe pathElem
 		dentErr := dent.getErr()
 		if dentErr != nil && newDent.err == nil {
 			if opts.isProbe && errors.Is(dentErr, fs.ErrNotExist) && !dent.diskProbe {
-				if initAbsent && d.absent != nil {
-					d.absent.dirs.Add(-1)
-				}
-				return nil, "", true, nil
+				missing = true
+				break
 			}
 			// A concurrent lstat may have cached an ErrNotExist
 			// here (e.g. one filegroup evaluates a missing
 			// 'sysroot', while another concurrently evaluates
 			// 'sysroot/usr/lib'). We need to upgrade it to a
 			// virtual directory to hold nested entries.
-			if d.swapChild(elem, dent, newDent) {
+			var swapped bool
+			swapped, evicted = d.trySwapChild(elem, dent, newDent)
+			if evicted {
+				break
+			}
+			if swapped {
 				dent = newDent
 				won = true
 				break
@@ -936,15 +1021,32 @@ func storeNewIntermediateDirEntry(ctx context.Context, d *directory, pe pathElem
 	if !won && initAbsent && d.absent != nil {
 		d.absent.dirs.Add(-1)
 	}
+	if evicted {
+		return nextDirResult{evicted: true}
+	}
+	if missing {
+		return nextDirResult{missing: true}
+	}
 	var target string
 	if dent != nil {
 		target = dent.target
 	}
 	subdir := dent.getDir()
-	if subdir != nil && localEntry {
-		if !verifyAndRecordPresent(subdir, pe.prefix, opts) {
-			return nil, "", false, nil
+	if subdir != nil {
+		if subdir.isDetached() {
+			return nextDirResult{evicted: true}
 		}
+		if localEntry && !verifyAndRecordPresent(subdir, pe.prefix, opts) {
+			if subdir.isDetached() {
+				return nextDirResult{evicted: true}
+			}
+			return nextDirResult{}
+		}
+		if subdir.isDetached() {
+			return nextDirResult{evicted: true}
+		}
+	} else if d.isDetached() {
+		return nextDirResult{evicted: true}
 	}
 	if log.V(9) {
 		// lv is to reduce the number of memory allocations when variables are escaping to heap.
@@ -959,12 +1061,12 @@ func storeNewIntermediateDirEntry(ctx context.Context, d *directory, pe pathElem
 	d = subdir
 	if d == nil && target == "" {
 		if notExistEntry && errors.Is(err, fs.ErrNotExist) {
-			return nil, "", true, dent
+			return nextDirResult{missing: true, createdDent: dent}
 		}
 		clog.Warningf(ctx, "store %s no dir, no symlink", pe.origFname)
-		return nil, "", false, nil
+		return nextDirResult{}
 	}
-	return d, target, false, dent
+	return nextDirResult{dir: d, target: target, createdDent: dent}
 }
 
 // deleteNotGeneratedEntry prunes a missing path at fname. A directory entry (generated
@@ -1006,7 +1108,7 @@ func (d *directory) deleteNotGeneratedEntry(ctx context.Context, hfs *HashFS, e 
 	} else {
 		rootGen &^= dirPrunedCleanBit
 	}
-	hfs.pruneAbsentChildren(sub, 0, sub, rootGen, false, true)
+	hfs.pruneAbsentChildren("", sub, 0, sub, rootGen, false, true, nil)
 }
 
 // delete forgets the cache entry at fname from its parent directory, but never

@@ -170,6 +170,132 @@ func osPathFromSlashPrefixForOS(prefix, goos string) string {
 	return curPath
 }
 
+func hasDotDotSegment(s string) bool {
+	for seg := range strings.SplitSeq(s, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isAtOrAbove(prefix, cleanRoot string) bool {
+	return cleanRoot != "" && prefix != "" && path.Path(cleanRoot).HasPrefix(path.Path(prefix))
+}
+
+func rewriteRootForSymlink(cleanRoot, prefix, target string) string {
+	return rewriteRootForSymlinkForOS(cleanRoot, prefix, target, runtime.GOOS)
+}
+
+func rewriteRootForSymlinkForOS(cleanRoot, prefix, target, goos string) string {
+	if cleanRoot == "" || cleanRoot == "." || prefix == "" || target == "" {
+		return cleanRoot
+	}
+	root, pre := path.Path(cleanRoot), path.Path(prefix)
+	if !root.HasPrefix(pre) {
+		return cleanRoot
+	}
+	updated := resolveSymlinkPrefixForOS(prefix, target, string(root.TrimPrefix(pre)), goos)
+	return trimTrailingSlashForOS(updated, goos)
+}
+
+func parentSlashPathForOS(p, goos string) string {
+	if goos == "windows" && isDrivePrefix(p) {
+		return p
+	}
+	root, rest, isAbs := splitSlashRootForOS(p, goos)
+	if !isAbs {
+		return stdpath.Dir(strings.TrimRight(p, "/"))
+	}
+	rest = strings.TrimRight(rest, "/")
+	if rest == "" {
+		return root
+	}
+	i := strings.LastIndexByte(rest, '/')
+	if i < 0 {
+		return root
+	}
+	parentRest := strings.TrimRight(rest[:i], "/")
+	if parentRest == "" {
+		return root
+	}
+	if strings.HasSuffix(root, "/") {
+		return root + parentRest
+	}
+	return root + "/" + parentRest
+}
+
+func resolveSymlinkPrefix(prefix, target, rest string) string {
+	return resolveSymlinkPrefixForOS(prefix, target, rest, runtime.GOOS)
+}
+
+func resolveSymlinkPrefixForOS(prefix, target, rest, goos string) string {
+	p, t, r := prefix, target, rest
+	if goos == "windows" {
+		p = strings.ReplaceAll(p, `\`, "/")
+		t = strings.ReplaceAll(t, `\`, "/")
+		r = strings.ReplaceAll(r, `\`, "/")
+	}
+	root, rem, isAbs := splitSlashRootForOS(t, goos)
+	base := root
+	if isAbs {
+		if goos == "windows" && root == "/" && !strings.HasPrefix(t, "//") {
+			if prefixRoot, _, prefixAbs := splitSlashRootForOS(p, goos); prefixAbs && prefixRoot != "/" && !isSyntheticRootPrefixForOS(prefixRoot, goos) {
+				base = prefixRoot
+			}
+		}
+		t = rem
+	} else {
+		base = parentSlashPathForOS(p, goos)
+	}
+	for t != "" {
+		elem, after, hasSlash := strings.Cut(t, "/")
+		switch elem {
+		case "", ".":
+		case "..":
+			if !isFilesystemRootForOS(base, goos) {
+				switch {
+				case base == ".":
+					base = ".."
+				case base == ".." || strings.HasSuffix(base, "/.."):
+					base += "/.."
+				default:
+					base = parentSlashPathForOS(base, goos)
+				}
+			}
+		default:
+			goto done
+		}
+		t = after
+		if !hasSlash {
+			break
+		}
+	}
+done:
+	var b strings.Builder
+	b.Grow(len(base) + len(t) + len(r) + 2)
+	endsWithSlash := false
+	if base != "." && base != "" {
+		b.WriteString(base)
+		endsWithSlash = base[len(base)-1] == '/'
+	}
+	for _, part := range [...]string{t, r} {
+		for seg := range strings.SplitSeq(part, "/") {
+			if seg == "" {
+				continue
+			}
+			if b.Len() > 0 && !endsWithSlash {
+				b.WriteByte('/')
+			}
+			b.WriteString(seg)
+			endsWithSlash = false
+		}
+	}
+	if b.Len() == 0 {
+		return "."
+	}
+	return b.String()
+}
 func resolveSymlinkClean(prefix, target, rest string) path.Path {
 	return resolveSymlinkCleanForOS(prefix, target, rest, runtime.GOOS)
 }

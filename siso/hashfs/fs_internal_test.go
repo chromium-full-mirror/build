@@ -1624,3 +1624,390 @@ func TestResolveUpdateEntry_UnchangedClonesNoLostUpdate(t *testing.T) {
 		t.Fatalf("final UpdatedTime = %v (ok=%t); want %v", final.getUpdatedTime(), ok, t2)
 	}
 }
+
+func TestInvalidateStaleSymlinkAncestors_RelativeLeadingDotDot(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newTestDirHashFS(t)
+	must(t, os.Mkdir(filepath.Join(dir, "sub"), 0o755))
+	must(t, os.Mkdir(filepath.Join(dir, "x"), 0o755))
+	t.Chdir(filepath.Join(dir, "sub"))
+
+	link := &entry{mode: 0o644 | fs.ModeSymlink, target: "../x"}
+	link.initLocalReady(false)
+	putCachedEntry(t, hfs.directory, "link", link)
+
+	if res := hfs.invalidateStaleSymlinkAncestors(ctx, "", "link/f.txt", nil); !res.ok || res.resolved != "../x/f.txt" || len(res.dropped) != 0 {
+		t.Fatalf("res = (%t, %q, %v), want (true, ../x/f.txt, [])", res.ok, res.resolved, res.dropped)
+	}
+}
+
+func TestForgetAbsentFromLocal_BuildLabelsAndVerifiedDirs(t *testing.T) {
+	t.Run("evicted_dir_clears_build_labels", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no symlink test on windows")
+		}
+		ctx := t.Context()
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		mustNoErrInternal(t, err)
+		hfs := newInternalHashFSWithOpt(t, Option{BuildLabel: "test-label"}, true)
+		mustWriteFile(t, filepath.Join(dir, "out/sub/nested/a.o"), "a")
+		mustWriteFile(t, filepath.Join(dir, "out/sub2/keep.o"), "k")
+		must(t, os.MkdirAll(filepath.Join(dir, "out/real"), 0o755))
+		mustStatOK(t, hfs, dir, "out/sub/nested/a.o")
+		mustStatOK(t, hfs, dir, "out/sub2/keep.o")
+		evictedKey := string(makeFullpath(dir, "out/sub/nested/a.o"))
+		siblingKey := string(makeFullpath(dir, "out/sub2/keep.o"))
+		locked := false
+		hfs.WithBuildLabelTrackingLockDo(func() {
+			locked = true
+			hfs.fileBuildLabels[evictedKey] = 1
+			hfs.fileBuildLabels[siblingKey] = 2
+		})
+		if !locked {
+			t.Fatal("WithBuildLabelTrackingLockDo did not run")
+		}
+		must(t, os.RemoveAll(filepath.Join(dir, "out/sub")))
+		must(t, os.Symlink("real", filepath.Join(dir, "out/sub")))
+		hfs.ForgetAbsentFromLocal(ctx, dir, []path.Path{"out/sub/f"})
+		hfs.WithBuildLabelTrackingLockDo(func() {
+			if _, ok := hfs.fileBuildLabels[evictedKey]; ok {
+				t.Errorf("fileBuildLabels still retains %q", evictedKey)
+			}
+			if _, ok := hfs.fileBuildLabels[siblingKey]; !ok {
+				t.Errorf("fileBuildLabels lost %q", siblingKey)
+			}
+		})
+	})
+
+	t.Run("uncached_deletes_cache_verified_dirs", func(t *testing.T) {
+		ctx := t.Context()
+		dir, hfs := newTestDirHashFS(t)
+		must(t, os.MkdirAll(filepath.Join(dir, "out/tmp/a/b"), 0o755))
+		fnames := make([]path.Path, 20)
+		for i := range fnames {
+			fnames[i] = path.Path("out/tmp/a/b/temp_" + string(rune('a'+i)))
+		}
+		before := hfs.OS.Stats().Ops
+		hfs.ForgetAbsentFromLocal(ctx, dir, fnames)
+		maxOps := int64(strings.Count(strings.Trim(filepath.ToSlash(dir), "/"), "/") + 1 + 4)
+		if ops := hfs.OS.Stats().Ops - before; ops > maxOps {
+			t.Errorf("OS ops = %d, want <= %d", ops, maxOps)
+		}
+	})
+}
+
+func TestCheckAncestor_AbsentDirProtectedAndReappeared(t *testing.T) {
+	makeAbsentDir := func(t *testing.T, rel path.Path) (string, *HashFS, string, path.Path, *entry) {
+		t.Helper()
+		ctx := t.Context()
+		dir, hfs := newTestDirHashFS(t)
+		subAbs := filepath.Join(dir, string(rel))
+		must(t, os.MkdirAll(subAbs, 0o755))
+		mustStatOK(t, hfs, dir, rel)
+		must(t, os.Remove(subAbs))
+		hfs.Forget(ctx, dir, []path.Path{rel})
+		subFull := makeFullpath(dir, rel)
+		subEnt, _, _, ok := hfs.directory.lookup(ctx, subFull)
+		if !ok || subEnt == nil || !subEnt.isAbsentDir() {
+			t.Fatalf("expected absent dir for %q", subFull)
+		}
+		return dir, hfs, subAbs, subFull, subEnt
+	}
+
+	t.Run("absent_dir_with_pending_remove_protected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no symlink test on windows")
+		}
+		ctx := t.Context()
+		dir, hfs, subAbs, subFull, subEnt := makeAbsentDir(t, "prot_sub")
+		must(t, os.MkdirAll(filepath.Join(dir, "prot_real"), 0o755))
+		pending := &entry{err: fs.ErrNotExist}
+		pending.initLocalReady(false)
+		subEnt.directory.loadOrStoreChild("pending", pending)
+		must(t, os.Symlink("prot_real", subAbs))
+		if res := hfs.invalidateStaleSymlinkAncestors(ctx, dir, makeFullpath(dir, "prot_sub/f"), nil); res.ok {
+			t.Fatal("ok=true, want false")
+		}
+		if got, _, _, ok := hfs.directory.lookup(ctx, subFull); !ok || got != subEnt {
+			t.Fatal("protected absent dir was evicted")
+		}
+	})
+
+	for _, withLive := range []bool{false, true} {
+		name := "reappeared_empty"
+		if withLive {
+			name = "reappeared_with_live_child"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			dir, hfs, subAbs, subFull, subEnt := makeAbsentDir(t, "reappear")
+			if withLive {
+				now := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+				mustUpdateRemoteFile(t, hfs, dir, "reappear/pending.o", "p", "cmd", now, digest.Digest{})
+			}
+			must(t, os.MkdirAll(subAbs, 0o755))
+			res := hfs.invalidateStaleSymlinkAncestors(ctx, dir, makeFullpath(dir, "reappear/f"), nil)
+			if !res.ok || subEnt.isAbsentOnDisk() || !slices.Equal(res.presentDirs, []string{string(subFull)}) || hfs.absent.dirs.Load() != 0 {
+				t.Errorf("after reappear: ok=%t absent=%t presentDirs=%v absent.dirs=%d", res.ok, subEnt.isAbsentOnDisk(), res.presentDirs, hfs.absent.dirs.Load())
+			}
+		})
+	}
+
+	t.Run("stale_file_missing_dropped", func(t *testing.T) {
+		ctx := t.Context()
+		dir, hfs := newTestDirHashFS(t)
+		fileAbs := filepath.Join(dir, "stale_file")
+		mustWriteFile(t, fileAbs, "x")
+		mustStatOK(t, hfs, dir, "stale_file")
+		must(t, os.Remove(fileAbs))
+		fileFull := makeFullpath(dir, "stale_file")
+		if res := hfs.invalidateStaleSymlinkAncestors(ctx, dir, makeFullpath(dir, "stale_file/child"), nil); !res.ok || !slices.Equal(res.dropped, []string{string(fileFull)}) {
+			t.Fatalf("res = (%t, %v), want (true, [%s])", res.ok, res.dropped, fileFull)
+		}
+		if _, _, _, found := hfs.directory.lookup(ctx, fileFull); found {
+			t.Error("stale regular file still cached")
+		}
+	})
+
+	t.Run("absent_dir_ignores_stale_verifiedDirs_for_dotdot", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no symlink test on windows")
+		}
+		ctx := t.Context()
+		dir, hfs, _, subFull, _ := makeAbsentDir(t, "out/d")
+		now := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+		mustUpdateRemoteFile(t, hfs, dir, "out/d/pending.o", "p", "cmd", now, digest.Digest{})
+		must(t, os.MkdirAll(filepath.Join(dir, "out/x"), 0o755))
+		must(t, os.Symlink("d/../x", filepath.Join(dir, "out/link")))
+		mustStatOK(t, hfs, dir, "out/link")
+		if res := hfs.invalidateStaleSymlinkAncestors(ctx, dir, makeFullpath(dir, "out/link/f"), map[string]struct{}{string(subFull): {}}); res.ok {
+			t.Fatal("ok=true with stale verifiedDirs on absent dir, want false")
+		}
+	})
+}
+
+func TestEvictedDirectoryInvariants(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newTestDirHashFS(t)
+
+	// storeWith rejects detached parent, binds on retry, and replaces detached input dir.
+	evicted := &directory{absent: &hfs.absent}
+	evicted.detachAndClearAbsent()
+	live := &directory{absent: &hfs.absent}
+	fresh := &entry{mode: 0o755 | fs.ModeDir, directory: &directory{}}
+	fresh.initLocalReady(true)
+	if _, _, err := evicted.storeWith(ctx, "sub", fresh, storeOpts{}); !errors.Is(err, errDirEvicted) {
+		t.Fatalf("evicted storeWith = %v, want errDirEvicted", err)
+	}
+	if got, _, err := live.storeWith(ctx, "sub", fresh, storeOpts{}); err != nil || got != fresh {
+		t.Fatalf("retry storeWith = (%p, %v), want (%p, nil)", got, err, fresh)
+	}
+	staleDir := &directory{}
+	staleDir.detachAndClearAbsent()
+	staleEnt := &entry{mode: 0o755 | fs.ModeDir, directory: staleDir}
+	staleEnt.initLocalReady(true)
+	if stored, _, err := live.storeWith(ctx, "evicted_in", staleEnt, storeOpts{}); err != nil || stored.getDir() == nil || stored.getDir() == staleDir || stored.getDir().isDetached() {
+		t.Errorf("storeWith(detached dir entry) = (%v, %v), want fresh live dir", stored, err)
+	}
+
+	// storeNextDir rejects detached parent even when returning a cached symlink target.
+	symDir := &directory{absent: &hfs.absent}
+	sym := &entry{mode: 0o644 | fs.ModeSymlink, target: "real"}
+	sym.initLocalReady(true)
+	symDir.loadOrStoreChild("link", sym)
+	symDir.detachAndClearAbsent()
+	if r := storeNextDir(ctx, symDir, pathElements{origFname: "/link/f", prefix: "/link"}, "link", false, true, storeOpts{}); !r.evicted || r.target != "" {
+		t.Errorf("storeNextDir(detached symlink parent) = %+v, want evicted", r)
+	}
+
+	// deleteChild does not mutate a detached directory.
+	detParent := &directory{absent: &hfs.absent}
+	childEnt := &entry{mode: 0o644}
+	childEnt.initLocalReady(true)
+	detParent.loadOrStoreChild("keep", childEnt)
+	detParent.detachAndClearAbsent()
+	detParent.deleteChild("keep")
+	if got, ok := detParent.child("keep"); !ok || got != childEnt {
+		t.Errorf("deleteChild mutated detached directory: got (%v, %t)", got, ok)
+	}
+
+	// evictDirIfUnprotected rejects stale generation snapshots after concurrent recordPresent.
+	dekkerParent := &directory{absent: &hfs.absent}
+	dekkerSub := &directory{absent: &hfs.absent}
+	dekkerEnt := &entry{mode: 0o755 | fs.ModeDir, directory: dekkerSub}
+	dekkerEnt.initLocalReady(true)
+	dekkerParent.loadOrStoreChild("d", dekkerEnt)
+	hfs.absent.checkers.Add(1)
+	gen := dekkerSub.presentGen.Load()
+	dekkerSub.recordPresent()
+	hfs.absent.checkers.Add(-1)
+	if res := dekkerParent.evictDirIfUnprotected("d", dekkerEnt, gen); res != evictMismatch || dekkerSub.isDetached() {
+		t.Errorf("evictDirIfUnprotected(stale gen) = (%v, detached=%t), want (evictMismatch, false)", res, dekkerSub.isDetached())
+	}
+
+	// Detached subtree cannot leak absent.dirs.
+	must(t, os.MkdirAll(filepath.Join(dir, "out/parent/sub"), 0o755))
+	mustStatOK(t, hfs, dir, "out/parent/sub")
+	subEnt, _, _, ok := hfs.directory.lookup(ctx, makeFullpath(dir, "out/parent/sub"))
+	if !ok || subEnt.getDir() == nil {
+		t.Fatal("lookup(out/parent/sub) failed")
+	}
+	hfs.ForgetOutputs(ctx, dir, []path.Path{"out/parent"})
+	if !subEnt.directory.isDetached() {
+		t.Error("detached descendant isDetached = false")
+	}
+	if changed, ok := subEnt.directory.markAbsentIfGen(subEnt.directory.presentGen.Load()); changed || ok || hfs.absent.dirs.Load() != 0 {
+		t.Errorf("markAbsentIfGen on detached = (%t, %t, absent=%d), want (false, false, 0)", changed, ok, hfs.absent.dirs.Load())
+	}
+
+	// detachIfGen keeps dirAbsentBit set until detachAndClearAbsent; evictDirIfUnprotected decrements absent.dirs once per absent dir.
+	var absTracker absentTracker
+	absDir := &directory{absent: &absTracker}
+	if changed, ok := absDir.markAbsentIfGen(absDir.presentGen.Load()); !changed || !ok || absTracker.dirs.Load() != 1 {
+		t.Fatalf("markAbsentIfGen = (%t, %t, dirs=%d), want (true, true, 1)", changed, ok, absTracker.dirs.Load())
+	}
+	if !absDir.detachIfGen(absDir.presentGen.Load()) {
+		t.Fatal("detachIfGen = false, want true")
+	}
+	if !absDir.isDetached() || !absDir.isAbsentOnDisk() || absTracker.dirs.Load() != 1 {
+		t.Errorf("after detachIfGen: detached=%t absent=%t dirs=%d, want (true, true, 1)", absDir.isDetached(), absDir.isAbsentOnDisk(), absTracker.dirs.Load())
+	}
+	absDir.detachAndClearAbsent()
+	if !absDir.isDetached() || absDir.isAbsentOnDisk() || absTracker.dirs.Load() != 0 {
+		t.Errorf("after detachAndClearAbsent: detached=%t absent=%t dirs=%d, want (true, false, 0)", absDir.isDetached(), absDir.isAbsentOnDisk(), absTracker.dirs.Load())
+	}
+
+	evictParent := &directory{absent: &absTracker}
+	evictRoot := &directory{absent: &absTracker}
+	evictChild := &directory{absent: &absTracker}
+	evictChildEnt := &entry{mode: 0o755 | fs.ModeDir, directory: evictChild}
+	evictChildEnt.initLocalReady(true)
+	evictRoot.loadOrStoreChild("child", evictChildEnt)
+	evictRootEnt := &entry{mode: 0o755 | fs.ModeDir, directory: evictRoot}
+	evictRootEnt.initLocalReady(true)
+	evictParent.loadOrStoreChild("root", evictRootEnt)
+	evictRoot.markAbsentIfGen(evictRoot.presentGen.Load())
+	evictChild.markAbsentIfGen(evictChild.presentGen.Load())
+	if absTracker.dirs.Load() != 2 {
+		t.Fatalf("absent.dirs before evict = %d, want 2", absTracker.dirs.Load())
+	}
+	if res := evictParent.evictDirIfUnprotected("root", evictRootEnt, evictRoot.presentGen.Load()); res != evictDone {
+		t.Fatalf("evictDirIfUnprotected = %v, want evictDone", res)
+	}
+	if absTracker.dirs.Load() != 0 || evictRoot.isAbsentOnDisk() || evictChild.isAbsentOnDisk() || !evictRoot.isDetached() || !evictChild.isDetached() {
+		t.Errorf("after evictDirIfUnprotected: dirs=%d root=(det=%t,abs=%t) child=(det=%t,abs=%t)",
+			absTracker.dirs.Load(), evictRoot.isDetached(), evictRoot.isAbsentOnDisk(), evictChild.isDetached(), evictChild.isAbsentOnDisk())
+	}
+}
+
+func TestErrDirEvictedCancellationDoesNotLeak(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newTestDirHashFS(t)
+	mustWriteFile(t, filepath.Join(dir, "out/d/f"), "data")
+
+	// Detach the root directory so storeProbeEntry deterministically returns errDirEvicted.
+	hfs.directory.detachAndClearAbsent()
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	full := makeFullpath(dir, "out/d/f")
+	e := newLocalEntry()
+	e.mode = 0o644
+	if _, _, err := hfs.storeProbeEntry(cctx, hfs.directory, "", full, full, e); !errors.Is(err, errDirEvicted) {
+		t.Fatalf("storeProbeEntry(detached) = %v, want errDirEvicted", err)
+	}
+
+	// Probe sites must return ctx.Err() instead of leaking errDirEvicted.
+	if _, _, err := hfs.getOrCreateEntry(cctx, full); !errors.Is(err, context.Canceled) {
+		t.Errorf("getOrCreateEntry(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := hfs.Stat(cctx, dir, "out/d/f"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Stat(canceled) = %v, want context.Canceled", err)
+	}
+	if ents, _, err := hfs.resolveInputEntries(cctx, dir, []path.Path{"out/d/f"}); !errors.Is(err, context.Canceled) || len(ents) != 0 {
+		t.Errorf("resolveInputEntries(canceled) = (%d ents, %v), want (0, context.Canceled)", len(ents), err)
+	}
+	sym := newLocalEntry()
+	sym.mode = 0o644 | fs.ModeSymlink
+	sym.target = string(full)
+	if _, ok, err := hfs.resolveEscapingSymlink(cctx, makeFullpath(dir, "out/link"), sym, merkletree.Entry{Name: "out/link"}); !errors.Is(err, context.Canceled) || ok {
+		t.Errorf("resolveEscapingSymlink(canceled) = (%t, %v), want (false, context.Canceled)", ok, err)
+	}
+}
+
+func TestStatNewEntry_EvictedDirReplacedBySymlinkDoesNotPoisonTarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no symlink test on windows")
+	}
+	ctx := t.Context()
+	dir, hfs := newTestDirHashFS(t)
+	must(t, os.MkdirAll(filepath.Join(dir, "out/d"), 0o755))
+	mustWriteFile(t, filepath.Join(dir, "out/real/f"), "real-data")
+	mustStatOK(t, hfs, dir, "out/d")
+
+	full := makeFullpath(dir, "out/d/f")
+	_, _, dDir, ok := hfs.dirLookup(ctx, "", full)
+	if ok || dDir == nil {
+		t.Fatalf("dirLookup(%q) = (ok=%t, dir=%v), want (false, non-nil)", full, ok, dDir)
+	}
+	stale := newLocalEntry()
+	stale.init(ctx, string(full), nil, hfs.OS)
+	if !errors.Is(stale.err, fs.ErrNotExist) {
+		t.Fatalf("stale.err = %v, want ErrNotExist", stale.err)
+	}
+	must(t, os.Remove(filepath.Join(dir, "out/d")))
+	must(t, os.Symlink("real", filepath.Join(dir, "out/d")))
+	dEnt, _, parentDir, found := hfs.directory.lookup(ctx, makeFullpath(dir, "out/d"))
+	if !found || parentDir == nil {
+		t.Fatal("lookup(out/d) failed")
+	}
+	if res := parentDir.evictDirIfUnprotected("d", dEnt, dEnt.directory.presentGen.Load()); res != evictDone {
+		t.Fatalf("evictDirIfUnprotected = %v, want evictDone", res)
+	}
+	if _, _, err := hfs.storeProbeEntry(ctx, dDir, "", full, full, stale); !errors.Is(err, errDirEvicted) {
+		t.Fatalf("storeProbeEntry(evicted dir) = %v, want errDirEvicted", err)
+	}
+	for _, p := range []path.Path{"out/real/f", "out/d/f"} {
+		if got, err := hfs.ReadFile(ctx, dir, p); err != nil || string(got) != "real-data" {
+			t.Fatalf("ReadFile(%q) = (%q, %v), want real-data", p, got, err)
+		}
+	}
+}
+
+func TestResolveUpdateEntry_ConcurrentEvictionNoLivelock(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newTestDirHashFS(t)
+	dAbs := filepath.Join(dir, "out/d")
+	now := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+
+	n := 200
+	if testing.Short() {
+		n = 30
+	}
+	for i := range n {
+		must(t, os.MkdirAll(dAbs, 0o755))
+		mustStatOK(t, hfs, dir, "out/d")
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var updateErr error
+		wg.Go(func() {
+			<-start
+			updateErr = hfs.Update(ctx, dir, []UpdateEntry{{
+				Name: "out/d", Mode: 0o755 | fs.ModeDir, ModTime: now, UpdatedTime: now,
+				CmdHash: []byte("cmd-dir"), IsChanged: true, IsLocal: true,
+			}})
+		})
+		wg.Go(func() {
+			<-start
+			hfs.ForgetOutputs(ctx, dir, []path.Path{"out/d"})
+		})
+		close(start)
+		wg.Wait()
+		if updateErr != nil {
+			t.Fatalf("iter %d: Update(out/d) = %v", i, updateErr)
+		}
+		if err := hfs.WriteFile(ctx, dir, "out/d/f.txt", []byte("x"), false, now, []byte("cmd-f"), nil); err != nil {
+			t.Fatalf("iter %d: WriteFile(out/d/f.txt) = %v", i, err)
+		}
+	}
+}

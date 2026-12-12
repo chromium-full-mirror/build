@@ -285,10 +285,56 @@ func TestResolveSymlinkClean(t *testing.T) {
 		{"rel_bare_dotdot_empty_rest", "link", "..", "", "linux", ".."},
 		{"rel_leading_dotdot_grow", "../a/link", "../../x", "f.txt", "linux", "../../x/f.txt"},
 		{"internal_dotdot", "a/link", "sub/../x", "f.txt", "linux", "a/x/f.txt"},
+		{"consecutive_slashes", "/a/link", "real///sub", "f.txt", "linux", "/a/real/sub/f.txt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := resolveSymlinkCleanForOS(tc.prefix, tc.target, tc.rest, tc.goos); got != tc.want {
 				t.Errorf("resolveSymlinkCleanForOS(%q, %q, %q, %q) = %q, want %q", tc.prefix, tc.target, tc.rest, tc.goos, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveSymlinkPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		target string
+		rest   string
+		goos   string
+		want   string
+	}{
+		{"unc_parent", "//server/share/a/link", "../b", "f.txt", "windows", "//server/share/b/f.txt"},
+		{"unc_clamp_dotdot", "//server/share/link", "../../b", "f.txt", "windows", "//server/share/b/f.txt"},
+		{"unc_to_share_root", "//server/share/a/link", "..", "", "windows", "//server/share"},
+		{"ext_unc_clamp_dotdot", "//?/UNC/server/share/link", "../../b", "f.txt", "windows", "//?/UNC/server/share/b/f.txt"},
+		{"ext_unc_abs_target", "/a/link", "//./UNC/other/share2/../../dir", "f.txt", "windows", "//./UNC/other/share2/dir/f.txt"},
+		{"ext_drive_clamp_dotdot", "//?/C:/link", "../../b", "f.txt", "windows", "//?/C:/b/f.txt"},
+		{"ext_drive_to_root", "//?/C:/link", "..", "", "windows", "//?/C:/"},
+		{"ext_dot_drive_to_root", "//./C:/a/link", "../..", "", "windows", "//./C:/"},
+		{"unc_abs_target", "//server/share/link", "//other/share2/dir", "f.txt", "windows", "//other/share2/dir/f.txt"},
+		{"unc_rest_preserves_dotdot", "//server/share/link", "//other/share2/dir", "../../f.txt", "windows", "//other/share2/dir/../../f.txt"},
+		{"drive_abs_target", "/a/link", "C:/../../dir", "f.txt", "windows", "C:/dir/f.txt"},
+		{"drive_parent", "C:/a/link", "../b", "f.txt", "windows", "C:/b/f.txt"},
+		{"win_drive_relative_rooted", "C:/a/link", `\dir\sub`, "f.txt", "windows", "C:/dir/sub/f.txt"},
+		{"win_triple_slash_no_drive_inherit", "C:/a/link", "///dir", "f.txt", "windows", "/dir/f.txt"},
+		{"win_ext_drive_rooted", "//?/C:/a/link", `\dir`, "f.txt", "windows", "//?/C:/dir/f.txt"},
+		{"win_backslash_prefix_and_relative", `C:\a\link`, `..\b`, "f.txt", "windows", "C:/b/f.txt"},
+		{"win_backslash_unc", "C:/a/link", `\\srv2\share2\dir`, "f.txt", "windows", "//srv2/share2/dir/f.txt"},
+		{"linux_literal_backslash", "/a/link", `foo\bar`, "f.txt", "linux", `/a/foo\bar/f.txt`},
+		{"linux_drive_like_relative", "/ws/sub/link", "C:/dir", "file", "linux", "/ws/sub/C:/dir/file"},
+		{"unix_clamp_dotdot", "/a/link", "../../b", "f.txt", "linux", "/b/f.txt"},
+		{"rel_parent", "a/link", "../x", "f.txt", "linux", "x/f.txt"},
+		{"rel_two_dotdots", "a/link", "../../x", "f.txt", "linux", "../x/f.txt"},
+		{"rel_bare_dot_empty_rest", "link", ".", "", "linux", "."},
+		{"rel_bare_dotdot_empty_rest", "link", "..", "", "linux", ".."},
+		{"rel_leading_dotdot_grow", "../a/link", "../../x", "f.txt", "linux", "../../x/f.txt"},
+		{"internal_dotdot_preserved", "a/link", "sub/../x", "f.txt", "linux", "a/sub/../x/f.txt"},
+		{"consecutive_slashes", "/a/link", "real///sub", "f.txt", "linux", "/a/real/sub/f.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveSymlinkPrefixForOS(tc.prefix, tc.target, tc.rest, tc.goos); got != tc.want {
+				t.Errorf("resolveSymlinkPrefixForOS(%q, %q, %q, %q) = %q, want %q", tc.prefix, tc.target, tc.rest, tc.goos, got, tc.want)
 			}
 		})
 	}
@@ -553,21 +599,21 @@ func TestStoreNextDir_MissingRootPrefixDoesNotCachePositiveDir(t *testing.T) {
 
 		root := &directory{isRoot: true}
 		pe := pathElements{origFname: tc.origFname, prefix: tc.prefix}
-		sub, target, missing := storeNewIntermediateDir(ctx, root, pe, tc.elem, true, false, storeOpts{isProbe: true}, isSynthetic, isRootPrefix, func(string) string {
+		r := storeNewIntermediateDir(ctx, root, pe, tc.elem, true, false, storeOpts{isProbe: true}, isSynthetic, isRootPrefix, func(string) string {
 			return missingOnDisk
 		})
-		if sub != nil || target != "" || !missing {
-			t.Errorf("negative probe storeNewIntermediateDir(%q) = (%v, %q, %t); want (nil, \"\", true)", tc.prefix, sub, target, missing)
+		if r.dir != nil || r.target != "" || !r.missing || r.evicted {
+			t.Errorf("negative probe storeNewIntermediateDir(%q) = %+v; want missing", tc.prefix, r)
 		}
 		if ent, ok := root.child(tc.elem); ok {
 			t.Errorf("negative probe cached %q = %v; want absent", tc.elem, ent)
 		}
 
-		sub, target, missing = storeNewIntermediateDir(ctx, root, pe, tc.elem, false, false, storeOpts{}, isSynthetic, isRootPrefix, func(string) string {
+		r = storeNewIntermediateDir(ctx, root, pe, tc.elem, false, false, storeOpts{}, isSynthetic, isRootPrefix, func(string) string {
 			return missingOnDisk
 		})
-		if sub == nil || target != "" || missing {
-			t.Errorf("positive store storeNewIntermediateDir(%q) = (%v, %q, %t); want non-nil dir", tc.prefix, sub, target, missing)
+		if r.dir == nil || r.target != "" || r.missing || r.evicted {
+			t.Errorf("positive store storeNewIntermediateDir(%q) = %+v; want non-nil dir", tc.prefix, r)
 		}
 		if ent, ok := root.child(tc.elem); !ok || ent.getErr() != nil || ent.getDir() == nil || !ent.isLocalReady() {
 			t.Errorf("positive store cached %q = (%v, %t); want local-ready dir with nil err", tc.elem, ent, ok)
@@ -628,13 +674,81 @@ func TestStoreNextDir_UNCRootPrefixSkipsNegativeCache(t *testing.T) {
 			origFname: "//nonexistent-unc-server-siso-test/share/ws/missing.txt",
 			prefix:    tc.prefix,
 		}
-		sub, target, missing := storeNextDir(ctx, root, pe, tc.elem, true, false, storeOpts{isProbe: true})
-		if sub == nil || target != "" || missing || sub.isAbsentOnDisk() || absent.dirs.Load() != 0 {
-			t.Fatalf("storeNextDir(%q) = (%v, %q, %t, absent=%t, count=%d), want non-nil present dir", tc.prefix, sub, target, missing, sub != nil && sub.isAbsentOnDisk(), absent.dirs.Load())
+		r := storeNextDir(ctx, root, pe, tc.elem, true, false, storeOpts{isProbe: true})
+		if r.dir == nil || r.target != "" || r.missing || r.evicted || r.dir.isAbsentOnDisk() || absent.dirs.Load() != 0 {
+			t.Fatalf("storeNextDir(%q) = (%v, %q, %t, %t, absent=%t, count=%d), want non-nil present dir", tc.prefix, r.dir, r.target, r.missing, r.evicted, r.dir != nil && r.dir.isAbsentOnDisk(), absent.dirs.Load())
 		}
 		ent, ok := root.child(tc.elem)
 		if !ok || ent.getErr() != nil || ent.getDir() == nil || !ent.isLocalReady() {
 			t.Fatalf("cached %q = (%v, %t), want local-ready dir with nil err", tc.prefix, ent, ok)
+		}
+	}
+}
+
+func TestIsAtOrAboveAndRewriteRoot(t *testing.T) {
+	for _, tc := range []struct {
+		prefix, root string
+		above        bool
+	}{
+		{"/a", "/", false},
+		{"/", "/", true},
+		{"//srv/sh", "/", false},
+		{"//srv/sh", "//", false},
+		{"C:/a", "C:/", false},
+		{"C:/", "C:/", true},
+		{"C:/", "C:", true},
+		{"C:", "C:/ws", true},
+		{"/ws/a", "/ws", false},
+		{"/ws", "/ws", true},
+		{"/a", "/a/ws", true},
+		{"/a", "/ab/ws", false},
+		{"/ws2/a", "/ws", false},
+		{"/ws", "", false},
+		{"out/sub", ".", false},
+		{".", ".", true},
+		{"..", ".", false},
+		{"../out", ".", false},
+		{"/ws/out", ".", false},
+		{"/ws/out/../../other", "/ws", false},
+		{"/ws/..", "/ws", false},
+		{"/ws/./a", "/ws", false},
+	} {
+		if got := isAtOrAbove(tc.prefix, tc.root); got != tc.above {
+			t.Errorf("isAtOrAbove(%q, %q) = %t, want %t", tc.prefix, tc.root, got, tc.above)
+		}
+	}
+
+	for _, tc := range []struct {
+		s    string
+		want bool
+	}{
+		{"", false},
+		{"a/b/c", false},
+		{"a/..b/c", false},
+		{"a/./c", false},
+		{"..", true},
+		{"../a", true},
+		{"a/../b", true},
+		{"a/..", true},
+	} {
+		if got := hasDotDotSegment(tc.s); got != tc.want {
+			t.Errorf("hasDotDotSegment(%q) = %t, want %t", tc.s, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		root, prefix, target, goos, want string
+	}{
+		{"/a/link/sub", "/a/link", "real", "linux", "/a/real/sub"},
+		{"/a/link", "/a/link", "real", "linux", "/a/real"},
+		{"/a/link/sub", "/a/link", "/", "linux", "/sub"},
+		{"/other/ws", "/a/link", "real", "linux", "/other/ws"},
+		{".", ".", "real", "linux", "."},
+		{"C:/ws", "C:", "D:/real", "windows", "D:/real/ws"},
+		{"C:/ws", "C:/ws", "D:/", "windows", "D:/"},
+	} {
+		if got := rewriteRootForSymlinkForOS(tc.root, tc.prefix, tc.target, tc.goos); got != tc.want {
+			t.Errorf("rewriteRootForSymlinkForOS(%q, %q, %q, %q) = %q, want %q", tc.root, tc.prefix, tc.target, tc.goos, got, tc.want)
 		}
 	}
 }

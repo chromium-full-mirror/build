@@ -1603,28 +1603,20 @@ func TestStoreIntoDetachedParent_NoAbsentLeak(t *testing.T) {
 
 	missing := filepath.ToSlash(filepath.Join(t.TempDir(), "missing"))
 	pe := pathElements{origFname: path.New(missing + "/a.o"), prefix: missing}
-	sub, target, miss := storeNextDir(ctx, parent, pe, "missing", false, false, storeOpts{})
-	if sub == nil || target != "" || miss || sub.isAbsentOnDisk() || sub.presentGen.Load()&dirDetachedBit == 0 || absent.dirs.Load() != 0 {
-		t.Fatalf("storeNextDir(detached) = (%v, %q, %t, absent=%t, detached=%t, dirs=%d), want detached non-absent dir with dirs=0",
-			sub, target, miss, sub != nil && sub.isAbsentOnDisk(), sub != nil && sub.presentGen.Load()&dirDetachedBit != 0, absent.dirs.Load())
+	if r := storeNextDir(ctx, parent, pe, "missing", false, false, storeOpts{}); !r.evicted || r.dir != nil || absent.dirs.Load() != 0 {
+		t.Fatalf("storeNextDir(detached) = (%+v, dirs=%d), want evicted with dirs=0", r, absent.dirs.Load())
 	}
 
 	remote := &entry{mode: 0o644}
 	remote.initLocalReady(false)
-	if _, _, err := parent.store(ctx, path.New(missing+"/sub/remote.o"), remote); err != nil {
-		t.Fatalf("parent.store(nested remote) = %v", err)
+	if _, _, err := parent.store(ctx, path.New(missing+"/sub/remote.o"), remote); !errors.Is(err, errDirEvicted) {
+		t.Fatalf("parent.store(nested remote) = %v, want errDirEvicted", err)
 	}
 	for _, name := range []path.Path{"fresh_dir", "neg"} {
 		dirEnt := &entry{mode: 0o755 | fs.ModeDir, directory: &directory{absent: &absent}}
 		dirEnt.initLocalReady(true)
-		got, _, err := parent.store(ctx, name, dirEnt)
-		if err != nil {
-			t.Fatalf("parent.store(%q) = %v", name, err)
-		}
-		if d := got.getDir(); d == nil || d.presentGen.Load()&dirDetachedBit == 0 {
-			t.Fatalf("stored %q dir = %v, want detached", name, d)
-		} else if _, ok := d.markAbsentIfGen(d.presentGen.Load()); ok {
-			t.Errorf("markAbsentIfGen(%q) = ok, want false on detached dir", name)
+		if _, _, err := parent.store(ctx, name, dirEnt); !errors.Is(err, errDirEvicted) {
+			t.Fatalf("parent.store(%q) = %v, want errDirEvicted", name, err)
 		}
 	}
 	if got := absent.dirs.Load(); got != 0 {
@@ -2056,7 +2048,7 @@ func TestPruneAbsentChildren_CompletesAndRespectsGen(t *testing.T) {
 		t.Fatalf("markAbsentIfGen = (%t, %t); want (true, true)", changed, ok)
 	}
 	absentGen := (gen & dirGenMask) | dirAbsentBit
-	if !hfs.pruneAbsentChildren(sub, absentGen, sub, absentGen, true, false) {
+	if !hfs.pruneAbsentChildren("", sub, absentGen, sub, absentGen, true, false, nil) {
 		t.Fatal("pruneAbsentChildren = false; want true")
 	}
 	if !ent.isAbsentDir() {

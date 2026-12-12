@@ -604,6 +604,9 @@ func (hfs *HashFS) invalidateDirInputCachePair(a, b path.Path) {
 }
 
 func (hfs *HashFS) storeProbeEntry(ctx context.Context, dir *directory, origFname, storeFname, resolvedFname path.Path, e *entry) (*entry, path.Path, error) {
+	if dir != nil && dir.isDetached() {
+		return nil, storeFname, errDirEvicted
+	}
 	opts := storeOpts{isProbe: true}
 	if e.err == nil {
 		hfs.clearAbsentAncestorsResolved(resolvedFname, origFname)
@@ -663,6 +666,12 @@ func (hfs *HashFS) getOrCreateEntry(ctx context.Context, fname path.Path) (*entr
 		return nil, fname, e.err
 	}
 	e, fname, err := hfs.storeProbeEntry(ctx, nil, origFname, fname, fname, e)
+	if errors.Is(err, errDirEvicted) {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, fname, cerr
+		}
+		return hfs.getOrCreateEntry(ctx, origFname)
+	}
 	if err != nil {
 		clog.Warningf(ctx, "failed to store %s %s: %v", fname, e, err)
 		return nil, fname, err
@@ -744,6 +753,8 @@ func (hfs *HashFS) stat(ctx context.Context, root string, fname path.Path, opts 
 		clog.Infof(ctx, "stat @%s %s", root, fname)
 	}
 	origFname := fname
+	initOrigFname := opts.origFname
+retry:
 	// fast path
 	e, fname, _, ok := hfs.dirLookup(ctx, root, fname)
 	tracer.record("dirLookup")
@@ -766,6 +777,15 @@ func (hfs *HashFS) stat(ctx context.Context, root string, fname path.Path, opts 
 		ev, err, _ := hfs.singleflight.Do(string(fullname), func() (any, error) {
 			return hfs.statNewEntry(ctx, root, fname, fullname, opts, &tracer)
 		})
+		if errors.Is(err, errDirEvicted) {
+			if cerr := ctx.Err(); cerr != nil {
+				return FileInfo{}, cerr
+			}
+			clog.Warningf(ctx, "retry statNewEntry %q: %v", fullname, err)
+			fname = origFname
+			opts.origFname = initOrigFname
+			goto retry
+		}
 		if ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			// if singleflight one was canceled, but current ctx is still active, retry.
 			clog.Warningf(ctx, "retry statNewEntry %q: %v", fullname, err)
@@ -945,7 +965,13 @@ func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullnam
 	e, resolvedFull, err = hfs.storeProbeEntry(ctx, dir, origFullname, resolvedFull, resolvedFull, e)
 	tracer.record("store")
 	if err != nil {
-		clog.Warningf(ctx, "failed to store %s %s in %s: %v", resolvedFull, e, dir, err)
+		var ndErr notDirResolveError
+		if isNotExistOrNotDir(probeErr) && errors.As(err, &ndErr) {
+			return e, probeErr
+		}
+		if !errors.Is(err, errDirEvicted) {
+			clog.Warningf(ctx, "failed to store %s %s in %s: %v", resolvedFull, e, dir, err)
+		}
 		return e, err
 	}
 	if err := e.getErr(); err != nil {
@@ -1679,19 +1705,172 @@ func (hfs *HashFS) markDirAbsent(ctx context.Context, resolved path.Path, d *dir
 	if !isMissingDirOnDisk(hfs.OS.Lstat(ctx, osPathFromSlashPrefix(p))) {
 		return false
 	}
+	return hfs.pruneMarkedAbsentDir(resolved, d, gen, nil, nil, preserveGenerated, nil)
+}
+
+func (hfs *HashFS) pruneMarkedAbsentDir(resolved path.Path, d *directory, gen uint64, parent *directory, ent *entry, preserveGenerated bool, onPrune func(path.Path)) bool {
+	if d.isAbsentOnDisk() && !d.hasPrunableLocalEntries(preserveGenerated) {
+		return false
+	}
+	if parent != nil {
+		if cur, loaded := parent.child(string(resolved.Base())); !loaded || cur != ent {
+			return false
+		}
+	}
 	marked, ok := d.markAbsentIfGen(gen)
 	if !ok {
 		return false
 	}
 	absentGen := (gen & dirGenMask) | dirAbsentBit
-	pruned := hfs.pruneAbsentChildren(d, absentGen, d, absentGen, true, preserveGenerated)
+	pruned := hfs.pruneAbsentChildren(resolved, d, absentGen, d, absentGen, true, preserveGenerated, onPrune)
 	if !preserveGenerated {
 		d.markPrunedCleanIfGen(absentGen)
 	}
 	return pruned || marked
 }
 
-func (hfs *HashFS) pruneAbsentChildren(d *directory, dGen uint64, guardDir *directory, guardGen uint64, skipProtected, preserveGenerated bool) bool {
+// ForgetAbsentFromLocal forgets cached local-ready entries under root that are
+// absent on local disk.
+func (hfs *HashFS) ForgetAbsentFromLocal(ctx context.Context, root string, fnames []path.Path) {
+	if len(fnames) == 0 {
+		return
+	}
+	var invalidatePaths, labelKeys, evictedDirs []string
+	verifiedDirs := make(map[string]struct{})
+	for _, fname := range fnames {
+		if ctx.Err() != nil {
+			break
+		}
+		fullname := normalizeTreePath(makeFullpath(root, fname))
+		res := hfs.invalidateStaleSymlinkAncestors(ctx, root, fullname, verifiedDirs)
+		if recordAncestorInvalidation(res, fullname, &invalidatePaths, &labelKeys, &evictedDirs) {
+			clear(verifiedDirs)
+		}
+		if !res.ok {
+			continue
+		}
+		e, resolved, dir, ok := hfs.directory.lookup(ctx, res.resolved)
+		if ok && hfs.dropLocalReadyAbsent(ctx, e, resolved, dir, &invalidatePaths, &labelKeys, &evictedDirs) {
+			if e.isDirectory() {
+				clear(verifiedDirs)
+			}
+			if resolved != fullname {
+				invalidatePaths = append(invalidatePaths, string(fullname))
+				labelKeys = append(labelKeys, string(fullname))
+			}
+		}
+	}
+	hfs.flushInvalidations(invalidatePaths, labelKeys, evictedDirs)
+}
+
+func recordAncestorInvalidation(res ancestorResolution, fullname path.Path, invalidatePaths, labelKeys, evictedDirs *[]string) bool {
+	if len(res.presentDirs) > 0 {
+		*invalidatePaths = append(*invalidatePaths, res.presentDirs...)
+	}
+	if len(res.dropped) > 0 {
+		*invalidatePaths = append(*invalidatePaths, res.dropped...)
+		*labelKeys = append(*labelKeys, res.dropped...)
+		*evictedDirs = append(*evictedDirs, res.droppedDirs...)
+		if res.resolved != fullname {
+			*labelKeys = append(*labelKeys, string(fullname))
+		}
+	}
+	if (len(res.dropped) > 0 || len(res.presentDirs) > 0) && res.resolved != fullname {
+		*invalidatePaths = append(*invalidatePaths, string(fullname))
+	}
+	return len(res.dropped) > 0
+}
+
+func (hfs *HashFS) flushInvalidations(invalidatePaths, labelKeys, evictedDirs []string) {
+	if len(labelKeys) > 0 || len(evictedDirs) > 0 {
+		hfs.WithBuildLabelTrackingLockDo(func() {
+			for _, k := range labelKeys {
+				delete(hfs.fileBuildLabels, k)
+			}
+			if len(evictedDirs) > 0 && len(hfs.fileBuildLabels) > 0 {
+				for k := range hfs.fileBuildLabels {
+					kp := path.Path(k)
+					for _, dir := range evictedDirs {
+						if kp.HasPrefix(path.Path(dir)) {
+							delete(hfs.fileBuildLabels, k)
+							break
+						}
+					}
+				}
+			}
+		})
+	}
+	if len(invalidatePaths) > 0 {
+		hfs.invalidateDirInputCache(invalidatePaths...)
+	}
+}
+
+func (hfs *HashFS) dropLocalReadyAbsent(ctx context.Context, ent *entry, resolved path.Path, dir *directory, invalidatePaths, labelKeys, evictedDirs *[]string) bool {
+	if ent == nil || ent.isProtectedOutput() {
+		return false
+	}
+	// Skip the synthetic missingEntry sentinel (dir == nil).
+	if ent.getErr() != nil && dir == nil {
+		return false
+	}
+	record := func(p path.Path) {
+		s := string(p)
+		*invalidatePaths = append(*invalidatePaths, s)
+		if labelKeys != nil {
+			*labelKeys = append(*labelKeys, s)
+		}
+	}
+	if ent.isDirectory() {
+		p := trimTrailingSlash(string(resolved))
+		if isFilesystemRoot(p) {
+			return false
+		}
+		hfs.absent.checkers.Add(1)
+		defer hfs.absent.checkers.Add(-1)
+		gen := ent.directory.presentGen.Load()
+		if gen&dirDetachedBit != 0 {
+			return false
+		}
+		lfi, lerr := hfs.OS.Lstat(ctx, osPathFromSlashPrefix(p))
+		if lerr == nil && !lfi.IsDir() {
+			if dir != nil {
+				switch dir.evictDirIfUnprotected(string(resolved.Base()), ent, gen) {
+				case evictDone:
+					record(resolved)
+					if evictedDirs != nil {
+						*evictedDirs = append(*evictedDirs, string(resolved))
+					}
+					return true
+				case evictMismatch:
+					return false
+				}
+			}
+			if !hfs.pruneMarkedAbsentDir(resolved, ent.directory, gen, dir, ent, false, record) {
+				return false
+			}
+			record(resolved)
+			return true
+		}
+		if !isNotExistOrNotDir(lerr) {
+			return false
+		}
+		if !hfs.pruneMarkedAbsentDir(resolved, ent.directory, gen, dir, ent, false, record) {
+			return false
+		}
+		record(resolved)
+		return true
+	}
+	if _, lerr := hfs.OS.Lstat(ctx, osPathFromSlashPrefix(string(resolved))); !isNotExistOrNotDir(lerr) {
+		return false
+	}
+	if dir != nil && dir.deleteChildIf(string(resolved.Base()), ent) {
+		record(resolved)
+		return true
+	}
+	return false
+}
+
+func (hfs *HashFS) pruneAbsentChildren(resolved path.Path, d *directory, dGen uint64, guardDir *directory, guardGen uint64, skipProtected, preserveGenerated bool, onPrune func(path.Path)) bool {
 	guardOK := func() bool {
 		return (guardDir == nil || guardDir.presentGen.Load()&^dirPrunedCleanBit == guardGen) &&
 			(dGen == 0 || d.presentGen.Load()&^dirPrunedCleanBit == dGen)
@@ -1704,6 +1883,10 @@ func (hfs *HashFS) pruneAbsentChildren(d *directory, dGen uint64, guardDir *dire
 		if skipProtected && c.e.isProtectedOutput() {
 			continue
 		}
+		var childPath path.Path
+		if onPrune != nil {
+			childPath = resolved.Join(c.name)
+		}
 		if sub := c.e.getDir(); sub != nil {
 			if skipProtected {
 				if cur, loaded := d.child(c.name); !loaded || cur != c.e || (sub.isAbsentOnDisk() && !sub.hasPrunableLocalEntries(preserveGenerated)) {
@@ -1711,6 +1894,7 @@ func (hfs *HashFS) pruneAbsentChildren(d *directory, dGen uint64, guardDir *dire
 				}
 			}
 			var nextGen uint64
+			subMarked := false
 			if c.e.isLocalDir() {
 				detached := false
 				for {
@@ -1730,7 +1914,7 @@ func (hfs *HashFS) pruneAbsentChildren(d *directory, dGen uint64, guardDir *dire
 					}
 					marked, ok := sub.markAbsentIfGen(subGen)
 					if ok {
-						changed = changed || marked
+						subMarked = marked
 						if skipProtected {
 							nextGen = (subGen & dirGenMask) | dirAbsentBit
 						}
@@ -1741,14 +1925,305 @@ func (hfs *HashFS) pruneAbsentChildren(d *directory, dGen uint64, guardDir *dire
 					continue
 				}
 			}
-			changed = hfs.pruneAbsentChildren(sub, nextGen, guardDir, guardGen, skipProtected, preserveGenerated) || changed
+			subChanged := hfs.pruneAbsentChildren(childPath, sub, nextGen, guardDir, guardGen, skipProtected, preserveGenerated, onPrune) || subMarked
+			if subChanged {
+				changed = true
+				if onPrune != nil {
+					onPrune(childPath)
+				}
+			}
 		} else if !preserveGenerated || !c.e.isGenerated() {
 			if guardOK() && d.deleteChildIf(c.name, c.e) {
-				changed = true
+				if c.e.getErr() == nil {
+					changed = true
+				}
+				if onPrune != nil {
+					onPrune(childPath)
+				}
 			}
 		}
 	}
 	return changed
+}
+
+type ancestorAction int
+
+const (
+	ancestorContinue ancestorAction = iota
+	ancestorRestart
+	ancestorDone
+	ancestorAbort
+)
+
+type ancestorStep struct {
+	nextDir                            *directory
+	target                             string
+	dropped, droppedDir, markedPresent bool
+	act                                ancestorAction
+}
+
+type ancestorResolution struct {
+	resolved                          path.Path
+	dropped, droppedDirs, presentDirs []string
+	ok                                bool
+}
+
+func (hfs *HashFS) checkAncestor(ctx context.Context, d *directory, elem string, dent *entry, prefix, rest, cleanRoot string, verifiedDirs map[string]struct{}) ancestorStep {
+	isDir := dent != nil && dent.getDir() != nil
+	if verifiedDirs != nil && (dent == nil || (isDir && !dent.isAbsentOnDisk())) {
+		if _, ok := verifiedDirs[prefix]; ok {
+			return ancestorStep{nextDir: dent.getDir(), act: ancestorContinue}
+		}
+	}
+	dropNonDir := func(act ancestorAction, target string) ancestorStep {
+		if !d.deleteChildIf(elem, dent) {
+			return ancestorStep{act: ancestorRestart}
+		}
+		return ancestorStep{target: target, dropped: true, act: act}
+	}
+	var gen uint64
+	if isDir {
+		hfs.absent.checkers.Add(1)
+		defer hfs.absent.checkers.Add(-1)
+		gen = dent.directory.presentGen.Load()
+		if gen&dirDetachedBit != 0 {
+			return ancestorStep{act: ancestorRestart}
+		}
+	}
+	curPath := osPathFromSlashPrefix(prefix)
+	fi, lerr := hfs.OS.Lstat(ctx, curPath)
+	if lerr != nil {
+		if isNotExistOrNotDir(lerr) {
+			if isDir {
+				if hasDotDotSegment(rest) {
+					return ancestorStep{act: ancestorAbort}
+				}
+				if dent.isAbsentDir() {
+					return ancestorStep{act: ancestorDone}
+				}
+				return ancestorStep{nextDir: dent.getDir(), act: ancestorContinue}
+			}
+			if dent != nil {
+				return dropNonDir(ancestorDone, "")
+			}
+			return ancestorStep{act: ancestorDone}
+		}
+		if ctx.Err() == nil && dent == nil && isAtOrAbove(prefix, cleanRoot) && !hasDotDotSegment(rest) {
+			return ancestorStep{act: ancestorContinue}
+		}
+		return ancestorStep{act: ancestorAbort}
+	}
+	switch {
+	case fi.IsDir():
+		if dent != nil && !isDir {
+			return dropNonDir(ancestorContinue, "")
+		}
+		var markedPresent bool
+		if isDir && dent.isLocalDir() {
+			markedPresent = dent.directory.recordPresent()
+		}
+		if verifiedDirs != nil {
+			verifiedDirs[prefix] = struct{}{}
+		}
+		return ancestorStep{nextDir: dent.getDir(), markedPresent: markedPresent, act: ancestorContinue}
+	case fi.Mode().Type() == fs.ModeSymlink:
+		diskTarget, rerr := hfs.OS.Readlink(ctx, curPath)
+		if rerr != nil {
+			return ancestorStep{act: ancestorAbort}
+		}
+		if dent != nil && dent.isSymlink() && diskTarget == dent.target {
+			return ancestorStep{target: dent.target, act: ancestorRestart}
+		}
+		if isDir {
+			switch d.evictDirIfUnprotected(elem, dent, gen) {
+			case evictDone:
+				return ancestorStep{target: diskTarget, dropped: true, droppedDir: true, act: ancestorRestart}
+			case evictProtected:
+				return ancestorStep{act: ancestorAbort}
+			default:
+				return ancestorStep{act: ancestorRestart}
+			}
+		}
+		if dent != nil {
+			return dropNonDir(ancestorRestart, diskTarget)
+		}
+		return ancestorStep{target: diskTarget, act: ancestorRestart}
+	default:
+		if isDir {
+			hasDotDot := hasDotDotSegment(rest)
+			switch d.evictDirIfUnprotected(elem, dent, gen) {
+			case evictDone:
+				if hasDotDot {
+					return ancestorStep{dropped: true, droppedDir: true, act: ancestorAbort}
+				}
+				return ancestorStep{dropped: true, droppedDir: true, act: ancestorDone}
+			case evictProtected:
+				if hasDotDot || dent.isAbsentDir() {
+					return ancestorStep{act: ancestorAbort}
+				}
+				return ancestorStep{nextDir: dent.getDir(), act: ancestorContinue}
+			default:
+				return ancestorStep{act: ancestorRestart}
+			}
+		}
+		if dent != nil && (dent.isSymlink() || dent.getErr() != nil || dent.mode.Type() != fi.Mode().Type()) {
+			return dropNonDir(ancestorDone, "")
+		}
+		return ancestorStep{act: ancestorDone}
+	}
+}
+
+func (hfs *HashFS) invalidateStaleSymlinkAncestors(ctx context.Context, root string, fullname path.Path, verifiedDirs map[string]struct{}) ancestorResolution {
+	norm := normalizeTreePath(fullname)
+	fname := path.Path(trimTrailingSlash(string(norm)))
+	if fname == "" {
+		return ancestorResolution{resolved: norm, ok: true}
+	}
+	cleanRoot := string(normalizeTreePath(path.New(root)))
+	if cleanRoot == "." {
+		cleanRoot = ""
+	}
+	expandPrefix := func(prefix, target, rest string) {
+		fname = path.Path(resolveSymlinkPrefix(prefix, target, rest))
+		cleanRoot = rewriteRootForSymlink(cleanRoot, prefix, target)
+	}
+	var res ancestorResolution
+	finish := func(ok bool) ancestorResolution {
+		res.resolved = fname
+		res.ok = ok
+		return res
+	}
+	symlinksFollowed := 0
+	casRetries := 0
+	const maxCASRetries = 64
+	for {
+		if ctx.Err() != nil {
+			return finish(false)
+		}
+		d := hfs.directory
+		full := string(fname)
+		if runtime.GOOS == "windows" && isUNCRootPrefix(full) {
+			if rootEnt, loaded := d.child(""); loaded && rootEnt != nil {
+				d = rootEnt.getDir()
+			} else {
+				d = nil
+			}
+		}
+		s := full
+		restarted := false
+		for s != "" {
+			s = strings.TrimLeft(s, "/")
+			elem, rest, ok := strings.Cut(s, "/")
+			if !ok {
+				return finish(true)
+			}
+			prefix := full[:len(full)-len(rest)-1]
+			if elem == "." || elem == ".." {
+				next := path.Path(resolveSymlinkPrefix(prefix, elem, rest))
+				if next != fname {
+					fname = next
+					cleanRoot = rewriteRootForSymlink(cleanRoot, prefix, elem)
+					restarted = true
+					break
+				}
+				d = nil
+				s = rest
+				continue
+			}
+			var dent *entry
+			if d != nil {
+				if loadedDent, loaded := d.child(elem); loaded {
+					if loadedDent == nil {
+						return finish(false)
+					}
+					dent = loadedDent
+					switch {
+					case dent.getErr() != nil:
+						if !dent.isLocalReady() {
+							return finish(true)
+						}
+					case dent.isSymlink():
+						if dent.isProtectedOutput() {
+							symlinksFollowed++
+							if symlinksFollowed > maxSymlinks {
+								return finish(false)
+							}
+							expandPrefix(prefix, dent.target, rest)
+							restarted = true
+							break
+						}
+					case dent.getDir() != nil:
+						if isFilesystemRoot(prefix) {
+							d = dent.getDir()
+							s = rest
+							continue
+						}
+						if !dent.isAbsentOnDisk() && isAtOrAbove(prefix, cleanRoot) {
+							if hasDotDotSegment(rest) {
+								if fi, lerr := hfs.OS.Lstat(ctx, osPathFromSlashPrefix(prefix)); lerr != nil || !fi.IsDir() {
+									return finish(false)
+								}
+							}
+							d = dent.getDir()
+							s = rest
+							continue
+						}
+					default:
+						if dent.isProtectedOutput() {
+							return finish(true)
+						}
+					}
+					if restarted {
+						break
+					}
+				}
+			}
+			if dent == nil && isFilesystemRoot(prefix) {
+				d = nil
+				s = rest
+				continue
+			}
+			step := hfs.checkAncestor(ctx, d, elem, dent, prefix, rest, cleanRoot, verifiedDirs)
+			if step.dropped {
+				res.dropped = append(res.dropped, prefix)
+			}
+			if step.droppedDir {
+				res.droppedDirs = append(res.droppedDirs, prefix)
+			}
+			if step.markedPresent {
+				res.presentDirs = append(res.presentDirs, prefix)
+			}
+			if step.target != "" {
+				symlinksFollowed++
+				if symlinksFollowed > maxSymlinks {
+					return finish(false)
+				}
+				expandPrefix(prefix, step.target, rest)
+			} else if step.act == ancestorRestart {
+				casRetries++
+				if casRetries > maxCASRetries {
+					return finish(false)
+				}
+			}
+			switch step.act {
+			case ancestorContinue:
+				d = step.nextDir
+				s = rest
+			case ancestorRestart:
+				restarted = true
+			case ancestorDone:
+				return finish(true)
+			default:
+				return finish(false)
+			}
+			if restarted {
+				break
+			}
+		}
+		if !restarted {
+			return finish(true)
+		}
+	}
 }
 
 // ForgetOutputs forgets cached entries for exact outputs under root.
@@ -1952,7 +2427,8 @@ func escapesRoot(root, path string) bool {
 // name is where e is stored, with intermediate symlinks resolved.
 func (hfs *HashFS) resolveEscapingSymlink(ctx context.Context, name path.Path, e *entry, me merkletree.Entry) (merkletree.Entry, bool, error) {
 	elink := e
-	for range maxSymlinks {
+	for symlinks := 0; symlinks < maxSymlinks; {
+		prevLink, prevName := elink, name
 		tname := makeFullpath(filepath.Dir(string(name)), path.Path(elink.target))
 		if log.V(1) {
 			clog.Infof(ctx, "symlink %s -> %s", name, tname)
@@ -1972,6 +2448,13 @@ func (hfs *HashFS) resolveEscapingSymlink(ctx context.Context, name path.Path, e
 			}
 			var err error
 			elink, name, err = hfs.storeProbeEntry(ctx, nil, origName, name, name, elink)
+			if errors.Is(err, errDirEvicted) {
+				if cerr := ctx.Err(); cerr != nil {
+					return merkletree.Entry{}, false, cerr
+				}
+				elink, name = prevLink, prevName
+				continue
+			}
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					return merkletree.Entry{}, false, nil
@@ -1980,6 +2463,7 @@ func (hfs *HashFS) resolveEscapingSymlink(ctx context.Context, name path.Path, e
 			}
 			hfs.digester.lazyCompute(ctx, string(name), elink)
 		}
+		symlinks++
 		if elink.getErr() != nil || !elink.isSymlink() {
 			break
 		}
@@ -2175,8 +2659,8 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 	ents := make([]*entry, 0, len(inputs))
 	names := make([]path.Path, 0, len(inputs))
 	batch := hfs.batchDigester()
-	for _, input := range inputs {
-		origFname := makeFullpath(root, input)
+	for i := 0; i < len(inputs); i++ {
+		origFname := makeFullpath(root, inputs[i])
 		e, name, _, ok := hfs.directory.lookup(ctx, origFname)
 		if ok {
 			if log.V(2) {
@@ -2206,6 +2690,13 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 			clog.Infof(ctx, "tree new entry %s", name)
 		}
 		ee, fname, err := hfs.storeProbeEntry(ctx, nil, origFname, name, name, e)
+		if errors.Is(err, errDirEvicted) {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, nil, cerr
+			}
+			i--
+			continue
+		}
 		if err != nil {
 			// store may fail for missing dir. b/468142748
 			clog.Warningf(ctx, "entry %s %v: %v", fname, e.err, err)
@@ -3282,6 +3773,16 @@ func (fi FileInfo) Action() digest.Digest {
 // Target returns a symlink target of the file, or empty if it is not symlink.
 func (fi FileInfo) Target() string {
 	return fi.e.target
+}
+
+// IsProtectedOutput reports whether the entry is a protected output.
+func (fi FileInfo) IsProtectedOutput() bool {
+	return fi.e != nil && fi.e.isProtectedOutput()
+}
+
+// IsLocalReady reports whether the entry is materialized on local disk.
+func (fi FileInfo) IsLocalReady() bool {
+	return fi.e != nil && fi.e.isLocalReady()
 }
 
 // Symlinks returns a symlink's FileInfo to resolve the file.

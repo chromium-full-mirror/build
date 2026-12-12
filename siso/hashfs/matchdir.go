@@ -38,7 +38,7 @@ func (hfs *HashFS) LookupDirCursor(ctx context.Context, fulldir string) (DirCurs
 	if !ok || e == nil || string(fname) != fulldir {
 		return DirCursor{}, false
 	}
-	if e.metaState.Load() == metaReadyDir && !e.isAbsentDir() {
+	if e.metaState.Load() == metaReadyDir && !e.directory.isDetached() && !e.isAbsentDir() {
 		return DirCursor{d: e.directory}, true
 	}
 	return DirCursor{}, false
@@ -48,8 +48,11 @@ func (hfs *HashFS) LookupDirCursor(ctx context.Context, fulldir string) (DirCurs
 // h = path.HashName(name)) is already recorded as a non-symlink file with
 // exact digest dg and executable bit isExec. Lock-free and allocation-free.
 func (c DirCursor) MatchFile(name string, h uint32, dg digest.Digest, isExec bool) bool {
+	if c.d == nil || c.d.isDetached() {
+		return false
+	}
 	ce, ok := c.d.childHash(name, h)
-	if !ok {
+	if !ok || c.d.isDetached() {
 		return false
 	}
 	want := metaReadyFile
@@ -66,11 +69,14 @@ func (c DirCursor) MatchFile(name string, h uint32, dg digest.Digest, isExec boo
 // precomputed h = path.HashName(name)) if it is already recorded as a
 // non-symlink directory with no error. Lock-free and allocation-free.
 func (c DirCursor) ChildDir(name string, h uint32) (DirCursor, bool) {
-	ce, ok := c.d.childHash(name, h)
-	if !ok {
+	if c.d == nil || c.d.isDetached() {
 		return DirCursor{}, false
 	}
-	if ce.metaState.Load() != metaReadyDir || ce.isAbsentDir() {
+	ce, ok := c.d.childHash(name, h)
+	if !ok || c.d.isDetached() {
+		return DirCursor{}, false
+	}
+	if ce.metaState.Load() != metaReadyDir || ce.directory.isDetached() || ce.isAbsentDir() {
 		return DirCursor{}, false
 	}
 	return DirCursor{d: ce.directory}, true
