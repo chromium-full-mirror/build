@@ -85,10 +85,11 @@ type entry struct {
 	// Atomic fields.
 	entryErrLogged atomic.Bool
 	unreferenced   atomic.Bool // created by updateDir and not yet referenced
-	// metaState publishes ready immutable match metadata (0=not ready/err/symlink,
-	// 1=ready non-exec file, 2=ready exec file, 3=ready dir). Once non-zero,
-	// d, err, target, and mode's executable bit never change on this entry, and
-	// directory is fixed before the entry is visible in a parent dirTable.
+	// metaState publishes ready immutable match metadata (0=not ready/err,
+	// 1=ready non-exec file, 2=ready exec file, 3=ready dir, 4=ready
+	// symlink). Once non-zero, d, err, target, and mode's executable bit
+	// never change on this entry, and directory is fixed before the entry
+	// is visible in a parent dirTable.
 	metaState atomic.Uint32
 
 	// mu guards err (when src != nil), mtime, mtimeUpdated, updatedTime,
@@ -114,13 +115,16 @@ const (
 	metaReadyFile     uint32 = 1
 	metaReadyFileExec uint32 = 2
 	metaReadyDir      uint32 = 3
+	metaReadySymlink  uint32 = 4
 )
 
 // publishMetaState sets metaState before e is published into a directory.
 func (e *entry) publishMetaState() {
 	var state uint32
-	if e.err == nil && e.target == "" {
+	if e.err == nil {
 		switch {
+		case e.target != "":
+			state = metaReadySymlink
 		case e.directory != nil:
 			if e.d.IsZero() {
 				state = metaReadyDir
@@ -256,6 +260,8 @@ func (e *entry) init(ctx context.Context, fname string, executables map[path.Pat
 		e.target, err = osfs.Readlink(ctx, fname)
 		if err != nil {
 			e.err = err
+		} else if e.target != "" {
+			e.metaState.Store(metaReadySymlink)
 		}
 		if log.V(1) {
 			clog.Infof(ctx, "tree entry %s: symlink to %s: %v", fname, e.target, e.err)

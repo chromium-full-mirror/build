@@ -65,6 +65,24 @@ func (c DirCursor) MatchFile(name string, h uint32, dg digest.Digest, isExec boo
 	return ce.d.SizeBytes == dg.SizeBytes && ce.d.Hash == dg.Hash
 }
 
+// MatchSymlink reports whether direct child name (with precomputed
+// h = path.HashName(name)) is already recorded as a symlink to target. It
+// compares the raw target as recorded, without resolving a target that
+// escapes a root as HashFS.Entries does. Lock-free and allocation-free.
+func (c DirCursor) MatchSymlink(name string, h uint32, target string) bool {
+	if c.d == nil || c.d.isDetached() {
+		return false
+	}
+	ce, ok := c.d.childHash(name, h)
+	if !ok || c.d.isDetached() {
+		return false
+	}
+	if ce.metaState.Load() != metaReadySymlink {
+		return false
+	}
+	return ce.target == target
+}
+
 // ChildDir returns a live DirCursor for direct child directory name (with
 // precomputed h = path.HashName(name)) if it is already recorded as a
 // non-symlink directory with no error. Lock-free and allocation-free.

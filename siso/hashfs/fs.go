@@ -1227,6 +1227,7 @@ func (hfs *HashFS) Symlink(ctx context.Context, root, target string, linkpath pa
 		updatedTime: time.Now(),
 		isChanged:   true,
 	}
+	e.publishMetaState()
 	err := hfs.commitEntry(ctx, linkfname, e)
 	if err == nil {
 		hfs.invalidateDirInputCache(string(linkfname))

@@ -286,28 +286,16 @@ func GroupDir(paths []path.Path) (string, error) {
 // symlink's directory reldir within a tree, never leaves the tree on the
 // way and doesn't resolve to the tree root.
 func symlinkStaysIn(reldir, target string) bool {
-	if target == "" || strings.HasPrefix(target, "/") || filepath.IsAbs(target) || strings.Contains(target, `\`) {
+	if filepath.IsAbs(target) || strings.Contains(target, `\`) {
 		return false
 	}
-	var stack []string
+	depth := 0
 	if reldir != "." && reldir != "" {
-		stack = strings.Split(reldir, "/")
-	}
-	for elem := range strings.SplitSeq(target, "/") {
-		switch elem {
-		case "", ".":
-		case "..":
-			if len(stack) == 0 {
-				return false
-			}
-			stack = stack[:len(stack)-1]
-		default:
-			stack = append(stack, elem)
-		}
+		depth = strings.Count(reldir, "/") + 1
 	}
 	// A target that resolves to the tree root itself would be merged
-	// into "." of the subtree.
-	return len(stack) > 0
+	// into "." of the subtree, so it must end strictly below it.
+	return path.SymlinkStaysBelow(depth, target)
 }
 
 func (gc *InputGroupCache) newSubtree(ctx context.Context, c *Cmd, g InputGroup) (*groupSubtree, error) {

@@ -936,6 +936,7 @@ func storeNewIntermediateDir(ctx context.Context, d *directory, pe pathElements,
 				target: target,
 			}
 			newDent.initLocalReady(true)
+			newDent.publishMetaState()
 			dent, _, evicted := d.tryLoadOrStoreChild(elem, newDent)
 			if evicted {
 				return nextDirResult{evicted: true}

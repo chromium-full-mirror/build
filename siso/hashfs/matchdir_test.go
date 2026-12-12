@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -375,6 +376,65 @@ func TestDirCursorAndModeMutations(t *testing.T) {
 	if aCur.MatchFile("f", path.HashName("f"), f.Digest, true) {
 		t.Error("MatchFile(f, exec=true) = true after Update(mode=0644); want false")
 	}
+}
+
+func TestDirCursor_MatchSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no symlink test on windows")
+	}
+	ctx := t.Context()
+	hfs, root := newMatchDirFS(t)
+	loadMatchDirTree(t, hfs, root)
+	// m is first recorded as a directory component of m/f.
+	if err := os.Symlink("a", filepath.Join(root, "m")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hfs.Entries(ctx, root, []path.Path{"m/f"}); err != nil {
+		t.Fatal(err)
+	}
+	rootCur, ok := hfs.LookupDirCursor(ctx, hashfs.MakeFullpath(root, ""))
+	if !ok {
+		t.Fatal("LookupDirCursor(root) = false; want true")
+	}
+	aCur, ok := rootCur.ChildDir("a", path.HashName("a"))
+	if !ok {
+		t.Fatal("ChildDir(a) = false; want true")
+	}
+	check := func(desc string, cur hashfs.DirCursor, name, target string, want bool) {
+		t.Helper()
+		if got := cur.MatchSymlink(name, path.HashName(name), target); got != want {
+			t.Errorf("%s: MatchSymlink(%q, %q) = %t; want %t", desc, name, target, got, want)
+		}
+	}
+	check("loaded", aCur, "s", "f", true)
+	check("loaded", rootCur, "l", "a", true)
+	check("intermediate", rootCur, "m", "a", true)
+	check("other target", aCur, "s", "g", false)
+	check("empty target", aCur, "s", "", false)
+	check("file", aCur, "f", "f", false)
+	check("dir", aCur, "d", "d", false)
+	check("missing", aCur, "missing", "f", false)
+	check("never loaded", aCur, "never", "f", false)
+
+	// Symlink replaces the entry, and Remove deletes it.
+	if err := hfs.Symlink(ctx, root, "g", "a/s", time.Now(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	check("after Symlink", aCur, "s", "f", false)
+	check("after Symlink", aCur, "s", "g", true)
+	if err := hfs.Symlink(ctx, root, "f", "a/t", time.Now(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	check("new Symlink", aCur, "t", "f", true)
+	if err := hfs.Remove(ctx, root, "a/s"); err != nil {
+		t.Fatal(err)
+	}
+	check("after Remove", aCur, "s", "g", false)
+	// A symlink copied from a symlink.
+	if err := hfs.Copy(ctx, root, "a/t", "a/u", time.Now(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	check("after Copy", aCur, "u", "f", true)
 }
 
 func TestDirCursor_MatchEmptyFile(t *testing.T) {

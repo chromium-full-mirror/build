@@ -506,3 +506,29 @@ func BenchmarkHasPrefix(b *testing.B) {
 		_ = p.HasPrefix(prefix)
 	}
 }
+
+func TestSymlinkStaysBelow(t *testing.T) {
+	for _, tc := range []struct {
+		depth  int
+		target string
+		want   bool
+	}{
+		{1, "clang", true},
+		{1, "../lib/x", true},
+		{2, "../../c", true},
+		{2, "../../../c", false},
+		{1, "../../tc/lib", false},
+		{0, "../x", false},
+		{0, "clang", true},
+		{0, ".", false},
+		{1, "..", false},
+		{2, "../..", false},
+		{1, "a/../..", false},
+		{1, "", false},
+		{1, "/abs", false},
+	} {
+		if got := SymlinkStaysBelow(tc.depth, tc.target); got != tc.want {
+			t.Errorf("SymlinkStaysBelow(%d, %q)=%t; want %t", tc.depth, tc.target, got, tc.want)
+		}
+	}
+}

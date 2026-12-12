@@ -349,6 +349,13 @@ func TestDirHashesAndChildDirLinks(t *testing.T) {
 					t.Errorf("case %d %s DirectoryWithHash(%d) mismatch: got (%q, %#x, %v)", i, tc.name, j, name, h, dg)
 				}
 			}
+			for j := range tc.d.NumSymlinks() {
+				name, h, target := tc.d.SymlinkWithHash(j)
+				wn, wtarget := tc.d.Symlink(j)
+				if name != wn || target != wtarget || h != path.HashName(name) {
+					t.Errorf("case %d %s SymlinkWithHash(%d) mismatch: got (%q, %#x, %q)", i, tc.name, j, name, h, target)
+				}
+			}
 		}
 	}
 

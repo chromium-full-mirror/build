@@ -162,6 +162,15 @@ func (d *Dir) Symlink(i int) (name, target string) {
 	return d.str(n.name), d.str(n.hash)
 }
 
+// SymlinkWithHash returns the i-th symlink along with its precomputed path.HashName(name).
+func (d *Dir) SymlinkWithHash(i int) (name string, nameHash uint32, target string) {
+	if i < 0 || i >= d.NumSymlinks() {
+		panic(fmt.Sprintf("reapi: symlink %d of %d", i, d.NumSymlinks()))
+	}
+	n := &d.nodes[int(d.nfiles+d.ndirs)+i]
+	return d.str(n.name), n.nameHash, d.str(n.hash)
+}
+
 // Proto returns d as an *rpb.Directory.
 func (d *Dir) Proto() *rpb.Directory {
 	dir := &rpb.Directory{}

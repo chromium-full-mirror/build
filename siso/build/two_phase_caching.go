@@ -10,6 +10,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -458,8 +459,10 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 	ctx, span := trace.NewSpan(ctx, "twophasecaching-match-input-root")
 	defer span.Close(nil)
 
-	rootFull := string(path.JoinRoot(rt.b.path.WorkspaceRoot, ""))
+	root := rt.b.path.WorkspaceRoot
+	rootFull := string(path.JoinRoot(root, ""))
 	rootCur, _ := rt.b.hashFS.LookupDirCursor(ctx, rootFull)
+	symlinksOK := symlinkRootOK(root)
 
 	nodesPtr := matchPathNodesPool.Get().(*[]matchPathNode)
 	nodes := (*nodesPtr)[:0]
@@ -473,6 +476,43 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 
 	var loose, emptyDirs []path.Path
 	var nInputs int
+	// slow holds the indices of the nodes of a directory that the
+	// cursor didn't match. WalkTree calls the callback for one
+	// directory at a time.
+	var slow []int
+
+	// wholeDir checks all the nodes of dir, the directory at
+	// nodes[pathIdx], which has no DirCursor, with HashFS.Entries.
+	wholeDir := func(pathIdx int32, dir *reapi.Dir, childStates []matchDirState) error {
+		ndirs := dir.NumDirectories()
+		dname := buildDirPath(nodes, pathIdx)
+		matched, err := rt.matchDirEntries(ctx, dname, dir, nil, collectInputs, &loose)
+		if err != nil {
+			return err
+		}
+		if !collectInputs {
+			nInputs += matched
+		}
+		if ndirs > 0 {
+			// HashFS.Entries may have recorded the directory just now.
+			fulldir := string(path.JoinRoot(root, path.Path(dname)))
+			cur, _ := rt.b.hashFS.LookupDirCursor(ctx, fulldir)
+			for i := range ndirs {
+				name, h, _ := dir.DirectoryWithHash(i)
+				var childCur hashfs.DirCursor
+				if cur.Valid() {
+					childCur, _ = cur.ChildDir(name, h)
+				}
+				idx := int32(len(nodes))
+				nodes = append(nodes, matchPathNode{parent: pathIdx, name: name})
+				childStates[i] = matchDirState{cur: childCur, pathIdx: idx}
+			}
+		}
+		if log.V(2) {
+			clog.Infof(ctx, "walkdir dir %q: match", dname)
+		}
+		return nil
+	}
 
 	err := reapi.WalkTree(ctx, rt.b.reapiclient, inputRootDigest, matchDirState{cur: rootCur, pathIdx: -1}, func(state matchDirState, _ digest.Digest, dir *reapi.Dir, childStates []matchDirState) error {
 		if log.V(2) {
@@ -492,91 +532,108 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 			}
 			return nil
 		}
-		nfiles := dir.NumFiles()
-		ndirs := dir.NumDirectories()
-		savedNodes := len(nodes)
-		fastOK := state.cur.Valid() && dir.NumSymlinks() == 0
-		if fastOK {
-			var prevFile string
-			for i := range nfiles {
-				name, h, dg, isExec := dir.FileWithHash(i)
-				if i > 0 && name <= prevFile {
-					fastOK = false
-					break
-				}
-				prevFile = name
-				if !state.cur.MatchFile(name, h, dg, isExec) {
-					fastOK = false
-					break
-				}
-			}
-		}
-		if fastOK {
-			var prevDir string
-			for i := range ndirs {
-				name, h, _ := dir.DirectoryWithHash(i)
-				if i > 0 && name <= prevDir {
-					fastOK = false
-					break
-				}
-				prevDir = name
-				childCur, ok := state.cur.ChildDir(name, h)
-				if !ok {
-					fastOK = false
-					break
-				}
-				idx := int32(len(nodes))
-				nodes = append(nodes, matchPathNode{parent: state.pathIdx, name: name})
-				childStates[i] = matchDirState{cur: childCur, pathIdx: idx}
-			}
-		}
-		if fastOK {
-			if collectInputs {
-				if nfiles > 0 {
-					dname := buildDirPath(nodes, state.pathIdx)
-					for i := range nfiles {
-						name, _, _ := dir.File(i)
-						loose = append(loose, path.Path(joinCleanRel(dname, name)))
-					}
-				}
-			} else {
-				nInputs += nfiles
-			}
-			if log.V(2) {
-				clog.Infof(ctx, "walkdir dir %q: match", buildDirPath(nodes, state.pathIdx))
-			}
-			return nil
+		if !state.cur.Valid() {
+			return wholeDir(state.pathIdx, dir, childStates)
 		}
 
-		// Fallback to HashFS.Entries for cold entries, pending digests, symlinks,
-		// symlink-to-directory nodes, or genuine mismatches.
-		nodes = nodes[:savedNodes]
-		dname := buildDirPath(nodes, state.pathIdx)
-		matched, err := rt.matchDirEntries(ctx, dname, dir, collectInputs, &loose)
-		if err != nil {
-			return err
-		}
-		if !collectInputs {
-			nInputs += matched
-		}
-		if ndirs > 0 {
-			cur := state.cur
-			if !cur.Valid() {
-				fulldir := string(path.JoinRoot(rt.b.path.WorkspaceRoot, path.Path(dname)))
-				cur, _ = rt.b.hashFS.LookupDirCursor(ctx, fulldir)
+		// Check each node with the cursor, and the nodes that it
+		// doesn't match (cold entries, pending digests, symlinks to
+		// directories, symlinks that may escape the root, or
+		// mismatches) with HashFS.Entries. A directory matches if each
+		// of its nodes does, so this gives the same result as checking
+		// them all with HashFS.Entries, except that it rejects a
+		// malformed directory with contradicting nodes of the same
+		// name, which is a cache miss. Unsorted or duplicate names of
+		// the same kind fall back to wholeDir so duplicate validation
+		// sees the full directory.
+		nfiles, ndirs, nsymlinks := dir.NumFiles(), dir.NumDirectories(), dir.NumSymlinks()
+		savedNodes := len(nodes)
+		slow = slow[:0]
+		var prevFile string
+		for i := range nfiles {
+			name, h, dg, isExec := dir.FileWithHash(i)
+			if i > 0 && name <= prevFile {
+				nodes = nodes[:savedNodes]
+				return wholeDir(state.pathIdx, dir, childStates)
 			}
-			for i := range ndirs {
-				name, h, _ := dir.DirectoryWithHash(i)
-				var childCur hashfs.DirCursor
-				if cur.Valid() {
-					childCur, _ = cur.ChildDir(name, h)
+			prevFile = name
+			if !state.cur.MatchFile(name, h, dg, isExec) {
+				slow = append(slow, i)
+			}
+		}
+		nslowFiles := len(slow)
+		var prevDir string
+		for i := range ndirs {
+			name, h, _ := dir.DirectoryWithHash(i)
+			if i > 0 && name <= prevDir {
+				nodes = nodes[:savedNodes]
+				return wholeDir(state.pathIdx, dir, childStates)
+			}
+			prevDir = name
+			childCur, ok := state.cur.ChildDir(name, h)
+			if !ok {
+				slow = append(slow, nfiles+i)
+			}
+			idx := int32(len(nodes))
+			nodes = append(nodes, matchPathNode{parent: state.pathIdx, name: name})
+			childStates[i] = matchDirState{cur: childCur, pathIdx: idx}
+		}
+		nslowDirs := len(slow) - nslowFiles
+		if nsymlinks > 0 {
+			depth := -1
+			if symlinksOK {
+				depth = cleanDepth(nodes, state.pathIdx)
+			}
+			var prevSymlink string
+			for i := range nsymlinks {
+				name, h, target := dir.SymlinkWithHash(i)
+				if i > 0 && name <= prevSymlink {
+					nodes = nodes[:savedNodes]
+					return wholeDir(state.pathIdx, dir, childStates)
 				}
-				idx := int32(len(nodes))
-				nodes = append(nodes, matchPathNode{parent: state.pathIdx, name: name})
-				childStates[i] = matchDirState{cur: childCur, pathIdx: idx}
+				prevSymlink = name
+				if depth < 0 || !symlinkStaysBelow(depth, target) || !state.cur.MatchSymlink(name, h, target) {
+					slow = append(slow, nfiles+ndirs+i)
+				}
 			}
+		}
+		dname := ""
+		haveDname := false
+		if len(slow) > 0 {
+			dname, haveDname = buildDirPath(nodes, state.pathIdx), true
+			if _, err := rt.matchDirEntries(ctx, dname, dir, slow, false, nil); err != nil {
+				return err
+			}
+			// HashFS.Entries may have recorded a subdirectory just now.
+			for _, j := range slow[nslowFiles : nslowFiles+nslowDirs] {
+				i := j - nfiles
+				name, h, _ := dir.DirectoryWithHash(i)
+				childStates[i].cur, _ = state.cur.ChildDir(name, h)
+			}
+		}
+		if collectInputs {
+			// The files, then the symlinks, as matchDirEntries
+			// collects them.
+			if nfiles+nsymlinks > 0 {
+				if !haveDname {
+					dname, haveDname = buildDirPath(nodes, state.pathIdx), true
+				}
+				for i := range nfiles {
+					name, _, _ := dir.File(i)
+					loose = append(loose, path.Path(joinCleanRel(dname, name)))
+				}
+				for i := range nsymlinks {
+					name, _ := dir.Symlink(i)
+					loose = append(loose, path.Path(joinCleanRel(dname, name)))
+				}
+			}
+		} else {
+			nInputs += nfiles + nsymlinks
 		}
 		if log.V(2) {
+			if !haveDname {
+				dname = buildDirPath(nodes, state.pathIdx)
+			}
 			clog.Infof(ctx, "walkdir dir %q: match", dname)
 		}
 		return nil
@@ -592,54 +649,87 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 	return inputs, len(inputs), nil
 }
 
-func (rt reapiTwoPhaseCaching) matchDirEntries(ctx context.Context, dname string, dir *reapi.Dir, collectInputs bool, loose *[]path.Path) (int, error) {
-	nfiles, ndirs, nsymlinks := dir.NumFiles(), dir.NumDirectories(), dir.NumSymlinks()
-	total := nfiles + ndirs + nsymlinks
+// cleanDepth returns the number of directories from the root to the
+// directory at nodes[idx], or -1 if a name on the way is not a clean base
+// name, so its path has another depth.
+func cleanDepth(nodes []matchPathNode, idx int32) int {
+	depth := 0
+	for i := idx; i >= 0; i = nodes[i].parent {
+		if !isValidNodeName(nodes[i].name) {
+			return -1
+		}
+		depth++
+	}
+	return depth
+}
+
+// symlinkRootOK reports whether symlinkStaysBelow can tell for root
+// whether HashFS.Entries resolves a symlink as escaping root: root must
+// be a clean absolute slash path.
+func symlinkRootOK(root string) bool {
+	return runtime.GOOS != "windows" && len(root) > 1 && root[0] == '/' && root[1] != '/' && string(path.New(root)) == root
+}
+
+// symlinkStaysBelow reports whether target, the target of a symlink in a
+// directory depth levels below the root, is a relative path that stays
+// below the root at each step and ends below it. HashFS.Entries returns
+// such a symlink as it is, and resolves the others that escape the root.
+func symlinkStaysBelow(depth int, target string) bool {
+	return !path.Path(target).IsAbs() && path.SymlinkStaysBelow(depth, target)
+}
+
+// matchDirEntries checks nodes of dir, the directory at dname, with
+// HashFS.Entries: the nodes at the indices in idx (files, then
+// directories, then symlinks), or all of them if idx is empty. It returns
+// the number of files and symlinks, and appends their paths to *loose if
+// collectInputs is true.
+func (rt reapiTwoPhaseCaching) matchDirEntries(ctx context.Context, dname string, dir *reapi.Dir, idx []int, collectInputs bool, loose *[]path.Path) (int, error) {
+	nfiles, ndirs := dir.NumFiles(), dir.NumDirectories()
+	total := len(idx)
+	if total == 0 {
+		total = nfiles + ndirs + dir.NumSymlinks()
+	}
 	names := make([]path.Path, 0, total)
 	m := make(map[path.Path]merkletree.Entry, total)
-	for j := range nfiles {
-		name, dg, isExecutable := dir.File(j)
+	add := func(i int) error {
+		var ent merkletree.Entry
+		var name, kind string
+		switch {
+		case i < nfiles:
+			var dg digest.Digest
+			name, dg, ent.IsExecutable = dir.File(i)
+			ent.Data = blob.NewData(nil, dg)
+			kind = "file"
+		case i < nfiles+ndirs:
+			name, _ = dir.Directory(i - nfiles)
+			kind = "directory"
+		default:
+			name, ent.Target = dir.Symlink(i - nfiles - ndirs)
+			kind = "symlink"
+		}
 		if !isValidNodeName(name) {
-			return 0, fmt.Errorf("invalid file name %q in %q", name, dname)
+			return fmt.Errorf("invalid %s name %q in %q", kind, name, dname)
 		}
 		p := path.Path(joinCleanRel(dname, name))
 		if _, dup := m[p]; dup {
-			return 0, fmt.Errorf("duplicate entry %q in %q", name, dname)
+			return fmt.Errorf("duplicate entry %q in %q", name, dname)
 		}
+		ent.Name = p
 		names = append(names, p)
-		m[p] = merkletree.Entry{
-			Name:         p,
-			Data:         blob.NewData(nil, dg),
-			IsExecutable: isExecutable,
-		}
+		m[p] = ent
+		return nil
 	}
-	for j := range ndirs {
-		name, _ := dir.Directory(j)
-		if !isValidNodeName(name) {
-			return 0, fmt.Errorf("invalid directory name %q in %q", name, dname)
+	if len(idx) == 0 {
+		for i := range total {
+			if err := add(i); err != nil {
+				return 0, err
+			}
 		}
-		p := path.Path(joinCleanRel(dname, name))
-		if _, dup := m[p]; dup {
-			return 0, fmt.Errorf("duplicate entry %q in %q", name, dname)
-		}
-		names = append(names, p)
-		m[p] = merkletree.Entry{
-			Name: p,
-		}
-	}
-	for j := range nsymlinks {
-		name, target := dir.Symlink(j)
-		if !isValidNodeName(name) {
-			return 0, fmt.Errorf("invalid symlink name %q in %q", name, dname)
-		}
-		p := path.Path(joinCleanRel(dname, name))
-		if _, dup := m[p]; dup {
-			return 0, fmt.Errorf("duplicate entry %q in %q", name, dname)
-		}
-		names = append(names, p)
-		m[p] = merkletree.Entry{
-			Name:   p,
-			Target: target,
+	} else {
+		for _, i := range idx {
+			if err := add(i); err != nil {
+				return 0, err
+			}
 		}
 	}
 	if log.V(2) {

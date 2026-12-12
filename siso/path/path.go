@@ -312,6 +312,29 @@ func (p Path) IsAbs() bool {
 	return len(s) >= 3 && isDriveLetter(s[0]) && s[1] == ':' && s[2] == '/'
 }
 
+// SymlinkStaysBelow reports whether target, the target of a symlink in a
+// directory depth levels below a root, is a relative slash path that stays
+// below the root at each step and ends strictly below it. Callers reject
+// other absolute forms they care about, such as drive letters.
+func SymlinkStaysBelow(depth int, target string) bool {
+	if target == "" || target[0] == '/' {
+		return false
+	}
+	for elem := range strings.SplitSeq(target, "/") {
+		switch elem {
+		case "", ".":
+		case "..":
+			depth--
+			if depth < 0 {
+				return false
+			}
+		default:
+			depth++
+		}
+	}
+	return depth > 0
+}
+
 // isDriveLetter reports whether c is an ASCII letter usable as a
 // Windows drive designator.
 func isDriveLetter(c byte) bool {
