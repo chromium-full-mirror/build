@@ -3417,3 +3417,208 @@ func TestUpdate_LocalRestoreMtime(t *testing.T) {
 		t.Errorf("reloaded mtime=%v; want %v", fi2.ModTime(), oldTime)
 	}
 }
+
+func TestDirectoryUpdateAppliesMetadata(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newTestHashFS(t, hashfs.Option{})
+	cmdhash := []byte("dir-cmd")
+	now := time.Now().Truncate(time.Second)
+	remoteAction := digest.Digest{Hash: "remote-action", SizeBytes: 1}
+
+	for _, tc := range []struct {
+		name    string
+		rel     path.Path
+		setup   func()
+		updates []hashfs.UpdateEntry
+	}{
+		{
+			name: "intermediate_dir",
+			rel:  "gen/inter",
+			setup: func() {
+				mustNoErr(t, os.MkdirAll(filepath.Join(dir, "gen/inter"), 0o755))
+				mustNoErr(t, os.WriteFile(filepath.Join(dir, "gen/inter/child.txt"), []byte("x"), 0o644))
+				_, err := hfs.Stat(ctx, dir, "gen/inter/child.txt")
+				mustNoErr(t, err)
+			},
+			updates: []hashfs.UpdateEntry{
+				localUpdateEntry("gen/inter", fs.ModeDir|0o750, now, now, cmdhash, digest.Digest{}, true),
+				localUpdateEntry("gen/inter", fs.ModeDir|0o700, now, now, cmdhash, digest.Digest{}, true),
+			},
+		},
+		{
+			name:  "mkdir_dir",
+			rel:   "gen/mkdir_dir",
+			setup: func() { mustNoErr(t, hfs.Mkdir(ctx, dir, "gen/mkdir_dir", cmdhash, nil)) },
+			updates: []hashfs.UpdateEntry{
+				localUpdateEntry("gen/mkdir_dir", fs.ModeDir|0o750, now, now, cmdhash, digest.Digest{}, true),
+				localUpdateEntry("gen/mkdir_dir", fs.ModeDir|0o700, now, now, nil, digest.Digest{}, true),
+			},
+		},
+		{
+			name: "remote_dir",
+			rel:  "gen/remote_dir",
+			updates: []hashfs.UpdateEntry{
+				{Name: "gen/remote_dir", Entry: &merkletree.Entry{Name: "gen/remote_dir"}, Mode: fs.ModeDir | 0o755, ModTime: now, UpdatedTime: now, CmdHash: cmdhash, Action: remoteAction, IsChanged: true},
+				{Name: "gen/remote_dir", Entry: &merkletree.Entry{Name: "gen/remote_dir"}, Mode: fs.ModeDir | 0o750, ModTime: now, UpdatedTime: now, CmdHash: cmdhash, Action: remoteAction, IsChanged: true},
+			},
+		},
+	} {
+		if tc.setup != nil {
+			tc.setup()
+		}
+		for _, u := range tc.updates {
+			mustNoErr(t, hfs.Update(ctx, dir, []hashfs.UpdateEntry{u}))
+			fi, err := hfs.Stat(ctx, dir, tc.rel)
+			mustNoErr(t, err)
+			if got := fi.Mode(); got != u.Mode {
+				t.Errorf("%s Stat(%q).Mode() = %v; want %v", tc.name, tc.rel, got, u.Mode)
+			}
+			if !bytes.Equal(fi.CmdHash(), u.CmdHash) {
+				t.Errorf("%s Stat(%q).CmdHash() = %x; want %x", tc.name, tc.rel, fi.CmdHash(), u.CmdHash)
+			}
+		}
+	}
+}
+
+func TestSetExecutablesEdgeCases(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newTestHashFS(t, hashfs.Option{})
+
+	refBody, unrefBody := []byte("#!/bin/sh\necho ref\n"), []byte("#!/bin/sh\necho unref\n")
+	mustNoErr(t, os.MkdirAll(filepath.Join(dir, "sub/subdir"), 0o700))
+	for name, body := range map[string][]byte{
+		"sub/ref.sh":    refBody,
+		"sub/unref.sh":  unrefBody,
+		"sub/false.sh":  []byte("#!/bin/sh\n"),
+		"sub/ownerx.sh": []byte("#!/bin/sh\n"),
+	} {
+		mustNoErr(t, os.WriteFile(filepath.Join(dir, name), body, 0o644))
+	}
+	fiOwnerX, err := hfs.Stat(ctx, dir, "sub/ownerx.sh")
+	mustNoErr(t, err)
+	mustNoErr(t, hfs.Update(ctx, dir, []hashfs.UpdateEntry{
+		localUpdateEntry("sub/ownerx.sh", 0o700, fiOwnerX.ModTime(), fiOwnerX.ModTime(), []byte("c"), digest.Digest{}, true),
+	}))
+	_, err = hfs.ReadDir(ctx, dir, "sub")
+	mustNoErr(t, err)
+	for _, rel := range []path.Path{"sub/ref.sh", "sub/false.sh", "sub/subdir"} {
+		_, err := hfs.Stat(ctx, dir, rel)
+		mustNoErr(t, err)
+	}
+	if _, err := hfs.Stat(ctx, dir, "sub/missing.sh"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Stat(sub/missing.sh) = %v; want ErrNotExist", err)
+	}
+
+	hfs.SetExecutables(ctx, map[path.Path]bool{
+		path.JoinRoot(dir, "sub/ref.sh"):     true,
+		path.JoinRoot(dir, "sub/unref.sh"):   true,
+		path.JoinRoot(dir, "sub/false.sh"):   false,
+		path.JoinRoot(dir, "sub/ownerx.sh"):  true,
+		path.JoinRoot(dir, "sub/subdir"):     true,
+		path.JoinRoot(dir, "sub/missing.sh"): true,
+	})
+
+	if _, err := hfs.Stat(ctx, dir, "sub/missing.sh"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Stat(sub/missing.sh) after SetExecutables = %v; want ErrNotExist", err)
+	}
+	for _, rel := range []path.Path{"sub/false.sh", "sub/subdir"} {
+		fi, err := hfs.Stat(ctx, dir, rel)
+		mustNoErr(t, err)
+		if fi.Mode()&0o111 != 0 {
+			t.Errorf("%q mode = %v; want non-executable", rel, fi.Mode())
+		}
+	}
+	fiOwnerX, err = hfs.Stat(ctx, dir, "sub/ownerx.sh")
+	mustNoErr(t, err)
+	if fiOwnerX.Mode() != 0o700 {
+		t.Errorf("sub/ownerx.sh mode = %v; want 0700 untouched", fiOwnerX.Mode())
+	}
+
+	stateExec := func() map[string]bool {
+		m := make(map[string]bool)
+		for _, ent := range hfs.State(ctx).GetEntries() {
+			m[ent.GetName()] = ent.GetIsExecutable()
+		}
+		return m
+	}
+	refFull := string(path.JoinRoot(dir, "sub/ref.sh"))
+	unrefFull := string(path.JoinRoot(dir, "sub/unref.sh"))
+	before := stateExec()
+	if !before[refFull] {
+		t.Errorf("State() before Stat(unref.sh): ref.sh executable = false; want true")
+	}
+	if !before[unrefFull] {
+		t.Errorf("State() before Stat(unref.sh): unref.sh executable = false; want true")
+	}
+
+	fiUnref, err := hfs.Stat(ctx, dir, "sub/unref.sh")
+	mustNoErr(t, err)
+	if fiUnref.Mode()&0o111 != 0o111 {
+		t.Errorf("sub/unref.sh mode = %v; want executable", fiUnref.Mode())
+	}
+	if !stateExec()[unrefFull] {
+		t.Errorf("State() after Stat(unref.sh): unref.sh missing or non-executable")
+	}
+	ents, err := hfs.Entries(ctx, dir, []path.Path{"sub/ref.sh", "sub/unref.sh"})
+	mustNoErr(t, err)
+	wantDigests := map[path.Path]digest.Digest{
+		"sub/ref.sh":   digest.SHA256.FromBytes(refBody),
+		"sub/unref.sh": digest.SHA256.FromBytes(unrefBody),
+	}
+	for _, ent := range ents {
+		if want, ok := wantDigests[ent.Name]; !ok || ent.Data.Digest() != want || !ent.IsExecutable {
+			t.Errorf("Entries(%q) = (digest=%v, exec=%t); want (%v, true)", ent.Name, ent.Data.Digest(), ent.IsExecutable, want)
+		}
+	}
+}
+
+func TestSetExecutablesBeforeWaitReady(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	mustNoErr(t, err)
+	stateFile := filepath.Join(dir, ".siso_fs_state")
+
+	const n = 3
+	rels := make([]path.Path, n)
+	execs := make(map[path.Path]bool, n)
+	mustNoErr(t, os.MkdirAll(filepath.Join(dir, "bin"), 0o755))
+	for i := range n {
+		rel := path.New(fmt.Sprintf("bin/tool%02d", i))
+		mustNoErr(t, os.WriteFile(filepath.Join(dir, string(rel)), []byte("#!/bin/sh\n"), 0o644))
+		rels[i] = rel
+		execs[path.JoinRoot(dir, rel)] = true
+	}
+
+	hfs1, err := hashfs.New(ctx, hashfs.Option{StateFile: stateFile})
+	mustNoErr(t, err)
+	mustNoErr(t, hfs1.WaitReady(ctx))
+	_, err = hfs1.Entries(ctx, dir, rels)
+	mustNoErr(t, err)
+	mustNoErr(t, hfs1.Close(ctx))
+
+	hfs2, err := hashfs.New(ctx, hashfs.Option{StateFile: stateFile})
+	mustNoErr(t, err)
+	t.Cleanup(func() { mustNoErr(t, hfs2.Close(context.WithoutCancel(ctx))) })
+	hfs2.SetExecutables(ctx, execs)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if err := hfs2.WaitReady(ctx); err != nil {
+				t.Errorf("WaitReady(2): %v", err)
+				return
+			}
+			for _, rel := range rels {
+				fi, err := hfs2.Stat(ctx, dir, rel)
+				if err != nil {
+					t.Errorf("Stat(%q) = %v; want nil", rel, err)
+					return
+				}
+				if fi.Mode()&0o111 != 0o111 {
+					t.Errorf("Stat(%q) mode = %v; want executable", rel, fi.Mode())
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}

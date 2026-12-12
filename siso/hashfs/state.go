@@ -1043,7 +1043,11 @@ func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
 		return err
 	}
 
-	hfs.setStateCh = make(chan error, 1)
+	sl := &stateLoad{done: make(chan struct{})}
+	hfs.setStateMu.Lock()
+	hfs.stateLoad = sl
+	hfs.stateLoading = true
+	hfs.setStateMu.Unlock()
 
 	hfs.loadBuildLabels(ctx, state, initial)
 
@@ -1054,7 +1058,14 @@ func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
 		ctx := octx // use ctx without logw.
 		ctx = trace.NewThread(ctx, "hashfs.SetState.store")
 		defer trace.Begin(ctx, "hashfs.SetState.store").End()
-		defer close(hfs.setStateCh)
+		defer func() {
+			hfs.setStateMu.Lock()
+			if hfs.stateLoad == sl {
+				hfs.stateLoading = false
+			}
+			hfs.setStateMu.Unlock()
+			close(sl.done)
+		}()
 		// name is sorted in state.Entries.
 
 		// store dir early.
@@ -1065,13 +1076,13 @@ func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
 		err := initial.storeDirs(ctx, hfs)
 		if err != nil {
 			hfs.clean.Store(false)
-			hfs.setStateCh <- err
+			sl.err = err
 			return
 		}
 		err = initial.storeNonDirs(ctx, hfs)
 		if err != nil {
 			hfs.clean.Store(false)
-			hfs.setStateCh <- err
+			sl.err = err
 			return
 		}
 		hfs.loaded.Store(true)
@@ -1081,7 +1092,21 @@ func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
 		} else {
 			initial.triggerDigestCalculation(ctx, hfs)
 		}
-		hfs.setStateCh <- nil
+		var appliedExecs *map[path.Path]bool
+		for {
+			hfs.setStateMu.Lock()
+			execs := hfs.executables.Load()
+			if execs == appliedExecs {
+				if hfs.stateLoad == sl {
+					hfs.stateLoading = false
+				}
+				hfs.setStateMu.Unlock()
+				break
+			}
+			hfs.setStateMu.Unlock()
+			hfs.applyExecutables(ctx, *execs)
+			appliedExecs = execs
+		}
 	}()
 	clog.Infof(ctx, "load state done: %s tainted:%d prevGenerated:%d %s", initial.info(), len(hfs.taintedFiles), len(hfs.previouslyGeneratedFiles), time.Since(start))
 	return nil
@@ -1405,7 +1430,12 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 				// TODO(b/253541407): record mtime for other directory?
 				dirs = append(dirs, d{name: name, dir: e.directory})
 			}
-			if e.mtime.IsZero() {
+			e.mu.RLock()
+			mtime := e.mtime
+			updatedTime := e.updatedTime
+			ed := e.d
+			e.mu.RUnlock()
+			if mtime.IsZero() {
 				if len(e.cmdhash) > 0 {
 					clog.Warningf(ctx, "wrong entry for %s: mtime is zero, but cmdhash set %s", name, e.cmdhash)
 				} else if log.V(1) {
@@ -1414,7 +1444,6 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 				continue
 			}
 			// need to record the entry for incremental build
-			ed := e.digest()
 			mtimeOnly := false
 			if !e.isDirectory() && !e.isSymlink() && ed.IsZero() {
 				// digest is not calculated yet?
@@ -1451,43 +1480,39 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 				}
 			}
 			if !ed.IsZero() || e.isSymlink() || (!e.isDirectory() && len(e.cmdhash) > 0) || mtimeOnly {
-				e.mu.RLock()
 				ent := &pb.Entry{
 					Id: &pb.FileID{
-						ModTime: e.mtime.UnixNano(),
+						ModTime: mtime.UnixNano(),
 					},
 					Name:         name,
-					Digest:       fromDigest(e.d),
+					Digest:       fromDigest(ed),
 					IsExecutable: e.mode&0111 != 0,
 					Target:       e.target,
 					CmdHash:      e.cmdhash,
 					EdgeHash:     e.edgehash,
 					Action:       fromDigest(e.action),
 					Local:        e.local,
-					UpdatedTime:  e.updatedTime.UnixNano(),
+					UpdatedTime:  updatedTime.UnixNano(),
 					Kind:         e.kind(),
 				}
-				if ent.Kind == pb.Entry_KIND_FILE && e.d.IsZero() {
+				if ent.Kind == pb.Entry_KIND_FILE && ed.IsZero() {
 					ent.Size = e.size
 				}
 				state.Entries = append(state.Entries, ent)
-				e.mu.RUnlock()
 			} else if e.isDirectory() && len(e.cmdhash) > 0 {
 				// preserve dir for cmdhash
-				e.mu.RLock()
 				state.Entries = append(state.Entries, &pb.Entry{
 					Id: &pb.FileID{
-						ModTime: e.mtime.UnixNano(),
+						ModTime: mtime.UnixNano(),
 					},
 					Name:        name,
 					CmdHash:     e.cmdhash,
 					EdgeHash:    e.edgehash,
 					Action:      fromDigest(e.action),
 					Local:       e.local,
-					UpdatedTime: e.updatedTime.UnixNano(),
+					UpdatedTime: updatedTime.UnixNano(),
 					Kind:        pb.Entry_KIND_DIR,
 				})
-				e.mu.RUnlock()
 			} else if len(e.cmdhash) > 0 {
 				clog.Warningf(ctx, "wrong entry for %s: cmdhash is set, but no digest?", name)
 			}

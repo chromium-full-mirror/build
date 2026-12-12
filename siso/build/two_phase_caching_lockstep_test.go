@@ -421,7 +421,6 @@ func TestMatchInputRoot_MidWalkMutation(t *testing.T) {
 			ModTime:     now,
 			Mode:        fs.FileMode(0644),
 			UpdatedTime: now,
-			IsLocal:     true,
 		}}); err != nil {
 			t.Fatal(err)
 		}

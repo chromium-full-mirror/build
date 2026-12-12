@@ -306,19 +306,6 @@ func (d *directory) swapChild(name string, old, newEntry *entry) bool {
 	return true
 }
 
-// updateChildIfSame runs fn while holding d.mu if child name is still old,
-// and reports whether it matched. Caller must hold old.mu if fn mutates old.
-func (d *directory) updateChildIfSame(name string, old *entry, fn func()) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	s, cur := d.find(name)
-	if s == nil || cur == deletedChild || cur != old {
-		return false
-	}
-	fn()
-	return true
-}
-
 // deleteChildIf deletes the child entry name if it is old, and reports
 // whether it did.
 func (d *directory) deleteChildIf(name string, old *entry) bool {

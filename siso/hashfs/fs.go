@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	stdpath "path"
 	"path/filepath"
@@ -144,13 +145,16 @@ type HashFS struct {
 	// holds tainted files
 	taintedFiles []string
 
-	executables map[path.Path]bool
+	executables atomic.Pointer[map[path.Path]bool]
 
 	// writer for updated entries journal.
 	journal journalWriter
 
-	// trigger for SetState background goroutine finish.
-	setStateCh chan error
+	// setStateMu guards stateLoad and stateLoading, and coordinates
+	// SetExecutables with SetState/WaitReady.
+	setStateMu   sync.Mutex
+	stateLoad    *stateLoad
+	stateLoading bool
 
 	// records missing outputs to make hashfs non-clean when missing
 	// outputs exists, so trigger rebuilds b/374179435
@@ -285,9 +289,17 @@ func (hfs *HashFS) LoadErr() error {
 	return hfs.loadErr
 }
 
+type stateLoad struct {
+	done chan struct{}
+	err  error
+}
+
 // WaitReady waits fs state is updated in memory.
 func (hfs *HashFS) WaitReady(ctx context.Context) error {
-	if hfs.setStateCh == nil {
+	hfs.setStateMu.Lock()
+	sl := hfs.stateLoad
+	hfs.setStateMu.Unlock()
+	if sl == nil {
 		return nil
 	}
 	defer trace.Begin(ctx, "hashfs.WaitReady").End()
@@ -297,12 +309,16 @@ func (hfs *HashFS) WaitReady(ctx context.Context) error {
 		clog.Warningf(ctx, "hashfs does not become ready %s: %v", time.Since(started), context.Cause(ctx))
 		return context.Cause(ctx)
 
-	case err := <-hfs.setStateCh:
-		hfs.setStateCh = nil
-		if err != nil {
-			clog.Errorf(ctx, "hashfs does not become ready %s: %v", time.Since(started), err)
-			return err
+	case <-sl.done:
+		if sl.err != nil {
+			clog.Errorf(ctx, "hashfs does not become ready %s: %v", time.Since(started), sl.err)
+			return sl.err
 		}
+		hfs.setStateMu.Lock()
+		if hfs.stateLoad == sl {
+			hfs.stateLoad = nil
+		}
+		hfs.setStateMu.Unlock()
 		clog.Infof(ctx, "hashfs becomes ready: %v", time.Since(started))
 	}
 	return nil
@@ -320,33 +336,50 @@ func entryBaseName(p path.Path) string {
 	return trimmed[strings.LastIndexByte(trimmed, '/')+1:]
 }
 
+func (hfs *HashFS) getExecutables() map[path.Path]bool {
+	if p := hfs.executables.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 // SetExecutables sets a map of full paths for files to be
 // considered as executable, even if it is not executable on local disk.
 func (hfs *HashFS) SetExecutables(ctx context.Context, m map[path.Path]bool) {
-	hfs.executables = m
-	for fname := range m {
+	cloned := maps.Clone(m)
+	hfs.setStateMu.Lock()
+	hfs.executables.Store(&cloned)
+	loading := hfs.stateLoading
+	hfs.setStateMu.Unlock()
+	if loading {
+		return
+	}
+	hfs.applyExecutables(ctx, cloned)
+}
+
+func (hfs *HashFS) applyExecutables(ctx context.Context, execs map[path.Path]bool) {
+	for fname, exec := range execs {
+		if !exec {
+			continue
+		}
 		for {
-			e, resolved, parentDir, ok := hfs.directory.lookup(ctx, fname)
-			if !ok || e == nil || parentDir == nil {
+			e, resolved, dir, ok := hfs.directory.lookup(ctx, fname)
+			if !ok || dir == nil || e.getErr() != nil || !e.mode.IsRegular() || e.mode&0111 != 0 {
 				break
 			}
-			e.mu.Lock()
-			if e.mode&0111 != 0 {
-				e.mu.Unlock()
+			ne := e.clone()
+			if ne.err != nil {
 				break
 			}
-			clone := e.cloneWithModeLocked(e.mode | 0111)
-			needDigest := clone.err == nil && clone.src != nil && clone.d.IsZero()
-			swapped := parentDir.swapChild(entryBaseName(resolved), e, clone)
-			e.mu.Unlock()
-			if !swapped {
-				continue
+			ne.mode |= 0111
+			ne.publishMetaState()
+			if dir.swapChild(entryBaseName(resolved), e, ne) {
+				clog.Infof(ctx, "set executable bit on %q", fname)
+				if ne.src != nil && ne.digest().IsZero() {
+					hfs.digester.lazyCompute(context.WithoutCancel(ctx), string(resolved), ne)
+				}
+				break
 			}
-			clog.Infof(ctx, "set executable bit on %q", fname)
-			if needDigest {
-				hfs.digester.lazyCompute(ctx, string(resolved), clone)
-			}
-			break
 		}
 	}
 }
@@ -583,7 +616,7 @@ func (hfs *HashFS) getOrCreateEntry(ctx context.Context, fname path.Path) (*entr
 		return e, fname, nil
 	}
 	e = newLocalEntry()
-	e.init(ctx, string(fname), hfs.executables, hfs.OS)
+	e.init(ctx, string(fname), hfs.getExecutables(), hfs.OS)
 	if errors.Is(e.err, context.Canceled) {
 		return nil, fname, e.err
 	}
@@ -704,10 +737,10 @@ func (hfs *HashFS) stat(ctx context.Context, root string, fname path.Path, opts 
 // It reads e.src without e.mu, like getErr, because src doesn't change after
 // e is stored.
 func (hfs *HashFS) markReferenced(ctx context.Context, root string, fname path.Path, e *entry, opts statOpts, tracer *statTracer) {
-	if opts.inReaddir || e.src == nil || !e.unreferenced.Load() || ctx.Err() != nil {
+	if opts.inReaddir || e.src == nil || !e.isUnreferenced() || ctx.Err() != nil {
 		return
 	}
-	if !e.unreferenced.Swap(false) {
+	if !e.markReferenced() {
 		return
 	}
 	if opts.needCompute {
@@ -738,10 +771,7 @@ func (hfs *HashFS) statHit(ctx context.Context, root string, fname path.Path, e 
 			// A build-without-bytes directory output (recorded from an action,
 			// not local) lives in CAS, not on disk, so report it present. A
 			// directory with no action digest stays reported missing.
-			e.mu.Lock()
-			buildWithoutBytes := !e.local && len(e.cmdhash) > 0 && !e.action.IsZero()
-			e.mu.Unlock()
-			if buildWithoutBytes {
+			if !e.local && len(e.cmdhash) > 0 && !e.action.IsZero() {
 				return e, nil
 			}
 			// virtually created dir in hashfs, so no need to update mtime.
@@ -789,8 +819,10 @@ func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullnam
 		return hfs.statHit(ctx, root, fname, e, opts, tracer)
 	}
 	e = newLocalEntry()
-	e.unreferenced.Store(opts.inReaddir)
-	e.init(ctx, string(fullname), hfs.executables, hfs.OS)
+	if opts.inReaddir {
+		e.setUnreferenced()
+	}
+	e.init(ctx, string(fullname), hfs.getExecutables(), hfs.OS)
 	tracer.record("init")
 	if log.V(1) {
 		clog.Infof(ctx, "stat new entry %s %s", fullname, e)
@@ -946,6 +978,9 @@ func (hfs *HashFS) ReadFile(ctx context.Context, root string, fname path.Path) (
 	// reopen+reread; a stale e.size leaves more on disk, so defer to lazyCompute.
 	// noLazyForTests is honored here too, matching lazyCompute.
 	if err == nil && (noLazyForTests == nil || !noLazyForTests[string(fullname)]) && probeAtEOF(rd) {
+		if ctx.Err() == nil {
+			e.markReferenced()
+		}
 		e.mu.RLock()
 		needDigest := e.d.IsZero()
 		e.mu.RUnlock()
@@ -1054,7 +1089,7 @@ func (hfs *HashFS) Copy(ctx context.Context, root string, src, dst path.Path, mt
 	hfs.clean.Store(false)
 	srcfname := makeFullpath(root, src)
 	dstfname := makeFullpath(root, dst)
-	e, _, err := hfs.getOrCreateEntry(ctx, srcfname)
+	e, resolvedSrc, err := hfs.getOrCreateEntry(ctx, srcfname)
 	if err != nil {
 		return err
 	}
@@ -1070,7 +1105,7 @@ func (hfs *HashFS) Copy(ctx context.Context, root string, src, dst path.Path, mt
 		}
 	}
 	if !e.isSymlink() {
-		hfs.digester.compute(ctx, string(srcfname), e)
+		hfs.digester.compute(ctx, string(resolvedSrc), e)
 	}
 	if ctx.Err() != nil {
 		return fmt.Errorf("copy %s: %w", srcfname, context.Cause(ctx))
@@ -1143,7 +1178,7 @@ func (hfs *HashFS) Mkdir(ctx context.Context, root string, dirname path.Path, cm
 	}
 	e.publishMetaState()
 	origDirname := dirname
-	ee, dirname, err := hfs.directory.store(ctx, dirname, e)
+	ee, dirname, err := hfs.directory.storeMkdir(ctx, dirname, e)
 	if err == nil {
 		hfs.digester.lazyCompute(ctx, string(dirname), ee)
 		for _, f := range hfs.notifies {
@@ -1156,6 +1191,7 @@ func (hfs *HashFS) Mkdir(ctx context.Context, root string, dirname path.Path, cm
 			// Mkdir succeeds if cur entry is the directory and has the same cmdhash, or cur cmdhash exists but trying to add no cmdhash.
 			if curEntry != nil && curEntry.getDir() != nil && (bytes.Equal(cmdhash, curEntry.cmdhash) || (len(curEntry.cmdhash) > 0 && len(cmdhash) == 0)) {
 				err = nil
+				ee = curEntry
 			}
 		}
 	}
@@ -1165,7 +1201,10 @@ func (hfs *HashFS) Mkdir(ctx context.Context, root string, dirname path.Path, cm
 	}
 	hfs.invalidateDirInputCache(string(origDirname))
 	if len(cmdhash) > 0 {
-		hfs.journalEntry(ctx, string(dirname), e)
+		if ee == nil {
+			ee = e
+		}
+		hfs.journalEntry(ctx, string(dirname), ee)
 	}
 	return nil
 }
@@ -1635,7 +1674,7 @@ func (hfs *HashFS) resolveEscapingSymlink(ctx context.Context, name path.Path, e
 			}
 		} else {
 			elink = newLocalEntry()
-			elink.init(ctx, string(name), hfs.executables, hfs.OS)
+			elink.init(ctx, string(name), hfs.getExecutables(), hfs.OS)
 			if log.V(1) {
 				clog.Infof(ctx, "tree new entry %s", name)
 			}
@@ -1847,6 +1886,9 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 			ents = append(ents, e)
 			names = append(names, name)
 			if e.mode.IsRegular() {
+				if ctx.Err() == nil && e.src != nil {
+					e.markReferenced()
+				}
 				e.mu.RLock()
 				ready := !e.d.IsZero()
 				e.mu.RUnlock()
@@ -1857,7 +1899,7 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 			continue
 		}
 		e = newLocalEntry()
-		e.init(ctx, string(fname), hfs.executables, hfs.OS)
+		e.init(ctx, string(fname), hfs.getExecutables(), hfs.OS)
 		if errors.Is(e.err, context.Canceled) {
 			return nil, nil, e.err
 		}
@@ -1871,6 +1913,9 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 			ents = append(ents, e)
 			names = append(names, fname)
 			continue
+		}
+		if ee != e && ee.mode.IsRegular() && ctx.Err() == nil && ee.src != nil {
+			ee.markReferenced()
 		}
 		ents = append(ents, ee)
 		names = append(names, fname)
@@ -2216,47 +2261,28 @@ func (hfs *HashFS) resolveUpdateEntry(ctx context.Context, workspaceRoot string,
 			return nil, "", false, false, nil
 		}
 		if parentDir != nil {
-			cur.mu.Lock()
-			if cur.err == nil && (cur.mtime.Equal(ent.ModTime) || cur.directory != nil) {
-				// Mtime unchanged or directory. Only mu-protected fields may
-				// mutate in place (verified still live in parentDir); any
-				// change to mode or unlocked-read metadata (cmdhash, edgehash,
-				// action, local) swaps in a fresh clone instead.
-				if cur.mode == ent.Mode &&
-					bytes.Equal(cur.cmdhash, ent.CmdHash) &&
-					bytes.Equal(cur.edgehash, ent.EdgeHash) &&
-					cur.action == ent.Action &&
-					cur.local == ent.IsLocal {
-					live := parentDir.updateChildIfSame(entryBaseName(resolved), cur, func() {
-						cur.mtime = ent.ModTime
-						cur.updatedTime = ent.UpdatedTime
-						cur.isChanged = ent.IsChanged
-						cur.diskProbe = false
-						cur.entryErrLogged.Store(false)
-					})
-					cur.mu.Unlock()
-					if !live {
+			canCloneLocal := cur.directory != nil || !ent.IsLocal || (cur.isLocalReady() && len(cur.buf) == 0 && (cur.isSymlink() || cur.isSourceFile(hfs.OS, string(resolved)) || cur.isSourceFile(hfs.OS, string(fname))))
+			if canCloneLocal && cur.mode.Type() == ent.Mode.Type() && cur.getErr() == nil && (cur.getMtime().Equal(ent.ModTime) || cur.directory != nil) {
+				clone := cur.clone()
+				if clone.err == nil && (clone.mtime.Equal(ent.ModTime) || clone.directory != nil) {
+					if clone.isDirectory() && ent.IsLocal && !clone.isLocalReady() {
+						clone.initLocalReady(true)
+					}
+					clone.applyUpdateMetadata(ent)
+					clone.mode = ent.Mode
+					clone.publishMetaState()
+					if !parentDir.swapChild(entryBaseName(resolved), cur, clone) {
 						continue
 					}
-					return cur, resolved, false, true, nil
+					return clone, resolved, false, true, nil
 				}
-				clone := cur.cloneWithModeLocked(ent.Mode)
-				clone.applyUpdateMetadata(ent)
-				swapped := parentDir.swapChild(entryBaseName(resolved), cur, clone)
-				cur.mu.Unlock()
-				if !swapped {
-					continue
-				}
-				return clone, resolved, false, true, nil
 			}
-			cur.mu.Unlock()
 		}
-		// Mtime changed on a non-directory, negative/error entry, or nil
-		// parentDir (missingEntry): re-init from disk. Mode comes from init(),
-		// not the update. Entry is freshly created and not yet visible.
+		// Mtime changed on a non-directory, type mismatch, negative/error entry,
+		// non-local-ready file, or nil parentDir (missingEntry): re-init from disk.
 		restoreMtime := fromLocal && !ent.IsChanged
 		e := newLocalEntry()
-		e.init(ctx, string(fname), hfs.executables, hfs.OS)
+		e.init(ctx, string(fname), hfs.getExecutables(), hfs.OS)
 		e.applyUpdateMetadata(ent)
 		if err := e.getErr(); errors.Is(err, context.Canceled) {
 			return nil, "", false, false, err
@@ -2617,7 +2643,7 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 				}
 				err := e.err
 				generatedDir := e.isDirectory() && len(e.cmdhash) > 0
-				e.unreferenced.Store(false)
+				e.markReferenced()
 				e.mu.Unlock()
 				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotRegular) {
 					clog.Warningf(ctx, "flush %s local-ready: %v", fname, err)
@@ -2760,8 +2786,6 @@ func (fi FileInfo) UpdatedTime() time.Time {
 
 // IsChanged returns true if file has been changed in the session.
 func (fi FileInfo) IsChanged() bool {
-	fi.e.mu.RLock()
-	defer fi.e.mu.RUnlock()
 	return fi.e.isChanged
 }
 
@@ -2845,7 +2869,7 @@ func (de DirEntry) Type() fs.FileMode {
 // Info returns a FileInfo.
 func (de DirEntry) Info() (fs.FileInfo, error) {
 	if de.fi.e != nil && de.fi.e.src != nil {
-		de.fi.e.unreferenced.Store(false)
+		de.fi.e.markReferenced()
 	}
 	return de.fi, nil
 }

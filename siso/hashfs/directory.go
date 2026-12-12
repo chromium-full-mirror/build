@@ -132,8 +132,17 @@ func (d *directory) lookupEntry(ctx context.Context, fname path.Path) (*entry, *
 	return nil, nil, "", false
 }
 
+type storeOpts struct {
+	isProbe bool
+	isMkdir bool
+}
+
 func (d *directory) store(ctx context.Context, fname path.Path, e *entry) (*entry, path.Path, error) {
-	return d.storeWith(ctx, fname, e, false)
+	return d.storeWith(ctx, fname, e, storeOpts{})
+}
+
+func (d *directory) storeMkdir(ctx context.Context, fname path.Path, e *entry) (*entry, path.Path, error) {
+	return d.storeWith(ctx, fname, e, storeOpts{isMkdir: true})
 }
 
 // storeProbe stores an entry populated by a read-only local-disk probe after
@@ -142,12 +151,12 @@ func (d *directory) store(ctx context.Context, fname path.Path, e *entry) (*entr
 // may replace an earlier negative disk probe.
 func (d *directory) storeProbe(ctx context.Context, fname path.Path, e *entry) (*entry, path.Path, error) {
 	e.diskProbe = true
-	return d.storeWith(ctx, fname, e, true)
+	return d.storeWith(ctx, fname, e, storeOpts{isProbe: true})
 }
 
-func (d *directory) storeWith(ctx context.Context, fname path.Path, e *entry, isProbe bool) (*entry, path.Path, error) {
+func (d *directory) storeWith(ctx context.Context, fname path.Path, e *entry, opts storeOpts) (*entry, path.Path, error) {
 	for range maxSymlinks {
-		ent, resolved, err := d.storeEntry(ctx, fname, e, isProbe)
+		ent, resolved, err := d.storeEntry(ctx, fname, e, opts)
 		if resolved != "" {
 			fname = resolved
 			continue
@@ -172,16 +181,17 @@ func (e storeRaceError) Error() string {
 // shouldKeep checks whether the existing entry ee can be kept
 // when a new entry e is stored. It also inherits cmdhash/action
 // from ee when appropriate and logs changes.
-// Returns (entry to use, keep bool).
-// If keep is true, the returned entry should be used as-is (no swap needed).
-func shouldKeep(ctx context.Context, origFname path.Path, ee, e *entry, isProbe bool) (*entry, bool) {
+// Returns (entry to use, keep). If keep is true, the returned entry
+// is used as-is without swapping; unchanged entries return a clone
+// of ee with updated timestamps and keep == false.
+func shouldKeep(ctx context.Context, origFname path.Path, ee, e *entry, opts storeOpts) (*entry, bool) {
 	if e == ee {
 		// if storing entry `e` is the same as stored entry `ee`, no need to update.
 		return e, true
 	}
-	if isProbe {
+	if opts.isProbe {
 		// no need to keep negative probe if e is positive.
-		if ee.getErr() != nil && ee.isDiskProbe() && e.getErr() == nil {
+		if ee.getErr() != nil && ee.diskProbe && e.getErr() == nil {
 			return e, false
 		}
 		return ee, true
@@ -189,13 +199,22 @@ func shouldKeep(ctx context.Context, origFname path.Path, ee, e *entry, isProbe 
 	eed := ee.digest()
 	// local file replaces non-local entry (e.g. disk probe),
 	// so its digest is calculated locally, not by ABFS.
-	if e.mode.IsRegular() && e.local && !ee.isLocal() {
+	if e.mode.IsRegular() && e.local && !ee.local {
 		return e, false
+	}
+	// Clone before mutating because storeEntry retries its CAS loop reusing e.
+	cloned := false
+	cloneOnce := func() {
+		if !cloned {
+			e = e.clone()
+			cloned = true
+		}
 	}
 	hadNoCmdHash := len(e.cmdhash) == 0
 	// old entry has cmdhash, but new entry has no cmdhash&action (not by Update*).
 	if len(ee.cmdhash) > 0 && hadNoCmdHash && e.action.IsZero() {
 		// keep cmdhash and action
+		cloneOnce()
 		e.cmdhash = ee.cmdhash
 		e.edgehash = ee.edgehash
 		e.action = ee.action
@@ -204,6 +223,8 @@ func shouldKeep(ctx context.Context, origFname path.Path, ee, e *entry, isProbe 
 	cmdchanged := !bytes.Equal(ee.cmdhash, e.cmdhash)
 	edgechanged := !bytes.Equal(ee.edgehash, e.edgehash)
 	actionchanged := ee.action != e.action
+	eeErr, eErr := ee.getErr(), e.getErr()
+	sameErr := (eeErr == nil && eErr == nil) || (!ee.diskProbe && errors.Is(eeErr, fs.ErrNotExist) && errors.Is(eErr, fs.ErrNotExist))
 	if e.isSymlink() && ee.target != e.target {
 		if log.V(1) {
 			// lv is to reduce the number of memory allocations when variables are escaping to heap.
@@ -238,52 +259,84 @@ func shouldKeep(ctx context.Context, origFname path.Path, ee, e *entry, isProbe 
 			}{origFname, cmdchanged, edgechanged, actionchanged}
 			clog.Infof(ctx, "store %s: cmdchange:%t edgechanged:%t actionchange:%t", lv.origFname, lv.cmdchanged, lv.edgechanged, lv.actionchanged)
 		}
-	} else if ee.target == e.target && ee.size == e.size && ee.mode == e.mode && (e.d.IsZero() || eed == e.d) && (ee.getErr() == nil || !ee.isDiskProbe()) && (ee.isLocalReady() || !e.isLocalReady()) {
-		// no change? (do not reuse a negative disk probe so explicit
-		// mutations like Remove replace its closed lready and err)
-
-		// if e.d is zero, it may be new local entry
-		// and ee.d has been calculated
-
-		// update mtime and updatedTime.
-		ee.mu.Lock()
-		ee.mtimeUpdated = !ee.mtime.Equal(e.mtime)
-		ee.mtime = e.mtime
-		if ee.updatedTime.Before(e.updatedTime) {
-			ee.updatedTime = e.updatedTime
+	} else if ee.target == e.target && ee.size == e.size &&
+		((ee.mode == e.mode && ee.local == e.local) || (opts.isMkdir && ee.getDir() != nil && e.getDir() != nil && (len(ee.cmdhash) == 0 || !hadNoCmdHash))) &&
+		(e.d.IsZero() || eed == e.d) && sameErr && (ee.isLocalReady() || !e.isLocalReady()) {
+		ne := ee.clone()
+		if (ne.err == nil && eErr == nil) || (!ne.diskProbe && errors.Is(ne.err, fs.ErrNotExist) && errors.Is(eErr, fs.ErrNotExist)) {
+			ne.mtimeUpdated = !ne.mtime.Equal(e.mtime)
+			ne.mtime = e.mtime
+			if ne.updatedTime.Before(e.updatedTime) {
+				ne.updatedTime = e.updatedTime
+			}
+			ne.isChanged = e.isChanged
+			ne.diskProbe = false
+			if log.V(1) {
+				// lv is to reduce the number of memory allocations when variables are escaping to heap.
+				lv := struct {
+					origFname   path.Path
+					mtime       time.Time
+					updatedTime time.Time
+				}{origFname, ne.mtime, ne.updatedTime}
+				clog.Infof(ctx, "store %s: mtime updated %v %v", lv.origFname, lv.mtime, lv.updatedTime)
+			}
+			return ne, false
 		}
-		ee.isChanged = e.isChanged
-		ee.diskProbe = false
-		ee.mu.Unlock()
-		if log.V(1) {
-			// lv is to reduce the number of memory allocations when variables are escaping to heap.
-			lv := struct {
-				origFname   path.Path
-				mtime       time.Time
-				updatedTime time.Time
-			}{origFname, ee.getMtime(), ee.getUpdatedTime()}
-			clog.Infof(ctx, "store %s: mtime updated %v %v", lv.origFname, lv.mtime, lv.updatedTime)
-		}
-		return ee, true
 	} else if ee.getDir() != nil && e.getDir() != nil {
-		// Keep an existing generated dir on a plain mkdir (no cmdhash) even
-		// when permission bits differ, and keep ee on same-cmdhash stores
-		// unless mode changed (which installs the replacement entry below).
-		if (len(ee.cmdhash) > 0 && hadNoCmdHash) || (ee.mode == e.mode && bytes.Equal(ee.cmdhash, e.cmdhash)) {
+		if opts.isMkdir && len(ee.cmdhash) > 0 && hadNoCmdHash {
 			return ee, true
 		}
 	}
-	// e should replace ee. Carry ee's children into e when ee is an
-	// intermediate directory (no cmdhash) or when cmdhash, edgehash, and
-	// action all match (e.g. replaced for a mode change), so e's fresh
-	// empty dir does not orphan recorded children.
+	// Keep ee's directory node anchored for intermediate directories or
+	// same-action directory replacements (e.g. mode changes).
 	if ee.getDir() != nil && e.getDir() != nil && (len(ee.cmdhash) == 0 || (!cmdchanged && !edgechanged && !actionchanged)) {
-		e.directory = ee.getDir()
+		if e.directory != ee.getDir() {
+			cloneOnce()
+			e.directory = ee.getDir()
+		}
 	}
 	return e, false
 }
 
-func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, isProbe bool) (*entry, path.Path, error) {
+func sameEntryIdentity(prev, cur *entry) bool {
+	prevErr, curErr := prev.getErr(), cur.getErr()
+	return prev.lready != nil &&
+		prev.lready == cur.lready &&
+		prev.target == cur.target &&
+		prev.size == cur.size &&
+		prev.local == cur.local &&
+		(prev.src == nil) == (cur.src == nil) &&
+		bytes.Equal(prev.cmdhash, cur.cmdhash) &&
+		bytes.Equal(prev.edgehash, cur.edgehash) &&
+		prev.action == cur.action &&
+		((prevErr == nil && curErr == nil) || (errors.Is(prevErr, fs.ErrNotExist) && errors.Is(curErr, fs.ErrNotExist)))
+}
+
+func isExecUpgrade(prev, cur *entry) bool {
+	return prev.mode.IsRegular() &&
+		prev.mode&0111 == 0 &&
+		cur.mode == prev.mode|0111 &&
+		sameEntryIdentity(prev, cur)
+}
+
+func isUnchangedClone(prev, cur *entry) bool {
+	return prev.mode == cur.mode && sameEntryIdentity(prev, cur)
+}
+
+func canRetryDirRace(cur, e *entry) bool {
+	if cur.getDir() == nil || e.getDir() == nil {
+		return false
+	}
+	if len(cur.cmdhash) == 0 && len(cur.edgehash) == 0 && cur.action.IsZero() {
+		return true
+	}
+	if len(e.cmdhash) == 0 && e.action.IsZero() && len(cur.cmdhash) > 0 {
+		return true
+	}
+	return bytes.Equal(cur.cmdhash, e.cmdhash) && bytes.Equal(cur.edgehash, e.edgehash) && cur.action == e.action
+}
+
+func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, opts storeOpts) (*entry, path.Path, error) {
 	// Store a directory target named with a trailing slash ("gen/") under
 	// the bare name, the same key lookupEntry resolves it to.
 	fname = path.Path(strings.TrimRight(string(fname), "/"))
@@ -301,50 +354,55 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, i
 	}
 	notExist := errors.Is(e.getErr(), fs.ErrNotExist)
 	nextDir := func(ctx context.Context, d *directory, pe pathElements, elem string) (*directory, string, bool) {
-		return storeNextDir(ctx, d, pe, elem, notExist, isProbe)
+		return storeNextDir(ctx, d, pe, elem, notExist, opts.isProbe)
 	}
 	s := string(fname)
 	for s != "" {
 		s = strings.TrimPrefix(s, "/")
 		elem, rest, ok := strings.Cut(s, "/")
 		if !ok {
-			ee, loaded := d.loadOrStoreChild(s, e)
-			if !loaded {
-				if log.V(8) {
-					// lv is to reduce the number of memory allocations when variables are escaping to heap.
-					lv := struct {
-						origFname path.Path
-						d         *directory
-						fname     string
-					}{pe.origFname, d, s}
-					clog.Infof(ctx, "store %s -> %p %s", lv.origFname, lv.d, lv.fname)
+			for {
+				ee, loaded := d.loadOrStoreChild(s, e)
+				if !loaded {
+					if log.V(8) {
+						// lv is to reduce the number of memory allocations when variables are escaping to heap.
+						lv := struct {
+							origFname path.Path
+							d         *directory
+							fname     string
+						}{pe.origFname, d, s}
+						clog.Infof(ctx, "store %s -> %p %s", lv.origFname, lv.d, lv.fname)
+					}
+					return e, "", nil
 				}
-				return e, "", nil
-			}
-			result, keep := shouldKeep(ctx, pe.origFname, ee, e, isProbe)
-			if keep {
-				return result, "", nil
-			}
+				result, keep := shouldKeep(ctx, pe.origFname, ee, e, opts)
+				if keep {
+					return result, "", nil
+				}
 
-			// e should be new value for fname.
-			swapped := d.swapChild(s, ee, e)
-			if !swapped {
-				// store race?
-				var cur any
-				v, ok := d.child(s)
-				if ok {
-					cur = v
+				// result should be new value for fname.
+				if d.swapChild(s, ee, result) {
+					return result, "", nil
+				}
+				if opts.isProbe {
+					continue
+				}
+				cur, exists := d.child(s)
+				if exists && (isUnchangedClone(ee, cur) || (result.getDir() != nil && canRetryDirRace(cur, e)) || cur.diskProbe || isExecUpgrade(ee, cur)) {
+					continue
+				}
+				var curEntry any
+				if exists {
+					curEntry = cur
 				}
 				return nil, "", storeRaceError{
 					fname:     path.Path(s),
 					prevEntry: ee,
-					entry:     e,
-					curEntry:  cur,
-					exists:    ok,
+					entry:     result,
+					curEntry:  curEntry,
+					exists:    exists,
 				}
 			}
-			// e is stored for fname
-			return e, "", nil
 		}
 		pe.n++
 		pe.elems = append(pe.elems, elem)
@@ -481,7 +539,7 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 			}
 			return subdir, target, false
 		}
-		if isProbe && dent != nil && errors.Is(err, fs.ErrNotExist) && !dent.isDiskProbe() {
+		if isProbe && dent != nil && errors.Is(err, fs.ErrNotExist) && !dent.diskProbe {
 			return nil, "", true
 		}
 		deleted := d.deleteChildIf(elem, dent)
@@ -561,7 +619,7 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		}
 		dentErr := dent.getErr()
 		if dentErr != nil && newDent.err == nil {
-			if isProbe && errors.Is(dentErr, fs.ErrNotExist) && !dent.isDiskProbe() {
+			if isProbe && errors.Is(dentErr, fs.ErrNotExist) && !dent.diskProbe {
 				return nil, "", true
 			}
 			// A concurrent lstat may have cached an ErrNotExist

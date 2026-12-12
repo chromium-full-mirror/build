@@ -116,7 +116,7 @@ func (d *digester) setEmptyDigest(e *entry) {
 	}
 	e.d = d.fn.Empty()
 	e.publishFileReadyLocked()
-	e.unreferenced.Store(false)
+	e.markReferenced()
 }
 
 func (d *digester) computeReq(ctx context.Context, req digestReq) {
@@ -360,7 +360,7 @@ func (d *digester) lazyCompute(ctx context.Context, fname string, e *entry) {
 		return
 	default:
 	}
-	e.unreferenced.Store(false)
+	e.markReferenced()
 	if noLazy {
 		clog.Warningf(ctx, "no lazy for test: %s", fname)
 		return

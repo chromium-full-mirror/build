@@ -40,13 +40,15 @@ import (
 //   - file: directory is nil and target is "". d may be zero
 //     (if digest has not been calculated yet).
 type entry struct {
+	// Immutable once stored in a directory map (lready's channel reference is
+	// immutable; channel operations synchronize flush state).
+	//
 	// lready represents whether it is ready to use local file.
 	// true - need to download contents.
 	// block - download is in progress.
 	// closed/false - file is already downloaded.
 	lready chan bool
 
-	err  error
 	size int64
 	mode fs.FileMode
 
@@ -62,21 +64,37 @@ type entry struct {
 
 	// local indicates the file is generated locally.
 	local bool
-	// isChanged indicates the file is changed in the session.
-	isChanged bool
-	// isMissingChecked indicates the file is checked in ForgetMissings.
-	isMissingChecked bool
 	// inPlace allows flushing buf by creating the file in place,
 	// without a temp file and rename, when it doesn't exist on disk.
 	// Set by WriteFileInPlace.
 	inPlace bool
+	// isChanged indicates the file is changed in the session.
+	isChanged bool
+	// diskProbe indicates this entry was created by a read-only local-disk
+	// probe (storeProbe), as opposed to an explicit mutation (Update,
+	// Remove, etc.).
+	diskProbe bool
 
 	target string // symlink.
 
 	src blob.Source // never changes once e is stored; see getErr.
 	buf []byte      // from WriteFile.
 
-	mu sync.RWMutex
+	directory *directory
+
+	// Atomic fields.
+	entryErrLogged atomic.Bool
+	unreferenced   atomic.Bool // created by updateDir and not yet referenced
+	// metaState publishes ready immutable match metadata (0=not ready/err/symlink,
+	// 1=ready non-exec file, 2=ready exec file, 3=ready dir). Once non-zero,
+	// d, err, target, and mode's executable bit never change on this entry, and
+	// directory is fixed before the entry is visible in a parent dirTable.
+	metaState atomic.Uint32
+
+	// mu guards err (when src != nil), mtime, mtimeUpdated, updatedTime,
+	// isMissingChecked, d, and dch.
+	mu  sync.RWMutex
+	err error
 	// mtime of entry in hashfs.
 	mtime        time.Time
 	mtimeUpdated bool
@@ -85,22 +103,11 @@ type entry struct {
 	// need to distinguish from mtime for restat=1.
 	// updatedTime should be equal or newer than mtime.
 	updatedTime time.Time
-	// diskProbe indicates this entry was created by a read-only local-disk
-	// probe (storeProbe), as opposed to an explicit mutation (Update,
-	// Remove, etc.).
-	diskProbe bool
+	// isMissingChecked indicates the file is checked in ForgetMissings.
+	isMissingChecked bool
 
-	entryErrLogged atomic.Bool
-
-	d            digest.Digest
-	dch          chan struct{} // wait for digest computation
-	unreferenced atomic.Bool   // created by updateDir and not yet referenced
-	// metaState publishes ready immutable match metadata (0=not ready/err/symlink,
-	// 1=ready non-exec file, 2=ready exec file, 3=ready dir). Once non-zero,
-	// d, err, target, and mode's executable bit never change on this entry, and
-	// directory is fixed before the entry is visible in a parent dirTable.
-	metaState atomic.Uint32
-	directory *directory
+	d   digest.Digest
+	dch chan struct{} // wait for digest computation
 }
 
 const (
@@ -141,34 +148,34 @@ func (e *entry) publishFileReadyLocked() {
 	}
 }
 
-// cloneWithModeLocked returns a new entry identical to e except with newMode,
-// so a published entry's mode never mutates in place. Caller must hold e.mu.
-func (e *entry) cloneWithModeLocked(newMode fs.FileMode) *entry {
-	c := &entry{
+// clone returns a shallow copy of e with a fresh mutex and cleared dch/unreferenced.
+func (e *entry) clone() *entry {
+	e.mu.RLock()
+	ne := &entry{
 		lready:           e.lready,
-		err:              e.err,
 		size:             e.size,
-		mode:             newMode,
+		mode:             e.mode,
 		cmdhash:          e.cmdhash,
 		edgehash:         e.edgehash,
 		action:           e.action,
 		local:            e.local,
-		isChanged:        e.isChanged,
-		isMissingChecked: e.isMissingChecked,
 		inPlace:          e.inPlace,
+		isMissingChecked: e.isMissingChecked,
 		target:           e.target,
 		src:              e.src,
 		buf:              e.buf,
+		directory:        e.directory,
+		err:              e.err,
 		mtime:            e.mtime,
 		mtimeUpdated:     e.mtimeUpdated,
 		updatedTime:      e.updatedTime,
+		isChanged:        e.isChanged,
 		diskProbe:        e.diskProbe,
 		d:                e.d,
-		directory:        e.directory,
 	}
-	c.unreferenced.Store(e.unreferenced.Load())
-	c.publishMetaState()
-	return c
+	e.mu.RUnlock()
+	ne.publishMetaState()
+	return ne
 }
 
 func newLocalEntry() *entry {
@@ -291,7 +298,7 @@ func (e *entry) computeWith(ctx context.Context, fn digest.Function, fname strin
 		e.mu.Unlock()
 		return nil
 	}
-	e.unreferenced.Store(false)
+	e.markReferenced()
 	dch := e.dch
 	if dch == nil {
 		// We're the first caller: claim the computation.
@@ -357,14 +364,16 @@ func (e *entry) getErr() error {
 	return e.err
 }
 
+func (e *entry) setUnreferenced() {
+	e.unreferenced.Store(true)
+}
+
 func (e *entry) isUnreferenced() bool {
 	return e.unreferenced.Load()
 }
 
-func (e *entry) isLocal() bool {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.local
+func (e *entry) markReferenced() bool {
+	return e.unreferenced.Swap(false)
 }
 
 func (e *entry) getMtime() time.Time {
@@ -377,12 +386,6 @@ func (e *entry) getUpdatedTime() time.Time {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.updatedTime
-}
-
-func (e *entry) isDiskProbe() bool {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.diskProbe
 }
 
 func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname string) []string {
@@ -482,9 +485,7 @@ func (e *entry) isGenerated() bool {
 	if e == nil {
 		return false
 	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.isChanged || len(e.cmdhash) > 0 || len(e.edgehash) > 0 || !e.action.IsZero()
+	return len(e.cmdhash) > 0 || len(e.edgehash) > 0 || !e.action.IsZero() || e.isChanged
 }
 
 // applyUpdateMetadata sets the metadata fields from an UpdateEntry.

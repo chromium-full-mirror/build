@@ -440,7 +440,7 @@ func TestDigester_ABFSStopDrainsQueueNoLeak(t *testing.T) {
 		fname := filepath.Join(abfsDir, name)
 		wants[i] = writePastFile(t, fname, fmt.Sprintf("content-%d", i))
 		e := newLocalEntry()
-		e.init(ctx, fname, hfs.executables, hfs.OS)
+		e.init(ctx, fname, hfs.getExecutables(), hfs.OS)
 		entries[i] = e
 		hfs.digester.queue = append(hfs.digester.queue, digestReq{
 			fname: fname,
@@ -531,7 +531,7 @@ func TestDigester_ABFSLocalOutputBypassesABFSAndSemaphore(t *testing.T) {
 	dep2Path := filepath.Join(abfsDir, "out", "input_stamp2.d")
 	wantDep2 := writePastFile(t, dep2Path, "out/input_stamp2: bar.jar\n")
 	e2 := newLocalEntry()
-	e2.init(opCtx, dep2Path, hfs.executables, hfs.OS)
+	e2.init(opCtx, dep2Path, hfs.getExecutables(), hfs.OS)
 	e2.local = true
 	if _, _, err := hfs.directory.store(opCtx, path.Path(filepath.ToSlash(dep2Path)), e2); err != nil {
 		t.Fatalf("store out/input_stamp2.d: %v", err)
@@ -563,7 +563,7 @@ func TestDigester_ABFSLocalOutputBypassesABFSAndSemaphore(t *testing.T) {
 	dep3Path := filepath.Join(abfsDir, "out", "input_stamp3.d")
 	wantDep3 := writePastFile(t, dep3Path, "out/input_stamp3: baz.jar\n")
 	e3 := newLocalEntry()
-	e3.init(opCtx, dep3Path, hfs.executables, hfs.OS)
+	e3.init(opCtx, dep3Path, hfs.getExecutables(), hfs.OS)
 	e3.local = true
 	hfs.digester.batchDigestForABFS(opCtx, []digestReq{{fname: dep3Path, e: e3}})
 	if got := e3.digest(); got != wantDep3 {
@@ -632,7 +632,7 @@ func TestDigester_ABFSTapOutputBypassesABFSAndSemaphore(t *testing.T) {
 	if !ok {
 		t.Fatal("out/discovered.o not found")
 	}
-	if !e.isLocal() {
+	if !e.local {
 		t.Error("out/discovered.o is not local")
 	}
 	if got := e.digest(); got != want {
@@ -647,7 +647,7 @@ func TestDigester_ABFSTapOutputBypassesABFSAndSemaphore(t *testing.T) {
 	prevPath := filepath.Join(abfsDir, "out", "prev_remote.o")
 	wantPrev := writePastFile(t, prevPath, "local-bytes")
 	prev := newLocalEntry()
-	prev.init(opCtx, prevPath, hfs.executables, hfs.OS)
+	prev.init(opCtx, prevPath, hfs.getExecutables(), hfs.OS)
 	prev.cmdhash = []byte("remote-cmd")
 	prev.local = false
 	if _, _, err := hfs.directory.store(opCtx, path.Path(filepath.ToSlash(prevPath)), prev); err != nil {
@@ -667,7 +667,7 @@ func TestDigester_ABFSTapOutputBypassesABFSAndSemaphore(t *testing.T) {
 	if !ok {
 		t.Fatal("out/prev_remote.o not found")
 	}
-	if !ePrev.isLocal() {
+	if !ePrev.local {
 		t.Error("out/prev_remote.o is not local")
 	}
 	if len(ePrev.cmdhash) != 0 {

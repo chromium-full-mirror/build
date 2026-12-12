@@ -166,9 +166,9 @@ func TestUpdateDir_ConcurrentClonedEntry(t *testing.T) {
 		mode:      0644 | fs.ModeDir,
 		directory: &directory{},
 	}
-	orig.mu.Lock()
-	clone := orig.cloneWithModeLocked(0755 | fs.ModeDir)
-	orig.mu.Unlock()
+	clone := orig.clone()
+	clone.mode = 0755 | fs.ModeDir
+	clone.publishMetaState()
 
 	var wg sync.WaitGroup
 	start := make(chan struct{})

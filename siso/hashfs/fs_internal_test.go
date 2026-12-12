@@ -7,6 +7,7 @@ package hashfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -23,6 +24,7 @@ import (
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs/osfs"
+	pb "go.chromium.org/build/siso/hashfs/proto"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
 )
@@ -105,7 +107,7 @@ func TestReadFileStaleSizeDigest(t *testing.T) {
 	}
 	// A digestless entry capturing the old (small) size.
 	e := newLocalEntry()
-	e.init(ctx, fname, hfs.executables, hfs.OS)
+	e.init(ctx, fname, hfs.getExecutables(), hfs.OS)
 	if _, _, err := hfs.directory.store(ctx, path.Path(fname), e); err != nil {
 		t.Fatal(err)
 	}
@@ -863,5 +865,762 @@ func TestIsLocalReady_ConcurrentWithFlush(t *testing.T) {
 	}
 	if opens := src.opens.Load(); opens != 1 {
 		t.Errorf("src.opens=%d; want 1", opens)
+	}
+}
+
+func mustNoErrInternal(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newInternalTestHashFS(t *testing.T) (string, *HashFS) {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	mustNoErrInternal(t, err)
+	return dir, newInternalHashFSWithOpt(t, Option{}, true)
+}
+
+func newInternalHashFSWithOpt(t *testing.T, opt Option, waitReady bool) *HashFS {
+	t.Helper()
+	ctx := t.Context()
+	hfs, err := New(ctx, opt)
+	mustNoErrInternal(t, err)
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Errorf("hfs.Close: %v", err)
+		}
+	})
+	if waitReady {
+		mustNoErrInternal(t, hfs.WaitReady(ctx))
+	}
+	return hfs
+}
+
+func TestResolveUpdateEntry_ReinitOnCachedError(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newCmdHash []byte
+	}{
+		{name: "same_cmdhash", newCmdHash: []byte("cmd1")},
+		{name: "new_cmdhash", newCmdHash: []byte("cmd2")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir, hfs := newInternalTestHashFS(t)
+
+			fname := filepath.Join(dir, "out.txt")
+			const want = "recreated"
+			mustNoErrInternal(t, os.WriteFile(fname, []byte(want), 0o644))
+			fi, err := os.Lstat(fname)
+			mustNoErrInternal(t, err)
+			_, err = hfs.Stat(ctx, dir, "out.txt")
+			mustNoErrInternal(t, err)
+			mustNoErrInternal(t, hfs.Update(ctx, dir, []UpdateEntry{{
+				Name: "out.txt", Mode: 0o644, ModTime: fi.ModTime(), UpdatedTime: fi.ModTime(),
+				CmdHash: []byte("cmd1"), IsLocal: true, IsChanged: true,
+			}}))
+			e, _, _, ok := hfs.dirLookup(ctx, dir, "out.txt")
+			if !ok {
+				t.Fatal("entry missing for out.txt")
+			}
+			// Simulate a lazyCompute error while mtime and mode still match disk.
+			e.mu.Lock()
+			e.err = fs.ErrNotExist
+			e.mu.Unlock()
+
+			mustNoErrInternal(t, hfs.Update(ctx, dir, []UpdateEntry{{
+				Name: "out.txt", Mode: 0o644, ModTime: fi.ModTime(), UpdatedTime: fi.ModTime(),
+				CmdHash: tc.newCmdHash, IsLocal: true, IsChanged: true,
+			}}))
+			if _, err := hfs.Stat(ctx, dir, "out.txt"); err != nil {
+				t.Fatalf("Stat(out.txt) after Update = %v; want nil", err)
+			}
+			got, err := hfs.ReadFile(ctx, dir, "out.txt")
+			if err != nil {
+				t.Fatalf("ReadFile(out.txt) = %v; want nil", err)
+			}
+			if string(got) != want {
+				t.Errorf("ReadFile(out.txt) = %q; want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestResolveUpdateEntry_EqualMtimeReinitNonDisk(t *testing.T) {
+	t1 := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+
+	for _, tc := range []struct {
+		name        string
+		rel         path.Path
+		skipWindows bool
+		setup       func(t *testing.T, ctx context.Context, dir, abs string, hfs *HashFS) (fs.FileMode, time.Time, func())
+		wantTarget  string
+	}{
+		{
+			name: "unflushed_remote",
+			rel:  "out/r.txt",
+			setup: func(t *testing.T, ctx context.Context, dir, abs string, hfs *HashFS) (fs.FileMode, time.Time, func()) {
+				remoteSrc := &blockingSource{data: []byte("remote")}
+				mustNoErrInternal(t, hfs.Update(ctx, dir, []UpdateEntry{{
+					Name: "out/r.txt", Entry: &merkletree.Entry{Name: "out/r.txt", Data: blob.NewData(remoteSrc, digest.SHA256.FromBytes([]byte("remote")))},
+					Mode: 0o644, ModTime: t1, UpdatedTime: t1, CmdHash: []byte("c1"), IsChanged: true,
+				}}))
+				mustNoErrInternal(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+				mustNoErrInternal(t, os.WriteFile(abs, []byte("local-disk"), 0o644))
+				mustNoErrInternal(t, os.Chtimes(abs, t1, t1))
+				return 0o644, t1, func() {
+					if opens := remoteSrc.opens.Load(); opens != 0 {
+						t.Errorf("remoteSrc.opens = %d; want 0", opens)
+					}
+				}
+			},
+		},
+		{
+			name: "unflushed_writefile",
+			rel:  "out/w.txt",
+			setup: func(t *testing.T, ctx context.Context, dir, abs string, hfs *HashFS) (fs.FileMode, time.Time, func()) {
+				mustNoErrInternal(t, hfs.WriteFile(ctx, dir, "out/w.txt", []byte("buffered"), false, t1, []byte("c1"), nil))
+				mustNoErrInternal(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+				mustNoErrInternal(t, os.WriteFile(abs, []byte("local-disk"), 0o644))
+				mustNoErrInternal(t, os.Chtimes(abs, t1, t1))
+				return 0o644, t1, nil
+			},
+		},
+		{
+			name:        "unflushed_symlink",
+			rel:         "out/s",
+			skipWindows: true,
+			setup: func(t *testing.T, ctx context.Context, dir, abs string, hfs *HashFS) (fs.FileMode, time.Time, func()) {
+				mustNoErrInternal(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+				mustNoErrInternal(t, os.Symlink("disk-target", abs))
+				fi, err := os.Lstat(abs)
+				mustNoErrInternal(t, err)
+				mustNoErrInternal(t, hfs.Symlink(ctx, dir, "stale-target", "out/s", fi.ModTime(), []byte("c1"), nil))
+				return 0o644 | fs.ModeSymlink, fi.ModTime(), nil
+			},
+			wantTarget: "disk-target",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skipWindows && runtime.GOOS == "windows" {
+				t.Skip("no symlink test on windows")
+			}
+			ctx := t.Context()
+			dir, hfs := newInternalTestHashFS(t)
+			abs := filepath.Join(dir, string(tc.rel))
+			mode, mtime, verify := tc.setup(t, ctx, dir, abs, hfs)
+			mustNoErrInternal(t, hfs.Update(ctx, dir, []UpdateEntry{{
+				Name: tc.rel, Mode: mode, ModTime: mtime, UpdatedTime: mtime,
+				CmdHash: []byte("c2"), IsChanged: true, IsLocal: true,
+			}}))
+			if tc.wantTarget != "" {
+				got, err := hfs.Stat(ctx, dir, tc.rel)
+				mustNoErrInternal(t, err)
+				if got.Target() != tc.wantTarget {
+					t.Errorf("Stat(%q).Target() = %q; want %q", tc.rel, got.Target(), tc.wantTarget)
+				}
+			} else {
+				got, err := hfs.ReadFile(ctx, dir, tc.rel)
+				mustNoErrInternal(t, err)
+				if string(got) != "local-disk" {
+					t.Errorf("ReadFile(%q) = %q; want %q", tc.rel, got, "local-disk")
+				}
+			}
+			if verify != nil {
+				verify()
+			}
+		})
+	}
+}
+
+func TestShouldKeep_ClonesBeforeInheritingMetadata(t *testing.T) {
+	ctx := t.Context()
+	ee := &entry{
+		mode: 0o644, size: 3, cmdhash: []byte("deleted-cmd"),
+		edgehash: []byte("deleted-edge"), action: digest.Digest{Hash: "deleted-act", SizeBytes: 1},
+	}
+	ee.initLocalReady(true)
+	e := &entry{mode: 0o644, size: 5, buf: []byte("hello")}
+	e.initLocalReady(false)
+
+	result, keep := shouldKeep(ctx, "out/f", ee, e, storeOpts{})
+	if keep || result == e {
+		t.Fatalf("shouldKeep returned keep=%v samePtr=%v, want false, false", keep, result == e)
+	}
+	if len(e.cmdhash) != 0 || len(e.edgehash) != 0 || !e.action.IsZero() {
+		t.Errorf("caller entry mutated: cmdhash=%q edgehash=%q action=%v", e.cmdhash, e.edgehash, e.action)
+	}
+	if string(result.cmdhash) != "deleted-cmd" || string(result.edgehash) != "deleted-edge" || result.action != ee.action {
+		t.Errorf("cloned entry did not inherit metadata: cmdhash=%q edgehash=%q action=%v", result.cmdhash, result.edgehash, result.action)
+	}
+}
+
+func TestShouldKeep_UnchangedCloneAndRemoveOverError(t *testing.T) {
+	ctx := t.Context()
+	base := &entry{mode: 0o644, size: 3, cmdhash: []byte("c1"), local: true}
+	base.initLocalReady(true)
+	same := &entry{mode: 0o644, size: 3, cmdhash: []byte("c1"), local: true, isChanged: true}
+	same.initLocalReady(true)
+	cloned, keep := shouldKeep(ctx, "out/f", base, same, storeOpts{})
+	if keep || !isUnchangedClone(base, cloned) {
+		t.Fatalf("expected unchanged clone; keep=%v isUnchangedClone=%v", keep, isUnchangedClone(base, cloned))
+	}
+	rm := &entry{err: fs.ErrNotExist}
+	rm.initLocalReady(false)
+	if isUnchangedClone(base, rm) {
+		t.Error("isUnchangedClone(base, rm) = true; want false")
+	}
+	changed := base.clone()
+	changed.cmdhash = []byte("c2")
+	if isUnchangedClone(base, changed) {
+		t.Error("isUnchangedClone(base, changed) = true; want false")
+	}
+	restricted := base.clone()
+	restricted.mode = 0o700
+	widened := restricted.clone()
+	widened.mode |= 0o111
+	if isExecUpgrade(restricted, widened) {
+		t.Error("isExecUpgrade(0700, 0711) = true; want false")
+	}
+
+	permErr := &entry{err: fs.ErrPermission}
+	permErr.initLocalReady(true)
+	res, keep := shouldKeep(ctx, "out/p", permErr, rm, storeOpts{})
+	if keep || !errors.Is(res.getErr(), fs.ErrNotExist) || res.isLocalReady() {
+		t.Errorf("Remove over ErrPermission: keep=%v err=%v localReady=%v; want false, ErrNotExist, false", keep, res.getErr(), res.isLocalReady())
+	}
+	notExist := &entry{err: fs.ErrNotExist}
+	notExist.initLocalReady(true)
+	res, keep = shouldKeep(ctx, "out/n", notExist, rm, storeOpts{})
+	if keep || !isUnchangedClone(notExist, res) {
+		t.Errorf("Remove over ErrNotExist: keep=%v isUnchangedClone=%v; want false, true", keep, isUnchangedClone(notExist, res))
+	}
+}
+
+func TestShouldKeep_UnchangedClonesNoLostUpdate(t *testing.T) {
+	ctx := t.Context()
+	root := &directory{isRoot: true}
+	t1 := time.Unix(1700000000, 0)
+	t2 := time.Unix(1700000010, 0)
+	d := digest.SHA256.FromBytes([]byte("abc"))
+
+	orig := &entry{mode: 0o644, size: 3, d: d, mtime: t1, updatedTime: t1, cmdhash: []byte("cmd"), local: true}
+	orig.initLocalReady(true)
+	storedOrig, _, err := root.store(ctx, "/out/f", orig)
+	mustNoErrInternal(t, err)
+
+	// Simulate SetExecutables snapshotting orig before an unchanged store runs.
+	staleExec := storedOrig.clone()
+	staleExec.mode |= 0o111
+
+	// Store an unchanged entry with newer mtime/updatedTime/isChanged.
+	next := &entry{mode: 0o644, size: 3, d: d, mtime: t2, updatedTime: t2, cmdhash: []byte("cmd"), local: true, isChanged: true}
+	next.initLocalReady(true)
+	storedNext, _, err := root.store(ctx, "/out/f", next)
+	mustNoErrInternal(t, err)
+	if storedNext == storedOrig {
+		t.Fatalf("unchanged store reused orig entry pointer instead of cloning")
+	}
+	if !storedOrig.getMtime().Equal(t1) || !storedOrig.getUpdatedTime().Equal(t1) || storedOrig.isChanged {
+		t.Errorf("orig entry mutated in place: mtime=%v updated=%v isChanged=%v", storedOrig.getMtime(), storedOrig.getUpdatedTime(), storedOrig.isChanged)
+	}
+	if !storedNext.getMtime().Equal(t2) || !storedNext.getUpdatedTime().Equal(t2) || !storedNext.isChanged {
+		t.Errorf("new entry metadata: mtime=%v updated=%v isChanged=%v", storedNext.getMtime(), storedNext.getUpdatedTime(), storedNext.isChanged)
+	}
+
+	// The stale SetExecutables CAS against storedOrig must fail instead of overwriting storedNext.
+	_, _, dir, ok := root.lookup(ctx, "/out/f")
+	if !ok || dir == nil {
+		t.Fatal("lookup /out/f failed")
+	}
+	if dir.swapChild("f", storedOrig, staleExec) {
+		t.Fatal("stale swapChild against orig succeeded; want false so updated timestamps are not lost")
+	}
+}
+
+func TestShouldKeep_NonProbeFileUpdatePublishesNewPointer(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newInternalTestHashFS(t)
+
+	rel := path.Path("out/f.o")
+	abs := filepath.Join(dir, string(rel))
+	mustNoErrInternal(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+	mustNoErrInternal(t, os.WriteFile(abs, []byte("same-bytes"), 0o644))
+	t1 := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	t2 := t1.Add(2 * time.Second)
+	mustNoErrInternal(t, os.Chtimes(abs, t1, t1))
+	ents1 := hfs.RetrieveUpdateEntriesFromLocal(ctx, dir, []path.Path{rel})
+	if len(ents1) != 1 {
+		t.Fatalf("RetrieveUpdateEntriesFromLocal(1) = %v, want 1", ents1)
+	}
+	ents1[0].ModTime, ents1[0].UpdatedTime = t1, t1
+	ents1[0].CmdHash, ents1[0].IsChanged = []byte("cmd"), true
+	mustNoErrInternal(t, hfs.Update(ctx, dir, ents1))
+
+	full := makeFullpath(dir, rel)
+	prevEnt, _, parentDir, ok := hfs.directory.lookup(ctx, full)
+	if !ok || prevEnt == nil || parentDir == nil {
+		t.Fatalf("lookup(%q) = (%v, %v, %t), want cached entry", full, prevEnt, parentDir, ok)
+	}
+	mustNoErrInternal(t, hfs.Update(ctx, dir, []UpdateEntry{{
+		Name: rel, Mode: 0o644, ModTime: t2, UpdatedTime: t2,
+		CmdHash: []byte("cmd"), IsChanged: true, IsLocal: true,
+	}}))
+
+	curEnt, _, _, ok := hfs.directory.lookup(ctx, full)
+	if !ok || curEnt == nil || curEnt == prevEnt {
+		t.Fatalf("after Update(2): got (%p, %t), want distinct entry from %p", curEnt, ok, prevEnt)
+	}
+	if parentDir.deleteChildIf(string(full.Base()), prevEnt) {
+		t.Fatal("deleteChildIf with stale pre-update pointer deleted the newly updated entry")
+	}
+	if got, _, _, ok := hfs.directory.lookup(ctx, full); !ok || got != curEnt {
+		t.Fatalf("lookup(%q) after stale deleteChildIf = (%p, %t), want (%p, true)", full, got, ok, curEnt)
+	}
+}
+
+func TestStoreProbeConcurrentUpdateAndForgetNoStoreRace(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rival func(ctx context.Context, hfs *HashFS, dir string, rel path.Path, mtime time.Time) error
+	}{
+		{
+			name: "update",
+			rival: func(ctx context.Context, hfs *HashFS, dir string, rel path.Path, mtime time.Time) error {
+				return hfs.Update(ctx, dir, []UpdateEntry{{
+					Name: rel, Mode: 0o644, ModTime: mtime, UpdatedTime: mtime,
+					CmdHash: []byte("cmd"), IsLocal: true, IsChanged: true,
+				}})
+			},
+		},
+		{
+			name: "forget",
+			rival: func(ctx context.Context, hfs *HashFS, dir string, rel path.Path, _ time.Time) error {
+				hfs.Forget(ctx, dir, []path.Path{rel})
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir, hfs := newInternalTestHashFS(t)
+
+			rel := path.New("out/f.txt")
+			full := filepath.Join(dir, "out/f.txt")
+			mustNoErrInternal(t, os.MkdirAll(filepath.Dir(full), 0o755))
+			mustNoErrInternal(t, os.WriteFile(full, []byte("hello"), 0o644))
+			fi, err := os.Lstat(full)
+			mustNoErrInternal(t, err)
+			fullPath := makeFullpath(dir, rel)
+
+			for range 200 {
+				hfs.Forget(ctx, dir, []path.Path{rel})
+				neg := newLocalEntry()
+				neg.err = fs.ErrNotExist
+				_, _, err := hfs.directory.storeProbe(ctx, fullPath, neg)
+				mustNoErrInternal(t, err)
+
+				pos := newLocalEntry()
+				pos.init(ctx, string(fullPath), hfs.getExecutables(), hfs.OS)
+
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				var probeErr, rivalErr error
+				wg.Go(func() {
+					<-start
+					_, _, probeErr = hfs.directory.storeProbe(ctx, fullPath, pos)
+				})
+				wg.Go(func() {
+					<-start
+					rivalErr = tc.rival(ctx, hfs, dir, rel, fi.ModTime())
+				})
+				close(start)
+				wg.Wait()
+				mustNoErrInternal(t, probeErr)
+				mustNoErrInternal(t, rivalErr)
+			}
+		})
+	}
+}
+
+func TestResolveUpdateEntry_FreshDirAndTypeTransition(t *testing.T) {
+	t.Run("fresh_dir_no_symlink_aliasing", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no symlink test on windows")
+		}
+		now := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+
+		for _, tc := range []struct {
+			name        string
+			replaceFile bool
+		}{
+			{name: "empty_slot"},
+			{name: "cached_non_dir", replaceFile: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				dir, hfs := newInternalTestHashFS(t)
+				realSub := filepath.Join(dir, "out/real/sub")
+				link := filepath.Join(dir, "out/link")
+				linkSub := filepath.Join(link, "sub")
+				mustNoErrInternal(t, os.MkdirAll(realSub, 0o755))
+				mustNoErrInternal(t, os.Symlink("real", link))
+				_, err := hfs.Stat(ctx, dir, "out/link/sub")
+				mustNoErrInternal(t, err)
+				realEnt, _, _, ok := hfs.directory.lookup(ctx, makeFullpath(dir, "out/real/sub"))
+				if !ok || realEnt.getDir() == nil {
+					t.Fatal("lookup(out/real/sub) failed")
+				}
+				linkSubFull := makeFullpath(dir, "out/link/sub")
+				cloned, resolved, _, published, err := hfs.resolveUpdateEntry(ctx, dir, linkSubFull, UpdateEntry{
+					Name: "out/link/sub", Mode: 0o755 | fs.ModeDir, ModTime: now, UpdatedTime: now, CmdHash: []byte("cmd"), IsLocal: true,
+				}, true)
+				if err != nil || cloned == nil || !published {
+					t.Fatalf("resolveUpdateEntry = (%v, resolved=%q, published=%t, err=%v); want published=true", cloned, resolved, published, err)
+				}
+				if want := makeFullpath(dir, "out/real/sub"); resolved != want {
+					t.Fatalf("resolved = %q; want %q", resolved, want)
+				}
+
+				mustNoErrInternal(t, os.Remove(link))
+				hfs.ForgetOutputs(ctx, dir, []path.Path{"out/link"})
+				if tc.replaceFile {
+					mustNoErrInternal(t, os.MkdirAll(link, 0o755))
+					mustNoErrInternal(t, os.WriteFile(linkSub, []byte("file"), 0o644))
+					_, err := hfs.Stat(ctx, dir, "out/link/sub")
+					mustNoErrInternal(t, err)
+				} else {
+					mustNoErrInternal(t, os.MkdirAll(linkSub, 0o755))
+				}
+				hfs.postStoreEntry(ctx, linkSubFull, resolved, cloned)
+				linkEnt, _, _, ok := hfs.directory.lookup(ctx, linkSubFull)
+				if tc.replaceFile {
+					if !ok || linkEnt.getDir() != nil {
+						t.Fatalf("lookup(out/link/sub) after postStoreEntry = (ok=%t, dir=%t); want non-dir file", ok, ok && linkEnt.getDir() != nil)
+					}
+				} else if ok && linkEnt.getDir() == realEnt.getDir() {
+					t.Fatalf("out/link/sub and out/real/sub aliased to the same *directory %p", realEnt.getDir())
+				}
+			})
+		}
+	})
+
+	t.Run("equal_mtime_type_transition", func(t *testing.T) {
+		t1 := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+		for _, tc := range []struct {
+			name        string
+			rel         path.Path
+			skipWindows bool
+			setupCached func(t *testing.T, ctx context.Context, hfs *HashFS, dir, abs string)
+		}{
+			{
+				name: "dir_to_file",
+				rel:  "out/d",
+				setupCached: func(t *testing.T, ctx context.Context, hfs *HashFS, dir, abs string) {
+					mustNoErrInternal(t, os.MkdirAll(abs, 0o755))
+					mustNoErrInternal(t, os.Chtimes(abs, t1, t1))
+					_, err := hfs.Stat(ctx, dir, "out/d")
+					mustNoErrInternal(t, err)
+				},
+			},
+			{
+				name:        "symlink_to_file",
+				rel:         "out/p",
+				skipWindows: true,
+				setupCached: func(t *testing.T, ctx context.Context, hfs *HashFS, dir, abs string) {
+					mustNoErrInternal(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+					mustNoErrInternal(t, os.Symlink("target", abs))
+					mustNoErrInternal(t, hfs.Update(ctx, dir, []UpdateEntry{{
+						Name: "out/p", Entry: &merkletree.Entry{Name: "out/p", Target: "target"},
+						Mode: 0o644 | fs.ModeSymlink, ModTime: t1, UpdatedTime: t1,
+						CmdHash: []byte("cmd-link"), IsChanged: true, IsLocal: true,
+					}}))
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.skipWindows && runtime.GOOS == "windows" {
+					t.Skip("no symlink test on windows")
+				}
+				ctx := t.Context()
+				dir, hfs := newInternalTestHashFS(t)
+				abs := filepath.Join(dir, string(tc.rel))
+				tc.setupCached(t, ctx, hfs, dir, abs)
+
+				mustNoErrInternal(t, os.Remove(abs))
+				mustNoErrInternal(t, os.WriteFile(abs, []byte("regular"), 0o644))
+				mustNoErrInternal(t, os.Chtimes(abs, t1, t1))
+				mustNoErrInternal(t, hfs.Update(ctx, dir, []UpdateEntry{{
+					Name: tc.rel, Mode: 0o644, ModTime: t1, UpdatedTime: t1,
+					CmdHash: []byte("cmd-reg"), IsChanged: true, IsLocal: true,
+				}}))
+				ent, _, _, ok := hfs.directory.lookup(ctx, makeFullpath(dir, tc.rel))
+				if !ok || ent == nil {
+					t.Fatalf("lookup(%q) = (%v, %t); want cached entry", tc.rel, ent, ok)
+				}
+				if ent.isDirectory() || ent.isSymlink() || !ent.mode.IsRegular() {
+					t.Errorf("%q after equal-mtime Update: isDir=%t isSymlink=%t mode=%v; want regular", tc.rel, ent.isDirectory(), ent.isSymlink(), ent.mode)
+				}
+			})
+		}
+	})
+}
+
+func TestSetExecutablesSyncWithSetState(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	mustNoErrInternal(t, err)
+	stateFile := filepath.Join(dir, ".siso_fs_state")
+	rel := path.New("bin/tool.sh")
+	mustNoErrInternal(t, os.MkdirAll(filepath.Join(dir, "bin"), 0o755))
+	mustNoErrInternal(t, os.WriteFile(filepath.Join(dir, string(rel)), []byte("#!/bin/sh\n"), 0o644))
+	hfs1, err := New(ctx, Option{StateFile: stateFile})
+	mustNoErrInternal(t, err)
+	mustNoErrInternal(t, hfs1.WaitReady(ctx))
+	_, err = hfs1.Entries(ctx, dir, []path.Path{rel})
+	mustNoErrInternal(t, err)
+	mustNoErrInternal(t, hfs1.Close(ctx))
+
+	// Calling SetExecutables after SetState finishes, with no WaitReady call,
+	// must still apply executable bits immediately.
+	hfs2 := newInternalHashFSWithOpt(t, Option{StateFile: stateFile}, false)
+	hfs2.setStateMu.Lock()
+	sl := hfs2.stateLoad
+	hfs2.setStateMu.Unlock()
+	if sl != nil {
+		<-sl.done
+	}
+	hfs2.SetExecutables(ctx, map[path.Path]bool{path.JoinRoot(dir, rel): true})
+	fi, err := hfs2.Stat(ctx, dir, rel)
+	mustNoErrInternal(t, err)
+	if fi.Mode()&0o111 != 0o111 {
+		t.Errorf("Stat(%q).Mode() = %v; want executable", rel, fi.Mode())
+	}
+}
+
+func TestCanRetryDirRace(t *testing.T) {
+	act1 := digest.Digest{Hash: "a1", SizeBytes: 1}
+	act2 := digest.Digest{Hash: "a2", SizeBytes: 2}
+	dirEnt := func(cmd, edge string, act digest.Digest) *entry {
+		return &entry{mode: fs.ModeDir | 0o755, cmdhash: []byte(cmd), edgehash: []byte(edge), action: act, directory: &directory{}}
+	}
+	for _, tc := range []struct {
+		name string
+		cur  *entry
+		in   *entry
+		want bool
+	}{
+		{name: "unowned_cur", cur: dirEnt("", "", digest.Digest{}), in: dirEnt("c1", "e1", act1), want: true},
+		{name: "unowned_incoming", cur: dirEnt("c1", "e1", act1), in: dirEnt("", "", digest.Digest{}), want: true},
+		{name: "same_owner", cur: dirEnt("c1", "e1", act1), in: dirEnt("c1", "e1", act1), want: true},
+		{name: "diff_cmdhash", cur: dirEnt("c1", "e1", act1), in: dirEnt("c2", "e1", act1), want: false},
+		{name: "diff_edgehash", cur: dirEnt("c1", "e1", act1), in: dirEnt("c1", "e2", act1), want: false},
+		{name: "diff_action", cur: dirEnt("c1", "e1", act1), in: dirEnt("c1", "e1", act2), want: false},
+		{name: "cur_not_dir", cur: &entry{mode: 0o644}, in: dirEnt("c1", "", digest.Digest{}), want: false},
+		{name: "in_not_dir", cur: dirEnt("", "", digest.Digest{}), in: &entry{mode: 0o644}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canRetryDirRace(tc.cur, tc.in); got != tc.want {
+				t.Errorf("canRetryDirRace = %t; want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWaitReady_PreservesStateLoadError(t *testing.T) {
+	ctx := t.Context()
+	_, hfs := newInternalTestHashFS(t)
+	wantErr := errors.New("state load boom")
+	sl := &stateLoad{done: make(chan struct{}), err: wantErr}
+	close(sl.done)
+	hfs.setStateMu.Lock()
+	hfs.stateLoad = sl
+	hfs.setStateMu.Unlock()
+
+	for i := range 2 {
+		if err := hfs.WaitReady(ctx); !errors.Is(err, wantErr) {
+			t.Fatalf("WaitReady call %d = %v; want %v", i+1, err, wantErr)
+		}
+	}
+}
+
+func TestApplyExecutables_CanceledCtxStillComputesDigest(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	mustNoErrInternal(t, err)
+	hfs, err := New(ctx, Option{})
+	mustNoErrInternal(t, err)
+	mustNoErrInternal(t, hfs.WaitReady(ctx))
+	body := []byte("#!/bin/sh\necho hi\n")
+	mustNoErrInternal(t, os.MkdirAll(filepath.Join(dir, "bin"), 0o755))
+	mustNoErrInternal(t, os.WriteFile(filepath.Join(dir, "bin/run.sh"), body, 0o644))
+	_, err = hfs.StatMtime(ctx, dir, "bin/run.sh")
+	mustNoErrInternal(t, err)
+	full := path.JoinRoot(dir, "bin/run.sh")
+
+	e, _, _, ok := hfs.dirLookup(ctx, dir, "bin/run.sh")
+	if !ok {
+		t.Fatal("missing bin/run.sh")
+	}
+	if !e.digest().IsZero() {
+		t.Fatalf("expected zero digest after StatMtime, got %v", e.digest())
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	hfs.SetExecutables(cctx, map[path.Path]bool{full: true})
+	ne, _, _, ok := hfs.dirLookup(ctx, dir, "bin/run.sh")
+	mustNoErrInternal(t, hfs.Close(ctx))
+	if !ok || ne == e {
+		t.Fatalf("expected replaced entry for bin/run.sh")
+	}
+	if got, want := ne.digest(), digest.SHA256.FromBytes(body); got != want {
+		t.Errorf("digest after canceled SetExecutables = %v; want %v", got, want)
+	}
+}
+
+func TestMkdirUpdatesMtimeOnExistingLocalDir(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	mustNoErrInternal(t, err)
+	hfs, err := New(ctx, Option{})
+	mustNoErrInternal(t, err)
+	t.Cleanup(func() { mustNoErrInternal(t, hfs.Close(context.WithoutCancel(ctx))) })
+
+	oldTime := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for _, tc := range []struct {
+		name    string
+		rel     path.Path
+		mode    fs.FileMode
+		cmdhash []byte
+		mkdirCh []byte
+	}{
+		{name: "local_same_cmdhash", rel: "out/a", mode: 0o644 | fs.ModeDir, cmdhash: []byte("cmd1"), mkdirCh: []byte("cmd1")},
+		{name: "local_no_cmdhash", rel: "out/b", mode: 0o644 | fs.ModeDir},
+		{name: "local_custom_mode", rel: "out/c", mode: 0o755 | fs.ModeDir, cmdhash: []byte("cmd2"), mkdirCh: []byte("cmd2")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mustNoErrInternal(t, os.MkdirAll(filepath.Join(dir, string(tc.rel)), 0o755))
+			mustNoErrInternal(t, hfs.Update(ctx, dir, []UpdateEntry{{
+				Name:        tc.rel,
+				Entry:       &merkletree.Entry{Name: tc.rel},
+				Mode:        tc.mode,
+				ModTime:     oldTime,
+				UpdatedTime: oldTime,
+				CmdHash:     tc.cmdhash,
+				IsLocal:     true,
+			}}))
+			mustNoErrInternal(t, hfs.Mkdir(ctx, dir, tc.rel, tc.mkdirCh, nil))
+			fi, err := hfs.StatIfExists(ctx, dir, tc.rel)
+			mustNoErrInternal(t, err)
+			if !fi.ModTime().After(oldTime) {
+				t.Errorf("ModTime() = %v; want after %v", fi.ModTime(), oldTime)
+			}
+			if !fi.UpdatedTime().After(oldTime) {
+				t.Errorf("UpdatedTime() = %v; want after %v", fi.UpdatedTime(), oldTime)
+			}
+			if !fi.IsChanged() {
+				t.Errorf("IsChanged() = false; want true")
+			}
+			if fi.Mode() != tc.mode {
+				t.Errorf("Mode() = %v; want %v", fi.Mode(), tc.mode)
+			}
+		})
+	}
+}
+
+func TestMkdirJournalsStoredEntryMetadata(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	mustNoErrInternal(t, err)
+	stateFile := filepath.Join(dir, ".siso_fs_state")
+	hfs := newInternalHashFSWithOpt(t, Option{StateFile: stateFile}, true)
+
+	rel := path.Path("out/d")
+	mustNoErrInternal(t, os.MkdirAll(filepath.Join(dir, string(rel)), 0o755))
+	oldTime := time.Now().Add(-time.Hour).Truncate(time.Second)
+	mustNoErrInternal(t, hfs.Update(ctx, dir, []UpdateEntry{{
+		Name:        rel,
+		Entry:       &merkletree.Entry{Name: rel},
+		Mode:        0o755 | fs.ModeDir,
+		ModTime:     oldTime,
+		UpdatedTime: oldTime,
+		CmdHash:     []byte("cmd1"),
+		IsLocal:     true,
+	}}))
+
+	mustNoErrInternal(t, hfs.Mkdir(ctx, dir, rel, []byte("cmd1"), nil))
+	mustNoErrInternal(t, hfs.journal.Close())
+
+	st := &pb.State{}
+	if !loadJournal(ctx, digest.SHA256, stateFile+".journal", st) {
+		t.Fatal("loadJournal returned false; want true")
+	}
+	wantName := string(path.JoinRoot(dir, rel))
+	var got *pb.Entry
+	for _, ent := range st.Entries {
+		if ent.Name == wantName {
+			got = ent
+		}
+	}
+	if got == nil {
+		t.Fatalf("journal missing entry %q", wantName)
+	}
+	if !got.Local {
+		t.Errorf("journal entry Local=false; want true")
+	}
+	if !got.IsExecutable {
+		t.Errorf("journal entry IsExecutable=false; want true")
+	}
+}
+
+func TestResolveUpdateEntry_UnchangedClonesNoLostUpdate(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newInternalTestHashFS(t)
+
+	rel := path.Path("out/tool.sh")
+	abs := filepath.Join(dir, string(rel))
+	mustNoErrInternal(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+	mustNoErrInternal(t, os.WriteFile(abs, []byte("#!/bin/sh\n"), 0o644))
+	t1 := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	t2 := t1.Add(5 * time.Second)
+	mustNoErrInternal(t, os.Chtimes(abs, t1, t1))
+
+	ents := hfs.RetrieveUpdateEntriesFromLocal(ctx, dir, []path.Path{rel})
+	if len(ents) != 1 {
+		t.Fatalf("RetrieveUpdateEntriesFromLocal = %v; want 1 entry", ents)
+	}
+	ents[0].UpdatedTime = t1
+	ents[0].CmdHash = []byte("cmd")
+	ents[0].IsChanged = true
+	mustNoErrInternal(t, hfs.Update(ctx, dir, []UpdateEntry{ents[0]}))
+
+	full := makeFullpath(dir, rel)
+	cur, resolved, parentDir, ok := hfs.directory.lookup(ctx, full)
+	if !ok || parentDir == nil {
+		t.Fatal("lookup failed")
+	}
+	fi, err := hfs.Stat(ctx, dir, rel)
+	mustNoErrInternal(t, err)
+
+	stale := cur.clone()
+	stale.mode |= 0o111
+	stale.publishMetaState()
+
+	same := ents[0]
+	same.UpdatedTime = t2
+	mustNoErrInternal(t, hfs.Update(ctx, dir, []UpdateEntry{same}))
+
+	if !fi.UpdatedTime().Equal(t1) {
+		t.Errorf("earlier FileInfo UpdatedTime = %v; want %v", fi.UpdatedTime(), t1)
+	}
+	if parentDir.swapChild(entryBaseName(resolved), cur, stale) {
+		t.Fatal("stale swapChild succeeded after identical-metadata Update")
+	}
+	final, _, _, ok := hfs.directory.lookup(ctx, full)
+	if !ok || !final.getUpdatedTime().Equal(t2) {
+		t.Fatalf("final UpdatedTime = %v (ok=%t); want %v", final.getUpdatedTime(), ok, t2)
 	}
 }

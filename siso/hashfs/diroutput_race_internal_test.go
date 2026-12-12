@@ -192,7 +192,7 @@ func TestShouldKeep_DiskProbeDoesNotClobberRemoteOutput(t *testing.T) {
 			// Simulate a concurrent statNewEntry/updateDir probe that missed
 			// lookup during ForgetOutputs->Update and read the stale disk file.
 			probe := newLocalEntry()
-			probe.init(ctx, full, hfs.executables, hfs.OS)
+			probe.init(ctx, full, hfs.getExecutables(), hfs.OS)
 
 			// Remote action finishes and records its fresh CAS-backed output.
 			freshTime := time.Now().Truncate(time.Second)
@@ -281,9 +281,9 @@ func TestShouldKeep_DiskProbeDoesNotResurrectRemoval(t *testing.T) {
 	})
 
 	fileProbe := newLocalEntry()
-	fileProbe.init(ctx, filepath.Join(root, filepath.FromSlash(string(fileRel))), hfs.executables, hfs.OS)
+	fileProbe.init(ctx, filepath.Join(root, filepath.FromSlash(string(fileRel))), hfs.getExecutables(), hfs.OS)
 	nestedProbe := newLocalEntry()
-	nestedProbe.init(ctx, filepath.Join(root, filepath.FromSlash(string(nestedRel))), hfs.executables, hfs.OS)
+	nestedProbe.init(ctx, filepath.Join(root, filepath.FromSlash(string(nestedRel))), hfs.getExecutables(), hfs.OS)
 
 	if err := hfs.Remove(ctx, root, fileRel); err != nil {
 		t.Fatalf("hfs.Remove(%q) = %v, want nil", fileRel, err)
@@ -340,12 +340,12 @@ func TestShouldKeep_DiskProbeDoesNotResurrectRemoval(t *testing.T) {
 	const probedDirRel path.Path = "out/probed_removed_dir"
 	const probedNestedRel path.Path = "out/probed_removed_dir/child.h"
 	negFile := newLocalEntry()
-	negFile.init(ctx, filepath.Join(root, filepath.FromSlash(string(probedFileRel))), hfs.executables, hfs.OS)
+	negFile.init(ctx, filepath.Join(root, filepath.FromSlash(string(probedFileRel))), hfs.getExecutables(), hfs.OS)
 	if _, _, err := hfs.directory.storeProbe(ctx, makeFullpath(root, probedFileRel), negFile); err != nil {
 		t.Fatalf("storeProbe(neg %q) = %v, want nil", probedFileRel, err)
 	}
 	negDir := newLocalEntry()
-	negDir.init(ctx, filepath.Join(root, filepath.FromSlash(string(probedDirRel))), hfs.executables, hfs.OS)
+	negDir.init(ctx, filepath.Join(root, filepath.FromSlash(string(probedDirRel))), hfs.getExecutables(), hfs.OS)
 	if _, _, err := hfs.directory.storeProbe(ctx, makeFullpath(root, probedDirRel), negDir); err != nil {
 		t.Fatalf("storeProbe(neg %q) = %v, want nil", probedDirRel, err)
 	}
@@ -365,7 +365,7 @@ func TestShouldKeep_DiskProbeDoesNotResurrectRemoval(t *testing.T) {
 		}
 	}
 	posFile := newLocalEntry()
-	posFile.init(ctx, filepath.Join(root, filepath.FromSlash(string(probedFileRel))), hfs.executables, hfs.OS)
+	posFile.init(ctx, filepath.Join(root, filepath.FromSlash(string(probedFileRel))), hfs.getExecutables(), hfs.OS)
 	gotProbedFile, _, err := hfs.directory.storeProbe(ctx, makeFullpath(root, probedFileRel), posFile)
 	if err != nil {
 		t.Fatalf("storeProbe(%q) = %v, want nil", probedFileRel, err)
@@ -383,7 +383,7 @@ func TestShouldKeep_DiskProbeDoesNotResurrectRemoval(t *testing.T) {
 		t.Errorf("os.Lstat(%q) err = %v, want %v after Flush", probedFileFull, err, fs.ErrNotExist)
 	}
 	posNested := newLocalEntry()
-	posNested.init(ctx, filepath.Join(root, filepath.FromSlash(string(probedNestedRel))), hfs.executables, hfs.OS)
+	posNested.init(ctx, filepath.Join(root, filepath.FromSlash(string(probedNestedRel))), hfs.getExecutables(), hfs.OS)
 	gotProbedNested, _, err := hfs.directory.storeProbe(ctx, makeFullpath(root, probedNestedRel), posNested)
 	if err != nil {
 		t.Fatalf("storeProbe(%q) = %v, want nil", probedNestedRel, err)
@@ -407,7 +407,7 @@ func TestShouldKeep_DiskProbeDoesNotResurrectRemoval(t *testing.T) {
 		t.Fatalf("os.WriteFile(%q) = %v, want nil", otherFull, err)
 	}
 	otherProbe := newLocalEntry()
-	otherProbe.init(ctx, otherFull, hfs.executables, hfs.OS)
+	otherProbe.init(ctx, otherFull, hfs.getExecutables(), hfs.OS)
 	gotOther, _, err := hfs.directory.storeProbe(ctx, makeFullpath(root, missingParentOther), otherProbe)
 	if err != nil {
 		t.Fatalf("storeProbe(%q) = %v, want nil", missingParentOther, err)
@@ -442,7 +442,7 @@ func TestShouldKeep_PositiveDiskProbeReplacesNegativeDiskProbe(t *testing.T) {
 	})
 
 	neg := newLocalEntry()
-	neg.init(ctx, full, hfs.executables, hfs.OS)
+	neg.init(ctx, full, hfs.getExecutables(), hfs.OS)
 	gotNeg, _, err := hfs.directory.storeProbe(ctx, makeFullpath(root, rel), neg)
 	if err != nil {
 		t.Fatalf("storeProbe(neg %q) = %v, want nil", rel, err)
@@ -456,7 +456,7 @@ func TestShouldKeep_PositiveDiskProbeReplacesNegativeDiskProbe(t *testing.T) {
 	}
 
 	pos := newLocalEntry()
-	pos.init(ctx, full, hfs.executables, hfs.OS)
+	pos.init(ctx, full, hfs.getExecutables(), hfs.OS)
 	gotPos, _, err := hfs.directory.storeProbe(ctx, makeFullpath(root, rel), pos)
 	if err != nil {
 		t.Fatalf("storeProbe(pos %q) = %v, want nil", rel, err)
@@ -490,7 +490,7 @@ func TestStoreNextDir_PositiveDiskProbeReplacesNegativeIntermediateDir(t *testin
 	})
 
 	neg := newLocalEntry()
-	neg.init(ctx, full, hfs.executables, hfs.OS)
+	neg.init(ctx, full, hfs.getExecutables(), hfs.OS)
 	gotNeg, _, err := hfs.directory.storeProbe(ctx, makeFullpath(root, rel), neg)
 	if err != nil {
 		t.Fatalf("storeProbe(neg %q) = %v, want nil", rel, err)
@@ -510,7 +510,7 @@ func TestStoreNextDir_PositiveDiskProbeReplacesNegativeIntermediateDir(t *testin
 	}
 
 	pos := newLocalEntry()
-	pos.init(ctx, full, hfs.executables, hfs.OS)
+	pos.init(ctx, full, hfs.getExecutables(), hfs.OS)
 	gotPos, _, err := hfs.directory.storeProbe(ctx, makeFullpath(root, rel), pos)
 	if err != nil {
 		t.Fatalf("storeProbe(pos %q) = %v, want nil", rel, err)
