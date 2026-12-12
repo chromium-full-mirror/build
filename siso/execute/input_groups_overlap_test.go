@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"go.chromium.org/build/hashigo/digest"
@@ -587,4 +589,267 @@ func TestInputGroupCacheMergedCaps(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestInputGroupCacheConcurrentLookup exercises simultaneous cold-to-warm
+// lookups on the same key, pair, and subdir across subtree (with Unusable),
+// mergedSubtree, and subdirTree for both usable and unusable entries.
+// In each case a lock-free observer synchronizes only on done.Load() before
+// reading through the lookup method, so publishing done before the cached
+// value is caught deterministically under -race.
+func TestInputGroupCacheConcurrentLookup(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	outerPaths := []path.Path{"tc/sub0/f0.h", "tc/sub0/f1.h", "tc/sub1/f2.h", "tc/sub1/f3.h"}
+	innerPaths := []path.Path{"tc/sub1/f2.h", "tc/sub1/extra.h"}
+	writeFiles(t, dir, slices.Concat(outerPaths, innerPaths)...)
+	c := &Cmd{WorkspaceRoot: dir, WorkDir: ".", HashFS: newTestHashFS(t)}
+	outer := InputGroup{Key: "outer", Name: "outer", Paths: outerPaths}
+	inner := InputGroup{Key: "inner", Name: "inner", Paths: innerPaths}
+	bad := InputGroup{Key: "bad", Name: "bad", Paths: []path.Path{"a/x.h", "b/y.h"}}
+
+	// runWithObserver launches workers contending on work plus one observer
+	// that waits strictly on ready() (the atomic done bit, without taking mu)
+	// and then calls observe. If any worker marks failed, the observer exits
+	// immediately.
+	runWithObserver := func(workers int, work func(i int, failed *atomic.Bool), ready func() bool, observe func()) {
+		var failed atomic.Bool
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for !ready() {
+				if failed.Load() {
+					return
+				}
+				runtime.Gosched()
+			}
+			observe()
+		})
+		runConcurrently(workers, func(i int) { work(i, &failed) })
+		wg.Wait()
+	}
+
+	const rounds, workers = 8, 4
+	for round := range rounds {
+		gc := NewInputGroupCache("")
+
+		// Usable subtree racing with Unusable.
+		sts := make([]*groupSubtree, workers)
+		runWithObserver(workers,
+			func(i int, failed *atomic.Bool) {
+				st, err := gc.subtree(ctx, c, outer)
+				if err != nil || st == nil {
+					failed.Store(true)
+					t.Errorf("round %d worker %d: outer subtree=%v, %v", round, i, st, err)
+					return
+				}
+				sts[i] = st
+			},
+			func() bool {
+				v, ok := gc.trees.Load(outer.Key)
+				return ok && v.(*groupTree).done.Load()
+			},
+			func() {
+				if gc.Unusable(outer.Key) {
+					t.Errorf("round %d observer: usable outer reported unusable", round)
+				}
+				if st, err := gc.subtree(ctx, c, outer); err != nil || st == nil {
+					t.Errorf("round %d observer: outer subtree=%v, %v", round, st, err)
+				}
+			},
+		)
+		ost := sts[0]
+		if ost == nil {
+			t.Fatalf("round %d: outer subtree is nil", round)
+		}
+		for i := 1; i < workers; i++ {
+			if sts[i] != ost {
+				t.Errorf("round %d worker %d: outer subtree %p != %p", round, i, sts[i], ost)
+			}
+		}
+
+		// Unusable subtree racing with Unusable.
+		runWithObserver(workers,
+			func(i int, failed *atomic.Bool) {
+				if st, err := gc.subtree(ctx, c, bad); err != nil || st != nil {
+					failed.Store(true)
+					t.Errorf("round %d worker %d: bad subtree=%v, %v; want nil, nil", round, i, st, err)
+				}
+			},
+			func() bool {
+				v, ok := gc.trees.Load(bad.Key)
+				return ok && v.(*groupTree).done.Load()
+			},
+			func() {
+				if !gc.Unusable(bad.Key) {
+					t.Errorf("round %d observer: bad group not marked unusable", round)
+				}
+				if st, err := gc.subtree(ctx, c, bad); err != nil || st != nil {
+					t.Errorf("round %d observer: bad subtree=%v, %v; want nil, nil", round, st, err)
+				}
+			},
+		)
+
+		ist, err := gc.subtree(ctx, c, inner)
+		if err != nil || ist == nil {
+			t.Fatalf("round %d: inner subtree=%v, %v", round, ist, err)
+		}
+
+		// Usable mergedSubtree.
+		msts := make([]*groupSubtree, workers)
+		pair := subtreePair{outer: ost, inner: ist}
+		runWithObserver(workers,
+			func(i int, failed *atomic.Bool) {
+				st, err := gc.mergedSubtree(ctx, c, ost, ist)
+				if err != nil || st == nil || st.dir != "tc/sub1" {
+					failed.Store(true)
+					t.Errorf("round %d worker %d: mergedSubtree=%v, %v", round, i, st, err)
+					return
+				}
+				msts[i] = st
+			},
+			func() bool {
+				v, ok := gc.merged.Load(pair)
+				return ok && v.(*groupTree).done.Load()
+			},
+			func() {
+				if st, err := gc.mergedSubtree(ctx, c, ost, ist); err != nil || st == nil || st.dir != "tc/sub1" {
+					t.Errorf("round %d observer: mergedSubtree=%v, %v", round, st, err)
+				}
+			},
+		)
+		for i := 1; i < workers; i++ {
+			if msts[i] != msts[0] {
+				t.Errorf("round %d worker %d: mergedSubtree %p != %p", round, i, msts[i], msts[0])
+			}
+		}
+
+		// Unusable mergedSubtree (budget full).
+		gcFull := NewInputGroupCache("")
+		gcFull.treeNames.Store(maxGroupTreeNames)
+		runWithObserver(workers,
+			func(i int, failed *atomic.Bool) {
+				if st, err := gcFull.mergedSubtree(ctx, c, ost, ist); err != nil || st != nil {
+					failed.Store(true)
+					t.Errorf("round %d worker %d: full mergedSubtree=%v, %v; want nil, nil", round, i, st, err)
+				}
+			},
+			func() bool {
+				v, ok := gcFull.merged.Load(pair)
+				return ok && v.(*groupTree).done.Load()
+			},
+			func() {
+				if st, err := gcFull.mergedSubtree(ctx, c, ost, ist); err != nil || st != nil {
+					t.Errorf("round %d observer: full mergedSubtree=%v, %v; want nil, nil", round, st, err)
+				}
+			},
+		)
+
+		// Usable subdirTree.
+		ds := make([]digest.Digest, workers)
+		runWithObserver(workers,
+			func(i int, failed *atomic.Bool) {
+				d, ok, err := gc.subdirTree(ctx, c, ost, "tc/sub0")
+				if err != nil || !ok || d.IsZero() {
+					failed.Store(true)
+					t.Errorf("round %d worker %d: subdirTree=%s, %t, %v", round, i, d, ok, err)
+					return
+				}
+				ds[i] = d
+			},
+			func() bool {
+				v, ok := ost.subs.Load(path.Path("tc/sub0"))
+				return ok && v.(*subdirDigest).done.Load()
+			},
+			func() {
+				if d, ok, err := gc.subdirTree(ctx, c, ost, "tc/sub0"); err != nil || !ok || d.IsZero() {
+					t.Errorf("round %d observer: subdirTree=%s, %t, %v", round, d, ok, err)
+				}
+			},
+		)
+		for i := 1; i < workers; i++ {
+			if ds[i] != ds[0] {
+				t.Errorf("round %d worker %d: subdirTree digest %s != %s", round, i, ds[i], ds[0])
+			}
+		}
+
+		// Unusable subdirTree (no members in subdir).
+		runWithObserver(workers,
+			func(i int, failed *atomic.Bool) {
+				if d, ok, err := gc.subdirTree(ctx, c, ost, "tc/empty"); err != nil || ok || !d.IsZero() {
+					failed.Store(true)
+					t.Errorf("round %d worker %d: empty subdirTree=%s, %t, %v; want zero, false, nil", round, i, d, ok, err)
+				}
+			},
+			func() bool {
+				v, ok := ost.subs.Load(path.Path("tc/empty"))
+				return ok && v.(*subdirDigest).done.Load()
+			},
+			func() {
+				if d, ok, err := gc.subdirTree(ctx, c, ost, "tc/empty"); err != nil || ok || !d.IsZero() {
+					t.Errorf("round %d observer: empty subdirTree=%s, %t, %v; want zero, false, nil", round, d, ok, err)
+				}
+			},
+		)
+	}
+}
+
+// BenchmarkInputGroupCacheWarmHit measures parallel lookups of cached
+// group, merged and subdir subtrees, as many steps with the same groups
+// do.
+func BenchmarkInputGroupCacheWarmHit(b *testing.B) {
+	ctx := b.Context()
+	dir := b.TempDir()
+	var outerPaths []path.Path
+	for i := range 20 {
+		outerPaths = append(outerPaths, path.Path(fmt.Sprintf("tc/sub%d/f%d.h", i%4, i)))
+	}
+	innerPaths := []path.Path{"tc/sub1/f1.h", "tc/sub1/extra.h"}
+	writeFiles(b, dir, slices.Concat(outerPaths, innerPaths)...)
+	gc := NewInputGroupCache("")
+	c := &Cmd{WorkspaceRoot: dir, WorkDir: ".", HashFS: newTestHashFS(b)}
+	outer := InputGroup{Key: "outer", Name: "outer", Paths: outerPaths}
+	ost, err := gc.subtree(ctx, c, outer)
+	if err != nil || ost == nil {
+		b.Fatalf("outer subtree %v, %v", ost, err)
+	}
+	ist, err := gc.subtree(ctx, c, InputGroup{Key: "inner", Name: "inner", Paths: innerPaths})
+	if err != nil || ist == nil {
+		b.Fatalf("inner subtree %v, %v", ist, err)
+	}
+	if st, err := gc.mergedSubtree(ctx, c, ost, ist); err != nil || st == nil {
+		b.Fatalf("mergedSubtree %v, %v", st, err)
+	}
+	if _, ok, err := gc.subdirTree(ctx, c, ost, "tc/sub0"); err != nil || !ok {
+		b.Fatalf("subdirTree %t, %v", ok, err)
+	}
+	b.Run("subtree", func(b *testing.B) {
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if st, err := gc.subtree(ctx, c, outer); err != nil || st != ost {
+					b.Errorf("subtree %v, %v", st, err)
+					return
+				}
+			}
+		})
+	})
+	b.Run("mergedSubtree", func(b *testing.B) {
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if st, err := gc.mergedSubtree(ctx, c, ost, ist); err != nil || st == nil {
+					b.Errorf("mergedSubtree %v, %v", st, err)
+					return
+				}
+			}
+		})
+	})
+	b.Run("subdirTree", func(b *testing.B) {
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if _, ok, err := gc.subdirTree(ctx, c, ost, "tc/sub0"); err != nil || !ok {
+					b.Errorf("subdirTree %t, %v", ok, err)
+					return
+				}
+			}
+		})
+	})
 }

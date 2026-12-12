@@ -63,22 +63,24 @@ type groupSubtree struct {
 
 // subdirDigest is the subtree of a subdir of a group dir.
 type subdirDigest struct {
+	// mu serializes the computation; once done is set, digest doesn't
+	// change and is read without it.
 	mu sync.Mutex
-	// done is true once the subdir was examined with a live context.
-	done bool
+	// done is set once the subdir was examined with a live context.
+	done atomic.Bool
 	// digest is zero if the subtree can't be used.
 	digest digest.Digest
 }
 
 // groupTree caches the groupSubtree of an InputGroup.
 type groupTree struct {
+	// mu serializes the computation; once done is set, st doesn't
+	// change and is read without it.
 	mu sync.Mutex
-	// done is true once the group was examined with a live context.
-	done bool
+	// done is set once the group was examined with a live context.
+	done atomic.Bool
 	// st is nil if the group can't be used as a subtree.
 	st *groupSubtree
-	// unusable is done && st == nil.
-	unusable atomic.Bool
 }
 
 // maxGroupTreeNames bounds the names held by the group trees of an
@@ -353,7 +355,12 @@ func (gc *InputGroupCache) SkipUnusable(groups []InputGroup) bool {
 // a subtree.
 func (gc *InputGroupCache) Unusable(key any) bool {
 	v, ok := gc.trees.Load(key)
-	return ok && v.(*groupTree).unusable.Load()
+	if !ok {
+		return false
+	}
+	gt := v.(*groupTree)
+	// st is set before done.
+	return gt.done.Load() && gt.st == nil
 }
 
 // ReportMismatch records that the lookup key of step computed with groups
@@ -458,9 +465,12 @@ func (gc *InputGroupCache) subtree(ctx context.Context, c *Cmd, g InputGroup) (*
 		v, _ = gc.trees.LoadOrStore(g.Key, &groupTree{})
 	}
 	gt := v.(*groupTree)
+	if gt.done.Load() {
+		return gt.st, nil
+	}
 	gt.mu.Lock()
 	defer gt.mu.Unlock()
-	if gt.done {
+	if gt.done.Load() {
 		return gt.st, nil
 	}
 	st, err := gc.newSubtree(ctx, c, g)
@@ -468,16 +478,16 @@ func (gc *InputGroupCache) subtree(ctx context.Context, c *Cmd, g InputGroup) (*
 		// entries may be missing. Don't use or cache the result.
 		return nil, err
 	}
-	gt.done = true
 	if err == nil && !addBudget(&gc.treeNames, int64(len(st.names)), maxGroupTreeNames) {
 		err = fmt.Errorf("too many cached group names")
 	}
 	if err != nil {
-		gt.unusable.Store(true)
+		gt.done.Store(true)
 		clog.Infof(ctx, "input group %s (%d paths): not used as subtree: %v", g.Name, len(g.Paths), err)
 		return nil, nil
 	}
 	gt.st = st
+	gt.done.Store(true)
 	clog.Infof(ctx, "input group %s: %d paths -> subtree %s %s", g.Name, len(g.Paths), st.dir, st.digest)
 	return st, nil
 }
@@ -1000,9 +1010,12 @@ func (gc *InputGroupCache) mergedSubtree(ctx context.Context, c *Cmd, outer, inn
 	if !ok {
 		return nil, nil
 	}
+	if mt.done.Load() {
+		return mt.st, nil
+	}
 	mt.mu.Lock()
 	defer mt.mu.Unlock()
-	if mt.done {
+	if mt.done.Load() {
 		return mt.st, nil
 	}
 	st, err := gc.newMergedSubtree(ctx, c, outer, inner)
@@ -1012,7 +1025,8 @@ func (gc *InputGroupCache) mergedSubtree(ctx context.Context, c *Cmd, outer, inn
 	if st != nil && !addBudget(&gc.treeNames, int64(len(st.names)), maxGroupTreeNames) {
 		st = nil
 	}
-	mt.done, mt.st = true, st
+	mt.st = st
+	mt.done.Store(true)
 	return st, nil
 }
 
@@ -1203,9 +1217,12 @@ func (gc *InputGroupCache) subdirTree(ctx context.Context, c *Cmd, gt *groupSubt
 	if !ok {
 		return digest.Digest{}, false, nil
 	}
+	if s.done.Load() {
+		return s.digest, !s.digest.IsZero(), nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.done {
+	if s.done.Load() {
 		return s.digest, !s.digest.IsZero(), nil
 	}
 	lo, hi := memberRange(gt.members, dir)
@@ -1214,7 +1231,8 @@ func (gc *InputGroupCache) subdirTree(ctx context.Context, c *Cmd, gt *groupSubt
 		// not cached; with a canceled ctx, entries may be missing.
 		return digest.Digest{}, false, err
 	}
-	s.done, s.digest = true, d
+	s.digest = d
+	s.done.Store(true)
 	return d, !d.IsZero(), nil
 }
 
