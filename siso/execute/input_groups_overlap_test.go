@@ -5,6 +5,8 @@
 package execute
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -26,6 +28,8 @@ type overlapCase struct {
 	reasons []string
 	// mode is the splice mode, if spliced.
 	mode spliceMode
+	// mergedDirs are the dirs of the merged subtrees, if not nil.
+	mergedDirs []path.Path
 }
 
 // testOverlapCases checks that Digest and DigestWithInputGroups give the
@@ -89,6 +93,21 @@ func testOverlapCases(t *testing.T, dir string, cases []overlapCase) {
 				// all groups are verified with the spliced ones.
 				if n := len(c.GroupSplice().Groups); n != len(groups) {
 					t.Errorf("action=%t: %d groups spliced; want %d", action, n, len(groups))
+				}
+				if tc.mergedDirs != nil {
+					var dirs []path.Path
+					gc.merged.Range(func(_, v any) bool {
+						if st := v.(*groupTree).st; st != nil {
+							dirs = append(dirs, st.dir)
+						} else {
+							t.Errorf("action=%t: nil merged subtree", action)
+						}
+						return true
+					})
+					slices.Sort(dirs)
+					if !slices.Equal(dirs, tc.mergedDirs) {
+						t.Errorf("action=%t: merged subtrees at %q; want %q", action, dirs, tc.mergedDirs)
+					}
 				}
 			}
 		})
@@ -182,11 +201,183 @@ func TestInputGroupsSubset(t *testing.T) {
 			reasons: []string{"split=1", "subset=1"},
 			mode:    spliceSubset | splicePartial,
 		},
+	})
+}
+
+// TestInputGroupsOverlapSplit checks steps with a group whose dir is in
+// that of another group, but which has entries that the other group
+// doesn't have, like the rust, bindgen, header-abi-dumper, aidl and
+// bionic groups on Android: the outer group is split around the inner
+// group's dir, where the merged subtree of both is spliced, and the
+// digest is the flat one.
+func TestInputGroupsOverlapSplit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses symlinks")
+	}
+	dir := t.TempDir()
+	const ct = "prebuilts/clang/host/clang-r1"
+	writeFiles(t, dir,
+		"src/a.rs", "out/Default/x.rlib",
+		"prebuilts/rust/bin/rustc", "prebuilts/rust/bin/rustdoc", "prebuilts/rust/lib/std.rlib",
+		"prebuilts/rust/src/lib.rs", "prebuilts/rust/src/sub/mod.rs", "prebuilts/rust/src/extra.rs", "prebuilts/rust/src/own.rs",
+		"prebuilts/clang/bin/clang", "prebuilts/clang/lib/libclang.so", "prebuilts/clang/lib/x.a",
+		ct+"/bin/clang", ct+"/lib/x.so", ct+"/include/c++/v1/vector", ct+"/include/c++/v1/__config", ct+"/include/c++/v1/sub/a.h",
+		"frameworks/base/media/M.aidl", "frameworks/base/core/java/A.aidl", "frameworks/base/core/java/B.aidl",
+		"frameworks/base/core/java/sub/C.aidl", "frameworks/base/core/java/sub/D.aidl", "frameworks/base/core/java/pkg/E.aidl",
+		"bionic/libc/include/stdio.h", "bionic/libc/kernel/uapi/linux/a.h", "bionic/libc/kernel/uapi/asm/b.h")
+	writeSymlinks(t, dir,
+		// stays in the rust_srcs dir.
+		[2]string{"lib.rs", "prebuilts/rust/src/link.rs"},
+		// leaves the rust_srcs dir, but stays in prebuilts.
+		[2]string{"../lib", "prebuilts/rust/src/up"},
+		// into the rust_srcs dir.
+		[2]string{"src", "prebuilts/rust/srclink"},
+	)
+	toolchain := []path.Path{
+		"prebuilts/rust/bin/rustc", "prebuilts/rust/lib/std.rlib", "prebuilts/rust/src/lib.rs",
+		"prebuilts/clang/bin/clang", "prebuilts/clang/lib/libclang.so",
+	}
+	srcs := []path.Path{"prebuilts/rust/src/lib.rs", "prebuilts/rust/src/sub/mod.rs", "prebuilts/rust/src/extra.rs", "prebuilts/rust/src/link.rs"}
+	bindgenLib := []path.Path{"prebuilts/clang/lib/libclang.so", "prebuilts/clang/lib/x.a"}
+	own := []path.Path{"src/a.rs", "out/Default/x.rlib", "prebuilts/rust/bin/rustc"}
+	clangTC := []path.Path{ct + "/bin/clang", ct + "/lib/x.so", ct + "/include/c++/v1/vector"}
+	libcxx := []path.Path{ct + "/include/c++/v1/vector", ct + "/include/c++/v1/__config", ct + "/include/c++/v1/sub/a.h"}
+	testOverlapCases(t, dir, []overlapCase{
 		{
-			// extra.rs is not in the toolchain.
-			name:    "not_subset",
+			name:       "rust_srcs",
+			own:        own,
+			groups:     [][]path.Path{toolchain, srcs},
+			spliced:    true,
+			reasons:    []string{"overlap_split=1"},
+			mode:       spliceOverlap,
+			mergedDirs: []path.Path{"prebuilts/rust/src"},
+		},
+		{
+			// the inner group comes first.
+			name:       "rust_srcs_first",
+			own:        own,
+			groups:     [][]path.Path{srcs, toolchain},
+			spliced:    true,
+			reasons:    []string{"overlap_split=1"},
+			mode:       spliceOverlap,
+			mergedDirs: []path.Path{"prebuilts/rust/src"},
+		},
+		{
+			// rustdoc is an own input in the toolchain dir outside
+			// rust_srcs.
+			name:    "rust_srcs_split_outer",
+			own:     append(slices.Clone(own), "prebuilts/rust/bin/rustdoc"),
+			groups:  [][]path.Path{toolchain, srcs},
+			spliced: true,
+			reasons: []string{"overlap_split=1", "split=1"},
+			mode:    spliceOverlap | splicePartial,
+		},
+		{
+			// own.rs is an own input in the rust_srcs dir.
+			name:    "rust_srcs_split_merged",
+			own:     append(slices.Clone(own), "prebuilts/rust/src/own.rs"),
+			groups:  [][]path.Path{toolchain, srcs},
+			spliced: true,
+			reasons: []string{"overlap_split=1", "split=1"},
+			mode:    spliceOverlap | splicePartial,
+		},
+		{
+			name:    "bindgen",
 			own:     own,
-			groups:  [][]path.Path{toolchain, append(slices.Clone(srcs), "prebuilts/rust/src/extra.rs")},
+			groups:  [][]path.Path{toolchain, bindgenLib},
+			spliced: true,
+			reasons: []string{"overlap_split=1"},
+			mode:    spliceOverlap,
+		},
+		{
+			// two groups nested in the toolchain.
+			name:       "rust_srcs_and_bindgen",
+			own:        own,
+			groups:     [][]path.Path{bindgenLib, toolchain, srcs},
+			spliced:    true,
+			reasons:    []string{"overlap_split=1"},
+			mode:       spliceOverlap,
+			mergedDirs: []path.Path{"prebuilts/clang/lib", "prebuilts/rust/src"},
+		},
+		{
+			name:    "libcxx",
+			own:     []path.Path{"src/a.rs"},
+			groups:  [][]path.Path{clangTC, libcxx},
+			spliced: true,
+			reasons: []string{"overlap_split=1"},
+			mode:    spliceOverlap,
+		},
+		{
+			// D.aidl is an own input in the inner group's subdir.
+			name:    "aidl",
+			own:     []path.Path{"frameworks/base/core/java/sub/D.aidl"},
+			groups:  [][]path.Path{{"frameworks/base/media/M.aidl", "frameworks/base/core/java/A.aidl"}, {"frameworks/base/core/java/A.aidl", "frameworks/base/core/java/B.aidl", "frameworks/base/core/java/sub/C.aidl", "frameworks/base/core/java/pkg/E.aidl"}},
+			spliced: true,
+			reasons: []string{"overlap_split=1", "split=1"},
+			mode:    spliceOverlap | splicePartial,
+		},
+		{
+			name:    "bionic",
+			own:     []path.Path{"src/a.rs"},
+			groups:  [][]path.Path{{"bionic/libc/include/stdio.h", "bionic/libc/kernel/uapi/linux/a.h"}, {"bionic/libc/kernel/uapi/linux/a.h", "bionic/libc/kernel/uapi/asm/b.h"}},
+			spliced: true,
+			reasons: []string{"overlap_split=1"},
+			mode:    spliceOverlap,
+		},
+		{
+			name:    "same_dir",
+			own:     own,
+			groups:  [][]path.Path{srcs[:2], srcs[1:]},
+			spliced: true,
+			reasons: []string{"overlap_split=1"},
+			mode:    spliceOverlap,
+		},
+		{
+			name:    "same_dir_split",
+			own:     append(slices.Clone(own), "prebuilts/rust/src/own.rs"),
+			groups:  [][]path.Path{srcs[:2], srcs[1:]},
+			spliced: true,
+			reasons: []string{"overlap_split=1", "split=1"},
+			mode:    spliceOverlap | splicePartial,
+		},
+		{
+			// libs is dropped, rust_srcs merged.
+			name:    "subset_and_overlap",
+			own:     own,
+			groups:  [][]path.Path{toolchain, {"prebuilts/rust/lib/std.rlib", "prebuilts/rust/bin/rustc"}, srcs},
+			spliced: true,
+			reasons: []string{"overlap_split=1", "subset=1"},
+			mode:    spliceOverlap | spliceSubset,
+		},
+		{
+			// up is a toolchain entry in the rust_srcs dir that
+			// leaves it.
+			name:    "symlink_leaves_merged",
+			own:     own,
+			groups:  [][]path.Path{append(slices.Clone(toolchain), "prebuilts/rust/src/up"), srcs},
+			reasons: []string{"overlap_unusable=1"},
+		},
+		{
+			// srclink, a toolchain entry outside rust_srcs, has a
+			// toolchain path through it into rust_srcs.
+			name:    "symlink_into_merged",
+			own:     own,
+			groups:  [][]path.Path{append(slices.Clone(toolchain), "prebuilts/rust/srclink", "prebuilts/rust/srclink/sub/mod.rs"), srcs},
+			reasons: []string{"symlink=1"},
+		},
+		{
+			// the toolchain has srclink, a symlink at the dir of
+			// the paths through it.
+			name:    "outer_symlink_at_inner_dir",
+			own:     own,
+			groups:  [][]path.Path{append(slices.Clone(toolchain), "prebuilts/rust/srclink"), {"prebuilts/rust/srclink/lib.rs", "prebuilts/rust/srclink/sub/mod.rs"}},
+			reasons: []string{"overlap_unusable=1"},
+		},
+		{
+			// libcxx is nested in a group nested in the toolchain.
+			name:    "chain",
+			own:     own,
+			groups:  [][]path.Path{{"prebuilts/rust/bin/rustc", ct + "/bin/clang"}, clangTC, libcxx},
 			reasons: []string{"overlapping_groups=1"},
 		},
 	})
@@ -265,4 +456,135 @@ func TestInputGroupCacheContainsGroup(t *testing.T) {
 			t.Errorf("pairs after post-cap calls=%d; want %d", got, maxGroupPairs)
 		}
 	})
+}
+
+// TestInputGroupsOverlapSymlinkUnderSymlink checks that groups aren't
+// merged if a symlink of one is under a symlink of the other: Build moves
+// it into the target dir of the other symlink, from where its target
+// leaves the merged dir.
+func TestInputGroupsOverlapSymlinkUnderSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses symlinks")
+	}
+	dir := t.TempDir()
+	writeFiles(t, dir, "src/a.cc", "tc/other/s/x.h", "tc/c/z.h", "tc/sub/extra.h")
+	writeSymlinks(t, dir, [2]string{"../b", "tc/sub/a/link"}, [2]string{"../../other", "tc/sub/b/to_other"})
+	testOverlapCases(t, dir, []overlapCase{
+		{
+			name: "symlink_under_symlink_of_outer",
+			own:  []path.Path{"src/a.cc"},
+			groups: [][]path.Path{
+				{"tc/sub/a/link", "tc/c/z.h"},
+				{"tc/sub/a/link/to_other", "tc/sub/b/to_other/s/x.h", "tc/sub/extra.h"},
+			},
+			reasons: []string{"overlap_unusable=1"},
+		},
+	})
+}
+
+// TestMergedSubtreeCanceledAndWarm checks that mergedSubtree with a
+// canceled context returns ctx's error without caching mt.done, and that
+// subsequent live calls build and hit the cached merged subtree.
+func TestMergedSubtreeCanceledAndWarm(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	outerPaths := []path.Path{"tc/sub/a.h", "tc/other/b.h"}
+	innerPaths := []path.Path{"tc/sub/a.h", "tc/sub/extra.h"}
+	writeFiles(t, dir, slices.Concat(outerPaths, innerPaths)...)
+	gc := NewInputGroupCache("")
+	c := &Cmd{WorkspaceRoot: dir, WorkDir: ".", HashFS: newTestHashFS(t)}
+	ost, err := gc.subtree(ctx, c, InputGroup{Key: "outer", Name: "outer", Paths: outerPaths})
+	if err != nil || ost == nil {
+		t.Fatalf("outer subtree %v, %v", ost, err)
+	}
+	ist, err := gc.subtree(ctx, c, InputGroup{Key: "inner", Name: "inner", Paths: innerPaths})
+	if err != nil || ist == nil {
+		t.Fatalf("inner subtree %v, %v", ist, err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if st, err := gc.mergedSubtree(cctx, c, ost, ist); st != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled: mergedSubtree=%v, %v; want nil, %v", st, err, context.Canceled)
+	}
+	live, err := gc.mergedSubtree(ctx, c, ost, ist)
+	if err != nil || live == nil || live.dir != "tc/sub" {
+		t.Fatalf("live: mergedSubtree=%v, %v; want subtree at tc/sub", live, err)
+	}
+	if warm, err := gc.mergedSubtree(ctx, c, ost, ist); err != nil || warm != live {
+		t.Errorf("warm: mergedSubtree=%p, %v; want cached %p", warm, err, live)
+	}
+}
+
+// TestInputGroupCacheMergedCaps checks that concurrent new merged
+// subtrees don't hold more than maxGroupTreeNames names, or memoize more
+// than maxGroupPairs pairs.
+func TestInputGroupCacheMergedCaps(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const n, size = 24, 50
+	var outerPaths, all []path.Path
+	inner := make([]InputGroup, n)
+	for i := range inner {
+		shared := path.Path(fmt.Sprintf("ov/sub%02d/shared.h", i))
+		outerPaths = append(outerPaths, shared)
+		ps := []path.Path{shared}
+		for f := range size - 1 {
+			ps = append(ps, path.Path(fmt.Sprintf("ov/sub%02d/in%02d.h", i, f)))
+		}
+		all = append(all, ps...)
+		inner[i] = InputGroup{Key: i, Name: fmt.Sprintf("in%02d", i), Paths: ps}
+	}
+	outer := InputGroup{Key: "outer", Name: "outer", Paths: outerPaths}
+	writeFiles(t, dir, all...)
+	for _, tc := range []struct {
+		name  string
+		setup func(gc *InputGroupCache)
+		check func(gc *InputGroupCache) error
+	}{
+		{
+			name:  "tree_names",
+			setup: func(gc *InputGroupCache) { gc.treeNames.Store(maxGroupTreeNames - size) },
+			check: func(gc *InputGroupCache) error {
+				if got := gc.treeNames.Load(); got != maxGroupTreeNames {
+					return fmt.Errorf("treeNames=%d; want %d", got, maxGroupTreeNames)
+				}
+				return nil
+			},
+		},
+		{
+			name:  "pairs",
+			setup: func(gc *InputGroupCache) { gc.pairs.Store(maxGroupPairs - 1) },
+			check: func(gc *InputGroupCache) error {
+				if got := gc.pairs.Load(); got != maxGroupPairs {
+					return fmt.Errorf("pairs=%d; want %d", got, maxGroupPairs)
+				}
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gc := NewInputGroupCache("")
+			c := &Cmd{WorkspaceRoot: dir, WorkDir: ".", HashFS: newTestHashFS(t)}
+			ost, err := gc.subtree(ctx, c, outer)
+			if err != nil || ost == nil {
+				t.Fatalf("outer subtree %v, %v", ost, err)
+			}
+			ists := make([]*groupSubtree, n)
+			for i := range ists {
+				ists[i], err = gc.subtree(ctx, c, inner[i])
+				if err != nil || ists[i] == nil {
+					t.Fatalf("inner subtree %d: %v, %v", i, ists[i], err)
+				}
+			}
+			tc.setup(gc)
+			runConcurrently(n, func(i int) {
+				if _, err := gc.mergedSubtree(ctx, c, ost, ists[i]); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := tc.check(gc); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 }

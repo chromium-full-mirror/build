@@ -345,10 +345,12 @@ func TestCmdDigestInputGroups(t *testing.T) {
 			wantHits: 1,
 		},
 		{
-			name:     "overlapping_groups",
+			// the toolchain is split around tc-lib's dir, where
+			// the merged subtree is used.
+			name:     "overlapping_groups_merged",
 			inputs:   []path.Path{"src/a.cc"},
 			groups:   []InputGroup{tcGroup, {Key: "tc-lib", Paths: []path.Path{path.Path(tc + "/lib/libc++.so.1"), path.Path(tc + "/lib/notmember.h")}}},
-			wantHits: 0,
+			wantHits: 1,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

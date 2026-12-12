@@ -121,9 +121,11 @@ type InputGroupCache struct {
 	// treeNames counts the names held by trees.
 	treeNames atomic.Int64
 
-	// subsets memoizes containsGroup: subtreePair -> bool. pairs counts
-	// its entries.
+	// subsets memoizes containsGroup: subtreePair -> bool, and merged
+	// mergedSubtree: subtreePair -> *groupTree. pairs counts their
+	// entries.
 	subsets sync.Map
+	merged  sync.Map
 	pairs   atomic.Int64
 
 	// broken is set on a verification mismatch.
@@ -140,7 +142,8 @@ type InputGroupCache struct {
 type spliceMode uint8
 
 const (
-	// splicePartial is set if some groups weren't spliced, or split.
+	// splicePartial is set if some groups weren't spliced, or split
+	// around own inputs.
 	splicePartial spliceMode = 1 << iota
 	// spliceCanonicalized is set if CanonicalizeDir moved own entries.
 	spliceCanonicalized
@@ -150,6 +153,9 @@ const (
 	// spliceSubset is set if a group was dropped because another group
 	// has all its entries.
 	spliceSubset
+	// spliceOverlap is set if a group was split around the dir of a
+	// group nested in it (mergedSubtree).
+	spliceOverlap
 )
 
 // groupUse is a group spliced in a mode.
@@ -386,7 +392,7 @@ func (gc *InputGroupCache) CountActionExpanded() {
 type InputGroupStats struct {
 	// Spliced and Fallbacks count the digests with groups that used
 	// the group subtrees, or not. Partial counts the spliced digests
-	// that didn't use all of their groups, or split one.
+	// that didn't use all of their groups, or split one around own inputs.
 	Spliced, Partial, Fallbacks int64
 	// Verified and Mismatches count the verified digests, and those
 	// that differed from the flat digest.
@@ -722,6 +728,11 @@ func CommonDir(a, b string) string {
 // If a group dir holds an own input that is not a member, the group is
 // split (splitGroup): the members in the dirs from the group dir down to
 // such inputs become own entries, and the other subdirs are spliced.
+//
+// A group whose dir is at or under that of one other group, and which has
+// entries the other group doesn't have, is merged with the other group's
+// entries under its dir into one subtree, and the other group is split
+// around that dir (spliceUnits).
 func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache, s *groupStats) (d digest.Digest, spliced []InputGroup, mode spliceMode, err error) {
 	if len(c.TreeInputs) > 0 || c.RemoteChroot() || len(c.RemoteInputs) > 0 || c.UseSystemInput {
 		c.groupsNotUsed(ctx, s, "unsupported_cmd", "tree inputs, remote chroot, remote inputs or system inputs")
@@ -762,13 +773,13 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 	// the tree, so it is dropped. Groups are the groups used, and gts
 	// their subtrees.
 	groups, dropped, gts := gc.dropSubsetGroups(c.InputGroups, gts)
-	for i, gt := range gts {
-		for _, o := range gts[:i] {
-			if pathsOverlap(o.dir, gt.dir) {
-				c.groupsNotUsed(ctx, s, "overlapping_groups", "overlapping groups %s and %s", o.dir, gt.dir)
-				return digest.Digest{}, nil, 0, nil
-			}
-		}
+	units, overlap, reason, msg, err := gc.spliceUnits(ctx, c, gts, groups)
+	if err != nil {
+		return digest.Digest{}, nil, 0, err
+	}
+	if reason != "" {
+		c.groupsNotUsed(ctx, s, reason, "%s", msg)
+		return digest.Digest{}, nil, 0, nil
 	}
 	buf, err := c.inputTree(ctx)
 	if err != nil {
@@ -776,46 +787,30 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 	}
 	defer putEntriesBuf(buf)
 	ents := *buf
-	// Drop own entries that are group members, and collect, per group,
-	// the own entries in the group dir that aren't members.
+	// Drop own entries that are entries of a unit, and collect, per
+	// unit, the own entries in its dir (outside its holes) that aren't.
 	kept := ents[:0]
-	nonMembers := make([][]path.Path, len(gts))
+	nonMembers := make([][]path.Path, len(units))
 	for _, e := range ents {
 		if n := string(e.Name); stdpath.Clean(n) != n {
 			// may reach into a group dir via "..".
 			c.groupsNotUsed(ctx, s, "unclean_input", "unclean input %s", e.Name)
 			return digest.Digest{}, nil, 0, nil
 		}
-		if i := groupIndexAt(gts, e.Name); i >= 0 {
-			if _, ok := gts[i].names[e.Name]; ok {
+		if i := unitIndexAt(units, e.Name); i >= 0 {
+			if _, ok := units[i].gt.names[e.Name]; ok {
 				continue
 			}
 			nonMembers[i] = append(nonMembers[i], e.Name)
 		}
 		kept = append(kept, e)
 	}
-	subtrees := make([]merkletree.TreeEntry, 0, len(gts))
-	var flat []path.Path
-	var splitMsg string
-	for i, gt := range gts {
-		if len(nonMembers[i]) == 0 {
-			subtrees = append(subtrees, merkletree.TreeEntry{Name: gt.dir, Digest: gt.digest})
-			spliced = append(spliced, groups[i])
-			continue
-		}
-		subs, fl, err := gc.splitGroup(ctx, c, gt, nonMembers[i])
-		if err != nil {
-			return digest.Digest{}, nil, 0, err
-		}
-		if splitMsg == "" {
-			splitMsg = fmt.Sprintf("group %s: input %s in group dir %s: %d subtrees, %d own paths", groups[i].Name, nonMembers[i][0], gt.dir, len(subs), len(fl))
-		}
+	subtrees, flat, spliced, splitMsg, split, err := gc.splitUnits(ctx, c, units, groups, nonMembers)
+	if err != nil {
+		return digest.Digest{}, nil, 0, err
+	}
+	if split {
 		mode |= splicePartial
-		flat = append(flat, fl...)
-		if len(subs) > 0 {
-			subtrees = append(subtrees, subs...)
-			spliced = append(spliced, groups[i])
-		}
 	}
 	if len(spliced) == 0 {
 		c.groupsNotUsed(ctx, s, "no_subtree", "no subtree left after splitting the groups")
@@ -851,6 +846,10 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 		mode |= spliceSubset
 		s.countReason("subset")
 	}
+	if overlap {
+		mode |= spliceOverlap
+		s.countReason("overlap_split")
+	}
 	if cdir != "" {
 		mode |= spliceCanonicalized
 	}
@@ -861,6 +860,179 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 		s.countReason("nested")
 	}
 	return d, spliced, mode, nil
+}
+
+// spliceUnit is a subtree that inputRootDigestWithGroups splices, or
+// splits around the own inputs in its dir that aren't its entries.
+type spliceUnit struct {
+	gt *groupSubtree
+	// group is the index of the group (or the outer group of a merged
+	// unit), and inner is the index of the merged inner group, or -1.
+	group int
+	inner int
+	// holes are dirs strictly under gt.dir whose entries are in other
+	// units, which a split skips.
+	holes []path.Path
+}
+
+// splitUnits turns units into subtrees to splice and flat group paths to
+// merge into the own entries, splitting any unit with non-member own
+// inputs or holes. spliced are the groups that contributed a subtree, and
+// split is true if any unit was split around non-member own inputs.
+func (gc *InputGroupCache) splitUnits(ctx context.Context, c *Cmd, units []spliceUnit, groups []InputGroup, nonMembers [][]path.Path) (subtrees []merkletree.TreeEntry, flat []path.Path, spliced []InputGroup, splitMsg string, split bool, err error) {
+	subtrees = make([]merkletree.TreeEntry, 0, len(units))
+	usedGroup := make([]bool, len(groups))
+	use := func(u spliceUnit) {
+		usedGroup[u.group] = true
+		if u.inner >= 0 {
+			usedGroup[u.inner] = true
+		}
+	}
+	for i, u := range units {
+		gt := u.gt
+		if len(nonMembers[i]) == 0 && len(u.holes) == 0 {
+			subtrees = append(subtrees, merkletree.TreeEntry{Name: gt.dir, Digest: gt.digest})
+			use(u)
+			continue
+		}
+		subs, fl, err := gc.splitGroup(ctx, c, gt, nonMembers[i], u.holes)
+		if err != nil {
+			return nil, nil, nil, "", false, err
+		}
+		if len(nonMembers[i]) > 0 {
+			if splitMsg == "" {
+				splitMsg = fmt.Sprintf("group %s: input %s in group dir %s: %d subtrees, %d own paths", groups[u.group].Name, nonMembers[i][0], gt.dir, len(subs), len(fl))
+			}
+			split = true
+		}
+		flat = append(flat, fl...)
+		if len(subs) > 0 {
+			subtrees = append(subtrees, subs...)
+			use(u)
+		}
+	}
+	for i, used := range usedGroup {
+		if used {
+			spliced = append(spliced, groups[i])
+		}
+	}
+	return subtrees, flat, spliced, splitMsg, split, nil
+}
+
+// spliceUnits returns the units to splice for the groups with subtrees
+// gts, none of which has all entries of another (dropSubsetGroups). Each
+// group whose dir is not at or under that of another group is a unit. A
+// group whose dir is at or under that of one other group (outer) is merged
+// with the entries of outer under its dir into one unit (mergedSubtree),
+// and its dir is a hole in the unit of outer (or replaces outer if they
+// share the same dir). overlap reports whether any pair was merged. If the
+// groups can't be used, e.g. a group overlaps two others, it returns the
+// reason and a message.
+func (gc *InputGroupCache) spliceUnits(ctx context.Context, c *Cmd, gts []*groupSubtree, groups []InputGroup) (units []spliceUnit, overlap bool, reason, msg string, err error) {
+	units = make([]spliceUnit, len(gts))
+	for i, gt := range gts {
+		units[i] = spliceUnit{gt: gt, group: i, inner: -1}
+	}
+	if len(gts) < 2 {
+		return units, false, "", "", nil
+	}
+	outer := make([]int, len(gts))
+	for i := range outer {
+		outer[i] = -1
+	}
+	for i, gt := range gts {
+		for j, o := range gts[:i] {
+			if !pathsOverlap(o.dir, gt.dir) {
+				continue
+			}
+			out, in := j, i
+			if len(gt.dir) < len(o.dir) || (gt.dir == o.dir && len(gt.names) > len(o.names)) {
+				out, in = i, j
+			}
+			// If a group is nested in one and has another nested
+			// in it, the last one is nested in both.
+			if outer[in] >= 0 {
+				return nil, false, "overlapping_groups", fmt.Sprintf("group %s overlaps groups %s and %s", groups[in].Name, groups[outer[in]].Name, groups[out].Name), nil
+			}
+			outer[in] = out
+		}
+	}
+	sameDir := false
+	for in, out := range outer {
+		if out < 0 {
+			continue
+		}
+		overlap = true
+		m, err := gc.mergedSubtree(ctx, c, gts[out], gts[in])
+		if err != nil {
+			return nil, false, "", "", err
+		}
+		if m == nil {
+			return nil, false, "overlap_unusable", fmt.Sprintf("group %s can't be merged with group %s at %s", groups[in].Name, groups[out].Name, gts[in].dir), nil
+		}
+		if m.dir == gts[out].dir {
+			units[out] = spliceUnit{gt: m, group: out, inner: in}
+			units[in].gt = nil
+			sameDir = true
+			continue
+		}
+		units[out].holes = append(units[out].holes, m.dir)
+		units[in] = spliceUnit{gt: m, group: out, inner: in}
+	}
+	if sameDir {
+		units = slices.DeleteFunc(units, func(u spliceUnit) bool { return u.gt == nil })
+	}
+	return units, overlap, "", "", nil
+}
+
+// mergedSubtree returns the subtree of the dir of inner, which is at or
+// under that of outer, with the entries of both groups under it, computed
+// once per pair. It returns nil if it can't be used: outer has an entry at
+// the dir, the entries can't be a subtree (buildSubtree), or gc holds too
+// many names or pairs.
+func (gc *InputGroupCache) mergedSubtree(ctx context.Context, c *Cmd, outer, inner *groupSubtree) (*groupSubtree, error) {
+	k := subtreePair{outer: outer, inner: inner}
+	mt, ok := loadOrStoreCapped(&gc.merged, k, &gc.pairs, maxGroupPairs, func() *groupTree { return &groupTree{} })
+	if !ok {
+		return nil, nil
+	}
+	mt.mu.Lock()
+	defer mt.mu.Unlock()
+	if mt.done {
+		return mt.st, nil
+	}
+	st, err := gc.newMergedSubtree(ctx, c, outer, inner)
+	if err != nil {
+		return nil, err
+	}
+	if st != nil && !addBudget(&gc.treeNames, int64(len(st.names)), maxGroupTreeNames) {
+		st = nil
+	}
+	mt.done, mt.st = true, st
+	return st, nil
+}
+
+func (gc *InputGroupCache) newMergedSubtree(ctx context.Context, c *Cmd, outer, inner *groupSubtree) (*groupSubtree, error) {
+	dir := inner.dir
+	if _, ok := outer.names[dir]; ok {
+		return nil, nil
+	}
+	lo, hi := memberRange(outer.members, dir)
+	paths := make([]path.Path, 0, hi-lo+len(inner.members))
+	paths = append(paths, outer.members[lo:hi]...)
+	paths = append(paths, inner.members...)
+	slices.Sort(paths)
+	paths = slices.Compact(paths)
+	if gc.treeNames.Load()+int64(len(paths)) > maxGroupTreeNames {
+		return nil, nil
+	}
+	// each group has no symlink under another, but one of a group may
+	// be under one of the other.
+	d, members, unusable, err := buildSubtree(ctx, c, dir, paths)
+	if err != nil || unusable != nil {
+		return nil, err
+	}
+	return newGroupSubtree(dir, d, members), nil
 }
 
 // dropSubsetGroups splits groups and their subtrees gts into those used
@@ -954,15 +1126,17 @@ func memberRange(members []path.Path, dir path.Path) (lo, hi int) {
 }
 
 // splitGroup splits the group of gt for the own entries nonMembers in its
-// dir that aren't members. The dirs from the group dir down to each of
-// them, and they themselves, are split: their direct members are returned
-// as own paths (flat), and their other subdirs as subtrees, each with the
-// members under it (subdirTree). No own entry is in such a subdir, so the
-// input root is the same as with all group paths as own entries. A subdir
-// whose subtree can't be used is also returned as own paths.
-func (gc *InputGroupCache) splitGroup(ctx context.Context, c *Cmd, gt *groupSubtree, nonMembers []path.Path) (subs []merkletree.TreeEntry, flat []path.Path, err error) {
+// dir that aren't members, and around holes, dirs under its dir whose
+// members are in other subtrees. The dirs from the group dir down to each
+// non-member, and they themselves, and the dirs above each hole are
+// split: their direct members are returned as own paths (flat), and their
+// other subdirs, except holes, as subtrees, each with the members under
+// it (subdirTree). No own entry is in such a subdir, so the input root is
+// the same as with all group paths outside the holes as own entries. A
+// subdir whose subtree can't be used is also returned as own paths.
+func (gc *InputGroupCache) splitGroup(ctx context.Context, c *Cmd, gt *groupSubtree, nonMembers, holes []path.Path) (subs []merkletree.TreeEntry, flat []path.Path, err error) {
 	split := make(map[path.Path]bool)
-	for _, p := range nonMembers {
+	mark := func(p path.Path) {
 		for !split[p] {
 			split[p] = true
 			if p == gt.dir {
@@ -970,6 +1144,12 @@ func (gc *InputGroupCache) splitGroup(ctx context.Context, c *Cmd, gt *groupSubt
 			}
 			p = p.Dir()
 		}
+	}
+	for _, p := range nonMembers {
+		mark(p)
+	}
+	for _, h := range holes {
+		mark(h.Dir())
 	}
 	for _, d := range slices.Sorted(maps.Keys(split)) {
 		lo, hi := memberRange(gt.members, d)
@@ -984,6 +1164,11 @@ func (gc *InputGroupCache) splitGroup(ctx context.Context, c *Cmd, gt *groupSubt
 			child := path.Path(string(d) + "/" + name)
 			_, chi := memberRange(gt.members[i:hi], child)
 			chi += i
+			if slices.Contains(holes, child) {
+				// in another subtree.
+				i = chi
+				continue
+			}
 			if !split[child] {
 				dg, ok, err := gc.subdirTree(ctx, c, gt, child)
 				if err != nil {
@@ -1106,11 +1291,11 @@ func symlinkConflict(kept []merkletree.Entry, subtrees []merkletree.TreeEntry) (
 	return "", resolved
 }
 
-// groupIndexAt returns the index of the group in gts whose dir p is at or
-// under, or -1.
-func groupIndexAt(gts []*groupSubtree, p path.Path) int {
-	for i, gt := range gts {
-		if p.HasPrefix(gt.dir) {
+// unitIndexAt returns the index of the unit in units whose dir p is at or
+// under, and not at or under one of its holes, or -1.
+func unitIndexAt(units []spliceUnit, p path.Path) int {
+	for i, u := range units {
+		if p.HasPrefix(u.gt.dir) && !slices.ContainsFunc(u.holes, p.HasPrefix) {
 			return i
 		}
 	}

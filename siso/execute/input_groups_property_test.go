@@ -54,9 +54,19 @@ func TestInputGroupsDigestProperty(t *testing.T) {
 		workers = int(seeds)
 	}
 	var nextSeed, hits, fallbacks, compared atomic.Int64
+	var reasonsMu sync.Mutex
+	reasons := make(map[string]int64)
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
+			localReasons := make(map[string]int64)
+			defer func() {
+				reasonsMu.Lock()
+				for k, v := range localReasons {
+					reasons[k] += v
+				}
+				reasonsMu.Unlock()
+			}()
 			for {
 				if t.Failed() {
 					return
@@ -65,7 +75,7 @@ func TestInputGroupsDigestProperty(t *testing.T) {
 				if seed > seeds {
 					return
 				}
-				h, f, n, err := inputGroupsPropertySeed(ctx, seed)
+				h, f, n, err := inputGroupsPropertySeed(ctx, seed, localReasons)
 				if err != nil {
 					t.Error(err)
 					return
@@ -81,14 +91,21 @@ func TestInputGroupsDigestProperty(t *testing.T) {
 		return
 	}
 	gotHits, gotFallbacks, gotCompared := hits.Load(), fallbacks.Load(), compared.Load()
-	t.Logf("%d digests compared: subtree used %d, fell back %d", gotCompared, gotHits, gotFallbacks)
+	t.Logf("%d digests compared: subtree used %d, fell back %d; reasons %v", gotCompared, gotHits, gotFallbacks, reasons)
 	// The test must exercise both paths.
 	if gotHits < gotCompared/10 || gotFallbacks < gotCompared/10 {
 		t.Errorf("subtree used %d, fell back %d of %d; want both >= 10%%", gotHits, gotFallbacks, gotCompared)
 	}
+	for _, r := range []string{"subset", "overlap_split", "split"} {
+		if reasons[r] == 0 {
+			t.Errorf("no digest with reason %s", r)
+		}
+	}
 }
 
-func inputGroupsPropertySeed(ctx context.Context, seed int64) (hits, fallbacks, compared int64, err error) {
+// inputGroupsPropertySeed checks the digests of one seed, and adds the
+// counts of the reasons of its input group cache to reasons.
+func inputGroupsPropertySeed(ctx context.Context, seed int64, reasons map[string]int64) (hits, fallbacks, compared int64, err error) {
 	rnd := rand.New(rand.NewSource(seed))
 	// Remove each seed's tree when done; long runs would otherwise run
 	// out of inodes in a tmpfs before the test ends.
@@ -278,6 +295,14 @@ func inputGroupsPropertySeed(ctx context.Context, seed int64) (hits, fallbacks, 
 		return 0, 0, 0, fmt.Errorf("seed %d: %w", seed, err)
 	}
 	gc := NewInputGroupCache("")
+	defer func() {
+		for _, s := range []*groupStats{&gc.key, &gc.action} {
+			s.reasons.Range(func(k, v any) bool {
+				reasons[k.(string)] += v.(*atomic.Int64).Load()
+				return true
+			})
+		}
+	}()
 
 	group := InputGroup{Key: "g", Name: "g", Paths: path.Paths(groupFiles)}
 	for step := range 8 {
@@ -323,10 +348,10 @@ func inputGroupsPropertySeed(ctx context.Context, seed int64) (hits, fallbacks, 
 			}
 		}
 		groups := []InputGroup{group}
-		if rnd.Intn(6) == 0 {
+		if rnd.Intn(3) == 0 {
 			// a second group: disjoint, nested, the same dir, or a
-			// subset of the group.
-			switch rnd.Intn(5) {
+			// subset of the group, or groups nested in a subdir.
+			switch rnd.Intn(7) {
 			case 0:
 				groups = append(groups, InputGroup{Key: "src", Name: "src", Paths: []path.Path{"src/b.h", "src/a.cc"}})
 			case 1:
@@ -352,6 +377,23 @@ func inputGroupsPropertySeed(ctx context.Context, seed int64) (hits, fallbacks, 
 					groups = append(groups, g)
 				} else {
 					groups = append([]InputGroup{g}, groups...)
+				}
+			case 4, 5:
+				// group files and others under a subdir, and
+				// maybe a second such group (a chain or
+				// disjoint).
+				for k := range 1 + rnd.Intn(2) {
+					sd := stdJoin(gdir, subdirs[1+rnd.Intn(len(subdirs)-1)])
+					var sub []string
+					for _, f := range allFiles {
+						if strings.HasPrefix(f, sd+"/") && rnd.Intn(3) != 0 {
+							sub = append(sub, f)
+						}
+					}
+					if len(sub) == 0 {
+						continue
+					}
+					groups = append(groups, InputGroup{Key: fmt.Sprintf("nested%d-%d", step, k), Name: "nested", Paths: path.Paths(sub)})
 				}
 			default:
 				groups = append(groups, InputGroup{Key: "other", Name: "other", Paths: []path.Path{"other/x.h"}})
