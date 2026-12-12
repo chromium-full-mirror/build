@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
-	"weak"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -30,9 +29,9 @@ type Dir struct {
 	// nodes are the files, then the directories, then the symlinks,
 	// each in Directory order.
 	nodes []dirNode
-	// childDirs lazily caches weak pointers to child cache handles indexed by
-	// subdirectory index, so evicted entries can be collected while hits still
-	// refresh CLOCK recency.
+	// childDirs lazily caches the clockcache.Handles of child
+	// directories, indexed by subdirectory index, so that hits skip the
+	// walkdirCache lookup.
 	childDirs atomic.Pointer[childDirLinks]
 	nfiles    int32
 	ndirs     int32
@@ -111,7 +110,7 @@ func (d *Dir) DirectoryWithHash(i int) (name string, nameHash uint32, dg digest.
 }
 
 type childDirLinks struct {
-	ptrs []atomic.Pointer[weak.Pointer[clockcache.Handle[*Dir]]]
+	ptrs []atomic.Pointer[clockcache.Handle[Dir]]
 }
 
 func (d *Dir) loadChildDir(i int) *Dir {
@@ -122,26 +121,26 @@ func (d *Dir) loadChildDir(i int) *Dir {
 	if links == nil {
 		return nil
 	}
-	wp := links.ptrs[i].Load()
-	if wp == nil {
+	h := links.ptrs[i].Load()
+	if h == nil {
 		return nil
 	}
-	h := wp.Value()
-	if h == nil || !h.Touch() {
-		links.ptrs[i].CompareAndSwap(wp, nil)
+	child, ok := h.Load()
+	if !ok {
+		links.ptrs[i].CompareAndSwap(h, nil)
 		return nil
 	}
-	return h.Value()
+	return child
 }
 
-func (d *Dir) storeChildDir(i int, h *clockcache.Handle[*Dir]) {
+func (d *Dir) storeChildDir(i int, h *clockcache.Handle[Dir]) {
 	if i < 0 || i >= int(d.ndirs) || h == nil || h.Evicted() {
 		return
 	}
 	links := d.childDirs.Load()
 	if links == nil {
 		nl := &childDirLinks{
-			ptrs: make([]atomic.Pointer[weak.Pointer[clockcache.Handle[*Dir]]], d.ndirs),
+			ptrs: make([]atomic.Pointer[clockcache.Handle[Dir]], d.ndirs),
 		}
 		if d.childDirs.CompareAndSwap(nil, nl) {
 			links = nl
@@ -149,11 +148,9 @@ func (d *Dir) storeChildDir(i int, h *clockcache.Handle[*Dir]) {
 			links = d.childDirs.Load()
 		}
 	}
-	if cur := links.ptrs[i].Load(); cur != nil && cur.Value() == h {
-		return
+	if links.ptrs[i].Load() != h {
+		links.ptrs[i].Store(h)
 	}
-	wp := weak.Make(h)
-	links.ptrs[i].Store(&wp)
 }
 
 // Symlink returns the i-th symlink.
@@ -189,12 +186,12 @@ func (d *Dir) String() string {
 }
 
 // Bytes returns an estimate of the heap that d takes, including the lazy
-// childDirs weak-pointer table when d has subdirectories.
+// childDirs link table when d has subdirectories.
 func (d *Dir) Bytes() int64 {
 	n := 64 + int64(cap(d.buf)) + int64(cap(d.nodes))*int64(unsafe.Sizeof(dirNode{}))
 	if d.ndirs > 0 {
-		// childDirLinks header (24) + ptrs slice and boxed weak.Pointer per child (16).
-		n += 24 + int64(d.ndirs)*16
+		// childDirLinks header (24) + ptrs slice (8 bytes per child).
+		n += 24 + int64(d.ndirs)*8
 	}
 	return n
 }

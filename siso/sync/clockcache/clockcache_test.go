@@ -8,9 +8,13 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unsafe"
+	"weak"
 )
 
 // val is a cache value whose estimated size is its size field.
@@ -21,8 +25,8 @@ type val struct {
 
 func valSize(_ string, v *val) int64 { return v.size }
 
-func newCache(maxBytes int64) *Cache[string, *val] {
-	c := &Cache[string, *val]{}
+func newCache(maxBytes int64) *Cache[string, val] {
+	c := &Cache[string, val]{}
 	c.Init(maxBytes, valSize)
 	return c
 }
@@ -52,24 +56,47 @@ func TestResolveBytes(t *testing.T) {
 // count toward the cap.
 func TestZeroSize(t *testing.T) {
 	var c Cache[int, int]
-	c.Init(1000, func(int, int) int64 { return 0 })
+	c.Init(1000, func(int, *int) int64 { return 0 })
 	for i := range 2000 {
-		c.LoadOrStore(i, i)
+		c.LoadOrStore(i, &i)
 	}
 	if st := c.Stats(); st.Entries > 1000 || st.Evictions == 0 {
 		t.Errorf("Stats()=%+v; want Entries <= 1000, Evictions > 0", st)
 	}
 }
 
-// TestUnboundedNilInterface checks that an unbounded cache of interface
-// values can hold nil, like a bounded one.
-func TestUnboundedNilInterface(t *testing.T) {
-	var c Cache[string, any]
+// TestUnboundedNil checks that an unbounded cache can hold nil, like a
+// bounded one.
+func TestUnboundedNil(t *testing.T) {
+	var c Cache[string, val]
 	if got := c.LoadOrStore("k", nil); got != nil {
 		t.Errorf("LoadOrStore(k, nil)=%v; want nil", got)
 	}
 	if got, ok := c.Load("k"); !ok || got != nil {
 		t.Errorf("Load(k)=%v, %t; want nil, true", got, ok)
+	}
+	if _, h, ok := c.LoadHandle("k"); !ok || h == nil {
+		t.Fatalf("LoadHandle(k) handle=%v, %t; want a handle, true", h, ok)
+	} else if got, ok := h.Load(); !ok || got != nil {
+		t.Errorf("handle Load()=%v, %t; want nil, true", got, ok)
+	}
+}
+
+// TestBoundedNil checks that the Handle of a nil value in a bounded cache
+// tells a live entry from an evicted one.
+func TestBoundedNil(t *testing.T) {
+	var c Cache[string, val]
+	c.Init(100, func(string, *val) int64 { return 100 })
+	got, h := c.LoadOrStoreHandle("k", nil)
+	if got != nil || h == nil {
+		t.Fatalf("LoadOrStoreHandle(k, nil)=%v, %v; want nil and a handle", got, h)
+	}
+	if got, ok := h.Load(); !ok || got != nil {
+		t.Errorf("Load()=%v, %t; want nil, true", got, ok)
+	}
+	c.LoadOrStore("other", &val{name: "other"})
+	if got, ok := h.Load(); ok || got != nil {
+		t.Errorf("Load()=%v, %t after eviction; want nil, false", got, ok)
 	}
 }
 
@@ -123,11 +150,14 @@ func TestCLOCK(t *testing.T) {
 	if got := cache.LoadOrStore("big", big); got != big {
 		t.Errorf("LoadOrStore(big)=%v; want %v", got, big)
 	}
+	if got, h := cache.LoadOrStoreHandle("big", big); got != big || h != nil {
+		t.Errorf("LoadOrStoreHandle(big)=%v, %v; want %v, nil", got, h, big)
+	}
 	if _, ok := cache.Load("big"); ok {
 		t.Errorf("Load(big)=_, true; want false")
 	}
-	if st := cache.Stats(); st.Oversized != 1 || st.Evictions != 1 || st.Entries != 2 {
-		t.Errorf("Stats()=%+v; want 1 oversized, 1 eviction, 2 entries", st)
+	if st := cache.Stats(); st.Oversized != 2 || st.Evictions != 1 || st.Entries != 2 {
+		t.Errorf("Stats()=%+v; want 2 oversized, 1 eviction, 2 entries", st)
 	}
 	checkInvariants(t, cache)
 }
@@ -154,7 +184,7 @@ func TestCLOCKAllUsed(t *testing.T) {
 }
 
 func TestUnbounded(t *testing.T) {
-	var cache Cache[string, *val]
+	var cache Cache[string, val]
 	a := &val{name: "a", size: 1 << 40}
 	if got := cache.LoadOrStore("a", a); got != a {
 		t.Fatalf("LoadOrStore(a)=%v; want %v", got, a)
@@ -165,12 +195,19 @@ func TestUnbounded(t *testing.T) {
 	if got, ok := cache.Load("a"); !ok || got != a {
 		t.Errorf("Load(a)=%v, %t; want %v, true", got, ok, a)
 	}
+	got, h, ok := cache.LoadHandle("a")
+	if !ok || got != a || h == nil {
+		t.Fatalf("LoadHandle(a)=%v, %v, %t; want %v, a handle, true", got, h, ok, a)
+	}
+	if got, ok := h.Load(); !ok || got != a || h.Evicted() {
+		t.Errorf("handle Load()=%v, %t, Evicted()=%t; want %v, true, false", got, ok, h.Evicted(), a)
+	}
 	if st := cache.Stats(); st != (Stats{}) {
 		t.Errorf("Stats()=%+v; want zero", st)
 	}
 }
 
-func checkInvariants(t *testing.T, c *Cache[string, *val]) {
+func checkInvariants(t *testing.T, c *Cache[string, val]) {
 	t.Helper()
 	if c.capBytes == 0 {
 		return
@@ -179,7 +216,7 @@ func checkInvariants(t *testing.T, c *Cache[string, *val]) {
 	var n int
 	var sum int64
 	if c.hand != nil {
-		seen := make(map[*entry[string, *val]]bool)
+		seen := make(map[*entry[string, val]]bool)
 		for e := c.hand; ; {
 			if seen[e] {
 				t.Errorf("cycle before the hand at step %d", n)
@@ -387,10 +424,10 @@ func BenchmarkLoadParallel(b *testing.B) {
 func TestFilled(t *testing.T) {
 	const valBytes = 1024
 	var c Cache[int, int]
-	c.Init(minBytes, func(int, int) int64 { return valBytes })
+	c.Init(minBytes, func(int, *int) int64 { return valBytes })
 	const n = 100000
 	for i := range n {
-		c.LoadOrStore(i, i)
+		c.LoadOrStore(i, &i)
 	}
 	st := c.Stats()
 	if st.Bytes > st.CapBytes || st.Bytes < st.CapBytes-valBytes {
@@ -399,4 +436,96 @@ func TestFilled(t *testing.T) {
 	if want := int64(n - st.Entries); st.Evictions != want {
 		t.Errorf("Evictions=%d; want %d (inserts - Entries)", st.Evictions, want)
 	}
+}
+
+// TestEvictedHandle checks that a Handle kept after its entry was evicted
+// has no value and keeps neither the value nor the key alive.
+func TestEvictedHandle(t *testing.T) {
+	const key = "evicted-handle-key"
+	cache := newCache(100)
+	var h *Handle[val]
+	var wv weak.Pointer[val]
+	var wk weak.Pointer[byte]
+	func() {
+		// Heap-allocated key and value, larger than tiny allocations.
+		k := strings.Clone(key)
+		v := &val{name: "a", size: 100}
+		_, h = cache.LoadOrStoreHandle(k, v)
+		wk = weak.Make(unsafe.StringData(k))
+		wv = weak.Make(v)
+	}()
+	if got, ok := h.Load(); !ok || got == nil || got != wv.Value() {
+		t.Fatalf("Load()=%p, %t; want %p, true", got, ok, wv.Value())
+	}
+	// Storing b evicts the entry, even though Load marked it used.
+	cache.LoadOrStore("b", &val{name: "b", size: 100})
+	if !h.Evicted() {
+		t.Fatal("Evicted()=false after eviction; want true")
+	}
+	if got, ok := h.Load(); ok || got != nil {
+		t.Errorf("Load()=%v, %t after eviction; want nil, false", got, ok)
+	}
+	if got, h2, ok := cache.LoadHandle(key); ok || got != nil || h2 != nil {
+		t.Errorf("LoadHandle(%q)=%v, %v, %t after eviction; want nil, nil, false", key, got, h2, ok)
+	}
+	for range 10 {
+		runtime.GC()
+		if wv.Value() == nil && wk.Value() == nil {
+			break
+		}
+	}
+	if wv.Value() != nil {
+		t.Error("evicted value is still reachable from its Handle")
+	}
+	if wk.Value() != nil {
+		t.Error("evicted key is still reachable from its Handle")
+	}
+	runtime.KeepAlive(h)
+}
+
+// TestConcurrentHandleEviction checks that Handle.Load races safely with
+// eviction: it returns the stored value while the entry is live, and nil
+// after eviction.
+func TestConcurrentHandleEviction(t *testing.T) {
+	const (
+		nKeys = 64
+		size  = 100
+	)
+	cache := newCache(8 * size)
+	vals := make([]*val, nKeys)
+	for i := range vals {
+		vals[i] = &val{name: fmt.Sprintf("key-%d", i), size: size}
+	}
+	handles := make([]atomic.Pointer[Handle[val]], nKeys)
+	var done atomic.Bool
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Go(func() {
+			rng := rand.New(rand.NewPCG(uint64(w), 1))
+			for !done.Load() {
+				i := rng.IntN(nKeys)
+				h := handles[i].Load()
+				if h == nil {
+					continue
+				}
+				v, ok := h.Load()
+				if ok && v != vals[i] || !ok && v != nil {
+					t.Errorf("key %d: Load()=%p, %t; want %p, true or nil, false", i, v, ok, vals[i])
+					return
+				}
+			}
+		})
+	}
+	for step := range 20000 {
+		i := step % nKeys
+		if _, h := cache.LoadOrStoreHandle(vals[i].name, vals[i]); h != nil {
+			handles[i].Store(h)
+		}
+	}
+	done.Store(true)
+	wg.Wait()
+	if st := cache.Stats(); st.Evictions == 0 {
+		t.Errorf("Stats()=%+v; want evictions", st)
+	}
+	checkInvariants(t, cache)
 }

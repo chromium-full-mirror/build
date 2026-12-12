@@ -360,7 +360,7 @@ func TestDirHashesAndChildDirLinks(t *testing.T) {
 	if got := parent.loadChildDir(0); got != nil {
 		t.Fatalf("initial loadChildDir(0) = %p; want nil", got)
 	}
-	var cache clockcache.Cache[string, *Dir]
+	var cache clockcache.Cache[string, Dir]
 	cache.Init(1, func(string, *Dir) int64 { return 1 })
 	child := NewDir(&rpb.Directory{})
 	_, h := cache.LoadOrStoreHandle("sub", child)
@@ -368,13 +368,18 @@ func TestDirHashesAndChildDirLinks(t *testing.T) {
 	if got := parent.loadChildDir(0); got != child {
 		t.Fatalf("loadChildDir(0) = %p; want %p", got, child)
 	}
-	// Evicting the child handle from the cache clears the weak link on load.
+	// Evicting the child from the cache clears the link on load.
 	cache.LoadOrStore("other", NewDir(&rpb.Directory{}))
 	if got := parent.loadChildDir(0); got != nil {
 		t.Fatalf("loadChildDir(0) after eviction = %p; want nil", got)
 	}
 	if links := parent.childDirs.Load(); links.ptrs[0].Load() != nil {
 		t.Fatal("evicted child link slot was not cleared")
+	}
+	// An evicted handle is not linked again.
+	parent.storeChildDir(0, h)
+	if links := parent.childDirs.Load(); links.ptrs[0].Load() != nil {
+		t.Error("storeChildDir linked an evicted handle")
 	}
 }
 

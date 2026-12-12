@@ -29,15 +29,16 @@ func ResolveBytes(optBytes, memLimit, divisor int64) int64 {
 	return max(memLimit/divisor, minBytes)
 }
 
-// Cache maps keys to values. Values are shared and must not be modified.
-// The zero value is unbounded; Init bounds it with CLOCK eviction.
+// Cache maps keys to *V values. Values are shared and must not be
+// modified. The zero value is unbounded; Init bounds it with CLOCK
+// eviction.
 type Cache[K comparable, V any] struct {
 	// entries maps K to *Handle[V] if unbounded, or to *entry[K, V] if bounded.
 	// In bounded mode, mu serializes Stores and Deletes, while Loads
 	// are lock-free.
 	entries  sync.Map
 	capBytes int64
-	size     func(K, V) int64
+	size     func(K, *V) int64
 
 	mu        sync.Mutex   // guards the fields below and Stores/Deletes of entries
 	hand      *entry[K, V] // CLOCK hand in a circular doubly-linked ring
@@ -47,32 +48,32 @@ type Cache[K comparable, V any] struct {
 	oversized atomic.Int64
 }
 
-// Handle refers to an entry stored in a Cache. Callers may hold a weak.Pointer
-// to a Handle so evicted entries can be reclaimed by GC while hits through the
-// weak pointer still refresh CLOCK's used bit without a map lookup.
+// Handle refers to an entry stored in a Cache. Callers may keep a Handle
+// to load the entry's value without a map lookup. Eviction clears the
+// value and the key, so a kept Handle retains only its small entry, not
+// the evicted value. Eviction marks the entry evicted before it clears the
+// value, so Load never reports a cleared value as live.
 type Handle[V any] struct {
-	val     V
+	val     atomic.Pointer[V]
 	used    atomic.Bool
 	evicted atomic.Bool
 }
 
-// Value returns the cached value.
-func (h *Handle[V]) Value() V { return h.val }
-
-// Evicted reports whether the entry has been evicted from its Cache.
-func (h *Handle[V]) Evicted() bool { return h.evicted.Load() }
-
-// Touch marks the entry as recently used if it has not been evicted, reporting
-// whether it is still live in the cache.
-func (h *Handle[V]) Touch() bool {
+// Load returns the value and marks the entry as recently used. It returns
+// nil, false once the entry has been evicted.
+func (h *Handle[V]) Load() (*V, bool) {
+	v := h.val.Load()
 	if h.evicted.Load() {
-		return false
+		return nil, false
 	}
 	if !h.used.Load() {
 		h.used.Store(true)
 	}
-	return true
+	return v, true
 }
+
+// Evicted reports whether the entry has been evicted from its Cache.
+func (h *Handle[V]) Evicted() bool { return h.evicted.Load() }
 
 type entry[K comparable, V any] struct {
 	Handle[V]
@@ -85,7 +86,7 @@ type entry[K comparable, V any] struct {
 // Init bounds the cache to maxBytes, as estimated by size for each entry.
 // It must be called before the cache is used. If maxBytes <= 0, the cache
 // stays unbounded.
-func (c *Cache[K, V]) Init(maxBytes int64, size func(K, V) int64) {
+func (c *Cache[K, V]) Init(maxBytes int64, size func(K, *V) int64) {
 	if maxBytes <= 0 {
 		return
 	}
@@ -97,51 +98,51 @@ func (c *Cache[K, V]) Init(maxBytes int64, size func(K, V) int64) {
 }
 
 // Load returns the value for k, if present.
-func (c *Cache[K, V]) Load(k K) (V, bool) {
+func (c *Cache[K, V]) Load(k K) (*V, bool) {
 	val, _, ok := c.LoadHandle(k)
 	return val, ok
 }
 
-// LoadHandle returns the value and cache handle for k, if present. The handle
-// is nil if the entry was evicted concurrently during the load.
-func (c *Cache[K, V]) LoadHandle(k K) (V, *Handle[V], bool) {
+// LoadHandle returns the value and cache handle for k, if present. An
+// entry evicted concurrently during the load is reported as absent.
+func (c *Cache[K, V]) LoadHandle(k K) (*V, *Handle[V], bool) {
 	v, ok := c.entries.Load(k)
 	if !ok {
-		var zero V
-		return zero, nil, false
+		return nil, nil, false
 	}
 	if c.capBytes == 0 {
 		h := v.(*Handle[V])
-		return h.val, h, true
+		return h.val.Load(), h, true
 	}
 	h := &v.(*entry[K, V]).Handle
-	if !h.Touch() {
-		return h.val, nil, true
+	val, ok := h.Load()
+	if !ok {
+		return nil, nil, false
 	}
-	return h.val, h, true
+	return val, h, true
 }
 
 // LoadOrStore returns the value for k if present. Otherwise it stores and
 // returns v, evicting cold entries if needed. In a bounded cache, a value
 // larger than the cap is returned without being stored.
-func (c *Cache[K, V]) LoadOrStore(k K, v V) V {
+func (c *Cache[K, V]) LoadOrStore(k K, v *V) *V {
 	val, _ := c.LoadOrStoreHandle(k, v)
 	return val
 }
 
 // LoadOrStoreHandle is like LoadOrStore and also returns the entry's Handle,
-// or nil if v exceeded the cache cap and was not stored (or if an existing
-// entry was evicted concurrently).
-func (c *Cache[K, V]) LoadOrStoreHandle(k K, v V) (V, *Handle[V]) {
+// or nil if v exceeded the cache cap and was not stored.
+func (c *Cache[K, V]) LoadOrStoreHandle(k K, v *V) (*V, *Handle[V]) {
 	if val, h, ok := c.LoadHandle(k); ok {
 		return val, h
 	}
 	if c.capBytes == 0 {
-		h := &Handle[V]{val: v}
+		h := &Handle[V]{}
+		h.val.Store(v)
 		h.used.Store(true)
 		got, _ := c.entries.LoadOrStore(k, h)
 		gh := got.(*Handle[V])
-		return gh.val, gh
+		return gh.val.Load(), gh
 	}
 	// at least 1, so that each entry counts toward the cap.
 	sz := max(c.size(k, v), 1)
@@ -154,7 +155,8 @@ func (c *Cache[K, V]) LoadOrStoreHandle(k K, v V) (V, *Handle[V]) {
 	if val, h, ok := c.LoadHandle(k); ok {
 		return val, h
 	}
-	e := &entry[K, V]{val: v, key: k, bytes: sz}
+	e := &entry[K, V]{key: k, bytes: sz}
+	e.val.Store(v)
 	c.evictLocked(c.capBytes - sz)
 	c.insertLocked(e)
 	return v, &e.Handle
@@ -201,7 +203,11 @@ func (c *Cache[K, V]) evictLocked(targetBytes int64) {
 			continue
 		}
 		c.entries.Delete(e.key)
+		// See Handle for the order of these stores.
 		e.evicted.Store(true)
+		e.val.Store(nil)
+		var zero K
+		e.key = zero
 		c.bytes -= e.bytes
 		c.count--
 		c.evictions.Add(1)

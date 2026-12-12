@@ -29,7 +29,7 @@ func (c *Client) loadWalkdir(ctx context.Context, d digest.Digest) (*Dir, bool) 
 	return dir, ok
 }
 
-func (c *Client) loadWalkdirHandle(ctx context.Context, d digest.Digest) (*Dir, *clockcache.Handle[*Dir], bool) {
+func (c *Client) loadWalkdirHandle(ctx context.Context, d digest.Digest) (*Dir, *clockcache.Handle[Dir], bool) {
 	dir, h, ok := c.walkdirCache.LoadHandle(d)
 	if ok {
 		return dir, h, true
@@ -54,7 +54,7 @@ func (c *Client) loadWalkdirHandle(ctx context.Context, d digest.Digest) (*Dir, 
 
 // storeWalkdirHandle stores dir, whose wire bytes are raw, as directory d in
 // walkdirCache and LocalCache, and returns the cached directory and handle.
-func (c *Client) storeWalkdirHandle(ctx context.Context, d digest.Digest, dir *Dir, raw []byte) (*Dir, *clockcache.Handle[*Dir]) {
+func (c *Client) storeWalkdirHandle(ctx context.Context, d digest.Digest, dir *Dir, raw []byte) (*Dir, *clockcache.Handle[Dir]) {
 	dir, h := c.walkdirCache.LoadOrStoreHandle(d, dir)
 	if c.opt.LocalCache != nil {
 		_ = c.opt.LocalCache.SetContent(ctx, d, d.String(), raw)

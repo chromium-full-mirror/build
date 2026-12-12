@@ -37,8 +37,8 @@ import (
 // state for each child directory. If visit returns a non-nil error, WalkTree
 // stops and returns that error.
 //
-// Cached subtrees are traversed directly via weak cache-handle pointers
-// without allocating path strings, wait maps, or issuing CAS RPCs. When the
+// Cached subtrees are traversed directly via cached child links without
+// allocating path strings, wait maps, or issuing CAS RPCs. When the
 // root or any child directory is missing from walkdirCache, WalkTree fetches
 // only the missing subtrees from CAS while resolving cached subtrees inline.
 func WalkTree[S any](ctx context.Context, c *Client, d digest.Digest, rootState S, visit func(state S, dd digest.Digest, dir *Dir, childStates []S) error) error {
@@ -159,7 +159,7 @@ type walkWaitItem[S any] struct {
 
 type cachedDir struct {
 	dir    *Dir
-	handle *clockcache.Handle[*Dir]
+	handle *clockcache.Handle[Dir]
 }
 
 // visitError shields an error returned by WalkTree's visit callback from
@@ -238,7 +238,7 @@ func walkTreeStream[S any](
 				return fmt.Errorf("directory loop %s", sd)
 			}
 			childDir := dir.loadChildDir(i)
-			var childHandle *clockcache.Handle[*Dir]
+			var childHandle *clockcache.Handle[Dir]
 			if childDir == nil {
 				if cd, ok := known[sd]; ok {
 					childDir, childHandle = cd.dir, cd.handle

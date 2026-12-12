@@ -91,7 +91,7 @@ func TestWalkTree(t *testing.T) {
 				"subdir2/subdir2.1/file1",
 				"subdir2/subdir2.2/file1")
 
-			for _, pass := range []string{"cold", "warm", "warm_weak"} {
+			for _, pass := range []string{"cold", "warm", "warm_linked"} {
 				before := spy.reads.Load()
 				got, err := walkTreeSummary(ctx, cl, d)
 				if err != nil {
