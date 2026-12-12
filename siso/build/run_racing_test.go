@@ -140,6 +140,7 @@ func TestRemoteClaimFallbackIfAllowed(t *testing.T) {
 		maxFallbackAllowed int64
 		initialFallbacks   int64
 		cmdStdout          string
+		ctxExpired         bool
 		wantOk             bool
 		checkErr           func(*testing.T, error)
 	}{
@@ -162,6 +163,18 @@ func TestRemoteClaimFallbackIfAllowed(t *testing.T) {
 			checkErr: func(t *testing.T, err error) {
 				if err != nil {
 					t.Errorf("unexpected error: %v", err)
+				}
+			},
+		},
+		{
+			name:               "DeadlineExceeded_ContextExpired",
+			err:                context.DeadlineExceeded,
+			maxFallbackAllowed: 10,
+			ctxExpired:         true,
+			wantOk:             false,
+			checkErr: func(t *testing.T, err error) {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("got %v, expected context.DeadlineExceeded", err)
 				}
 			},
 		},
@@ -272,6 +285,11 @@ func TestRemoteClaimFallbackIfAllowed(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
+			if tt.ctxExpired {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+			}
 			b := &Builder{
 				maxFallbackAllowed: tt.maxFallbackAllowed,
 			}

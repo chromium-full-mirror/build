@@ -53,7 +53,7 @@ func (b *Builder) remoteClaimFallbackIfAllowed(ctx context.Context, step *Step, 
 		clog.Errorf(ctx, "%s: remote-exec %s failed, fallback to local: %q siso_config=%q, gn_target=%q: %v", category, step.cmd.ActionDigest(), output, step.def.RuleName(), step.def.Binding("gn_target"), err)
 		fallbackReported = true
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 		return false, err
 	}
 	if errors.Is(err, reapi.ErrBadPlatformContainerImage) {
@@ -213,6 +213,9 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 				clog.Infof(ctx, "cmd cache miss: %v", err)
 			}
 		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		if b.allowFastLocal(step) {
 			if ctx, done, err := b.fastLocalSema.TryAcquire(ctx); err == nil {
 				var err error
@@ -263,6 +266,9 @@ func (b *Builder) runRemoteStep(ctx context.Context, step *Step, cacheCheck bool
 			return nil
 		}
 		clog.Infof(ctx, "cmd cache miss: %v", err)
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
 	}
 	if !b.reExecEnable {
 		return errRemoteExecDisabled

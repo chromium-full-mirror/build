@@ -45,7 +45,11 @@ type twoPhaseCaching interface {
 	Add(ctx context.Context, lookupKey string, step *Step) error
 }
 
-func (b *Builder) twoPhaseCachingLookup(ctx context.Context, step *Step) (bool, error) {
+// twoPhaseCachingLookup looks up step in the two phase cache. ok
+// reports whether the caller should return err instead of running
+// step: on a hit (err == nil), when the two phase cache is unsupported,
+// or when ctx is done.
+func (b *Builder) twoPhaseCachingLookup(ctx context.Context, step *Step) (ok bool, err error) {
 	ctx, span := trace.NewSpan(ctx, "twophasecaching-lookup")
 	defer span.Close(nil)
 	step.setPhase(stepCacheCheck)
@@ -53,7 +57,7 @@ func (b *Builder) twoPhaseCachingLookup(ctx context.Context, step *Step) (bool, 
 	// TODO: canonicalize dir in matchInputRoot.
 	step.cmd.CanonicalizeDir = false
 
-	err := b.twoPhaseCachingSema.Do(ctx, func(ctx context.Context) error {
+	err = b.twoPhaseCachingSema.Do(ctx, func(ctx context.Context) error {
 		lookupKey, err := b.twoPhaseCaching.ComputeLookupKey(ctx, step)
 		if err != nil {
 			return err
@@ -63,6 +67,9 @@ func (b *Builder) twoPhaseCachingLookup(ctx context.Context, step *Step) (bool, 
 	})
 	if err == nil {
 		return true, nil
+	}
+	if ctx.Err() != nil {
+		return true, context.Cause(ctx)
 	}
 	switch status.Code(err) {
 	case codes.PermissionDenied, codes.Unimplemented:

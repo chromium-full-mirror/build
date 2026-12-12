@@ -50,6 +50,9 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 	}
 	preprocErr := preprocCmd(ctx, b, step)
 	if preprocErr != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		// Can't determine inputs for remote - just run locally.
 		clog.Infof(ctx, "racing: preproc failed, local only: %v", preprocErr)
 		return b.execLocal(ctx, step)
@@ -63,6 +66,9 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 			return nil
 		}
 		clog.Infof(ctx, "racing: cache miss: %v", err)
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
 	}
 
 	if !b.reExecEnable {

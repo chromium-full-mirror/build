@@ -30,6 +30,11 @@ import (
 )
 
 func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
+	// The step can't run once ctx is done (e.g. during a cache lookup
+	// or preprocCmd), so don't expand and flush its inputs.
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	ctx, span := trace.NewSpan(ctx, "exec-local")
 	defer span.Close(nil)
 	if b.allowTwoPhaseCaching(step) {
