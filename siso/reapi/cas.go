@@ -364,8 +364,8 @@ func (c *Client) Get(ctx context.Context, d digest.Digest, name string) ([]byte,
 }
 
 // GetReader returns an io.ReadCloser to stream the blob content from CAS.
-// For small blobs, it fetches the content using BatchReadBlobs and wraps it in a reader.
-// For large blobs, it returns the streaming decoder directly from the ByteStream API.
+// It always uses the ByteStream API on the data connections regardless of
+// blob size, keeping downloads off the connections used for cache lookups.
 // The caller must close the returned reader.
 func (c *Client) GetReader(ctx context.Context, d digest.Digest, name string) (io.ReadCloser, error) {
 	if c == nil {
@@ -373,13 +373,6 @@ func (c *Client) GetReader(ctx context.Context, d digest.Digest, name string) (i
 	}
 	if d.SizeBytes == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
-	}
-	if d.SizeBytes < c.opt.ByteStreamReadThreshold {
-		buf, err := c.getWithBatchReadBlobs(ctx, d, name)
-		if err != nil {
-			return nil, err
-		}
-		return io.NopCloser(bytes.NewReader(buf)), nil
 	}
 	src := digestSource{
 		c:     c,

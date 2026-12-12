@@ -97,8 +97,9 @@ type Option struct {
 	// compressor for BatchUpdateBlobs API.
 	compressorForBatchUpdateBlobs rpb.Compressor_Value
 
-	// Threshold that decides whether to use ByteStream API (compression-aware)
-	// instead of BatchReadBlobs if blob size is bigger than this.
+	// Threshold that decides whether Get uses ByteStream API
+	// (compression-aware) instead of BatchReadBlobs if blob size is
+	// bigger than this. GetReader always uses ByteStream API.
 	ByteStreamReadThreshold int64
 
 	// Threshold that decides whether to use Chunked Blobs.
@@ -236,7 +237,7 @@ func (o *Option) RegisterFlags(fs *flag.FlagSet, envs map[string]string) {
 
 	fs.Int64Var(&o.BatchCompressedBlob, o.Prefix+"_batch_compress_blob", 0, "use compressed blobs in BatchUpdateBlobs if server supports it and size is bigger than this. specify 0 to disable."+purpose)
 
-	fs.Int64Var(&o.ByteStreamReadThreshold, o.Prefix+"_byte_stream_read_threshold", 1024*1024, "if blob size >= threshold, use ByteStream API (compression-aware)"+purpose)
+	fs.Int64Var(&o.ByteStreamReadThreshold, o.Prefix+"_byte_stream_read_threshold", 1024*1024, "read a blob into memory with the ByteStream API if its size >= threshold, and with BatchReadBlobs below it. downloads to files always use the ByteStream API."+purpose)
 
 	fs.Int64Var(&o.ChunkedBlobsThreshold, o.Prefix+"_chunked_blobs_threshold", 0, "If blob size >= threshold, try to use chunked blob)"+purpose)
 
