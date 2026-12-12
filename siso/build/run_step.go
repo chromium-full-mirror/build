@@ -120,6 +120,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 		// unref for GC to reclaim memory.
 		step.cmd = nil
 		step.droppedUnreachableGenerated = nil
+		step.groupedInputs = nil
 	}(span)
 
 	stepManifest := b.newStepManifest(ctx, step.def)

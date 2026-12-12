@@ -92,7 +92,8 @@ type inputGroupsStepDef interface {
 }
 
 // disableInputGroups (SISO_DISABLE_INPUT_GROUPS) turns off input groups
-// for the two-phase cache lookup key.
+// for the two-phase cache lookup keys and the action digests (see
+// disableActionInputGroups).
 var disableInputGroups = os.Getenv("SISO_DISABLE_INPUT_GROUPS") != ""
 
 func cloneForLookupKey(cmd *execute.Cmd) *execute.Cmd {
@@ -105,7 +106,10 @@ func cloneForLookupKey(cmd *execute.Cmd) *execute.Cmd {
 // lookupKeyWithGroups returns the lookup key of step computed with pcmd's
 // input groups. If gc.ShouldVerifyKey says so, it also computes the key
 // from ExpandedTriggerInputs; on a mismatch it reports it, which turns
-// input groups off, and returns that key.
+// input groups off, and returns that key. If input groups are off after
+// pcmd.Digest, e.g. because a mismatch of another step turned them off
+// while it ran, it returns the key from ExpandedTriggerInputs, since
+// the mismatch may be in the grouped expansion.
 func lookupKeyWithGroups(ctx context.Context, gc *execute.InputGroupCache, step *Step, pcmd *execute.Cmd) (string, error) {
 	d, err := pcmd.Digest(ctx, nil)
 	if err != nil {
@@ -115,8 +119,9 @@ func lookupKeyWithGroups(ctx context.Context, gc *execute.InputGroupCache, step 
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	broken := gc.Broken()
 	splice := pcmd.GroupSplice()
-	if !gc.ShouldVerifyKey(splice) {
+	if !broken && !gc.ShouldVerifyKey(splice) {
 		return d.String(), nil
 	}
 	fcmd := cloneForLookupKey(step.cmd)
@@ -127,6 +132,9 @@ func lookupKeyWithGroups(ctx context.Context, gc *execute.InputGroupCache, step 
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if broken {
+		return fd.String(), nil
 	}
 	if d != fd {
 		gc.ReportMismatch(ctx, step.String(), pcmd.InputGroups, d.String(), fd.String())

@@ -245,6 +245,11 @@ type Step struct {
 	// leads to them. Used only to annotate remote compile failures and
 	// cleared when the step finishes.
 	droppedUnreachableGenerated []sisopath.Path
+
+	// groupedInputs are the inputs of the step prepared with input
+	// groups for its remote cache lookup, if not nil. Then cmd.Inputs
+	// are not expanded yet. See prepareInputGroups.
+	groupedInputs *groupedInputs
 }
 
 // Clone creates a shallow clone of the step with a cloned Cmd
@@ -267,6 +272,7 @@ func (s *Step) Clone() *Step {
 		depsExpanded:     s.depsExpanded,
 		matchedInputs:    s.matchedInputs,
 		hasMatchedInputs: s.hasMatchedInputs,
+		groupedInputs:    s.groupedInputs,
 	}
 }
 
@@ -274,12 +280,22 @@ func (s *Step) Clone() *Step {
 func (s *Step) IDNum() int { return s.idnum }
 
 // numInputs returns the step's input count, using matchedInputs when two-phase
-// caching verified the input root without materializing step.cmd.Inputs.
+// caching verified the input root without materializing step.cmd.Inputs, or
+// counting the group paths (also those that are own inputs or don't exist)
+// when the inputs are prepared with groups and not expanded yet.
 func (s *Step) numInputs() int {
 	if s.hasMatchedInputs {
 		return s.matchedInputs
 	}
-	return len(s.cmd.Inputs)
+	gi := s.groupedInputs
+	if gi == nil || s.depsExpanded {
+		return len(s.cmd.Inputs)
+	}
+	n := len(gi.own)
+	for _, g := range gi.groups {
+		n += len(g.Paths)
+	}
+	return n
 }
 
 // Metrics is the collection of metrics for the step.

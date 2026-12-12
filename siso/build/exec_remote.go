@@ -29,6 +29,11 @@ import (
 func (b *Builder) execRemoteExecute(ctx context.Context, step *Step) error {
 	ctx, span := trace.NewSpan(ctx, "exec-remote-execute")
 	defer span.Close(nil)
+	if step.groupedInputs != nil {
+		// The remote execution uploads the input tree of the flat
+		// inputs.
+		ensureExpanded(ctx, b, step)
+	}
 	noFallback := !b.localFallbackEnabled(step)
 	var timeout time.Duration
 	if noFallback {
@@ -195,9 +200,20 @@ func (b *Builder) execRemote(ctx context.Context, step *Step) error {
 	return b.outputs(ctx, step)
 }
 
-func (b *Builder) execRemoteCache(ctx context.Context, step *Step) error {
+func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error) {
 	ctx, span := trace.NewSpan(ctx, spanExecRemoteCache)
 	defer span.Close(nil)
+	defer func() {
+		if retErr != nil && step.groupedInputs != nil && ctx.Err() == nil {
+			// The caller runs the step then (or clones it to race
+			// it), which needs the flat inputs. Steps without
+			// groups may not be preprocessed yet (two-phase cache),
+			// so they are not expanded here. Neither is a step
+			// whose ctx is canceled, which can't run; the paths
+			// that run steps expand them.
+			ensureExpanded(ctx, b, step)
+		}
+	}()
 	var runSpan *trace.Span
 	var start time.Time
 	err := b.cacheSema.Do(ctx, func(ctx context.Context) error {
@@ -205,6 +221,9 @@ func (b *Builder) execRemoteCache(ctx context.Context, step *Step) error {
 		b.actionStartedSilent(step)
 		ctx, runSpan = trace.NewSpan(ctx, spanExecRemoteCacheCheck)
 		defer runSpan.Close(nil)
+		if err := b.actionDigestWithInputGroups(ctx, step); err != nil {
+			return err
+		}
 		err := b.cache.GetActionResult(ctx, step.cmd)
 		if err != nil {
 			return err

@@ -18,6 +18,8 @@ import (
 
 	log "github.com/golang/glog"
 
+	"go.chromium.org/build/hashigo/digest"
+
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
@@ -113,9 +115,17 @@ func depsExpandInputs(ctx context.Context, b *Builder, step *Step) {
 	default:
 		expanded = step.def.ExpandedInputs(ctx)
 	}
-	inputs := make([]path.Path, 0, oldlen+len(expanded))
+	inputs := mergeExpandedInputs(ctx, b, step.cmd.Inputs, expanded)
+	clog.Infof(ctx, "deps expands %d -> %d", oldlen, len(inputs))
+	step.cmd.Inputs = inputs
+}
+
+// mergeExpandedInputs returns cmdInputs and expanded without duplicates,
+// labels and paths that don't exist.
+func mergeExpandedInputs(ctx context.Context, b *Builder, cmdInputs, expanded []path.Path) []path.Path {
+	inputs := make([]path.Path, 0, len(cmdInputs)+len(expanded))
 	seen := make(map[path.Path]bool)
-	for _, in := range step.cmd.Inputs {
+	for _, in := range cmdInputs {
 		if seen[in] {
 			continue
 		}
@@ -149,8 +159,7 @@ func depsExpandInputs(ctx context.Context, b *Builder, step *Step) {
 		}
 		inputs = append(inputs, in)
 	}
-	clog.Infof(ctx, "deps expands %d -> %d", len(step.cmd.Inputs), len(inputs))
-	step.cmd.Inputs = inputs
+	return inputs
 }
 
 // scanReachable scans for req and, when the
@@ -209,11 +218,22 @@ func scanReachable(ctx context.Context, b *Builder, step *Step, workspaceRoot st
 // after a scandeps error. execLocal calls it after its two phase cache
 // lookup, so a two phase cache hit, which replaces the inputs with the
 // matched action's input root, never expands them.
+//
+// If the step's inputs were prepared with input groups
+// (prepareInputGroups), it drops them and the action digest computed
+// with them, and expands step.cmd.Inputs like any other step.
 func ensureExpanded(ctx context.Context, b *Builder, step *Step) {
 	if step.depsExpanded {
 		return
 	}
 	step.depsExpanded = true
+	if step.groupedInputs != nil {
+		step.groupedInputs = nil
+		step.cmd.SetActionDigest(digest.Digest{})
+		if b.inputGroups != nil {
+			b.inputGroups.CountActionExpanded()
+		}
+	}
 	depsExpandInputs(ctx, b, step)
 	dedupInputs(ctx, step.cmd)
 }

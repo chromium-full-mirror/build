@@ -68,6 +68,9 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 		clog.Infof(ctx, "racing: cache miss: %v", err)
 	}
 	if ctx.Err() != nil {
+		// The step can't run, and execRemoteCache leaves the inputs
+		// of a step with input groups unexpanded then, so don't
+		// clone it to race it.
 		return context.Cause(ctx)
 	}
 

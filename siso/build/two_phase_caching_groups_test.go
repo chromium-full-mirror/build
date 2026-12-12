@@ -43,10 +43,13 @@ func (d groupStepDef) ExpandedTriggerInputGroups(context.Context) ([]path.Path, 
 // (here an expansion that drops a path) returns the flat key and turns
 // input groups off for the rest of the build.
 func TestComputeLookupKeyVerifiesInputGroups(t *testing.T) {
-	if os.Getenv("SISO_VERIFY_INPUT_GROUPS") != "" {
-		t.Skip("SISO_VERIFY_INPUT_GROUPS verifies every key")
-	}
 	SetExperimentForTest("expand-phony-trigger-inputs")
+	skipIfVerifyAll := func(t *testing.T) {
+		t.Helper()
+		if os.Getenv("SISO_VERIFY_INPUT_GROUPS") != "" {
+			t.Skip("SISO_VERIFY_INPUT_GROUPS verifies every key")
+		}
+	}
 	t.Cleanup(func() { SetExperimentForTest("") })
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -102,6 +105,7 @@ func TestComputeLookupKeyVerifiesInputGroups(t *testing.T) {
 	}
 
 	t.Run("equal", func(t *testing.T) {
+		skipIfVerifyAll(t)
 		rt, gc := newRT("")
 		own := []path.Path{"src/a.cc", "src/b.h"}
 		def := groupStepDef{own: own, groups: []execute.InputGroup{group}, flat: append(append([]path.Path{}, own...), toolchain...)}
@@ -128,6 +132,7 @@ func TestComputeLookupKeyVerifiesInputGroups(t *testing.T) {
 	})
 
 	t.Run("fallbacks_dont_use_first_verifications", func(t *testing.T) {
+		skipIfVerifyAll(t)
 		rt, gc := newRT("")
 		// An own input in the group dir that is not a member makes the
 		// digest fall back to the flat computation.
@@ -217,6 +222,26 @@ func TestComputeLookupKeyVerifiesInputGroups(t *testing.T) {
 		}
 		if st := ogc.Stats(); st.Spliced != 1 || ogc.Broken() {
 			t.Errorf("other builder: spliced %d, broken %t; want 1, false", st.Spliced, ogc.Broken())
+		}
+	})
+
+	t.Run("broken_after_entry_check", func(t *testing.T) {
+		// ComputeLookupKey checked gc.Broken, then a mismatch of
+		// another step turned input groups off, here in the grouped
+		// expansion that misses src/b.h.
+		gc := execute.NewInputGroupCache("")
+		flat := append([]path.Path{"src/a.cc", "src/b.h"}, toolchain...)
+		def := groupStepDef{own: []path.Path{"src/a.cc"}, groups: []execute.InputGroup{group}, flat: flat}
+		step := newStep(def)
+		pcmd := cloneForLookupKey(step.cmd)
+		pcmd.Inputs, pcmd.InputGroups, pcmd.InputGroupCache = def.own, def.groups, gc
+		gc.ReportMismatch(ctx, "other", nil, "a", "b")
+		got, err := lookupKeyWithGroups(ctx, gc, step, pcmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := flatKey(flat); got != want {
+			t.Errorf("key %s; want flat %s", got, want)
 		}
 	})
 }

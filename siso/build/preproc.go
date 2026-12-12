@@ -23,7 +23,9 @@ func preprocCmd(ctx context.Context, b *Builder, step *Step) error {
 	case "gcc", "msvc":
 		// depsCmd replaces the inputs; see ensureExpanded.
 	default:
-		ensureExpanded(ctx, b, step)
+		if !b.prepareInputGroups(ctx, step) {
+			ensureExpanded(ctx, b, step)
+		}
 	}
 	step.setPhase(stepPreproc)
 	err := b.preprocSema.Do(ctx, step.weight, func(ctx context.Context) error {

@@ -278,7 +278,8 @@ type Builder struct {
 	twoPhaseCaching     twoPhaseCaching
 
 	// inputGroups holds the input group subtrees of the two-phase
-	// cache lookup keys. nil if input groups are off.
+	// cache lookup keys and the action digests. nil if input groups
+	// are off.
 	inputGroups *execute.InputGroupCache
 
 	explainWriter        io.Writer
@@ -596,10 +597,11 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 				actionCacheMap: b.reapiclient.ActionCacheMap(),
 			}
 			b.twoPhaseCaching = rt
-			if !disableInputGroups {
-				b.inputGroups = execute.NewInputGroupCache(b.buildOutDir(ctx))
-			}
 		}
+	}
+	if b.reapiclient != nil && !disableInputGroups {
+		// for the two-phase cache lookup keys and the action digests.
+		b.inputGroups = execute.NewInputGroupCache(b.buildOutDir(ctx))
 	}
 	return b, nil
 }
