@@ -118,8 +118,9 @@ type Cmd struct {
 	InputGroupCache *InputGroupCache
 
 	// splicedInputGroups are the InputGroups whose subtrees the last
-	// Digest used.
+	// Digest or DigestWithInputGroups used, and spliceMode how.
 	splicedInputGroups []InputGroup
+	spliceMode         spliceMode
 
 	// TreeInputs are precomputed subtree inputs of the cmd.
 	TreeInputs []merkletree.TreeEntry
@@ -312,6 +313,7 @@ func (c *Cmd) Clone() *Cmd {
 	clone.outputResult = ""
 	clone.AuxiliaryOutputDigests = nil
 	clone.splicedInputGroups = nil
+	clone.spliceMode = 0
 	// Re-initialize outfiles map from the shared Outputs slice.
 	clone.InitOutputs()
 	return &clone
@@ -534,20 +536,11 @@ func (c *Cmd) RemoteChroot() bool {
 // Digest computes action digest of the cmd.
 // If ds is nil, then it will reuse the previous calculated digest if any.
 func (c *Cmd) Digest(ctx context.Context, ds *blob.Store) (actionDigest digest.Digest, err error) {
-	if !c.Pure {
-		return digest.Digest{}, fmt.Errorf("unable to create digest for impure cmd %s", c.ID)
-	}
-	if c.HashFS == nil {
-		return digest.Digest{}, fmt.Errorf("unable to get the input root for %s: missing HashFS", c)
+	if err := c.checkDigest(); err != nil {
+		return digest.Digest{}, err
 	}
 	if ds == nil && !c.actionDigest.IsZero() {
 		return c.actionDigest, nil
-	}
-	chrootPath, remoteChroot := c.Platform["dockerChrootPath"]
-	if remoteChroot {
-		if chrootPath != "." {
-			return digest.Digest{}, fmt.Errorf("unsupported dockerChrootPath=%q", chrootPath)
-		}
 	}
 	var inputRootDigest, commandDigest digest.Digest
 	var treeDuration time.Duration
@@ -561,10 +554,84 @@ func (c *Cmd) Digest(ctx context.Context, ds *blob.Store) (actionDigest digest.D
 		return digest.Digest{}, err
 	}
 	treeDuration = time.Since(started)
+	actionDigest, commandDigest, err = c.actionDigestWithInputRoot(ctx, inputRootDigest, ds)
+	return actionDigest, err
+}
 
+// DigestWithInputGroups computes the action digest of c like Digest(ctx,
+// nil), but always anew and only by splicing the subtrees of
+// c.InputGroups from c.InputGroupCache. If it can't splice any group, or
+// the cache is broken (also if it broke while the digest was computed),
+// it returns false, and c has no action digest, so the caller computes it
+// from the flat inputs. On an error, c has no action digest either.
+// Unlike Digest, it counts the digests as action digests
+// (InputGroupCache.ActionStats).
+func (c *Cmd) DigestWithInputGroups(ctx context.Context) (actionDigest digest.Digest, ok bool, err error) {
+	c.actionDigest = digest.Digest{}
+	c.splicedInputGroups = nil
+	c.spliceMode = 0
+	if err := c.checkDigest(); err != nil {
+		return digest.Digest{}, false, err
+	}
+	gc := c.InputGroupCache
+	if gc == nil || len(c.InputGroups) == 0 {
+		return digest.Digest{}, false, nil
+	}
+	if gc.Broken() {
+		gc.action.fallbacks.Add(1)
+		return digest.Digest{}, false, nil
+	}
+	started := time.Now()
+	inputRootDigest, spliced, mode, err := c.inputRootDigestWithGroups(ctx, gc)
+	if err != nil {
+		return digest.Digest{}, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		// HashFS may leave out entries whose digests a canceled ctx
+		// stopped.
+		return digest.Digest{}, false, err
+	}
+	if len(spliced) == 0 || gc.Broken() {
+		// a digest that started before the cache broke falls back
+		// too.
+		gc.action.fallbacks.Add(1)
+		return digest.Digest{}, false, nil
+	}
+	treeDuration := time.Since(started)
+	actionDigest, commandDigest, err := c.actionDigestWithInputRoot(ctx, inputRootDigest, nil)
+	if err != nil {
+		return digest.Digest{}, false, err
+	}
+	if mode&splicePartial != 0 {
+		gc.action.partial.Add(1)
+	}
+	gc.action.spliced.Add(1)
+	c.splicedInputGroups, c.spliceMode = spliced, mode
+	clog.Infof(ctx, "action: %s {command; %s inputRoot: %s spliced %d/%d groups %s}", actionDigest, commandDigest, inputRootDigest, len(spliced), len(c.InputGroups), treeDuration)
+	return actionDigest, true, nil
+}
+
+// checkDigest checks that an action digest can be computed for c.
+func (c *Cmd) checkDigest() error {
+	if !c.Pure {
+		return fmt.Errorf("unable to create digest for impure cmd %s", c.ID)
+	}
+	if c.HashFS == nil {
+		return fmt.Errorf("unable to get the input root for %s: missing HashFS", c)
+	}
+	if chrootPath, ok := c.Platform["dockerChrootPath"]; ok && chrootPath != "." {
+		return fmt.Errorf("unsupported dockerChrootPath=%q", chrootPath)
+	}
+	return nil
+}
+
+// actionDigestWithInputRoot computes the action digest of c with the
+// input root digest, storing the command and action blobs in ds if ds is
+// not nil, and sets it as c's action digest.
+func (c *Cmd) actionDigestWithInputRoot(ctx context.Context, inputRootDigest digest.Digest, ds *blob.Store) (actionDigest, commandDigest digest.Digest, err error) {
 	commandDigest, err = c.CommandDigest(ctx, ds)
 	if err != nil {
-		return digest.Digest{}, fmt.Errorf("failed to build command for %s: %w", c, err)
+		return digest.Digest{}, digest.Digest{}, fmt.Errorf("failed to build command for %s: %w", c, err)
 	}
 
 	var timeout *durationpb.Duration
@@ -589,36 +656,42 @@ func (c *Cmd) Digest(ctx context.Context, ds *blob.Store) (actionDigest digest.D
 	}
 	action, err := blob.FromProtoMessage(c.HashFS.DigestFunction(), actionMsg)
 	if err != nil {
-		return digest.Digest{}, fmt.Errorf("failed to build action for %s: %w", c, err)
+		return digest.Digest{}, commandDigest, fmt.Errorf("failed to build action for %s: %w", c, err)
 	}
 	if ds != nil {
 		ds.Set(action)
 	}
 	c.actionDigest = action.Digest()
-	return c.actionDigest, nil
+	return c.actionDigest, commandDigest, nil
 }
 
 // inputRootDigest computes the input root digest of the cmd, storing the
 // tree's blobs in ds if ds is not nil.
 func (c *Cmd) inputRootDigest(ctx context.Context, ds *blob.Store) (digest.Digest, error) {
 	c.splicedInputGroups = nil
+	c.spliceMode = 0
 	if len(c.InputGroups) == 0 {
 		return c.inputRootDigestFlat(ctx, ds)
 	}
-	if gc := c.InputGroupCache; ds == nil && gc != nil {
-		d, spliced, err := c.inputRootDigestWithGroups(ctx, gc)
+	if gc := c.InputGroupCache; ds == nil && gc != nil && !gc.Broken() {
+		d, spliced, mode, err := c.inputRootDigestWithGroups(ctx, gc)
 		if err != nil {
 			return digest.Digest{}, err
 		}
-		if len(spliced) > 0 {
-			gc.spliced.Add(1)
-			if len(spliced) < len(c.InputGroups) {
-				gc.partial.Add(1)
+		if err := ctx.Err(); err != nil {
+			// HashFS may leave out entries whose digests a canceled
+			// ctx stopped.
+			return digest.Digest{}, err
+		}
+		if len(spliced) > 0 && !gc.Broken() {
+			gc.key.spliced.Add(1)
+			if mode&splicePartial != 0 {
+				gc.key.partial.Add(1)
 			}
-			c.splicedInputGroups = spliced
+			c.splicedInputGroups, c.spliceMode = spliced, mode
 			return d, nil
 		}
-		gc.fallbacks.Add(1)
+		gc.key.fallbacks.Add(1)
 	}
 	fc := *c
 	fc.Inputs = c.flattenInputGroups()
@@ -799,7 +872,7 @@ func (c *Cmd) dropSubtreeInputs(inputs []path.Path) []path.Path {
 		if t.Digest.IsZero() || n == "." || !filepath.IsLocal(string(n)) || stdpath.Clean(string(n)) != string(n) {
 			return inputs
 		}
-		if slices.ContainsFunc(names, func(a path.Path) bool { return n.HasPrefix(a) || a.HasPrefix(n) }) {
+		if slices.ContainsFunc(names, func(a path.Path) bool { return pathsOverlap(n, a) }) {
 			continue
 		}
 		names = append(names, n)

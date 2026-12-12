@@ -67,14 +67,15 @@ const maxGroupTreeNames = 4 << 20
 
 const (
 	// verifyFirstGroupUses is the number of first spliced lookup keys
-	// that are verified per group.
+	// or action digests that are verified per group and spliceMode.
 	verifyFirstGroupUses = 8
-	// verifyGroupKeysEvery samples one in this many keys with groups.
+	// verifyGroupKeysEvery samples one in this many lookup keys or
+	// action digests with groups.
 	verifyGroupKeysEvery = 256
 )
 
 // verifyInputGroups (SISO_VERIFY_INPUT_GROUPS) verifies every lookup key
-// computed with groups.
+// and action digest computed with groups.
 var verifyInputGroups = os.Getenv("SISO_VERIFY_INPUT_GROUPS") != ""
 
 // InputGroupCache holds the group subtrees and the verification state of
@@ -90,19 +91,107 @@ type InputGroupCache struct {
 	// treeNames counts the names held by trees.
 	treeNames atomic.Int64
 
-	// keyUses counts, per InputGroup.Key, the spliced lookup keys.
-	keyUses sync.Map
-	// keys counts the lookup keys considered for verification.
-	keys atomic.Int64
 	// broken is set on a verification mismatch.
 	broken atomic.Bool
+
+	// key are the counters of the two-phase cache lookup keys, and
+	// action those of the action digests of remote cache lookups.
+	key, action groupStats
+
+	logged atomic.Int64
+}
+
+// spliceMode tells how a digest spliced its groups. Lookup keys and
+// action digests are verified per group and mode, so the first digests
+// that use a rarer mode are verified too.
+type spliceMode uint8
+
+const (
+	// splicePartial is set if some groups weren't spliced.
+	splicePartial spliceMode = 1 << iota
+	// spliceCanonicalized is set if CanonicalizeDir moved own entries.
+	spliceCanonicalized
+)
+
+// groupUse is a group spliced in a mode.
+type groupUse struct {
+	key  any
+	mode spliceMode
+}
+
+// groupUses are the verification state of a groupUse.
+type groupUses struct {
+	// n counts the digests.
+	n atomic.Int64
+	// confirmed is set once a verification of such a digest passed.
+	confirmed atomic.Bool
+}
+
+// groupStats are the counters and the verification sampling state of
+// one use of input groups.
+type groupStats struct {
+	// uses maps a groupUse to its *groupUses.
+	uses sync.Map
+	// digests counts the digests considered for verification.
+	digests atomic.Int64
 
 	spliced    atomic.Int64
 	partial    atomic.Int64
 	fallbacks  atomic.Int64
 	verified   atomic.Int64
 	mismatches atomic.Int64
-	logged     atomic.Int64
+	// steps counts the steps whose inputs were prepared with groups,
+	// and expanded those of them whose inputs were expanded later.
+	steps    atomic.Int64
+	expanded atomic.Int64
+}
+
+// groupUses returns the verification state of group key in mode.
+func (s *groupStats) groupUses(key any, mode spliceMode) *groupUses {
+	u := groupUse{key: key, mode: mode}
+	v, ok := s.uses.Load(u)
+	if !ok {
+		v, _ = s.uses.LoadOrStore(u, new(groupUses))
+	}
+	return v.(*groupUses)
+}
+
+// shouldVerify implements ShouldVerifyKey and ShouldVerifyAction.
+func (s *groupStats) shouldVerify(spliced []InputGroup, mode spliceMode) bool {
+	verify := verifyInputGroups
+	if s.digests.Add(1)%verifyGroupKeysEvery == 0 {
+		verify = true
+	}
+	for _, g := range spliced {
+		u := s.groupUses(g.Key, mode)
+		if u.n.Add(1) <= verifyFirstGroupUses || !u.confirmed.Load() {
+			verify = true
+		}
+	}
+	if verify {
+		s.verified.Add(1)
+	}
+	return verify
+}
+
+// confirm records that a digest that spliced groups in mode was verified
+// and equals the flat one.
+func (s *groupStats) confirm(groups []InputGroup, mode spliceMode) {
+	for _, g := range groups {
+		s.groupUses(g.Key, mode).confirmed.Store(true)
+	}
+}
+
+func (s *groupStats) stats() InputGroupStats {
+	return InputGroupStats{
+		Spliced:    s.spliced.Load(),
+		Partial:    s.partial.Load(),
+		Fallbacks:  s.fallbacks.Load(),
+		Verified:   s.verified.Load(),
+		Mismatches: s.mismatches.Load(),
+		Steps:      s.steps.Load(),
+		Expanded:   s.expanded.Load(),
+	}
 }
 
 // NewInputGroupCache returns an empty InputGroupCache that uses no group
@@ -111,46 +200,53 @@ func NewInputGroupCache(excludeDir path.Path) *InputGroupCache {
 	return &InputGroupCache{excludeDir: excludeDir}
 }
 
-// InputGroupsSpliced reports whether the last Digest of c used the
-// subtrees of any of its InputGroups.
-func (c *Cmd) InputGroupsSpliced() bool {
-	return len(c.splicedInputGroups) > 0
-}
-
-// SplicedInputGroups returns the InputGroups whose subtrees the last
-// Digest of c used.
-func (c *Cmd) SplicedInputGroups() []InputGroup {
-	return c.splicedInputGroups
-}
-
 // ShouldVerifyKey reports whether the caller should verify a lookup key
-// computed with groups (after Digest; spliced is
-// Cmd.SplicedInputGroups) against the flat key: always with
-// SISO_VERIFY_INPUT_GROUPS, for the first verifyFirstGroupUses keys that
-// spliced each group, and for one in verifyGroupKeysEvery keys with
-// groups.
-func (gc *InputGroupCache) ShouldVerifyKey(spliced []InputGroup) bool {
-	verify := verifyInputGroups
-	if gc.keys.Add(1)%verifyGroupKeysEvery == 0 {
-		verify = true
-	}
-	for _, g := range spliced {
-		v, ok := gc.keyUses.Load(g.Key)
-		if !ok {
-			v, _ = gc.keyUses.LoadOrStore(g.Key, new(atomic.Int64))
-		}
-		if v.(*atomic.Int64).Add(1) <= verifyFirstGroupUses {
-			verify = true
-		}
-	}
-	if verify {
-		gc.verified.Add(1)
-	}
-	return verify
+// computed with groups (after Digest; s is Cmd.GroupSplice) against the
+// flat key: always with SISO_VERIFY_INPUT_GROUPS, for the first
+// verifyFirstGroupUses keys that spliced each group in each spliceMode,
+// while no verification of a key with the same group and mode has
+// passed (KeyVerified), so no key is used unverified before one like it
+// was verified, and for one in verifyGroupKeysEvery keys with groups.
+func (gc *InputGroupCache) ShouldVerifyKey(s GroupSplice) bool {
+	return gc.key.shouldVerify(s.Groups, s.mode)
 }
 
-// Broken reports whether a lookup key computed with groups differed from
-// the flat key. Callers must not use groups then.
+// KeyVerified records that a lookup key computed with groups that
+// spliced s was verified and equals the flat one.
+func (gc *InputGroupCache) KeyVerified(s GroupSplice) {
+	gc.key.confirm(s.Groups, s.mode)
+}
+
+// GroupSplice tells how Digest or DigestWithInputGroups spliced the
+// groups of a Cmd.
+type GroupSplice struct {
+	// Groups are the spliced groups.
+	Groups []InputGroup
+	mode   spliceMode
+}
+
+// GroupSplice returns how the last Digest or DigestWithInputGroups of c
+// spliced its groups.
+func (c *Cmd) GroupSplice() GroupSplice {
+	return GroupSplice{Groups: c.splicedInputGroups, mode: c.spliceMode}
+}
+
+// ShouldVerifyAction is like ShouldVerifyKey, but for an action digest
+// computed by DigestWithInputGroups that spliced s, with its own counts
+// (ActionVerified).
+func (gc *InputGroupCache) ShouldVerifyAction(s GroupSplice) bool {
+	return gc.action.shouldVerify(s.Groups, s.mode)
+}
+
+// ActionVerified records that an action digest computed by
+// DigestWithInputGroups that spliced s was verified and equals the flat
+// one.
+func (gc *InputGroupCache) ActionVerified(s GroupSplice) {
+	gc.action.confirm(s.Groups, s.mode)
+}
+
+// Broken reports whether a lookup key or action digest computed with
+// groups differed from the flat one. Callers must not use groups then.
 func (gc *InputGroupCache) Broken() bool {
 	return gc.broken.Load()
 }
@@ -160,72 +256,114 @@ func (gc *InputGroupCache) Broken() bool {
 // computes the key from the flat inputs.
 func (gc *InputGroupCache) SkipUnusable(groups []InputGroup) bool {
 	for _, g := range groups {
-		if v, ok := gc.trees.Load(g.Key); ok && v.(*groupTree).unusable.Load() {
-			gc.fallbacks.Add(1)
+		if gc.Unusable(g.Key) {
+			gc.key.fallbacks.Add(1)
 			return true
 		}
 	}
 	return false
 }
 
+// Unusable reports whether the group with key is known to be unusable as
+// a subtree.
+func (gc *InputGroupCache) Unusable(key any) bool {
+	v, ok := gc.trees.Load(key)
+	return ok && v.(*groupTree).unusable.Load()
+}
+
 // ReportMismatch records that the lookup key of step computed with groups
 // (got) differs from the flat key (want), and turns input groups off.
 func (gc *InputGroupCache) ReportMismatch(ctx context.Context, step string, groups []InputGroup, got, want string) {
-	gc.mismatches.Add(1)
+	gc.reportMismatch(ctx, &gc.key, "lookup key", step, groups, got, want)
+}
+
+// ReportActionMismatch records that the action digest of step computed
+// with groups (got) differs from the flat one (want), and turns input
+// groups off.
+func (gc *InputGroupCache) ReportActionMismatch(ctx context.Context, step string, groups []InputGroup, got, want string) {
+	gc.reportMismatch(ctx, &gc.action, "action digest", step, groups, got, want)
+}
+
+func (gc *InputGroupCache) reportMismatch(ctx context.Context, s *groupStats, what, step string, groups []InputGroup, got, want string) {
+	s.mismatches.Add(1)
 	gc.broken.Store(true)
 	names := make([]string, 0, len(groups))
 	for _, g := range groups {
 		names = append(names, g.Name)
 	}
-	clog.Errorf(ctx, "input groups: lookup key mismatch for %s (groups %q): %s != flat %s; input groups are off for the rest of the build", step, names, got, want)
+	clog.Errorf(ctx, "input groups: %s mismatch for %s (groups %q): %s != flat %s; input groups are off for the rest of the build", what, step, names, got, want)
+}
+
+// CountActionStep counts a step whose inputs were prepared with groups
+// for its action digest.
+func (gc *InputGroupCache) CountActionStep() {
+	gc.action.steps.Add(1)
+}
+
+// CountActionExpanded counts a step counted by CountActionStep whose
+// inputs were expanded to the flat paths later, e.g. to run it after a
+// cache miss.
+func (gc *InputGroupCache) CountActionExpanded() {
+	gc.action.expanded.Add(1)
 }
 
 // InputGroupStats are the counters of an InputGroupCache.
 type InputGroupStats struct {
-	// Spliced and Fallbacks count the lookup keys with groups that
-	// used the group subtrees, or the group paths as inputs. Partial
-	// counts the spliced keys that used only some of their groups.
+	// Spliced and Fallbacks count the digests with groups that used
+	// the group subtrees, or not. Partial counts the spliced digests
+	// that used only some of their groups.
 	Spliced, Partial, Fallbacks int64
-	// Verified and Mismatches count the verified keys, and those that
-	// differed from the flat key.
+	// Verified and Mismatches count the verified digests, and those
+	// that differed from the flat digest.
 	Verified, Mismatches int64
+	// Steps counts the steps whose inputs were prepared with groups
+	// (action digests only), and Expanded those whose inputs were
+	// expanded to the flat paths later.
+	Steps, Expanded int64
 }
 
-// Stats returns the counters of gc.
+// Stats returns the counters of the lookup keys.
 func (gc *InputGroupCache) Stats() InputGroupStats {
-	return InputGroupStats{
-		Spliced:    gc.spliced.Load(),
-		Partial:    gc.partial.Load(),
-		Fallbacks:  gc.fallbacks.Load(),
-		Verified:   gc.verified.Load(),
-		Mismatches: gc.mismatches.Load(),
-	}
+	return gc.key.stats()
 }
 
-// LogStats logs one line with the counters (as error if a verification
-// found a mismatch), for example
+// ActionStats returns the counters of the action digests.
+func (gc *InputGroupCache) ActionStats() InputGroupStats {
+	return gc.action.stats()
+}
+
+// LogStats logs one line with the counters of the lookup keys and one
+// with those of the action digests (as error if a verification found a
+// mismatch), for example
 //
 //	input groups: keys=97012 spliced=96990 partial=12 fallbacks=22 verified=391 mismatches=0 off=false
+//	action input groups: steps=4766 expanded=12 digests=4766 spliced=4766 partial=0 fallbacks=0 verified=30 mismatches=0 off=false
 //
-// where keys = spliced + fallbacks.
+// where keys and digests = spliced + fallbacks. The lookup key line is
+// logged if there were keys, the action line if there were steps or
+// digests.
 func (gc *InputGroupCache) LogStats(ctx context.Context) {
-	st := gc.Stats()
-	keys := st.Spliced + st.Fallbacks
-	if keys == 0 {
-		return
+	logLine := func(st InputGroupStats, format string, args ...any) {
+		msg := fmt.Sprintf(format, args...) + fmt.Sprintf(" spliced=%d partial=%d fallbacks=%d verified=%d mismatches=%d off=%t",
+			st.Spliced, st.Partial, st.Fallbacks, st.Verified, st.Mismatches, gc.Broken())
+		if st.Mismatches > 0 {
+			clog.Errorf(ctx, "%s", msg)
+			return
+		}
+		clog.Infof(ctx, "%s", msg)
 	}
-	msg := fmt.Sprintf("input groups: keys=%d spliced=%d partial=%d fallbacks=%d verified=%d mismatches=%d off=%t",
-		keys, st.Spliced, st.Partial, st.Fallbacks, st.Verified, st.Mismatches, gc.Broken())
-	if st.Mismatches > 0 {
-		clog.Errorf(ctx, "%s", msg)
-		return
+	if st := gc.Stats(); st.Spliced+st.Fallbacks > 0 {
+		logLine(st, "input groups: keys=%d", st.Spliced+st.Fallbacks)
 	}
-	clog.Infof(ctx, "%s", msg)
+	if st := gc.ActionStats(); st.Steps+st.Spliced+st.Fallbacks > 0 {
+		logLine(st, "action input groups: steps=%d expanded=%d digests=%d", st.Steps, st.Expanded, st.Spliced+st.Fallbacks)
+	}
 }
 
 // subtree returns the subtree of g for c, or nil if g can't be used as a
-// subtree.
-func (gc *InputGroupCache) subtree(ctx context.Context, c *Cmd, g InputGroup) *groupSubtree {
+// subtree. It returns ctx's error if ctx is canceled before g was
+// examined.
+func (gc *InputGroupCache) subtree(ctx context.Context, c *Cmd, g InputGroup) (*groupSubtree, error) {
 	v, ok := gc.trees.Load(g.Key)
 	if !ok {
 		v, _ = gc.trees.LoadOrStore(g.Key, &groupTree{})
@@ -234,23 +372,23 @@ func (gc *InputGroupCache) subtree(ctx context.Context, c *Cmd, g InputGroup) *g
 	gt.mu.Lock()
 	defer gt.mu.Unlock()
 	if gt.done {
-		return gt.st
+		return gt.st, nil
 	}
 	st, err := gc.newSubtree(ctx, c, g)
-	if ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
 		// entries may be missing. Don't use or cache the result.
-		return nil
+		return nil, err
 	}
 	gt.done = true
 	if err != nil {
 		gt.unusable.Store(true)
 		clog.Infof(ctx, "input group %s (%d paths): not used as subtree: %v", g.Name, len(g.Paths), err)
-		return nil
+		return nil, nil
 	}
 	gt.st = st
 	gc.treeNames.Add(int64(len(st.names)))
 	clog.Infof(ctx, "input group %s: %d paths -> subtree %s %s", g.Name, len(g.Paths), st.dir, st.digest)
-	return st
+	return st, nil
 }
 
 // GroupDir returns the deepest directory that contains every path strictly
@@ -340,7 +478,7 @@ func (gc *InputGroupCache) newSubtree(ctx context.Context, c *Cmd, g InputGroup)
 	if err != nil {
 		return nil, err
 	}
-	if ex := gc.excludeDir; ex != "" && (path.Path(dir).HasPrefix(ex) || ex.HasPrefix(path.Path(dir))) {
+	if ex := gc.excludeDir; ex != "" && pathsOverlap(path.Path(dir), ex) {
 		return nil, fmt.Errorf("group dir %s overlaps %s", dir, ex)
 	}
 	if gc.treeNames.Load()+int64(len(g.Paths)) > maxGroupTreeNames {
@@ -373,6 +511,14 @@ func (gc *InputGroupCache) newSubtree(ctx context.Context, c *Cmd, g InputGroup)
 		if !ok {
 			return nil, fmt.Errorf("entry %q not under %q", name, dir)
 		}
+		if e.IsDir() {
+			// Entries may return a dir that HashFS knows but that
+			// doesn't exist, which Stat, and so the flat inputs of an
+			// action digest, don't have.
+			if _, err := c.HashFS.Stat(ctx, c.WorkspaceRoot, e.Name); err != nil {
+				return nil, fmt.Errorf("dir %q: %w", name, err)
+			}
+		}
 		if e.IsSymlink() {
 			if l := links.under(rel); l != "" {
 				return nil, fmt.Errorf("symlink %q under symlink %q", name, prefix+l)
@@ -394,6 +540,11 @@ func (gc *InputGroupCache) newSubtree(ctx context.Context, c *Cmd, g InputGroup)
 		return nil, err
 	}
 	return &groupSubtree{dir: path.Path(dir), digest: d, names: names, hasSymlink: hasSymlink}, nil
+}
+
+// pathsOverlap reports whether a and b are equal or one is under the other.
+func pathsOverlap(a, b path.Path) bool {
+	return a.HasPrefix(b) || b.HasPrefix(a)
 }
 
 // CommonDir returns the longest common directory of the slash-separated
@@ -420,25 +571,42 @@ func CommonDir(a, b string) string {
 // groups whose subtrees it used: all of them, only some of them (partial),
 // or none if a group or the step's own inputs don't allow it, in which
 // case the caller computes the digest from the flat inputs.
-func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache) (d digest.Digest, spliced []InputGroup, err error) {
-	if len(c.TreeInputs) > 0 || c.RemoteChroot() || len(c.RemoteInputs) > 0 || c.CanonicalizeDir || c.UseSystemInput {
-		return digest.Digest{}, nil, nil
+func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache) (d digest.Digest, spliced []InputGroup, mode spliceMode, err error) {
+	if len(c.TreeInputs) > 0 || c.RemoteChroot() || len(c.RemoteInputs) > 0 || c.UseSystemInput {
+		return digest.Digest{}, nil, 0, nil
+	}
+	// cdir is the dir to which canonicalizeDir moves the entries under
+	// WorkDir, or "" if it doesn't move them. The group dirs must not
+	// overlap WorkDir or cdir, so it moves only own entries, and none of
+	// them into a group dir.
+	var cdir path.Path
+	if c.CanonicalizeDir {
+		if d := c.canonicalDir(); d != "" && d != c.WorkDir {
+			cdir = d
+		}
 	}
 	gts := make([]*groupSubtree, 0, len(c.InputGroups))
 	for _, g := range c.InputGroups {
-		gt := gc.subtree(ctx, c, g)
+		gt, err := gc.subtree(ctx, c, g)
+		if err != nil {
+			return digest.Digest{}, nil, 0, err
+		}
 		if gt == nil {
-			return digest.Digest{}, nil, nil
+			return digest.Digest{}, nil, 0, nil
 		}
 		for _, o := range gts {
-			if o.dir == gt.dir || o.dir.HasPrefix(gt.dir) || gt.dir.HasPrefix(o.dir) {
+			if pathsOverlap(o.dir, gt.dir) {
 				c.logGroupNotUsed(ctx, gc, "overlapping groups %s and %s", o.dir, gt.dir)
-				return digest.Digest{}, nil, nil
+				return digest.Digest{}, nil, 0, nil
 			}
 		}
 		if c.WorkDir.HasPrefix(gt.dir) {
 			c.logGroupNotUsed(ctx, gc, "workdir %s in group dir %s", c.WorkDir, gt.dir)
-			return digest.Digest{}, nil, nil
+			return digest.Digest{}, nil, 0, nil
+		}
+		if cdir != "" && (gt.dir.HasPrefix(c.WorkDir) || pathsOverlap(gt.dir, cdir)) {
+			c.logGroupNotUsed(ctx, gc, "group dir %s overlaps canonicalized workdir %s -> %s", gt.dir, c.WorkDir, cdir)
+			return digest.Digest{}, nil, 0, nil
 		}
 		gts = append(gts, gt)
 	}
@@ -469,7 +637,7 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 	}
 	buf, err := c.inputTree(ctx)
 	if err != nil {
-		return digest.Digest{}, nil, fmt.Errorf("failed to get input tree for %s: %w", c, err)
+		return digest.Digest{}, nil, 0, fmt.Errorf("failed to get input tree for %s: %w", c, err)
 	}
 	defer putEntriesBuf(buf)
 	ents := *buf
@@ -479,7 +647,7 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 		if n := string(e.Name); stdpath.Clean(n) != n {
 			// may reach into a group dir via "..".
 			c.logGroupNotUsed(ctx, gc, "unclean input %s", e.Name)
-			return digest.Digest{}, nil, nil
+			return digest.Digest{}, nil, 0, nil
 		}
 		if inGroupDir(e.Name) {
 			continue
@@ -487,12 +655,15 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 		if e.IsSymlink() {
 			// may resolve into a group dir.
 			c.logGroupNotUsed(ctx, gc, "symlink input %s", e.Name)
-			return digest.Digest{}, nil, nil
+			return digest.Digest{}, nil, 0, nil
 		}
 		kept = append(kept, e)
 	}
 	if ndrop > 0 {
 		return c.withoutGroups(ctx, gc, gts, drop, ndrop)
+	}
+	if cdir != "" {
+		kept = c.canonicalizeEntries(cdir, kept)
 	}
 	subtrees := make([]merkletree.TreeEntry, 0, len(gts))
 	for _, gt := range gts {
@@ -500,9 +671,12 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 	}
 	d, err = treeDigest(ctx, c.HashFS.DigestFunction(), subtrees, kept, nil)
 	if err != nil {
-		return digest.Digest{}, nil, err
+		return digest.Digest{}, nil, 0, err
 	}
-	return d, c.InputGroups, nil
+	if cdir != "" {
+		mode |= spliceCanonicalized
+	}
+	return d, c.InputGroups, mode, nil
 }
 
 // withoutGroups computes the digest with the groups marked in drop added
@@ -510,10 +684,10 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 // subtrees it used, so it is partial if not empty. It falls back (nil
 // spliced) if all groups are dropped, or a dropped group has a symlink,
 // since an own symlink input falls back anyway.
-func (c *Cmd) withoutGroups(ctx context.Context, gc *InputGroupCache, gts []*groupSubtree, drop []bool, ndrop int) (d digest.Digest, spliced []InputGroup, err error) {
+func (c *Cmd) withoutGroups(ctx context.Context, gc *InputGroupCache, gts []*groupSubtree, drop []bool, ndrop int) (d digest.Digest, spliced []InputGroup, mode spliceMode, err error) {
 	if ndrop == len(c.InputGroups) {
 		c.logGroupNotUsed(ctx, gc, "no usable group")
-		return digest.Digest{}, nil, nil
+		return digest.Digest{}, nil, 0, nil
 	}
 	var dropped, kept []InputGroup
 	for i, g := range c.InputGroups {
@@ -523,7 +697,7 @@ func (c *Cmd) withoutGroups(ctx context.Context, gc *InputGroupCache, gts []*gro
 		}
 		if gts[i].hasSymlink {
 			c.logGroupNotUsed(ctx, gc, "dropped group %s has a symlink", g.Name)
-			return digest.Digest{}, nil, nil
+			return digest.Digest{}, nil, 0, nil
 		}
 		dropped = append(dropped, g)
 	}
@@ -531,7 +705,11 @@ func (c *Cmd) withoutGroups(ctx context.Context, gc *InputGroupCache, gts []*gro
 	fc.InputGroups = dropped
 	fc.Inputs = fc.flattenInputGroups()
 	fc.InputGroups = kept
-	return fc.inputRootDigestWithGroups(ctx, gc)
+	d, spliced, mode, err = fc.inputRootDigestWithGroups(ctx, gc)
+	if len(spliced) > 0 {
+		mode |= splicePartial
+	}
+	return d, spliced, mode, err
 }
 
 // groupIndexAt returns the index of the group in gts whose dir p is at or

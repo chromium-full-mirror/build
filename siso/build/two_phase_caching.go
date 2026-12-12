@@ -115,7 +115,8 @@ func lookupKeyWithGroups(ctx context.Context, gc *execute.InputGroupCache, step 
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if !gc.ShouldVerifyKey(pcmd.SplicedInputGroups()) {
+	splice := pcmd.GroupSplice()
+	if !gc.ShouldVerifyKey(splice) {
 		return d.String(), nil
 	}
 	fcmd := cloneForLookupKey(step.cmd)
@@ -131,6 +132,7 @@ func lookupKeyWithGroups(ctx context.Context, gc *execute.InputGroupCache, step 
 		gc.ReportMismatch(ctx, step.String(), pcmd.InputGroups, d.String(), fd.String())
 		return fd.String(), nil
 	}
+	gc.KeyVerified(splice)
 	return d.String(), nil
 }
 

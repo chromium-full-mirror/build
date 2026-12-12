@@ -6,6 +6,7 @@ package execute
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -321,11 +322,11 @@ func TestCmdDigestInputGroups(t *testing.T) {
 			}
 			if tt.wantSpliced != nil {
 				var keys []any
-				for _, g := range c.SplicedInputGroups() {
+				for _, g := range c.GroupSplice().Groups {
 					keys = append(keys, g.Key)
 				}
 				if !slices.Equal(keys, tt.wantSpliced) {
-					t.Errorf("SplicedInputGroups keys=%v; want %v", keys, tt.wantSpliced)
+					t.Errorf("spliced group keys=%v; want %v", keys, tt.wantSpliced)
 				}
 			}
 			fc := &Cmd{
@@ -378,8 +379,8 @@ func TestInputGroupsCanceled(t *testing.T) {
 	gc := NewInputGroupCache("")
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if st := gc.subtree(cctx, c, g); st != nil {
-		t.Errorf("canceled: subtree %v; want nil", st)
+	if st, err := gc.subtree(cctx, c, g); st != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled: subtree %v, %v; want nil, %v", st, err, context.Canceled)
 	}
 	// a canceled and a live caller at the same time.
 	var wg sync.WaitGroup
@@ -387,18 +388,63 @@ func TestInputGroupsCanceled(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_ = gc.subtree(cctx, c, g)
+		_, _ = gc.subtree(cctx, c, g)
 	}()
 	go func() {
 		defer wg.Done()
-		live = gc.subtree(ctx, c, g)
+		var err error
+		live, err = gc.subtree(ctx, c, g)
+		if err != nil {
+			t.Error(err)
+		}
 	}()
 	wg.Wait()
 	if live == nil || live.dir != "tc" {
 		t.Fatalf("live: %v; want subtree at tc", live)
 	}
-	if st := gc.subtree(ctx, c, g); st != live {
-		t.Errorf("later: %p; want cached %p", st, live)
+	if st, err := gc.subtree(ctx, c, g); st != live || err != nil {
+		t.Errorf("later: %p, %v; want cached %p", st, err, live)
+	}
+}
+
+// TestInputGroupsCanceledDigest checks that Digest with a canceled context
+// returns its error, rather than a fallback to the flat inputs, both when
+// a group subtree is cold and when it is already cached.
+func TestInputGroupsCanceledDigest(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	paths := []path.Path{"tc/a/x.h", "tc/b/y.h"}
+	writeFiles(t, dir, append(slices.Clone(paths), "src/a.cc")...)
+	hashFS := newTestHashFS(t)
+	// with the entries in HashFS, the flat computation doesn't need ctx.
+	if _, err := hashFS.Entries(ctx, dir, append(slices.Clone(paths), "src/a.cc")); err != nil {
+		t.Fatal(err)
+	}
+	g := InputGroup{Key: "tc", Name: "tc", Paths: paths}
+	gc := NewInputGroupCache("")
+	newCmd := func() *Cmd {
+		return &Cmd{ID: "cc", Args: []string{"cc"}, WorkspaceRoot: dir, WorkDir: ".", Pure: true, HashFS: hashFS, Inputs: []path.Path{"src/a.cc"}, InputGroups: []InputGroup{g}, InputGroupCache: gc}
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if d, err := newCmd().Digest(cctx, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("cold Digest=%s, %v; want %v", d, err, context.Canceled)
+	}
+	if st := gc.Stats(); st != (InputGroupStats{}) {
+		t.Errorf("cold stats %+v; want none", st)
+	}
+	if gc.Unusable(g.Key) {
+		t.Errorf("Unusable=true; want false")
+	}
+	// warm the group subtree, then call Digest with a canceled context.
+	if _, err := newCmd().Digest(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := newCmd().Digest(cctx, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("warm Digest=%s, %v; want %v", d, err, context.Canceled)
+	}
+	if st := gc.Stats(); st != (InputGroupStats{Spliced: 1}) {
+		t.Errorf("warm stats %+v; want spliced=1", st)
 	}
 }
 
@@ -687,15 +733,55 @@ func TestShouldVerifyKeySplicedGroups(t *testing.T) {
 	a := InputGroup{Key: "a"}
 	b := InputGroup{Key: "b"}
 	// keys that dropped a and spliced b.
+	sb := GroupSplice{Groups: []InputGroup{b}, mode: splicePartial}
 	for i := range verifyFirstGroupUses {
-		if !gc.ShouldVerifyKey([]InputGroup{b}) {
+		if !gc.ShouldVerifyKey(sb) {
 			t.Errorf("key %d splicing b: ShouldVerifyKey=false; want true", i)
 		}
 	}
-	if gc.ShouldVerifyKey([]InputGroup{b}) {
+	gc.KeyVerified(sb)
+	if gc.ShouldVerifyKey(sb) {
 		t.Errorf("key %d splicing b: ShouldVerifyKey=true; want false", verifyFirstGroupUses)
 	}
-	if !gc.ShouldVerifyKey([]InputGroup{a}) {
+	if !gc.ShouldVerifyKey(GroupSplice{Groups: []InputGroup{a}, mode: splicePartial}) {
 		t.Errorf("first key splicing a: ShouldVerifyKey=false; want true")
+	}
+}
+
+// TestShouldVerifyKeyPerMode checks that lookup keys are verified per
+// group and splice mode, and until a verification of a key like them
+// passed.
+func TestShouldVerifyKeyPerMode(t *testing.T) {
+	saved := verifyInputGroups
+	verifyInputGroups = false
+	t.Cleanup(func() { verifyInputGroups = saved })
+	gc := NewInputGroupCache("")
+	a := InputGroup{Key: "a"}
+	plain := GroupSplice{Groups: []InputGroup{a}}
+	for i := range verifyFirstGroupUses {
+		if !gc.ShouldVerifyKey(plain) {
+			t.Errorf("plain key %d: ShouldVerifyKey=false; want true", i)
+		}
+	}
+	gc.KeyVerified(plain)
+	if gc.ShouldVerifyKey(plain) {
+		t.Errorf("plain key %d: ShouldVerifyKey=true; want false", verifyFirstGroupUses)
+	}
+	for _, mode := range []spliceMode{splicePartial, spliceCanonicalized, splicePartial | spliceCanonicalized} {
+		if !gc.ShouldVerifyKey(GroupSplice{Groups: []InputGroup{a}, mode: mode}) {
+			t.Errorf("first key in mode %b: ShouldVerifyKey=false; want true", mode)
+		}
+	}
+	// no key in a mode is used unverified before one was verified.
+	partial := GroupSplice{Groups: []InputGroup{a}, mode: splicePartial}
+	for range verifyFirstGroupUses {
+		gc.ShouldVerifyKey(partial)
+	}
+	if !gc.ShouldVerifyKey(partial) {
+		t.Errorf("unconfirmed partial key: ShouldVerifyKey=false; want true")
+	}
+	gc.KeyVerified(partial)
+	if gc.ShouldVerifyKey(partial) {
+		t.Errorf("confirmed partial key: ShouldVerifyKey=true; want false")
 	}
 }

@@ -145,7 +145,7 @@ build obj/f.o: cc ../../src/a.cc | tc hdrsx
 			//goanalyzer:ignore rawstring failure message format
 			t.Errorf("%s: digest with groups %s != flat %s\nown %q\ngroups %v\nflat %q", out, got, want, own, groups, flat)
 		}
-		if c.InputGroupsSpliced() {
+		if len(c.GroupSplice().Groups) > 0 {
 			spliced = append(spliced, out)
 		}
 	}
