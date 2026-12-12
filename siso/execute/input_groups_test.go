@@ -18,6 +18,48 @@ import (
 	"go.chromium.org/build/siso/path"
 )
 
+// writeFiles writes the files (with their names as contents) in dir.
+func writeFiles(tb testing.TB, dir string, files ...path.Path) {
+	tb.Helper()
+	for _, f := range files {
+		fname := filepath.Join(dir, string(f))
+		if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
+			tb.Fatal(err)
+		}
+		if err := os.WriteFile(fname, []byte(f), 0644); err != nil {
+			tb.Fatal(err)
+		}
+	}
+}
+
+// writeSymlinks creates symlinks {target, name} in dir.
+func writeSymlinks(tb testing.TB, dir string, links ...[2]string) {
+	tb.Helper()
+	for _, l := range links {
+		fname := filepath.Join(dir, l[1])
+		if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
+			tb.Fatal(err)
+		}
+		if err := os.Symlink(l[0], fname); err != nil {
+			tb.Fatal(err)
+		}
+	}
+}
+
+func newTestHashFS(tb testing.TB) *hashfs.HashFS {
+	tb.Helper()
+	ctx := tb.Context()
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { hashFS.Close(context.WithoutCancel(ctx)) })
+	if err := hashFS.WaitReady(ctx); err != nil {
+		tb.Fatal(err)
+	}
+	return hashFS
+}
+
 // TestCmdDigestInputGroups checks that Digest without a blob store gives the
 // same digest with InputGroups as with the group paths in Inputs, whether
 // the group subtree is used or not.
@@ -360,6 +402,52 @@ func TestInputGroupsCanceled(t *testing.T) {
 	}
 }
 
+// TestInputGroupsSymlinkUnderSymlink checks that a group with a symlink
+// under another symlink is not used as a subtree: Build moves the inner
+// symlink into the target dir of the outer one, where its target may leave
+// the group dir, or resolve to it.
+func TestInputGroupsSymlinkUnderSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses symlinks")
+	}
+	for _, tc := range []struct {
+		name   string
+		target string
+		extra  path.Path
+	}{
+		{name: "leaves_group_dir", target: "../../other", extra: "tc/b/inner/s/x.h"},
+		{name: "resolves_to_group_dir", target: "..", extra: "tc/b/inner/b/y.h"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			writeFiles(t, dir, "other/s/x.h", "tc/b/y.h", "src/a.cc")
+			// tc/b/inner is at depth 1 under tc/b, but at depth 2 as
+			// tc/a/link/inner, where symlinkStaysIn checks it.
+			writeSymlinks(t, dir, [2]string{"../b", "tc/a/link"}, [2]string{tc.target, "tc/b/inner"})
+			hashFS := newTestHashFS(t)
+			g := InputGroup{Key: "tc", Name: "tc", Paths: []path.Path{"tc/a/link", "tc/a/link/inner", tc.extra}}
+			gc := NewInputGroupCache("")
+			c := &Cmd{ID: "cc", Args: []string{"cc"}, WorkspaceRoot: dir, WorkDir: ".", Pure: true, HashFS: hashFS, Inputs: []path.Path{"src/a.cc"}, InputGroups: []InputGroup{g}, InputGroupCache: gc}
+			got, err := c.Digest(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fc := &Cmd{ID: "cc", Args: []string{"cc"}, WorkspaceRoot: dir, WorkDir: ".", Pure: true, HashFS: hashFS, Inputs: c.flattenInputGroups()}
+			want, err := fc.Digest(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Errorf("Digest with groups=%v; flat %v", got, want)
+			}
+			if st := gc.Stats(); st.Spliced != 0 || st.Fallbacks != 1 {
+				t.Errorf("stats=%+v; want 1 fallback", st)
+			}
+		})
+	}
+}
+
 // TestInputGroupCachesIndependent checks that two caches (of two builds)
 // don't share subtrees, exclude dirs or verification state.
 func TestInputGroupCachesIndependent(t *testing.T) {
@@ -427,9 +515,34 @@ func TestSymlinkStaysIn(t *testing.T) {
 		{"bin", "..", false},
 		{"a/b", "../..", false},
 		{".", "clang", true},
+		// drive-relative on Windows.
+		{"bin", "C:x", runtime.GOOS != "windows"},
 	} {
 		if got := symlinkStaysIn(tc.reldir, tc.target); got != tc.want {
 			t.Errorf("symlinkStaysIn(%q, %q)=%t; want %t", tc.reldir, tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestSymlinkStackUnder(t *testing.T) {
+	type ent struct {
+		name string
+		want string
+	}
+	for _, ents := range [][]ent{
+		{{"a/l", ""}, {"a/l/s", "a/l"}},
+		// "-" sorts before "/".
+		{{"a/l", ""}, {"a/l-x", ""}, {"a/l/s", "a/l"}},
+		{{"a/l", ""}, {"a/l-x", ""}, {"a/l-x/s", "a/l-x"}},
+		{{"a/l", ""}, {"a/l0", ""}, {"a/l0/s", "a/l0"}},
+		{{"a/l", ""}, {"a/m", ""}, {"b/l/s", ""}},
+		{{"a/l", ""}, {"a/l", ""}, {"a/l/s", "a/l"}},
+	} {
+		var s symlinkStack
+		for _, e := range ents {
+			if got := s.under(e.name); got != e.want {
+				t.Errorf("%v: under(%q)=%q; want %q", ents, e.name, got, e.want)
+			}
 		}
 	}
 }

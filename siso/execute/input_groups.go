@@ -286,7 +286,7 @@ func GroupDir(paths []path.Path) (string, error) {
 // symlink's directory reldir within a tree, never leaves the tree on the
 // way and doesn't resolve to the tree root.
 func symlinkStaysIn(reldir, target string) bool {
-	if filepath.IsAbs(target) || strings.Contains(target, `\`) {
+	if filepath.IsAbs(target) || strings.Contains(target, `\`) || filepath.VolumeName(target) != "" {
 		return false
 	}
 	depth := 0
@@ -296,6 +296,40 @@ func symlinkStaysIn(reldir, target string) bool {
 	// A target that resolves to the tree root itself would be merged
 	// into "." of the subtree, so it must end strictly below it.
 	return path.SymlinkStaysBelow(depth, target)
+}
+
+// symlinkStack finds a symlink under another symlink in symlinks visited
+// in name order. merkletree.MerkleTree.Build moves the entries under a
+// symlink into its target dir (resolveSymlinkDir), so symlinkStaysIn
+// would check such a symlink in a dir that Build moves it out of. It
+// holds the visited symlinks that later names may be under.
+type symlinkStack []string
+
+// under returns the symlink that name (a symlink) is under, or "".
+// Symlinks must be visited in sorted name order.
+func (s *symlinkStack) under(name string) string {
+	st := *s
+	// The names under top sort from top up to top+"0", and "0" is the
+	// byte after "/".
+	for len(st) > 0 {
+		top := st[len(st)-1]
+		if strings.HasPrefix(name, top) && (len(name) == len(top) || name[len(top)] < '0') {
+			break
+		}
+		st = st[:len(st)-1]
+	}
+	*s = st
+	if len(st) > 0 {
+		top := st[len(st)-1]
+		if len(name) > len(top) && name[len(top)] == '/' {
+			return top
+		}
+		if name == top {
+			return ""
+		}
+	}
+	*s = append(st, name)
+	return ""
 }
 
 func (gc *InputGroupCache) newSubtree(ctx context.Context, c *Cmd, g InputGroup) (*groupSubtree, error) {
@@ -327,6 +361,7 @@ func (gc *InputGroupCache) newSubtree(ctx context.Context, c *Cmd, g InputGroup)
 	prefix := dir + "/"
 	names := make(map[path.Path]struct{}, len(ents))
 	hasSymlink := false
+	var links symlinkStack
 	t := merkletree.NewPooled(c.HashFS.DigestFunction(), nil)
 	defer t.Release()
 	for _, e := range ents {
@@ -334,11 +369,14 @@ func (gc *InputGroupCache) newSubtree(ctx context.Context, c *Cmd, g InputGroup)
 		if stdpath.Clean(name) != name {
 			return nil, fmt.Errorf("not clean entry %q", name)
 		}
-		if !strings.HasPrefix(name, prefix) {
+		rel, ok := strings.CutPrefix(name, prefix)
+		if !ok {
 			return nil, fmt.Errorf("entry %q not under %q", name, dir)
 		}
-		rel := strings.TrimPrefix(name, prefix)
 		if e.IsSymlink() {
+			if l := links.under(rel); l != "" {
+				return nil, fmt.Errorf("symlink %q under symlink %q", name, prefix+l)
+			}
 			if !symlinkStaysIn(stdpath.Dir(rel), e.Target) {
 				return nil, fmt.Errorf("symlink %q -> %q leaves %q", name, e.Target, dir)
 			}
