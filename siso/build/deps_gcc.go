@@ -170,6 +170,7 @@ func (gcc depsGCC) depsInputs(ctx context.Context, b *Builder, step *Step) ([]st
 
 func (depsGCC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string, error) {
 	var ins []string
+	var noSources bool
 	err := b.scanDepsSema.Do(ctx, step.weight, func(ctx context.Context) error {
 		debug := step.def.Binding("debug") == "true"
 		ctx, span := b.scandepsStarted(ctx, step)
@@ -181,6 +182,7 @@ func (depsGCC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string, 
 		if len(params.Sources) == 0 {
 			// If ExtractScanDepsParams doesn't return Sources, such action uses inputs from ninja build file directly, as the action doesn't need include scanning.
 			// e.g. clang modules, rust and etc.
+			noSources = true
 			if bool(log.V(1)) || debug {
 				clog.Infof(ctx, "no source extracted")
 			}
@@ -228,6 +230,10 @@ func (depsGCC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string, 
 	if err != nil {
 		return nil, err
 	}
+	if noSources {
+		// fixCmdInputs reads the step's own inputs.
+		ensureExpanded(ctx, b, step)
+	}
 	for i := range ins {
 		ins[i] = b.path.Intern(ins[i])
 	}
@@ -235,6 +241,7 @@ func (depsGCC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string, 
 }
 
 func (gcc depsGCC) scandepsByClang(ctx context.Context, b *Builder, step *Step) ([]string, error) {
+	ensureExpanded(ctx, b, step)
 	cwd := b.path.AbsBase()
 	err := b.prepareLocalInputs(ctx, step)
 	if err != nil {

@@ -179,6 +179,7 @@ func (msvc depsMSVC) depsInputs(ctx context.Context, b *Builder, step *Step) ([]
 
 func (depsMSVC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string, error) {
 	var ins []string
+	var noSources bool
 	err := b.scanDepsSema.Do(ctx, step.weight, func(ctx context.Context) error {
 		ctx, span := b.scandepsStarted(ctx, step)
 		defer span.Close(nil)
@@ -190,6 +191,7 @@ func (depsMSVC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string,
 		if len(params.Sources) == 0 {
 			// If ExtractScanDepsParams doesn't return Sources, such action uses inputs from ninja build file directly, as the action doesn't need include scanning.
 			// e.g. clang modules, rust and etc.
+			noSources = true
 			return nil
 		}
 
@@ -223,6 +225,10 @@ func (depsMSVC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if noSources {
+		// fixCmdInputs reads the step's own inputs.
+		ensureExpanded(ctx, b, step)
 	}
 	for i := range ins {
 		ins[i] = b.path.Intern(ins[i])
@@ -327,6 +333,7 @@ func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []str
 }
 
 func (depsMSVC) scandepsByClang(ctx context.Context, b *Builder, step *Step) ([]string, error) {
+	ensureExpanded(ctx, b, step)
 	cwd := b.path.AbsBase()
 	err := b.prepareLocalInputs(ctx, step)
 	if err != nil {

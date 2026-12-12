@@ -19,7 +19,12 @@ func preprocCmd(ctx context.Context, b *Builder, step *Step) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	ensureExpanded(ctx, b, step)
+	switch step.cmd.Deps {
+	case "gcc", "msvc":
+		// depsCmd replaces the inputs; see ensureExpanded.
+	default:
+		ensureExpanded(ctx, b, step)
+	}
 	step.setPhase(stepPreproc)
 	err := b.preprocSema.Do(ctx, step.weight, func(ctx context.Context) error {
 		ctx, span := trace.NewSpan(ctx, spanPreproc)

@@ -202,10 +202,13 @@ func scanReachable(ctx context.Context, b *Builder, step *Step, workspaceRoot st
 }
 
 // ensureExpanded runs depsExpandInputs and dedupInputs once per step.
-// preprocCmd and execLocal (after its two phase cache lookup) call it, so
-// every execution path sees the expanded inputs, and a two phase cache
-// hit, which replaces the inputs with the matched action's input root,
-// never expands them.
+// preprocCmd calls it for steps other than deps=gcc/msvc. For
+// deps=gcc/msvc, depsCmd replaces the inputs and marks them expanded,
+// and the paths that read the unreplaced inputs call it on demand:
+// scandeps without sources, the clang scandeps fallback, and execLocal
+// after a scandeps error. execLocal calls it after its two phase cache
+// lookup, so a two phase cache hit, which replaces the inputs with the
+// matched action's input root, never expands them.
 func ensureExpanded(ctx context.Context, b *Builder, step *Step) {
 	if step.depsExpanded {
 		return
@@ -294,6 +297,7 @@ func depsCmd(ctx context.Context, b *Builder, step *Step) error {
 			clog.Infof(ctx, "inputs: %q", inputs)
 		}
 		step.cmd.Inputs = inputs
+		step.depsExpanded = true
 		// DepsCmd should set Pure=true or false.
 	}
 	return nil

@@ -220,7 +220,8 @@ type Step struct {
 
 	state *stepState
 
-	// depsExpanded is set once depsExpandInputs has run. See ensureExpanded.
+	// depsExpanded is set once depsExpandInputs has run, or once depsCmd
+	// has replaced the inputs with the deps result. See ensureExpanded.
 	depsExpanded bool
 
 	// depsVerified[i] is the workspace relative path of depsChecked[i] if
