@@ -5,6 +5,7 @@
 package build
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -1378,4 +1379,740 @@ func TestTapCanonicalizeCmd_PreservesExistingSymlinkOnDelete(t *testing.T) {
 	if _, err := hfs.Stat(ctx, wsDir, "removed_link.h"); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("hfs.Stat(removed_link.h) = %v; want %v", err, fs.ErrNotExist)
 	}
+}
+
+func setupTapCanonicalizeTest(t *testing.T) (string, *hashfs.HashFS, string, func(writes, deletes []string) *execute.Cmd) {
+	t.Helper()
+	ctx := t.Context()
+	dir, _ := setupDirForTapTest(t)
+	wsDir := filepath.Join(dir, "workspace")
+
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Errorf("hfs.Close: %v", err)
+		}
+	})
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	inputAbs := filepath.Join(wsDir, "input.h")
+	if err := os.WriteFile(inputAbs, []byte("input"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outputAbs := filepath.Join(wsDir, "out/siso/output.o")
+	if err := os.MkdirAll(filepath.Dir(outputAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outputAbs, []byte("output"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(writes, deletes []string) *execute.Cmd {
+		t.Helper()
+		b := &Builder{
+			hashFS: hfs,
+			path:   NewPath(wsDir, "out/siso"),
+		}
+		cmd := &execute.Cmd{
+			WorkspaceRoot: wsDir,
+			WorkDir:       "out/siso",
+			Inputs:        []path.Path{"input.h"},
+			Outputs:       []path.Path{"out/siso/output.o"},
+			HashFS:        hfs,
+		}
+		cmd.InitOutputs()
+		if err := setTapResult(cmd, []string{inputAbs}, writes, deletes); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.tapCanonicalizeCmd(ctx, cmd); err != nil {
+			t.Fatalf("tapCanonicalizeCmd: %v", err)
+		}
+		return cmd
+	}
+	return wsDir, hfs, outputAbs, run
+}
+
+func TestTapCanonicalizeCmd_PreservesPendingOutputOnDelete(t *testing.T) {
+	ctx := t.Context()
+	wsDir, hfs, outputAbs, runTap := setupTapCanonicalizeTest(t)
+
+	pendingRel := path.New("out/siso/remote_only.o")
+	pendingAbs := filepath.Join(wsDir, string(pendingRel))
+	pendingCmdHash := []byte("remote-cmd")
+	mt := time.Now().Add(-time.Second).Truncate(time.Second)
+	if err := hfs.WriteFile(ctx, wsDir, pendingRel, []byte("remote-bytes"), false, mt, pendingCmdHash, nil); err != nil {
+		t.Fatalf("WriteFile(%q): %v", pendingRel, err)
+	}
+
+	runTap([]string{outputAbs}, []string{pendingAbs})
+
+	fi, err := hfs.Stat(ctx, wsDir, pendingRel)
+	if err != nil {
+		t.Fatalf("Stat(%q) = %v, want nil (pending output must not be forgotten)", pendingRel, err)
+	}
+	if !slices.Equal(fi.CmdHash(), pendingCmdHash) {
+		t.Errorf("Stat(%q).CmdHash() = %q, want %q", pendingRel, fi.CmdHash(), pendingCmdHash)
+	}
+}
+
+func TestTapCanonicalizeCmd_NewSymlinkInWritesResolvesDelete(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no symlink test on windows")
+	}
+	ctx := t.Context()
+	wsDir, hfs, outputAbs, runTap := setupTapCanonicalizeTest(t)
+
+	mt := time.Now().Add(-time.Second).Truncate(time.Second)
+	if err := hfs.WriteFile(ctx, wsDir, "out/a/old.txt", []byte("old"), false, mt, []byte("old-cmd"), nil); err != nil {
+		t.Fatalf("WriteFile(out/a/old.txt): %v", err)
+	}
+	if err := hfs.Flush(ctx, wsDir, []path.Path{"out/a/old.txt"}); err != nil {
+		t.Fatalf("Flush(out/a/old.txt): %v", err)
+	}
+
+	// Step creates symlink out/t/d -> ../a and removes out/t/d/old.txt.
+	linkAbs := filepath.Join(wsDir, "out/t/d")
+	if err := os.MkdirAll(filepath.Dir(linkAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../a", linkAbs); err != nil {
+		t.Fatal(err)
+	}
+	delThroughLinkAbs := filepath.Join(linkAbs, "old.txt")
+	if err := os.Remove(delThroughLinkAbs); err != nil {
+		t.Fatal(err)
+	}
+
+	runTap([]string{outputAbs, linkAbs}, []string{delThroughLinkAbs})
+
+	if _, err := hfs.Stat(ctx, wsDir, "out/a/old.txt"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Stat(out/a/old.txt) = %v, want ErrNotExist", err)
+	}
+}
+
+func TestTapCanonicalizeCmd_ReplacedSymlinkInWritesProtectsOldTarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no symlink test on windows")
+	}
+	ctx := t.Context()
+	wsDir, hfs, outputAbs, runTap := setupTapCanonicalizeTest(t)
+
+	keepCmdHash := []byte("keep-cmd")
+	mt := time.Now().Add(-time.Second).Truncate(time.Second)
+	if err := hfs.WriteFile(ctx, wsDir, "out/a/keep.o", []byte("keep"), false, mt, keepCmdHash, nil); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := hfs.Flush(ctx, wsDir, []path.Path{"out/a/keep.o"}); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	linkAbs := filepath.Join(wsDir, "out/t/d")
+	if err := os.MkdirAll(filepath.Dir(linkAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../a", linkAbs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hfs.Stat(ctx, wsDir, "out/t/d"); err != nil {
+		t.Fatalf("Stat(out/t/d): %v", err)
+	}
+
+	// Step replaces symlink out/t/d with a real directory and reports an untouched delete for out/t/d/keep.o.
+	if err := os.Remove(linkAbs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(linkAbs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runTap([]string{outputAbs, linkAbs}, []string{filepath.Join(linkAbs, "keep.o")})
+
+	fi, err := hfs.Stat(ctx, wsDir, "out/a/keep.o")
+	if err != nil {
+		t.Fatalf("Stat(out/a/keep.o) = %v, want nil", err)
+	}
+	if !slices.Equal(fi.CmdHash(), keepCmdHash) {
+		t.Errorf("Stat(out/a/keep.o).CmdHash() = %q, want %q", fi.CmdHash(), keepCmdHash)
+	}
+	dfi, err := hfs.Stat(ctx, wsDir, "out/t/d")
+	if err != nil {
+		t.Fatalf("Stat(out/t/d) = %v, want nil", err)
+	}
+	if !dfi.IsDir() {
+		t.Errorf("Stat(out/t/d).IsDir() = false, want true (mode=%v)", dfi.Mode())
+	}
+}
+
+func TestTapCanonicalizeCmd_AbsentWritePreservesPendingRemoteOutput(t *testing.T) {
+	act := digest.Digest{Hash: "remote-act", SizeBytes: 12}
+	for _, tc := range []struct {
+		name      string
+		writeRel  string
+		inDeletes bool
+		withStale bool
+	}{
+		{name: "shared_dir_writes_and_deletes", writeRel: "out/shared", inDeletes: true, withStale: true},
+		{name: "shared_dir_writes_only", writeRel: "out/shared", inDeletes: false, withStale: true},
+		{name: "file_writes_and_deletes", writeRel: "out/shared/remote.o", inDeletes: true},
+		{name: "file_writes_only", writeRel: "out/shared/remote.o", inDeletes: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			wsDir, hfs, outputAbs, runTap := setupTapCanonicalizeTest(t)
+
+			staleRel := path.New("out/shared/stale.o")
+			if tc.withStale {
+				staleAbs := filepath.Join(wsDir, string(staleRel))
+				if err := os.MkdirAll(filepath.Dir(staleAbs), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(staleAbs, []byte("stale"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := hfs.Stat(ctx, wsDir, staleRel); err != nil {
+					t.Fatalf("Stat(%q): %v", staleRel, err)
+				}
+				if err := os.RemoveAll(filepath.Join(wsDir, "out/shared")); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			pendingRel := path.New("out/shared/remote.o")
+			pendingCmdHash := []byte("remote-cmd")
+			mt := time.Now().Add(-time.Second).Truncate(time.Second)
+			if err := hfs.Update(ctx, wsDir, []hashfs.UpdateEntry{{
+				Name: pendingRel,
+				Entry: &merkletree.Entry{
+					Name: pendingRel,
+					Data: blob.FromBytes(digest.SHA256, string(pendingRel), []byte("remote-bytes")),
+				},
+				Mode:        0o644,
+				ModTime:     mt,
+				UpdatedTime: mt,
+				CmdHash:     pendingCmdHash,
+				Action:      act,
+				IsChanged:   true,
+				IsLocal:     false,
+			}}); err != nil {
+				t.Fatalf("Update(%q): %v", pendingRel, err)
+			}
+
+			writeAbs := filepath.Join(wsDir, tc.writeRel)
+			var deletes []string
+			if tc.inDeletes {
+				deletes = []string{writeAbs}
+			}
+			cmd := runTap([]string{outputAbs, writeAbs}, deletes)
+
+			wantOutputs := []path.Path{"out/siso/output.o"}
+			if !slices.Equal(cmd.Outputs, wantOutputs) {
+				t.Errorf("cmd.Outputs = %v, want %v", cmd.Outputs, wantOutputs)
+			}
+			fi, err := hfs.Stat(ctx, wsDir, pendingRel)
+			if err != nil {
+				t.Fatalf("Stat(%q) = %v, want nil (pending remote output must be preserved)", pendingRel, err)
+			}
+			if !slices.Equal(fi.CmdHash(), pendingCmdHash) {
+				t.Errorf("Stat(%q).CmdHash() = %q, want %q", pendingRel, fi.CmdHash(), pendingCmdHash)
+			}
+			if tc.withStale {
+				if _, err := hfs.Stat(ctx, wsDir, staleRel); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("Stat(%q) = %v, want ErrNotExist", staleRel, err)
+				}
+			}
+		})
+	}
+}
+
+func TestTapCanonicalizeCmd_IgnoresTmpdirDeletesAndDuplicateAbsentWrites(t *testing.T) {
+	mt := time.Now().Add(-time.Second).Truncate(time.Second)
+
+	t.Run("ignores_tmpdir_deletes", func(t *testing.T) {
+		ctx := t.Context()
+		wsDir, hfs, outputAbs, _ := setupTapCanonicalizeTest(t)
+		tmpDir := filepath.Join(wsDir, "out/soong/.temp")
+		tmpRel := path.New("out/soong/.temp/scratch.tmp")
+		tmpFile := filepath.Join(tmpDir, "scratch.tmp")
+		if err := hfs.WriteFile(ctx, wsDir, tmpRel, []byte("tmp"), false, mt, []byte("tmp-cmd"), nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := hfs.Flush(ctx, wsDir, []path.Path{tmpRel}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(tmpFile); err != nil {
+			t.Fatal(err)
+		}
+		b := &Builder{hashFS: hfs, path: NewPath(wsDir, "out/siso")}
+		cmd := &execute.Cmd{
+			WorkspaceRoot: wsDir, WorkDir: "out/siso",
+			Env:     []string{"TMPDIR=" + tmpDir},
+			Inputs:  []path.Path{"input.h"},
+			Outputs: []path.Path{"out/siso/output.o"},
+			HashFS:  hfs,
+		}
+		cmd.InitOutputs()
+		if err := setTapResult(cmd, []string{filepath.Join(wsDir, "input.h")}, []string{outputAbs}, []string{tmpFile}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.tapCanonicalizeCmd(ctx, cmd); err != nil {
+			t.Fatalf("tapCanonicalizeCmd: %v", err)
+		}
+		// Ignored TMPDIR delete must not have been passed to ForgetAbsentFromLocal.
+		if _, err := hfs.StatIfExists(ctx, wsDir, tmpRel); err != nil {
+			t.Errorf("StatIfExists(TMPDIR file) = %v, want nil (delete should have been ignored)", err)
+		}
+	})
+
+	t.Run("duplicate_absent_write_does_not_count_as_detected", func(t *testing.T) {
+		ctx := t.Context()
+		wsDir, hfs, _, _ := setupTapCanonicalizeTest(t)
+		pendingRel := path.New("out/siso/dup_pending.o")
+		pendingAbs := filepath.Join(wsDir, string(pendingRel))
+		if err := hfs.WriteFile(ctx, wsDir, pendingRel, []byte("p"), false, mt, []byte("cmd-p"), nil); err != nil {
+			t.Fatal(err)
+		}
+		b := &Builder{hashFS: hfs, path: NewPath(wsDir, "out/siso")}
+		cmd := &execute.Cmd{
+			WorkspaceRoot: wsDir, WorkDir: "out/siso",
+			Outputs: []path.Path{"out/siso/output.o"},
+			HashFS:  hfs,
+		}
+		cmd.InitOutputs()
+		if err := setTapResult(cmd, nil, []string{pendingAbs, pendingAbs}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.tapCanonicalizeCmd(ctx, cmd); err == nil {
+			t.Fatal("tapCanonicalizeCmd = nil, want tap detected=0 error for duplicate absent write")
+		}
+		if fi, err := hfs.Stat(ctx, wsDir, pendingRel); err != nil || string(fi.CmdHash()) != "cmd-p" {
+			t.Errorf("Stat(%q) = (%v, %v), want pending output preserved", pendingRel, fi, err)
+		}
+	})
+}
+
+func TestTapCanonicalizeCmd_ReadsValidationAndFailClosed(t *testing.T) {
+	mt := time.Now().Add(-time.Second).Truncate(time.Second)
+	act := digest.Digest{Hash: "foreign-act", SizeBytes: 8}
+
+	newCmd := func(t *testing.T, wsDir string, hfs *hashfs.HashFS, reads, writes, deletes []string) (*Builder, *execute.Cmd) {
+		t.Helper()
+		b := &Builder{hashFS: hfs, path: NewPath(wsDir, "out/siso")}
+		cmd := &execute.Cmd{
+			WorkspaceRoot: wsDir,
+			WorkDir:       "out/siso",
+			Inputs:        []path.Path{"input.h"},
+			Outputs:       []path.Path{"out/siso/output.o"},
+			HashFS:        hfs,
+		}
+		cmd.InitOutputs()
+		if err := setTapResult(cmd, reads, writes, deletes); err != nil {
+			t.Fatal(err)
+		}
+		return b, cmd
+	}
+
+	t.Run("benign_enotdir_read_probe_discarded", func(t *testing.T) {
+		ctx := t.Context()
+		wsDir, hfs, outputAbs, _ := setupTapCanonicalizeTest(t)
+		regAbs := filepath.Join(wsDir, "out/siso/reg.txt")
+		if err := os.WriteFile(regAbs, []byte("file"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hfs.Stat(ctx, wsDir, "out/siso/reg.txt"); err != nil {
+			t.Fatal(err)
+		}
+		b, cmd := newCmd(t, wsDir, hfs,
+			[]string{filepath.Join(wsDir, "input.h"), filepath.Join(regAbs, "nonexistent")},
+			[]string{outputAbs}, nil)
+		if err := b.tapCanonicalizeCmd(ctx, cmd); err != nil {
+			t.Fatalf("tapCanonicalizeCmd = %v, want nil", err)
+		}
+		if !cmd.Pure {
+			t.Error("cmd.Pure = false, want true")
+		}
+		if slices.Contains(cmd.Inputs, path.Path("out/siso/reg.txt/nonexistent")) {
+			t.Errorf("ENOTDIR probe leaked into cmd.Inputs: %v", cmd.Inputs)
+		}
+	})
+
+	t.Run("lstat_and_stat_unexpected_errors_fail_closed", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 0000 permission test requires non-root POSIX")
+		}
+		ctx := t.Context()
+		wsDir, hfs, outputAbs, _ := setupTapCanonicalizeTest(t)
+		privDir := filepath.Join(wsDir, "out/siso/priv")
+		if err := os.MkdirAll(privDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(privDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(privDir, 0o755) })
+		badPath := filepath.Join(privDir, "child.o")
+
+		// Unexpected OS.Lstat error in Writes fails closed.
+		b, cmd := newCmd(t, wsDir, hfs, []string{filepath.Join(wsDir, "input.h")}, []string{outputAbs, badPath}, nil)
+		if err := b.tapCanonicalizeCmd(ctx, cmd); err == nil {
+			t.Fatal("tapCanonicalizeCmd(Writes EACCES) = nil, want error")
+		}
+		if cmd.Pure {
+			t.Error("cmd.Pure = true after Writes EACCES, want false")
+		}
+
+		// Unexpected fsys.Stat error in Reads fails closed.
+		b, cmd = newCmd(t, wsDir, hfs, []string{filepath.Join(wsDir, "input.h"), badPath}, []string{outputAbs}, nil)
+		if err := b.tapCanonicalizeCmd(ctx, cmd); err == nil {
+			t.Fatal("tapCanonicalizeCmd(Reads EACCES) = nil, want error")
+		}
+		if cmd.Pure {
+			t.Error("cmd.Pure = true after Reads EACCES, want false")
+		}
+	})
+
+	t.Run("pending_remote_reads_discarded_and_not_leaked", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			inWrites    bool
+			inDeletes   bool
+			parentOnly  bool
+			viaDangling bool
+		}{
+			{name: "read_only_probe"},
+			{name: "absent_write_parent", inWrites: true, parentOnly: true},
+			{name: "deleted_parent", inDeletes: true, parentOnly: true},
+			{name: "local_dangling_symlink", viaDangling: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.viaDangling && runtime.GOOS == "windows" {
+					t.Skip("no symlink test on windows")
+				}
+				ctx := t.Context()
+				wsDir, hfs, outputAbs, _ := setupTapCanonicalizeTest(t)
+				pendingRel := path.New("out/shared/remote.o")
+				if err := hfs.Update(ctx, wsDir, []hashfs.UpdateEntry{{
+					Name:        pendingRel,
+					Entry:       &merkletree.Entry{Name: pendingRel, Data: blob.FromBytes(digest.SHA256, string(pendingRel), []byte("r"))},
+					Mode:        0o644,
+					ModTime:     mt,
+					UpdatedTime: mt,
+					CmdHash:     []byte("remote-cmd"),
+					Action:      act,
+					IsLocal:     false,
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				readAbs := filepath.Join(wsDir, string(pendingRel))
+				if tc.viaDangling {
+					linkAbs := filepath.Join(wsDir, "out/siso/dangling.o")
+					if err := os.Symlink("../shared/remote.o", linkAbs); err != nil {
+						t.Fatal(err)
+					}
+					readAbs = linkAbs
+				}
+				writes := []string{outputAbs}
+				var deletes []string
+				target := filepath.Join(wsDir, string(pendingRel))
+				if tc.parentOnly {
+					target = filepath.Join(wsDir, "out/shared")
+				}
+				if tc.inWrites {
+					writes = append(writes, target)
+				}
+				if tc.inDeletes {
+					deletes = append(deletes, target)
+				}
+				b, cmd := newCmd(t, wsDir, hfs, []string{filepath.Join(wsDir, "input.h"), readAbs}, writes, deletes)
+				if err := b.tapCanonicalizeCmd(ctx, cmd); err != nil {
+					t.Fatalf("tapCanonicalizeCmd = %v, want nil", err)
+				}
+				if slices.Contains(cmd.Inputs, pendingRel) {
+					t.Errorf("pending output %q leaked into cmd.Inputs: %v", pendingRel, cmd.Inputs)
+				}
+			})
+		}
+	})
+
+	t.Run("disk_collision_with_unflushed_or_protected_fails_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			skipWindows bool
+			setup       func(t *testing.T, ctx context.Context, wsDir string, hfs *hashfs.HashFS) string
+		}{
+			{
+				name: "unflushed_remote_file",
+				setup: func(t *testing.T, ctx context.Context, wsDir string, hfs *hashfs.HashFS) string {
+					rel := path.New("out/siso/collide.h")
+					abs := filepath.Join(wsDir, string(rel))
+					if err := os.WriteFile(abs, []byte("local"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					if err := hfs.WriteFile(ctx, wsDir, rel, []byte("remote"), false, mt, []byte("remote-cmd"), nil); err != nil {
+						t.Fatal(err)
+					}
+					return abs
+				},
+			},
+			{
+				name:        "unflushed_dangling_remote_symlink",
+				skipWindows: true,
+				setup: func(t *testing.T, ctx context.Context, wsDir string, hfs *hashfs.HashFS) string {
+					rel := path.New("out/siso/collide_link.h")
+					abs := filepath.Join(wsDir, string(rel))
+					if err := os.WriteFile(abs, []byte("local"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					if err := hfs.Update(ctx, wsDir, []hashfs.UpdateEntry{{
+						Name:        rel,
+						Entry:       &merkletree.Entry{Name: rel, Target: "missing_target"},
+						Mode:        0o644 | fs.ModeSymlink,
+						ModTime:     mt,
+						UpdatedTime: mt,
+						CmdHash:     []byte("remote-cmd"),
+						Action:      act,
+						IsLocal:     false,
+					}}); err != nil {
+						t.Fatal(err)
+					}
+					return abs
+				},
+			},
+			{
+				name: "flushed_bwob_dir_replaced_by_file",
+				setup: func(t *testing.T, ctx context.Context, wsDir string, hfs *hashfs.HashFS) string {
+					rel := path.New("out/siso/bdir")
+					abs := filepath.Join(wsDir, string(rel))
+					if err := hfs.Update(ctx, wsDir, []hashfs.UpdateEntry{{
+						Name:        rel,
+						Entry:       &merkletree.Entry{Name: rel},
+						Mode:        0o755 | fs.ModeDir,
+						ModTime:     mt,
+						UpdatedTime: mt,
+						CmdHash:     []byte("bwob-cmd"),
+						Action:      act,
+						IsLocal:     false,
+					}}); err != nil {
+						t.Fatal(err)
+					}
+					if err := hfs.Flush(ctx, wsDir, []path.Path{rel}); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Remove(abs); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(abs, []byte("file"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					return abs
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.skipWindows && runtime.GOOS == "windows" {
+					t.Skip("no symlink test on windows")
+				}
+				ctx := t.Context()
+				wsDir, hfs, outputAbs, _ := setupTapCanonicalizeTest(t)
+				readAbs := tc.setup(t, ctx, wsDir, hfs)
+				b, cmd := newCmd(t, wsDir, hfs, []string{filepath.Join(wsDir, "input.h"), readAbs}, []string{outputAbs}, nil)
+				if err := b.tapCanonicalizeCmd(ctx, cmd); err == nil {
+					t.Fatalf("tapCanonicalizeCmd(%s) = nil, want collision error", tc.name)
+				}
+				if cmd.Pure {
+					t.Errorf("cmd.Pure = true after %s collision, want false", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("shallow_before_deep_sort_repointed_symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("no symlink test on windows")
+		}
+		ctx := t.Context()
+		wsDir, hfs, outputAbs, runTap := setupTapCanonicalizeTest(t)
+		if err := hfs.WriteFile(ctx, wsDir, "out/a/keep.o", []byte("a"), false, mt, []byte("cmd-a"), nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := hfs.Flush(ctx, wsDir, []path.Path{"out/a/keep.o"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(wsDir, "out/b"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkAbs := filepath.Join(wsDir, "out/t/d")
+		if err := os.MkdirAll(filepath.Dir(linkAbs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../a", linkAbs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hfs.Stat(ctx, wsDir, "out/t/d"); err != nil {
+			t.Fatal(err)
+		}
+		// Repoint symlink out/t/d -> ../b and write child; pass deep path before shallow path.
+		if err := os.Remove(linkAbs); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../b", linkAbs); err != nil {
+			t.Fatal(err)
+		}
+		childAbs := filepath.Join(linkAbs, "keep.o")
+		if err := os.WriteFile(childAbs, []byte("b"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runTap([]string{outputAbs, childAbs, linkAbs, childAbs}, nil)
+
+		fi, err := hfs.Stat(ctx, wsDir, "out/a/keep.o")
+		if err != nil || string(fi.CmdHash()) != "cmd-a" {
+			t.Errorf("out/a/keep.o = (%v, %v), want preserved cmd-a", fi, err)
+		}
+		if got, err := hfs.ReadFile(ctx, wsDir, "out/b/keep.o"); err != nil || string(got) != "b" {
+			t.Errorf("ReadFile(out/b/keep.o) = (%q, %v), want b", got, err)
+		}
+	})
+
+	t.Run("foreign_owned_dir_and_workspace_root_skipped", func(t *testing.T) {
+		ctx := t.Context()
+		wsDir, hfs, outputAbs, _ := setupTapCanonicalizeTest(t)
+		foreignDirRel := path.New("out/foreign_dir")
+		foreignDirAbs := filepath.Join(wsDir, string(foreignDirRel))
+		if err := os.MkdirAll(foreignDirAbs, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := hfs.Update(ctx, wsDir, []hashfs.UpdateEntry{{
+			Name:        foreignDirRel,
+			Entry:       &merkletree.Entry{Name: foreignDirRel},
+			Mode:        0o755 | fs.ModeDir,
+			ModTime:     mt,
+			UpdatedTime: mt,
+			CmdHash:     []byte("foreign-dir-cmd"),
+			Action:      act,
+			IsLocal:     true,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Touching foreign_dir and WorkspaceRoot in Writes/Deletes must preserve foreign_dir and ignore ".".
+		b, cmd := newCmd(t, wsDir, hfs,
+			[]string{filepath.Join(wsDir, "input.h")},
+			[]string{outputAbs, foreignDirAbs, wsDir},
+			[]string{foreignDirAbs, wsDir})
+		if err := b.tapCanonicalizeCmd(ctx, cmd); err != nil {
+			t.Fatalf("tapCanonicalizeCmd = %v, want nil", err)
+		}
+		if slices.Contains(cmd.OutputDirs, foreignDirRel) || slices.Contains(cmd.Outputs, foreignDirRel) {
+			t.Errorf("foreign dir %q added to outputs=%v outputDirs=%v", foreignDirRel, cmd.Outputs, cmd.OutputDirs)
+		}
+		if slices.Contains(cmd.Outputs, path.Path(".")) || slices.Contains(cmd.OutputDirs, path.Path(".")) {
+			t.Errorf("WorkspaceRoot '.' added to outputs=%v outputDirs=%v", cmd.Outputs, cmd.OutputDirs)
+		}
+		fi, err := hfs.StatIfExists(ctx, wsDir, foreignDirRel)
+		if err != nil || string(fi.CmdHash()) != "foreign-dir-cmd" || fi.Action() != act {
+			t.Errorf("foreign dir metadata mutated: fi=%v cmd=%q act=%v err=%v", fi, fi.CmdHash(), fi.Action(), err)
+		}
+	})
+
+	t.Run("canceled_ctx_fails_closed", func(t *testing.T) {
+		ctx := t.Context()
+		wsDir, hfs, outputAbs, _ := setupTapCanonicalizeTest(t)
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		b, cmd := newCmd(t, wsDir, hfs,
+			[]string{filepath.Join(wsDir, "input.h")},
+			[]string{outputAbs},
+			[]string{filepath.Join(wsDir, "out/siso/deleted.o")})
+		if err := b.tapCanonicalizeCmd(cctx, cmd); !errors.Is(err, context.Canceled) {
+			t.Fatalf("tapCanonicalizeCmd(canceled) = %v, want context.Canceled", err)
+		}
+		if cmd.Pure {
+			t.Error("cmd.Pure = true on canceled ctx, want false")
+		}
+	})
+
+	t.Run("shared_empty_dir_output_across_two_steps", func(t *testing.T) {
+		ctx := t.Context()
+		wsDir, hfs, outputAbs, _ := setupTapCanonicalizeTest(t)
+		sharedRel := path.New("out/siso/shared_empty")
+		sharedAbs := filepath.Join(wsDir, string(sharedRel))
+		if err := os.MkdirAll(sharedAbs, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		inputAbs := filepath.Join(wsDir, "input.h")
+
+		b1, cmd1 := newCmd(t, wsDir, hfs, []string{inputAbs, sharedAbs}, []string{outputAbs, sharedAbs}, nil)
+		cmd1.SetActionDigest(digest.Digest{Hash: "step1-act", SizeBytes: 9})
+		if err := b1.tapCanonicalizeCmd(ctx, cmd1); err != nil {
+			t.Fatalf("step 1 tapCanonicalizeCmd = %v", err)
+		}
+		if !slices.Contains(cmd1.OutputDirs, sharedRel) {
+			t.Fatalf("step 1 OutputDirs = %v; want %q", cmd1.OutputDirs, sharedRel)
+		}
+
+		// Step 2 also runs mkdir -p on the same empty dir; it must still record
+		// sharedRel in OutputDirs and not add it as an input when also read.
+		b2, cmd2 := newCmd(t, wsDir, hfs, []string{inputAbs, sharedAbs}, []string{outputAbs, sharedAbs}, nil)
+		if err := b2.tapCanonicalizeCmd(ctx, cmd2); err != nil {
+			t.Fatalf("step 2 tapCanonicalizeCmd = %v", err)
+		}
+		if !slices.Contains(cmd2.OutputDirs, sharedRel) {
+			t.Errorf("step 2 OutputDirs = %v; want %q", cmd2.OutputDirs, sharedRel)
+		}
+		if slices.Contains(cmd2.Inputs, sharedRel) {
+			t.Errorf("step 2 Inputs = %v; should not include %q", cmd2.Inputs, sharedRel)
+		}
+	})
+
+	t.Run("read_partially_flushed_remote_dir_succeeds", func(t *testing.T) {
+		ctx := t.Context()
+		wsDir, hfs, outputAbs, _ := setupTapCanonicalizeTest(t)
+		rdirRel := path.New("out/siso/rdir")
+		rdirAbs := filepath.Join(wsDir, string(rdirRel))
+		fileRel := path.New("out/siso/rdir/a.h")
+		fileAbs := filepath.Join(wsDir, string(fileRel))
+		if err := hfs.Update(ctx, wsDir, []hashfs.UpdateEntry{
+			{
+				Name:        rdirRel,
+				Entry:       &merkletree.Entry{Name: rdirRel},
+				Mode:        0o755 | fs.ModeDir,
+				ModTime:     mt,
+				UpdatedTime: mt,
+				CmdHash:     []byte("remote-dir-cmd"),
+				Action:      act,
+				IsLocal:     false,
+			},
+			{
+				Name:        fileRel,
+				Entry:       &merkletree.Entry{Name: fileRel, Data: blob.FromBytes(digest.SHA256, string(fileRel), []byte("hdr"))},
+				Mode:        0o644,
+				ModTime:     mt,
+				UpdatedTime: mt,
+				CmdHash:     []byte("remote-dir-cmd"),
+				Action:      act,
+				IsLocal:     false,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Flush only the member file: rdir now exists on disk while its HashFS
+		// directory entry remains non-local-ready.
+		if err := hfs.Flush(ctx, wsDir, []path.Path{fileRel}); err != nil {
+			t.Fatalf("Flush(%q) = %v", fileRel, err)
+		}
+		b, cmd := newCmd(t, wsDir, hfs, []string{filepath.Join(wsDir, "input.h"), rdirAbs, fileAbs}, []string{outputAbs}, nil)
+		if err := b.tapCanonicalizeCmd(ctx, cmd); err != nil {
+			t.Fatalf("tapCanonicalizeCmd = %v; want nil", err)
+		}
+		if !cmd.Pure {
+			t.Error("cmd.Pure = false; want true")
+		}
+		if !slices.Contains(cmd.Inputs, rdirRel) || !slices.Contains(cmd.Inputs, fileRel) {
+			t.Errorf("cmd.Inputs = %v; want %q and %q", cmd.Inputs, rdirRel, fileRel)
+		}
+	})
 }
