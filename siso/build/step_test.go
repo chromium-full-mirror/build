@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"iter"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -81,6 +82,9 @@ func (f fakeStepDef) ExpandedInputs(ctx context.Context) []path.Path {
 		return nil
 	}
 	return f.expandedInputs(ctx)
+}
+func (fakeStepDef) NewestIndirectInput(context.Context, *sync.Map, func(path.Path) (InputState, error)) (InputState, error) {
+	return InputState{}, nil
 }
 
 func (fakeStepDef) RemoteInputs() map[path.Path]path.Path { return nil }
@@ -232,6 +236,79 @@ func TestStepRestatContent(t *testing.T) {
 			got, gotDisabled := stepRestatContent(stepDef)
 			if got != tc.want || gotDisabled != tc.wantDisabled {
 				t.Errorf("stepRestatContent()=(%t, %t); want (%t, %t)", got, gotDisabled, tc.want, tc.wantDisabled)
+			}
+		})
+	}
+}
+
+func TestStepCutoffContent(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		experiments string
+		bindings    map[string]string
+		want        bool
+	}{
+		{
+			name: "experiment_off",
+			want: false,
+		},
+		{
+			name:        "experiment_on",
+			experiments: "cutoff-content",
+			want:        true,
+		},
+		{
+			name:        "experiment_on_restat",
+			experiments: "cutoff-content",
+			bindings:    map[string]string{"restat": "true"},
+			want:        true,
+		},
+		{
+			name:        "experiment_on_restat_content_false",
+			experiments: "cutoff-content",
+			bindings:    map[string]string{"restat": "true", "restat_content": "false"},
+			want:        false,
+		},
+		{
+			name:        "experiment_on_restat_content_false_without_restat",
+			experiments: "cutoff-content",
+			bindings:    map[string]string{"restat_content": "false"},
+			want:        false,
+		},
+		{
+			name:        "experiment_on_restat_content_true",
+			experiments: "cutoff-content",
+			bindings:    map[string]string{"restat": "true", "restat_content": "true"},
+			want:        false,
+		},
+		{
+			name:        "experiment_on_generator",
+			experiments: "cutoff-content",
+			bindings:    map[string]string{"generator": "1"},
+			want:        false,
+		},
+		{
+			name:        "auto_restat_content_wins_for_restat",
+			experiments: "cutoff-content,auto-restat-content",
+			bindings:    map[string]string{"restat": "true"},
+			want:        false,
+		},
+		{
+			name:        "auto_restat_content_without_restat",
+			experiments: "cutoff-content,auto-restat-content",
+			want:        true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetExperimentForTest(tc.experiments)
+			t.Cleanup(func() { SetExperimentForTest("") })
+			bindings := tc.bindings
+			if bindings == nil {
+				bindings = map[string]string{}
+			}
+			stepDef := fakeStepDef{bindings: bindings}
+			if got := stepCutoffContent(stepDef); got != tc.want {
+				t.Errorf("stepCutoffContent()=%t; want %t", got, tc.want)
 			}
 		})
 	}

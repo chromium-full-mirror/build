@@ -229,6 +229,9 @@ type Builder struct {
 	// record target's state, keyed by clean (slash-normalized) target path.
 	targets targetMap
 
+	// memo of StepDef.NewestIndirectInput.
+	indirectInputs sync.Map
+
 	stepSema *semaphore.Semaphore
 
 	preprocSema *semaphore.Prioritized

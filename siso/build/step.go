@@ -96,6 +96,11 @@ type StepDef interface {
 	// ExpandedInputs returns expanded inputs of the step.
 	ExpandedInputs(context.Context) []sisopath.Path
 
+	// NewestIndirectInput returns the newest of the inputs that the
+	// rule's indirect_inputs adds to the step, and one that changed in
+	// this build, as reported by state. memo caches results for a build.
+	NewestIndirectInput(ctx context.Context, memo *sync.Map, state func(sisopath.Path) (InputState, error)) (InputState, error)
+
 	// RemoteInputs maps file used in remote to file exists on local.
 	// path in remote action -> local path
 	RemoteInputs() map[sisopath.Path]sisopath.Path
@@ -715,6 +720,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		Restat:                stepDef.Binding("restat") != "",
 		RestatContent:         restatContent,
 		RestatContentDisabled: restatContentDisabled,
+		CutoffContent:         stepCutoffContent(stepDef),
 
 		Pure: stepDef.Pure(),
 
@@ -788,6 +794,33 @@ func stepRestatContent(stepDef StepDef) (enabled, disabled bool) {
 	// TODO(b/575621006): enable by default once validated on builders.
 	return stepDef.Binding("restat") != "" &&
 		experiments.Enabled("auto-restat-content", "restat=true is treated as restat_content"), false
+}
+
+// stepCutoffContent reports whether the step gets content-based early
+// cutoff (experiment "cutoff-content"): if every output the step got from
+// remote execution or the cache is identical to the output before the step
+// ran, dependents don't see it as changed. Unlike restat_content, the
+// decision is made for the whole step, see execute.Cmd.CutoffContent.
+// It applies to all steps, including restat=true steps, except generators
+// and steps that set restat_content or get it from auto-restat-content.
+func stepCutoffContent(stepDef StepDef) bool {
+	if stepDef.Binding("generator") != "" {
+		return false
+	}
+	if stepDef.Binding("restat_content") != "" {
+		// restat_content=true already cuts off each unchanged output,
+		// and restat_content=false opts the rule's outputs out.
+		return false
+	}
+	if enabled, _ := stepRestatContent(stepDef); enabled {
+		// auto-restat-content gives restat=true steps restat_content.
+		return false
+	}
+	return cutoffContentEnabled()
+}
+
+func cutoffContentEnabled() bool {
+	return experiments.Enabled("cutoff-content", "content-based early cutoff for remote outputs")
 }
 
 func stepTimeout(ctx context.Context, d string) time.Duration {

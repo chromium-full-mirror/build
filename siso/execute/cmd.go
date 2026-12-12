@@ -189,6 +189,13 @@ type Cmd struct {
 	// local mtime-vs-content mismatch warnings are removed.
 	RestatContentDisabled bool
 
+	// CutoffContent enables step-level content-based early cutoff for
+	// outputs recorded from remote execution or the cache: if all of
+	// them are identical to the outputs before the step ran, keep their
+	// old mtime and don't mark them changed. Otherwise outputs are
+	// recorded as usual. See contentCutoff.
+	CutoffContent bool
+
 	// Pure indicates whether the cmd is pure.
 	// This is analogue to pure function.
 	// For example, a cmd is pure when the inputs/outputs of the cmd are fully specified,
@@ -1378,10 +1385,19 @@ func (c *Cmd) RecordOutputs(ctx context.Context, ds hashfs.DataSource, now time.
 	c.HashFS.ForgetOutputs(ctx, c.WorkspaceRoot, c.AllOutputs())
 	entries, additionalEntries := c.entriesFromResult(ctx, ds, now)
 	clog.Infof(ctx, "output entries %d+%d", len(entries), len(additionalEntries))
+	cutoff := false
+	if c.CutoffContent {
+		var reason string
+		cutoff, reason = c.contentCutoff(slices.Concat(entries, additionalEntries))
+		clog.Infof(ctx, "cutoff-content=%t: %s", cutoff, reason)
+	}
 	entries = c.computeOutputEntries(entries, now, c.CmdHash)
 	if len(additionalEntries) > 0 {
 		additionalEntries = c.computeOutputEntries(additionalEntries, now, nil)
 		entries = append(entries, additionalEntries...)
+	}
+	if cutoff {
+		c.applyContentCutoff(entries)
 	}
 	err := c.HashFS.Update(ctx, c.WorkspaceRoot, entries)
 	if err != nil {
@@ -1586,6 +1602,70 @@ func (c *Cmd) populateLocalRestatContentEntries(ctx context.Context, entries []h
 		if idx, ok := idxByName[ments[i].Name]; ok {
 			entries[idx].Entry = &ments[i]
 		}
+	}
+}
+
+// contentCutoff decides for the whole step whether CutoffContent applies to
+// the output entries recorded from remote execution or the cache, and returns
+// the reason for logging. It applies only if every output except the step's
+// own depfile has the same digest as before the step ran (recorded by
+// RecordPreOutputs) and not all of them are empty. Empty outputs are typically
+// stamps whose mtime is what tells dependents to rerun.
+func (c *Cmd) contentCutoff(entries []hashfs.UpdateEntry) (bool, string) {
+	pre := make(map[path.Path]hashfs.UpdateEntry, len(c.preOutputEntries))
+	for _, ent := range c.preOutputEntries {
+		pre[ent.Name] = ent
+	}
+	n := 0
+	allEmpty := true
+	for _, ent := range entries {
+		// The depfile only feeds this step's own deps, not dependents.
+		if c.Depfile != "" && ent.Name == c.Depfile {
+			continue
+		}
+		n++
+		pent, ok := pre[ent.Name]
+		switch {
+		case !ok:
+			return false, "no pre entry " + string(ent.Name)
+		case ent.IsLocal:
+			return false, "local " + string(ent.Name)
+		case pent.Entry == nil || ent.Entry == nil || pent.Entry.Data.IsZero() || ent.Entry.Data.IsZero():
+			return false, "no digest " + string(ent.Name)
+		case pent.Entry.Data.Digest() != ent.Entry.Data.Digest():
+			return false, "changed " + string(ent.Name)
+		}
+		if ent.Entry.Data.Digest().SizeBytes > 0 {
+			allEmpty = false
+		}
+	}
+	switch {
+	case n == 0:
+		return false, "no outputs"
+	case allEmpty:
+		return false, "all outputs empty"
+	}
+	return true, "unchanged"
+}
+
+// applyContentCutoff marks the entries of a step that contentCutoff cut off as
+// unchanged and restores their mtime from before the step ran. UpdatedTime
+// stays new so that the step itself is up to date (see mtimecheck).
+func (c *Cmd) applyContentCutoff(entries []hashfs.UpdateEntry) {
+	pre := make(map[path.Path]hashfs.UpdateEntry, len(c.preOutputEntries))
+	for _, ent := range c.preOutputEntries {
+		pre[ent.Name] = ent
+	}
+	for i := range entries {
+		if c.Depfile != "" && entries[i].Name == c.Depfile {
+			continue
+		}
+		pent, ok := pre[entries[i].Name]
+		if !ok {
+			continue
+		}
+		entries[i].IsChanged = false
+		entries[i].ModTime = pent.ModTime
 	}
 }
 

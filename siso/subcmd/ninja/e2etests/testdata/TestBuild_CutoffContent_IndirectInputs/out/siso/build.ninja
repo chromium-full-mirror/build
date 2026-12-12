@@ -1,0 +1,21 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+rule action
+   command = python3 ../../tools/action.py --output=${out} ${in}
+
+# reads c.out, which it gets only through indirect_inputs.
+rule action_reads_c
+   command = python3 ../../tools/action.py --output=${out} ${in} c.out
+
+build d.out: action ../../base/d.in | ../../tools/action.py
+build c.out: action d.out | ../../tools/action.py
+
+# b.out depends on c.out, but its content doesn't.
+build b.out: action ../../base/b.in | c.out ../../tools/action.py
+build a.out: action_reads_c b.out | ../../tools/action.py
+
+build all: phony a.out
+
+build build.ninja: phony

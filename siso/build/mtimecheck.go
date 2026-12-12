@@ -79,7 +79,7 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 
 	generator := stepDef.Binding("generator") != ""
 
-	out0, outmtime, cmdhash, edgehash := outputMtime(ctx, b, stepManifest.outputs, stepManifest.edgeHashOutput, stepDef.Binding("restat") != "")
+	out0, outmtime, cmdhash, edgehash := outputMtime(ctx, b, stepManifest.outputs, stepManifest.edgeHashOutput, stepDef.Binding("restat") != "" || stepCutoffContent(stepDef))
 	lastIn, inmtime, err := inputMtime(ctx, b, stepDef)
 
 	// TODO(b/288419130): make sure it covers all cases as ninja does.
@@ -275,6 +275,9 @@ var errDirty = errors.New("dirty")
 
 // inputMtime returns the last modified input and its modified timestamp.
 // it will return errDirty if input file has been updated in the build session.
+// With the cutoff-content experiment, it also checks the step's indirect
+// inputs, because a cut-off step between them and this step keeps its old
+// mtime.
 func inputMtime(ctx context.Context, b *Builder, stepDef StepDef) (string, time.Time, error) {
 	var inmtime time.Time
 	lastIn := ""
@@ -283,80 +286,124 @@ func inputMtime(ctx context.Context, b *Builder, stepDef StepDef) (string, time.
 	if err != nil {
 		return "", inmtime, fmt.Errorf("failed to load deps: %w", err)
 	}
-	var retErr error
-	appendSeq(ins, depsIter)(func(in path.Path) bool {
-		var mtime time.Time
-		var changed bool
-		isDir := IsDirTarget(string(in))
-		lookupPath := DirTargetPath(string(in))
-		ts, ok := b.targets.Load(string(in))
-		if ok {
-			// seen/phony target
-			if ts.dirtyErr != nil {
-				retErr = fmt.Errorf("input %s: %w", in, ts.dirtyErr)
-				return false
-			}
-			mtime = ts.mtime
-			changed = ts.changed
-		} else {
-			fsys := b.hashFS.FileSystem(ctx, b.path.WorkspaceRoot)
-			fi, err := fsys.StatMtime(lookupPath)
-			if log.V(1) {
-				clog.Infof(ctx, "input %q -> %v", in, err)
-			}
-			for _, fi := range fsys.Visited(fi) {
-				if mtime.Before(fi.ModTime()) {
-					mtime = fi.ModTime()
-				}
-				if !changed {
-					changed = fi.IsChanged()
-				}
-				if len(fi.CmdHash()) > 0 {
-					// generated file.
-					// we don't resolve symlink.
-					// android platform uses dangling
-					// symlink for output, so ignore
-					// Stat error.
-					err = nil
-					break
-				}
-			}
-			if err != nil {
-				b.targets.StoreIfMissing(lookupPath, targetState{
-					dirtyErr: err,
-				})
-				retErr = fmt.Errorf("input %s: %w", in, err)
-				return false
-			}
-			emtime, walkErr := effectiveMtime(fsys, lookupPath, mtime, isDir)
-			if walkErr != nil {
-				// Can't determine the input's state: treat as a rebuild reason.
-				b.targets.StoreIfMissing(lookupPath, targetState{
-					dirtyErr: walkErr,
-				})
-				retErr = fmt.Errorf("input %s: %w", in, walkErr)
-				return false
-			}
-			mtime = emtime
-			b.targets.StoreIfMissing(lookupPath, targetState{
-				mtime:   mtime,
-				changed: changed,
-			})
-		}
+	checkInput := func(in path.Path, mtime time.Time, changed bool) error {
 		if inmtime.Before(mtime) {
 			inmtime = mtime
 			lastIn = string(in)
 		}
 		if changed {
-			retErr = fmt.Errorf("input %s: %w", in, errDirty)
+			return fmt.Errorf("input %s: %w", in, errDirty)
+		}
+		return nil
+	}
+	var retErr error
+	appendSeq(ins, depsIter)(func(in path.Path) bool {
+		mtime, changed, err := inputState(ctx, b, in)
+		if err != nil {
+			retErr = fmt.Errorf("input %s: %w", in, err)
 			return false
 		}
-		return true
+		retErr = checkInput(in, mtime, changed)
+		return retErr == nil
 	})
 	if retErr != nil {
 		return "", inmtime, retErr
 	}
+	if cutoffContentEnabled() {
+		in, err := stepDef.NewestIndirectInput(ctx, &b.indirectInputs, func(p path.Path) (InputState, error) {
+			mtime, changed, err := inputState(ctx, b, p)
+			st := InputState{Newest: p, Mtime: mtime}
+			if changed {
+				st.Changed = p
+			}
+			return st, err
+		})
+		if err != nil {
+			return "", inmtime, err
+		}
+		if in.Changed != "" {
+			return "", inmtime, fmt.Errorf("indirect input %s: %w", in.Changed, errDirty)
+		}
+		if inmtime.Before(in.Mtime) {
+			inmtime = in.Mtime
+			lastIn = string(in.Newest)
+		}
+	}
 	return lastIn, inmtime, nil
+}
+
+// InputState is the newest of a set of inputs and its mtime, and one of
+// them that changed in the build session.
+type InputState struct {
+	Newest  path.Path
+	Mtime   time.Time
+	Changed path.Path
+}
+
+// Merge returns the state of the union of both sets of inputs.
+func (s InputState) Merge(o InputState) InputState {
+	if s.Mtime.Before(o.Mtime) {
+		s.Newest, s.Mtime = o.Newest, o.Mtime
+	}
+	if s.Changed == "" {
+		s.Changed = o.Changed
+	}
+	return s
+}
+
+// inputState returns the mtime of an input and whether it changed in the
+// build session, and caches them in b.targets.
+func inputState(ctx context.Context, b *Builder, in path.Path) (time.Time, bool, error) {
+	ts, ok := b.targets.Load(string(in))
+	if ok {
+		// seen/phony target
+		return ts.mtime, ts.changed, ts.dirtyErr
+	}
+	var mtime time.Time
+	var changed bool
+	isDir := IsDirTarget(string(in))
+	lookupPath := DirTargetPath(string(in))
+	fsys := b.hashFS.FileSystem(ctx, b.path.WorkspaceRoot)
+	fi, err := fsys.StatMtime(lookupPath)
+	if log.V(1) {
+		clog.Infof(ctx, "input %q -> %v", in, err)
+	}
+	for _, fi := range fsys.Visited(fi) {
+		if mtime.Before(fi.ModTime()) {
+			mtime = fi.ModTime()
+		}
+		if !changed {
+			changed = fi.IsChanged()
+		}
+		if len(fi.CmdHash()) > 0 {
+			// generated file.
+			// we don't resolve symlink.
+			// android platform uses dangling
+			// symlink for output, so ignore
+			// Stat error.
+			err = nil
+			break
+		}
+	}
+	if err != nil {
+		b.targets.StoreIfMissing(lookupPath, targetState{
+			dirtyErr: err,
+		})
+		return mtime, changed, err
+	}
+	emtime, walkErr := effectiveMtime(fsys, lookupPath, mtime, isDir)
+	if walkErr != nil {
+		// Can't determine the input's state: treat as a rebuild reason.
+		b.targets.StoreIfMissing(lookupPath, targetState{
+			dirtyErr: walkErr,
+		})
+		return mtime, changed, walkErr
+	}
+	b.targets.StoreIfMissing(lookupPath, targetState{
+		mtime:   emtime,
+		changed: changed,
+	})
+	return emtime, changed, nil
 }
 
 // effectiveMtime returns base for a file, or the newest mtime in the tree for

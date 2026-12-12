@@ -1625,6 +1625,107 @@ func collectPhony(g *globals, edge *ninjautil.Edge) *phonyExpansion {
 	return exp
 }
 
+// NewestIndirectInput returns the newest of the inputs that the rule's
+// indirect_inputs adds to the step, and one of them that changed in this
+// build, as reported by state. It skips inputs that don't exist, as
+// ExpandedInputs does. memo keeps the result per input edge for the build,
+// because steps share most of their indirect inputs.
+func (s *StepDef) NewestIndirectInput(ctx context.Context, memo *sync.Map, state func(path.Path) (build.InputState, error)) (build.InputState, error) {
+	s.EnsureRule(ctx)
+	var newest build.InputState
+	if !s.rule.IndirectInputs.enabled() {
+		return newest, nil
+	}
+	w := indirectWalk{
+		s:      s,
+		memo:   memo,
+		state:  state,
+		filter: s.rule.IndirectInputs.Filter(ctx, "indirect_inputs"),
+	}
+	for _, in := range s.edge.Inputs() {
+		edge, ok := in.InEdge()
+		if !ok {
+			continue
+		}
+		st, err := w.edge(ctx, edge)
+		if err != nil {
+			return newest, err
+		}
+		newest = newest.Merge(st)
+	}
+	return newest, nil
+}
+
+type indirectWalk struct {
+	s      *StepDef
+	memo   *sync.Map
+	state  func(path.Path) (build.InputState, error)
+	filter func(context.Context, string, bool) bool
+}
+
+type indirectKey struct {
+	filter *PathFilter
+	edge   *ninjautil.Edge
+}
+
+type indirectResult struct {
+	state build.InputState
+	err   error
+}
+
+// edge returns the newest of the inputs that appendIndirectInputs adds for
+// edge.
+func (w indirectWalk) edge(ctx context.Context, edge *ninjautil.Edge) (build.InputState, error) {
+	key := indirectKey{filter: w.s.rule.IndirectInputs, edge: edge}
+	if v, ok := w.memo.Load(key); ok {
+		r := v.(indirectResult)
+		return r.state, r.err
+	}
+	st, err := w.walk(ctx, edge)
+	w.memo.Store(key, indirectResult{state: st, err: err})
+	return st, err
+}
+
+func (w indirectWalk) walk(ctx context.Context, edge *ninjautil.Edge) (build.InputState, error) {
+	var newest build.InputState
+	add := func(p path.Path) error {
+		if !w.filter(ctx, string(p), w.s.rule.Debug) {
+			return nil
+		}
+		st, err := w.state(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("indirect input %s: %w", p, err)
+		}
+		newest = newest.Merge(st)
+		return nil
+	}
+	if !edge.IsPhony() {
+		for _, out := range edge.Outputs() {
+			if err := add(w.s.globals.targetPath(out)); err != nil {
+				return newest, err
+			}
+		}
+	}
+	for _, in := range edge.Inputs() {
+		if err := add(w.s.globals.targetPath(in)); err != nil {
+			return newest, err
+		}
+		inEdge, ok := in.InEdge()
+		if !ok {
+			continue
+		}
+		st, err := w.edge(ctx, inEdge)
+		if err != nil {
+			return newest, err
+		}
+		newest = newest.Merge(st)
+	}
+	return newest, nil
+}
+
 // appendIndirectInputs appends indirect inputs edge into inputs that matches with filter function, and updates seen.
 func (s *StepDef) appendIndirectInputs(ctx context.Context, filter func(context.Context, string, bool) bool, edge *ninjautil.Edge, inputs []path.Path, seen map[path.Path]bool) []path.Path {
 	edgeName := edge.RuleName()

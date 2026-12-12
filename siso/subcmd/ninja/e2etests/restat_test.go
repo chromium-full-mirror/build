@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -826,6 +828,369 @@ func TestBuild_Restat_LocalRestatContent_BwoB(t *testing.T) {
 	stats, outs = runNinja(t, false)
 	if len(outs) != 0 || stats.Local != 0 || stats.Remote != 0 {
 		t.Errorf("third build ran %q (local=%d remote=%d); want 0 steps", outs, stats.Local, stats.Remote)
+	}
+}
+
+// Test the cutoff-content experiment: dependents of a step (with or without
+// restat) whose remote outputs didn't change are not rerun, unless the step
+// sets restat_content = false or all its outputs are empty.
+func TestBuild_CutoffContent(t *testing.T) {
+	if !runInSubProcess(t) {
+		return
+	}
+	ctx := t.Context()
+	dir := tempDir(t)
+
+	fakere := newConcatFake(ctx)
+
+	var ds build.DataSource
+	defer func() {
+		err := ds.Close(ctx)
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+	ds.Client = reapitest.New(ctx, t, fakere)
+	ds.Cache = ds.Client.CacheStore()
+
+	runNinja := func(t *testing.T) []string {
+		t.Helper()
+		return runRemoteBuild(ctx, t, dir, ds)
+	}
+
+	t.Cleanup(func() { build.SetExperimentForTest("") })
+
+	setupFiles(t, dir, t.Name(), nil)
+	t.Logf("-- first build")
+	outs := runNinja(t)
+	if want := []string{"bar.out", "baz.out", "foo.out", "qux.out", "stamp.out", "stamped.out"}; !slices.Equal(outs, want) {
+		t.Errorf("first build ran %q; want %q", outs, want)
+	}
+
+	t.Logf("-- experiment off: touch base/foo.in and base/baz.in, expect all their dependents to run")
+	touchFile(t, dir, "base/foo.in")
+	touchFile(t, dir, "base/baz.in")
+	outs = runNinja(t)
+	if want := []string{"bar.out", "baz.out", "foo.out", "qux.out", "stamped.out"}; !slices.Equal(outs, want) {
+		t.Errorf("experiment off: ran %q; want %q", outs, want)
+	}
+
+	build.SetExperimentForTest("cutoff-content")
+	t.Logf("-- experiment on: touch base/foo.in and base/baz.in, expect bar.out to be skipped")
+	touchFile(t, dir, "base/foo.in")
+	touchFile(t, dir, "base/baz.in")
+	outs = runNinja(t)
+	// baz.out sets restat_content = false, so qux.out still runs.
+	if want := []string{"baz.out", "foo.out", "qux.out", "stamped.out"}; !slices.Equal(outs, want) {
+		t.Errorf("experiment on: ran %q; want %q", outs, want)
+	}
+
+	t.Logf("-- experiment on: no-op build")
+	outs = runNinja(t)
+	if len(outs) > 0 {
+		t.Errorf("experiment on, no-op: ran %q; want nothing", outs)
+	}
+
+	t.Logf("-- experiment on: touch base/stamp.in, expect the empty stamp.out not to be cut off")
+	touchFile(t, dir, "base/stamp.in")
+	outs = runNinja(t)
+	if want := []string{"stamp.out", "stamped.out"}; !slices.Equal(outs, want) {
+		t.Errorf("experiment on, stamp: ran %q; want %q", outs, want)
+	}
+
+	t.Logf("-- experiment on: modify base/foo.in, expect foo.out and its dependents to run")
+	modifyFile(t, dir, "base/foo.in", func(buf []byte) []byte {
+		return append(buf, []byte(" modified")...)
+	})
+	outs = runNinja(t)
+	if want := []string{"bar.out", "foo.out", "stamped.out"}; !slices.Equal(outs, want) {
+		t.Errorf("experiment on, modified: ran %q; want %q", outs, want)
+	}
+}
+
+// newConcatFake returns a fake remote executor that emulates
+// tools/action.py: it writes the concatenated inputs to --output.
+func newConcatFake(ctx context.Context) *reapitest.Fake {
+	return &reapitest.Fake{
+		ExecuteFunc: func(fakere *reapitest.Fake, action *rpb.Action) (*rpb.ActionResult, error) {
+			cmd := &rpb.Command{}
+			err := fakere.FetchProto(ctx, action.CommandDigest, cmd)
+			if err != nil {
+				return nil, err
+			}
+			tree := reapitest.InputTree{CAS: fakere.CAS, Root: action.InputRootDigest}
+			var output string
+			var data []byte
+			for _, arg := range cmd.Arguments[2:] {
+				if out, ok := strings.CutPrefix(arg, "--output="); ok {
+					output = out
+					continue
+				}
+				fn, err := tree.LookupFileNode(ctx, filepath.ToSlash(filepath.Join(cmd.WorkingDirectory, arg)))
+				if err != nil {
+					return nil, err
+				}
+				if fn.Digest.SizeBytes == 0 {
+					continue
+				}
+				buf, err := fakere.Fetch(ctx, fn.Digest)
+				if err != nil {
+					return nil, err
+				}
+				data = append(data, buf...)
+			}
+			d, err := fakere.Put(ctx, data)
+			if err != nil {
+				return nil, err
+			}
+			return &rpb.ActionResult{
+				OutputFiles: []*rpb.OutputFile{
+					{
+						Path:   output,
+						Digest: d,
+					},
+				},
+			}, nil
+		},
+	}
+}
+
+// runRemoteBuild builds "all" in dir and returns the base names of the
+// outputs of the steps that ran, sorted. Every step must run remotely.
+func runRemoteBuild(ctx context.Context, t *testing.T, dir string, ds build.DataSource) []string {
+	t.Helper()
+	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
+		StateFile:   ".siso_fs_state",
+		DataSource:  ds,
+		OutputLocal: func(context.Context, string) bool { return true },
+	})
+	defer cleanup()
+	opt.REAPIClient = ds.Client
+	var metricsBuffer syncBuffer
+	opt.MetricsJSONWriter = &metricsBuffer
+
+	_, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outs []string
+	dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+	for dec.More() {
+		var m build.StepMetric
+		err := dec.Decode(&m)
+		if err != nil {
+			t.Errorf("decode %v", err)
+		}
+		if m.StepID == "" {
+			continue
+		}
+		if m.Err {
+			t.Errorf("%s err=%t; want false", m.Output(), m.Err)
+		}
+		if m.IsLocal {
+			t.Errorf("%s ran locally; want remote", m.Output())
+		}
+		outs = append(outs, filepath.Base(m.Output()))
+	}
+	sort.Strings(outs)
+	return outs
+}
+
+// TestBuild_CutoffContent_Depfile checks a step whose depfile changes but
+// whose output doesn't: its dependents are cut off, and its new deps count.
+func TestBuild_CutoffContent_Depfile(t *testing.T) {
+	if !runInSubProcess(t) {
+		return
+	}
+	ctx := t.Context()
+	dir := tempDir(t)
+
+	// fakere emulates tools/cc.py and tools/action.py.
+	fakere := &reapitest.Fake{
+		ExecuteFunc: func(fakere *reapitest.Fake, action *rpb.Action) (*rpb.ActionResult, error) {
+			cmd := &rpb.Command{}
+			err := fakere.FetchProto(ctx, action.CommandDigest, cmd)
+			if err != nil {
+				return nil, err
+			}
+			tree := reapitest.InputTree{CAS: fakere.CAS, Root: action.InputRootDigest}
+			readInput := func(name string) ([]byte, error) {
+				fn, err := tree.LookupFileNode(ctx, filepath.ToSlash(filepath.Join(cmd.WorkingDirectory, name)))
+				if err != nil {
+					return nil, err
+				}
+				if fn.Digest.SizeBytes == 0 {
+					return nil, nil
+				}
+				return fakere.Fetch(ctx, fn.Digest)
+			}
+			result := &rpb.ActionResult{}
+			addOutput := func(name string, data []byte) error {
+				d, err := fakere.Put(ctx, data)
+				if err != nil {
+					return err
+				}
+				result.OutputFiles = append(result.OutputFiles, &rpb.OutputFile{Path: name, Digest: d})
+				return nil
+			}
+			args := cmd.Arguments
+			switch args[1] {
+			case "../../tools/cc.py":
+				// python3 ../../tools/cc.py -o OUT -MF DEPFILE -c SRC
+				out, depfile, src := args[3], args[5], args[7]
+				buf, err := readInput(src)
+				if err != nil {
+					return nil, err
+				}
+				var obj []byte
+				deps := []string{src}
+				for _, line := range strings.SplitAfter(string(buf), "\n") {
+					if header, ok := strings.CutPrefix(line, `#include "`); ok {
+						deps = append(deps, "../../base/"+strings.TrimSuffix(strings.TrimSpace(header), `"`))
+						continue
+					}
+					obj = append(obj, line...)
+				}
+				err = errors.Join(
+					addOutput(out, obj),
+					addOutput(depfile, fmt.Appendf(nil, "%s: %s\n", out, strings.Join(deps, " "))))
+				return result, err
+			case "../../tools/action.py":
+				var output string
+				var data []byte
+				for _, arg := range args[2:] {
+					if out, ok := strings.CutPrefix(arg, "--output="); ok {
+						output = out
+						continue
+					}
+					buf, err := readInput(arg)
+					if err != nil {
+						return nil, err
+					}
+					data = append(data, buf...)
+				}
+				return result, addOutput(output, data)
+			}
+			return nil, fmt.Errorf("unknown command line: %q", args)
+		},
+	}
+
+	var ds build.DataSource
+	defer func() {
+		err := ds.Close(ctx)
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+	ds.Client = reapitest.New(ctx, t, fakere)
+	ds.Cache = ds.Client.CacheStore()
+
+	checkDeps := func(t *testing.T, want []string) {
+		t.Helper()
+		depsLog, err := ninjabuild.NewDepsLog(ctx, filepath.Join(dir, "out/siso/.siso_deps"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer depsLog.Close()
+		got, _, err := depsLog.RetrievePaths(ctx, "foo.o")
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("deps of foo.o = %q, %v; want %q", got, err, want)
+		}
+	}
+
+	build.SetExperimentForTest("cutoff-content")
+	t.Cleanup(func() { build.SetExperimentForTest("") })
+
+	setupFiles(t, dir, t.Name(), nil)
+	t.Logf("-- first build")
+	outs := runRemoteBuild(ctx, t, dir, ds)
+	if want := []string{"foo.o", "foo.out"}; !slices.Equal(outs, want) {
+		t.Errorf("first build ran %q; want %q", outs, want)
+	}
+	checkDeps(t, []string{"../../base/foo.c", "../../base/a.h"})
+
+	t.Logf("-- include b.h in base/foo.c, expect foo.o to run and foo.out to be cut off")
+	modifyFile(t, dir, "base/foo.c", func(buf []byte) []byte {
+		return append([]byte(`#include "b.h"`+"\n"), buf...)
+	})
+	outs = runRemoteBuild(ctx, t, dir, ds)
+	if want := []string{"foo.o"}; !slices.Equal(outs, want) {
+		t.Errorf("include b.h: ran %q; want %q", outs, want)
+	}
+	checkDeps(t, []string{"../../base/foo.c", "../../base/b.h", "../../base/a.h"})
+
+	t.Logf("-- modify base/b.h, expect foo.o to run")
+	modifyFile(t, dir, "base/b.h", func(buf []byte) []byte {
+		return append(buf, []byte("// modified\n")...)
+	})
+	outs = runRemoteBuild(ctx, t, dir, ds)
+	if want := []string{"foo.o"}; !slices.Equal(outs, want) {
+		t.Errorf("modify b.h: ran %q; want %q", outs, want)
+	}
+
+	t.Logf("-- no-op build")
+	outs = runRemoteBuild(ctx, t, dir, ds)
+	if len(outs) > 0 {
+		t.Errorf("no-op: ran %q; want nothing", outs)
+	}
+}
+
+// TestBuild_CutoffContent_IndirectInputs checks that a step reruns when one
+// of its indirect inputs changed, even if a step between them was cut off:
+// a.out reads c.out through indirect_inputs, and b.out depends on c.out
+// without changing with it.
+func TestBuild_CutoffContent_IndirectInputs(t *testing.T) {
+	if !runInSubProcess(t) {
+		return
+	}
+	ctx := t.Context()
+	dir := tempDir(t)
+
+	var ds build.DataSource
+	defer func() {
+		err := ds.Close(ctx)
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+	ds.Client = reapitest.New(ctx, t, newConcatFake(ctx))
+	ds.Cache = ds.Client.CacheStore()
+
+	runNinja := func(t *testing.T) []string {
+		t.Helper()
+		return runRemoteBuild(ctx, t, dir, ds)
+	}
+
+	t.Cleanup(func() { build.SetExperimentForTest("") })
+	build.SetExperimentForTest("cutoff-content")
+
+	setupFiles(t, dir, t.Name(), nil)
+	t.Logf("-- first build")
+	outs := runNinja(t)
+	if want := []string{"a.out", "b.out", "c.out", "d.out"}; !slices.Equal(outs, want) {
+		t.Errorf("first build ran %q; want %q", outs, want)
+	}
+
+	t.Logf("-- modify base/d.in, expect b.out to be cut off and a.out to run")
+	modifyFile(t, dir, "base/d.in", func(buf []byte) []byte {
+		return append(buf, []byte(" modified")...)
+	})
+	outs = runNinja(t)
+	if want := []string{"a.out", "b.out", "c.out", "d.out"}; !slices.Equal(outs, want) {
+		t.Errorf("modified: ran %q; want %q", outs, want)
+	}
+
+	t.Logf("-- no-op build")
+	outs = runNinja(t)
+	if len(outs) > 0 {
+		t.Errorf("no-op: ran %q; want nothing", outs)
+	}
+
+	t.Logf("-- touch base/d.in, expect d.out to be cut off")
+	touchFile(t, dir, "base/d.in")
+	outs = runNinja(t)
+	if want := []string{"d.out"}; !slices.Equal(outs, want) {
+		t.Errorf("touched: ran %q; want %q", outs, want)
 	}
 }
 

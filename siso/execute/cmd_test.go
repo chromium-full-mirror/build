@@ -1266,6 +1266,131 @@ func TestRecordOutputsFromLocal_RestatContent_DirOutput(t *testing.T) {
 	}
 }
 
+func TestContentCutoff(t *testing.T) {
+	data := func(s string) blob.Data {
+		return blob.FromBytes(digest.SHA256, s, []byte(s))
+	}
+	ent := func(name string, d blob.Data, isLocal bool) hashfs.UpdateEntry {
+		return hashfs.UpdateEntry{
+			Name:      path.Path(name),
+			Entry:     &merkletree.Entry{Name: path.Path(name), Data: d},
+			ModTime:   time.Unix(2000, 0),
+			IsLocal:   isLocal,
+			IsChanged: true,
+		}
+	}
+	preEnt := func(name string, d blob.Data) hashfs.UpdateEntry {
+		e := ent(name, d, false)
+		e.ModTime = time.Unix(1000, 0)
+		return e
+	}
+	empty := data("")
+	for _, tc := range []struct {
+		name       string
+		pre        []hashfs.UpdateEntry
+		entries    []hashfs.UpdateEntry
+		want       bool
+		wantReason string
+	}{
+		{
+			name:       "unchanged",
+			pre:        []hashfs.UpdateEntry{preEnt("out/a", data("a")), preEnt("out/b", empty)},
+			entries:    []hashfs.UpdateEntry{ent("out/a", data("a"), false), ent("out/b", empty, false)},
+			want:       true,
+			wantReason: "unchanged",
+		},
+		{
+			name:       "one_output_changed",
+			pre:        []hashfs.UpdateEntry{preEnt("out/a", data("a")), preEnt("out/b", data("b"))},
+			entries:    []hashfs.UpdateEntry{ent("out/a", data("a"), false), ent("out/b", data("B"), false)},
+			wantReason: "changed out/b",
+		},
+		{
+			name:       "no_pre_entry",
+			pre:        []hashfs.UpdateEntry{preEnt("out/a", data("a"))},
+			entries:    []hashfs.UpdateEntry{ent("out/a", data("a"), false), ent("out/b", data("b"), false)},
+			wantReason: "no pre entry out/b",
+		},
+		{
+			name:       "local",
+			pre:        []hashfs.UpdateEntry{preEnt("out/a", data("a"))},
+			entries:    []hashfs.UpdateEntry{ent("out/a", data("a"), true)},
+			wantReason: "local out/a",
+		},
+		{
+			name:       "no_digest",
+			pre:        []hashfs.UpdateEntry{{Name: "out/a", ModTime: time.Unix(1000, 0)}},
+			entries:    []hashfs.UpdateEntry{ent("out/a", data("a"), false)},
+			wantReason: "no digest out/a",
+		},
+		{
+			name:       "all_outputs_empty",
+			pre:        []hashfs.UpdateEntry{preEnt("out/a.stamp", empty)},
+			entries:    []hashfs.UpdateEntry{ent("out/a.stamp", empty, false)},
+			wantReason: "all outputs empty",
+		},
+		{
+			name:       "changed_depfile_ignored",
+			pre:        []hashfs.UpdateEntry{preEnt("out/a", data("a")), preEnt("out/a.d", data("a: x"))},
+			entries:    []hashfs.UpdateEntry{ent("out/a", data("a"), false), ent("out/a.d", data("a: y"), false)},
+			want:       true,
+			wantReason: "unchanged",
+		},
+		{
+			name:       "only_depfile",
+			pre:        []hashfs.UpdateEntry{preEnt("out/a.d", data("a: x"))},
+			entries:    []hashfs.UpdateEntry{ent("out/a.d", data("a: x"), false)},
+			wantReason: "no outputs",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Cmd{
+				Depfile:          "out/a.d",
+				CutoffContent:    true,
+				preOutputEntries: tc.pre,
+			}
+			got, reason := c.contentCutoff(tc.entries)
+			if got != tc.want || reason != tc.wantReason {
+				t.Errorf("contentCutoff()=%t, %q; want %t, %q", got, reason, tc.want, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestApplyContentCutoff(t *testing.T) {
+	d := blob.FromBytes(digest.SHA256, "a", []byte("a"))
+	preTime := time.Unix(1000, 0)
+	postTime := time.Unix(2000, 0)
+	c := &Cmd{
+		WorkDir:       "out/Default",
+		Outputs:       []path.Path{"out/Default/a"},
+		Depfile:       "out/Default/a.d",
+		CutoffContent: true,
+		CmdHash:       []byte("cmd-hash"),
+		preOutputEntries: []hashfs.UpdateEntry{
+			{Name: "out/Default/a", Entry: &merkletree.Entry{Name: "out/Default/a", Data: d}, ModTime: preTime},
+			{Name: "out/Default/a.d", Entry: &merkletree.Entry{Name: "out/Default/a.d", Data: d}, ModTime: preTime},
+		},
+	}
+	entries := []hashfs.UpdateEntry{
+		{Name: "out/Default/a", Entry: &merkletree.Entry{Name: "out/Default/a", Data: d}, ModTime: postTime, IsChanged: true},
+		{Name: "out/Default/a.d", Entry: &merkletree.Entry{Name: "out/Default/a.d", Data: d}, ModTime: postTime, IsChanged: true},
+	}
+	cutoff, reason := c.contentCutoff(entries)
+	if !cutoff {
+		t.Fatalf("contentCutoff()=false, %q; want true", reason)
+	}
+	got := c.computeOutputEntries(entries, postTime, c.CmdHash)
+	c.applyContentCutoff(got)
+	if got[0].IsChanged || !got[0].ModTime.Equal(preTime) || !got[0].UpdatedTime.Equal(postTime) {
+		t.Errorf("output: IsChanged=%t ModTime=%v UpdatedTime=%v; want false, %v, %v", got[0].IsChanged, got[0].ModTime, got[0].UpdatedTime, preTime, postTime)
+	}
+	// The depfile is recorded as usual.
+	if !got[1].IsChanged || !got[1].ModTime.Equal(postTime) {
+		t.Errorf("depfile: IsChanged=%t ModTime=%v; want true, %v", got[1].IsChanged, got[1].ModTime, postTime)
+	}
+}
+
 // singleFileDirTree registers a REAPI tree blob (and its content blob) for a
 // directory containing exactly one file, and returns the tree digest.
 func singleFileDirTree(t *testing.T, ds *blob.Store, member, content string) digest.Digest {

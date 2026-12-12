@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"sync"
 	"testing"
 	"time"
 
@@ -70,6 +71,9 @@ func (fakeStepDef) Pure() bool                                                  
 func (fakeStepDef) Platform() map[string]string                                            { return nil }
 func (fakeStepDef) IsRemoteRule() bool                                                     { return false }
 func (fakeStepDef) Sandbox() map[string]string                                             { return nil }
+func (fakeStepDef) NewestIndirectInput(context.Context, *sync.Map, func(path.Path) (build.InputState, error)) (build.InputState, error) {
+	return build.InputState{}, nil
+}
 func (fakeStepDef) RecordDeps(context.Context, string, time.Time, digest.Digest, []string) (bool, error) {
 	return false, nil
 }

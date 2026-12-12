@@ -67,6 +67,25 @@ Ninja rule/build or the step config).
 This applies to both remotely and locally produced outputs (including local
 execution, local fallback, and racing results).
 
+With `SISO_EXPERIMENTS=cutoff-content`, Siso does content-based early cutoff
+for every step except generators and steps that use `restat_content`
+(set explicitly or via `auto-restat-content`), with or without `restat`.
+execution or the cache, two-phase cache hits included, have the same digest
+as before the step ran, Siso keeps their old mtime, so dependents don't rerun.
+Outputs written locally are never cut off. The decision is made for the whole
+step (the step's depfile is ignored), and it never applies if all outputs are
+empty, since an empty output is usually a stamp whose mtime is what matters.
+`restat_content = false` opts a rule's outputs out of the cutoff.
+
+The cutoff relies on every step declaring what it reads, as an input, through
+its depfile or through the `indirect_inputs` of its step config rule, so that
+the up-to-date check sees it. With the experiment, a step whose rule sets
+`indirect_inputs` also compares the mtimes of those inputs, so it reruns when
+one of them changed, even if a step between them was cut off. If a step reads
+files that it doesn't declare, `restat_content = false` has to be set on the
+rules that produce those files and on every rule in between, because the
+cutoff happens at those steps, not at the reader.
+
 ### sandbox_disabled
 
 `sandbox_disabled = true` can be used to disable sandboxing for a specific rule in an otherwise

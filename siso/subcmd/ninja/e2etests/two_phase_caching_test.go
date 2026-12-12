@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -286,6 +287,116 @@ func TestBuild_TwoPhaseCaching_RestatContent(t *testing.T) {
 			t.Errorf("bar.out was not built")
 		}
 	}()
+}
+
+// TestBuild_TwoPhaseCaching_CutoffContent checks that cutoff-content
+// applies to a local step's two-phase cache hit, whose outputs come from the
+// cache, but not to a two-phase cache miss, whose outputs are written locally.
+func TestBuild_TwoPhaseCaching_CutoffContent(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("two phase caching is available on linux only")
+	}
+	if !runInSubProcess(t) {
+		return
+	}
+	ctx := t.Context()
+	dir := tempDir(t)
+	t.Setenv("TMPDIR", tempDir(t))
+	t.Setenv("TMP", tempDir(t))
+
+	build.SetExperimentForTest("two-phase-caching,cutoff-content")
+
+	fakere := &reapitest.Fake{}
+	var ds build.DataSource
+	defer func() {
+		err := ds.Close(ctx)
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+	localCache, err := reapi.NewLocalCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds.Client = reapitest.NewWithOption(ctx, t, fakere, reapi.Option{
+		LocalCache:                    localCache,
+		DisableTwoPhaseCachingMethods: true,
+	})
+	err = ds.Client.Init(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds.Cache = ds.Client.CacheStore()
+
+	// runNinja returns whether each step that ran was a two-phase cache
+	// hit, keyed by the base name of its output.
+	runNinja := func(t *testing.T) map[string]bool {
+		t.Helper()
+		hashfsOpts := hashfs.Option{
+			StateFile:   ".siso_fs_state",
+			OutputLocal: func(context.Context, string) bool { return true },
+			DataSource:  ds,
+		}
+		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
+		defer cleanup()
+		bcache, err := build.NewCache(ctx, build.CacheOptions{
+			Store:      ds.Cache,
+			EnableRead: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt.Cache = bcache
+		opt.RECacheEnableRead = true
+		opt.RECacheEnableWrite = true
+		opt.REAPIClient = ds.Client
+		opt.REExecEnable = true
+		var metricsBuffer syncBuffer
+		opt.MetricsJSONWriter = &metricsBuffer
+		_, err = ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ran := make(map[string]bool)
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		for dec.More() {
+			var m build.StepMetric
+			if err := dec.Decode(&m); err != nil {
+				t.Errorf("decode %v", err)
+			}
+			if m.StepID == "" {
+				continue
+			}
+			ran[filepath.Base(m.Output())] = m.TwoPhaseCacheHit
+		}
+		return ran
+	}
+
+	setupFiles(t, dir, t.Name(), nil)
+	origHelper := localexec.SetSpawnHelper(mockTapHelper{})
+	defer localexec.SetSpawnHelper(origHelper)
+
+	t.Logf("--- first build")
+	ran := runNinja(t)
+	if want := map[string]bool{"foo.out": false, "bar.out": false}; !maps.Equal(ran, want) {
+		t.Errorf("first build ran %v; want %v", ran, want)
+	}
+
+	t.Logf("--- touch base/foo.in, expect a two-phase cache hit for foo.out that cuts off bar.out")
+	touchFile(t, dir, "base/foo.in")
+	ran = runNinja(t)
+	if want := map[string]bool{"foo.out": true}; !maps.Equal(ran, want) {
+		t.Errorf("cache hit: ran %v; want %v", ran, want)
+	}
+
+	t.Logf("--- modify base/extra.in, expect a two-phase cache miss for foo.out that doesn't cut off bar.out")
+	modifyFile(t, dir, "base/extra.in", func(buf []byte) []byte {
+		return append(buf, []byte(" modified")...)
+	})
+	ran = runNinja(t)
+	if want := map[string]bool{"foo.out": false, "bar.out": true}; !maps.Equal(ran, want) {
+		t.Errorf("cache miss: ran %v; want %v", ran, want)
+	}
 }
 
 type recordingTapHelper struct {
