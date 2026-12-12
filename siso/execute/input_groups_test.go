@@ -130,7 +130,14 @@ func TestCmdDigestInputGroups(t *testing.T) {
 	write("src/b.h")
 	write("src/c.cc")
 	write(tc + "/extra.txt")
+	write(tc + "/lib/notmember.h")
 	symlink("a.cc", "src/link.cc")
+	// an own dir symlink into the toolchain, used with a path through
+	// it, and a group under a dir symlink.
+	symlink("../"+tc+"/lib", "src/tclib")
+	symlink("tc2", "tc2link")
+	write("tc2/lib/clang/21/include/x.h")
+	underLink := []path.Path{"tc2link/lib/clang/21/include/stddef.h", "tc2link/lib/clang/21/include/x.h"}
 	write("out/gen/g.h")
 	// a group with a non-member in its dir, found only via the
 	// directory input lib/.
@@ -228,10 +235,38 @@ func TestCmdDigestInputGroups(t *testing.T) {
 			wantHits: 0,
 		},
 		{
+			// the tree doesn't follow a symlink without entries
+			// under it.
 			name:     "own_symlink",
 			inputs:   []path.Path{"src/link.cc"},
 			groups:   []InputGroup{tcGroup},
+			wantHits: 1,
+		},
+		{
+			name:     "own_dir_symlink",
+			inputs:   []path.Path{"src/a.cc", "src/tclib"},
+			groups:   []InputGroup{tcGroup},
+			wantHits: 1,
+		},
+		{
+			// the tree merges the entries under the symlink into
+			// its target in the group dir.
+			name:     "own_dir_symlink_with_path_through",
+			inputs:   []path.Path{"src/a.cc", "src/tclib", "src/tclib/notmember.h"},
+			groups:   []InputGroup{tcGroup},
 			wantHits: 0,
+		},
+		{
+			name:     "own_symlink_over_group_dir",
+			inputs:   []path.Path{"src/a.cc", "tc2link"},
+			groups:   []InputGroup{{Key: "under-link", Paths: underLink}},
+			wantHits: 0,
+		},
+		{
+			name:     "group_under_dir_symlink",
+			inputs:   []path.Path{"src/a.cc"},
+			groups:   []InputGroup{{Key: "under-link", Paths: underLink}},
+			wantHits: 1,
 		},
 		{
 			name:     "escaping_symlink_group",

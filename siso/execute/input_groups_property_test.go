@@ -13,20 +13,28 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+
+	"go.chromium.org/build/hashigo/digest"
 
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
 )
 
 // TestInputGroupsDigestProperty checks, over random file trees, groups and
-// own inputs, that Digest without a blob store is the same with
-// InputGroups as with the group paths in Inputs (the property
-// key(groups) == key(flat)). The trees have files, executables, symlinks
-// to files and directories inside and outside the group dir (also to the
-// group dir itself and dangling), files under the group dir that aren't in
-// the group, symlinked directories in group paths, unclean own inputs, a
-// working directory in the group dir and overlapping groups.
+// own inputs, that Digest without a blob store and DigestWithInputGroups
+// are the same with InputGroups as with the group paths in Inputs (the
+// property key(groups) == key(flat)). The trees have files, executables,
+// symlinks to files and directories inside and outside the group dir
+// (also to the group dir itself and dangling), files under the group dir
+// that aren't in the group, symlinked directories in group paths, unclean
+// own inputs, a working directory in the group dir and overlapping
+// groups. Own inputs include chained dir symlinks, dir symlinks under
+// other dirs, in the working dir and its canonical dir, above them and
+// above the group dir, with paths through them, and the working dir
+// may be a symlink or canonicalized.
 func TestInputGroupsDigestProperty(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses symlinks")
@@ -39,52 +47,103 @@ func TestInputGroupsDigestProperty(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var hits, fallbacks, compared int64
-	for seed := int64(1); seed <= seeds; seed++ {
-		h, f, n := inputGroupsPropertySeed(ctx, t, seed)
-		hits += h
-		fallbacks += f
-		compared += n
+	// Seeds spend most time in filesystem syscalls, so use a fixed pool
+	// rather than capping by GOMAXPROCS.
+	workers := 16
+	if int64(workers) > seeds {
+		workers = int(seeds)
 	}
-	t.Logf("%d digests compared: subtree used %d, fell back %d", compared, hits, fallbacks)
+	var nextSeed, hits, fallbacks, compared atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				if t.Failed() {
+					return
+				}
+				seed := nextSeed.Add(1)
+				if seed > seeds {
+					return
+				}
+				h, f, n, err := inputGroupsPropertySeed(ctx, seed)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				hits.Add(h)
+				fallbacks.Add(f)
+				compared.Add(n)
+			}
+		})
+	}
+	wg.Wait()
+	if t.Failed() {
+		return
+	}
+	gotHits, gotFallbacks, gotCompared := hits.Load(), fallbacks.Load(), compared.Load()
+	t.Logf("%d digests compared: subtree used %d, fell back %d", gotCompared, gotHits, gotFallbacks)
 	// The test must exercise both paths.
-	if hits < compared/10 || fallbacks < compared/10 {
-		t.Errorf("subtree used %d, fell back %d of %d; want both >= 10%%", hits, fallbacks, compared)
+	if gotHits < gotCompared/10 || gotFallbacks < gotCompared/10 {
+		t.Errorf("subtree used %d, fell back %d of %d; want both >= 10%%", gotHits, gotFallbacks, gotCompared)
 	}
 }
 
-func inputGroupsPropertySeed(ctx context.Context, t *testing.T, seed int64) (hits, fallbacks, compared int64) {
-	t.Helper()
+func inputGroupsPropertySeed(ctx context.Context, seed int64) (hits, fallbacks, compared int64, err error) {
 	rnd := rand.New(rand.NewSource(seed))
-	dir := t.TempDir()
+	// Remove each seed's tree when done; long runs would otherwise run
+	// out of inodes in a tmpfs before the test ends.
+	dir, err := os.MkdirTemp("", "input-groups-property")
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("seed %d: %w", seed, err)
+	}
+	defer os.RemoveAll(dir)
+	var setupErr error
 	mkparent := func(f string) {
+		if setupErr != nil {
+			return
+		}
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, f)), 0755); err != nil {
-			t.Fatal(err)
+			setupErr = err
 		}
 	}
 	write := func(f string, exec bool) {
 		mkparent(f)
+		if setupErr != nil {
+			return
+		}
 		mode := os.FileMode(0644)
 		if exec {
 			mode = 0755
 		}
 		if err := os.WriteFile(filepath.Join(dir, f), []byte(fmt.Sprintf("%s %d", f, rnd.Intn(3))), mode); err != nil {
-			t.Fatal(err)
+			setupErr = err
 		}
 	}
 	symlink := func(target, f string) bool {
 		mkparent(f)
+		if setupErr != nil {
+			return false
+		}
 		if _, err := os.Lstat(filepath.Join(dir, f)); err == nil {
 			return false
 		}
 		if err := os.Symlink(target, filepath.Join(dir, f)); err != nil {
-			t.Fatal(err)
+			setupErr = err
+			return false
 		}
 		return true
 	}
 	gdir := "pre/tc"
 	if rnd.Intn(4) == 0 {
 		gdir = "pre/tc/lib"
+	}
+	// a symlink above the group dir.
+	preLink := rnd.Intn(6) == 0
+	if preLink {
+		if err := os.MkdirAll(filepath.Join(dir, "prereal"), 0755); err != nil {
+			return 0, 0, 0, fmt.Errorf("seed %d: %w", seed, err)
+		}
+		symlink("prereal", "pre")
 	}
 	subdirs := []string{"", "d0", "d1", "d0/e0", "d1/e1", "d2/e2/f2"}
 	var groupFiles, extras []string
@@ -157,15 +216,62 @@ func inputGroupsPropertySeed(ctx context.Context, t *testing.T, seed int64) (hit
 			}
 		}
 	}
+	// chained own dir symlinks, and symlinks under other dirs.
+	write("other/sub/y.h", false)
+	symlink("chain2", "src/chain1")
+	symlink("../"+gdir, "src/chain2")
+	symlink("../cb", "ca/link")
+	symlink("../"+gdir+"/d0", "cb/sub")
+	symlink("../../src", "other/sub/up")
+	symlink("../"+gdir+"/d1", "other/tclink")
+	chains := []string{"src/chain1", "src/chain2", "ca/link", "cb/sub", "ca/link/sub", "other/sub/up", "other/sub/up/b.h", "other/tclink", "other/sub/y.h"}
+	for _, l := range [][2]string{{"src/chain1", "../" + gdir}, {"src/chain2", "../" + gdir}, {"ca/link/sub", "../../" + gdir + "/d0"}, {"other/tclink", "../" + gdir + "/d1"}} {
+		if p := through(l[0], l[1]); p != "" {
+			chains = append(chains, p)
+		}
+	}
+	// the working dir candidates and their canonical dir out/x, and
+	// symlinks in, at or above them.
+	var outs []string
+	switch rnd.Intn(6) {
+	case 0:
+		symlink([]string{"../" + gdir, "../" + gdir + "/newdir", "../other"}[rnd.Intn(3)], "out/x")
+		outs = append(outs, "out/x")
+	case 1:
+		symlink([]string{gdir, gdir + "/d1", "other", "src"}[rnd.Intn(4)], "out")
+		outs = append(outs, "out")
+	}
+	for _, f := range []string{"out/Default/gen/a.h", "out/x/gen/b.h", "out/x/sub/d.h", "zbuild/Default/z.h", "zbuild/Default/sub/e.h"} {
+		// out or out/x may be a dangling symlink.
+		fname := filepath.Join(dir, f)
+		if os.MkdirAll(filepath.Dir(fname), 0755) != nil || os.WriteFile(fname, []byte(f), 0644) != nil {
+			continue
+		}
+		outs = append(outs, f)
+	}
+	for _, l := range [][2]string{{"../../" + gdir, "out/Default/sub"}, {"../../" + gdir + "/d1", "out/x/lnk"}, {"../../other", "zbuild/Default/lnk"}} {
+		if os.MkdirAll(filepath.Dir(filepath.Join(dir, l[1])), 0755) != nil {
+			continue
+		}
+		if symlink(l[0], l[1]) {
+			outs = append(outs, l[1])
+			if p := through(l[1], l[0]); p != "" {
+				outs = append(outs, p)
+			}
+		}
+	}
 	rnd.Shuffle(len(groupFiles), func(i, j int) { groupFiles[i], groupFiles[j] = groupFiles[j], groupFiles[i] })
 
+	if setupErr != nil {
+		return 0, 0, 0, fmt.Errorf("seed %d: %w", seed, setupErr)
+	}
 	hashFS, err := hashfs.New(ctx, hashfs.Option{})
 	if err != nil {
-		t.Fatal(err)
+		return 0, 0, 0, fmt.Errorf("seed %d: %w", seed, err)
 	}
 	defer hashFS.Close(ctx)
 	if err := hashFS.WaitReady(ctx); err != nil {
-		t.Fatal(err)
+		return 0, 0, 0, fmt.Errorf("seed %d: %w", seed, err)
 	}
 	gc := NewInputGroupCache("")
 
@@ -178,8 +284,8 @@ func inputGroupsPropertySeed(ctx context.Context, t *testing.T, seed int64) (hit
 			}
 		}
 		inputs = append(inputs, "src/a.cc")
-		for k := rnd.Intn(4); k > 0; k-- {
-			switch rnd.Intn(8) {
+		for k := rnd.Intn(5); k > 0; k-- {
+			switch rnd.Intn(10) {
 			case 0:
 				pick(groupFiles)
 			case 1:
@@ -196,6 +302,15 @@ func inputGroupsPropertySeed(ctx context.Context, t *testing.T, seed int64) (hit
 			case 5:
 				pick(ownThrough)
 				pick(ownThrough)
+			case 6:
+				pick(chains)
+				pick(chains)
+			case 7:
+				pick(outs)
+				pick(outs)
+				if preLink && rnd.Intn(2) == 0 {
+					inputs = append(inputs, "pre")
+				}
 			default:
 				inputs = append(inputs, "src/b.h", "other/x.h")
 			}
@@ -219,13 +334,28 @@ func inputGroupsPropertySeed(ctx context.Context, t *testing.T, seed int64) (hit
 			}
 		}
 		workDir := path.Path("out")
-		switch rnd.Intn(10) {
+		switch rnd.Intn(16) {
 		case 0:
 			workDir = path.Path(gdir + "/d0")
 		case 1:
 			// a directory that isn't in the group tree.
 			workDir = path.Path(gdir + "/wd")
+		case 2, 3:
+			workDir = "out/Default"
+		case 4:
+			workDir = "out/x"
+		case 5, 6:
+			workDir = "zbuild/Default"
+		case 7:
+			// own symlinks.
+			workDir = path.Path([]string{"src/tclink0", "out/Default/sub", "zbuild/Default/lnk", "src/chain1"}[rnd.Intn(4)])
+			inputs = append(inputs, string(workDir))
 		}
+		// canonicalizeDir moves the entries in out/Default and
+		// zbuild/Default to out/x.
+		canonicalize := rnd.Intn(3) == 0
+		// DigestWithInputGroups or Digest.
+		useAction := rnd.Intn(2) == 0
 		c := &Cmd{
 			ID:              fmt.Sprintf("seed%d-step%d", seed, step),
 			Args:            []string{"cc"},
@@ -236,38 +366,62 @@ func inputGroupsPropertySeed(ctx context.Context, t *testing.T, seed int64) (hit
 			Inputs:          path.Paths(inputs),
 			InputGroups:     groups,
 			InputGroupCache: gc,
+			CanonicalizeDir: canonicalize,
 		}
 		// rsp file outside the group dir, in it but not in the group,
 		// or a group file.
 		var rspFile path.Path
 		switch rnd.Intn(8) {
 		case 0:
+			// out may be a dangling symlink.
 			rspFile = "out/x.rsp"
-			write(string(rspFile), false)
+			fname := filepath.Join(dir, string(rspFile))
+			if os.MkdirAll(filepath.Dir(fname), 0755) != nil || os.WriteFile(fname, []byte(rspFile), 0644) != nil {
+				rspFile = ""
+			}
 		case 1:
 			rspFile = path.Path(gdir + "/d0/x.rsp")
 			write(string(rspFile), false)
+			if setupErr != nil {
+				return 0, 0, 0, fmt.Errorf("seed %d: %w", seed, setupErr)
+			}
 		case 2:
 			rspFile = path.Path(groupFiles[rnd.Intn(len(groupFiles))])
 		}
 		c.RSPFile = rspFile
 		fc := &Cmd{
-			RSPFile:       rspFile,
-			ID:            c.ID,
-			Args:          c.Args,
-			WorkspaceRoot: dir,
-			WorkDir:       workDir,
-			Pure:          true,
-			HashFS:        hashFS,
-			Inputs:        c.flattenInputGroups(),
+			RSPFile:         rspFile,
+			ID:              c.ID,
+			Args:            c.Args,
+			WorkspaceRoot:   dir,
+			WorkDir:         workDir,
+			Pure:            true,
+			HashFS:          hashFS,
+			Inputs:          c.flattenInputGroups(),
+			CanonicalizeDir: canonicalize,
 		}
 		want, werr := fc.Digest(ctx, nil)
-		st0 := gc.Stats()
-		got, gerr := c.Digest(ctx, nil)
-		st1 := gc.Stats()
+		stats := gc.Stats
+		if useAction {
+			stats = gc.ActionStats
+		}
+		st0 := stats()
+		var got digest.Digest
+		var gerr error
+		if useAction {
+			var ok bool
+			got, ok, gerr = c.DigestWithInputGroups(ctx)
+			if gerr == nil && !ok {
+				// the caller computes the flat digest.
+				got, gerr = want, werr
+			}
+		} else {
+			got, gerr = c.Digest(ctx, nil)
+		}
+		st1 := stats()
 		if (werr != nil) != (gerr != nil) {
 			//goanalyzer:ignore rawstring failure message format
-			t.Fatalf("seed %d step %d: errors differ: groups %v, flat %v\ngroup %q\ninputs %q", seed, step, gerr, werr, groupFiles, inputs)
+			return 0, 0, 0, fmt.Errorf("seed %d step %d: errors differ: groups %v, flat %v\ngroup %q\ninputs %q", seed, step, gerr, werr, groupFiles, inputs)
 		}
 		if werr != nil {
 			continue
@@ -275,16 +429,16 @@ func inputGroupsPropertySeed(ctx context.Context, t *testing.T, seed int64) (hit
 		compared++
 		h, f := st1.Spliced-st0.Spliced, st1.Fallbacks-st0.Fallbacks
 		if h+f != 1 {
-			t.Fatalf("seed %d step %d: spliced %d, fallbacks %d; want one key", seed, step, h, f)
+			return 0, 0, 0, fmt.Errorf("seed %d step %d: spliced %d, fallbacks %d; want one key", seed, step, h, f)
 		}
 		hits += h
 		fallbacks += f
 		if got != want {
 			//goanalyzer:ignore rawstring failure message format
-			t.Fatalf("seed %d step %d: Digest with groups %v != flat %v\ngdir %s workdir %s\ngroup %q\ninputs %q\nlinks: %s", seed, step, got, want, gdir, workDir, groupFiles, inputs, listLinks(dir))
+			return 0, 0, 0, fmt.Errorf("seed %d step %d: Digest with groups %v != flat %v (action=%t canonicalize=%t)\ngdir %s workdir %s\ngroup %q\ninputs %q\nlinks: %s", seed, step, got, want, useAction, canonicalize, gdir, workDir, groupFiles, inputs, listLinks(dir))
 		}
 	}
-	return hits, fallbacks, compared
+	return hits, fallbacks, compared, nil
 }
 
 func stdJoin(elems ...string) string {

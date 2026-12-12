@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -329,6 +330,35 @@ func TestActionInputGroups(t *testing.T) {
 		}
 		if st := b.inputGroups.ActionStats(); st.Fallbacks != 1 || st.Spliced != 0 || st.Expanded != 1 {
 			t.Errorf("stats %+v; want fallbacks=1 expanded=1", st)
+		}
+	})
+
+	t.Run("own_symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("uses symlinks")
+		}
+		if err := os.Symlink("libc++.so.1", filepath.Join(at.dir, "prebuilts/clang-tools/linux-x86/lib64/libc++link.so")); err != nil {
+			t.Fatal(err)
+		}
+		store := &lookupStore{}
+		b := at.newBuilder(t, store)
+		own := append(slices.Clone(at.own), "prebuilts/clang-tools/linux-x86/lib64/libc++link.so")
+		def := at.def(own, own, at.headers, at.tc)
+		want := at.flatDigest(t, b, def)
+		for range 10 {
+			step := at.newStep(def)
+			if err := preprocCmd(ctx, b, step); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.actionDigestWithInputGroups(ctx, step); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := step.cmd.Digest(ctx, nil); err != nil || got != want {
+				t.Errorf("digest %s, %v; want flat %s", got, err, want)
+			}
+		}
+		if st := b.inputGroups.ActionStats(); st.Spliced != 10 || st.Fallbacks != 0 || st.Mismatches != 0 {
+			t.Errorf("stats %+v; want spliced=10", st)
 		}
 	})
 

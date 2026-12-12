@@ -5,11 +5,13 @@
 package execute
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
 	stdpath "path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -652,11 +654,6 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 		if inGroupDir(e.Name) {
 			continue
 		}
-		if e.IsSymlink() {
-			// may resolve into a group dir.
-			c.logGroupNotUsed(ctx, gc, "symlink input %s", e.Name)
-			return digest.Digest{}, nil, 0, nil
-		}
 		kept = append(kept, e)
 	}
 	if ndrop > 0 {
@@ -669,6 +666,12 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 	for _, gt := range gts {
 		subtrees = append(subtrees, merkletree.TreeEntry{Name: gt.dir, Digest: gt.digest})
 	}
+	if slices.ContainsFunc(kept, merkletree.Entry.IsSymlink) {
+		if reason := symlinkConflict(kept, subtrees); reason != "" {
+			c.logGroupNotUsed(ctx, gc, "%s", reason)
+			return digest.Digest{}, nil, 0, nil
+		}
+	}
 	d, err = treeDigest(ctx, c.HashFS.DigestFunction(), subtrees, kept, nil)
 	if err != nil {
 		return digest.Digest{}, nil, 0, err
@@ -679,11 +682,61 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 	return d, c.InputGroups, mode, nil
 }
 
+// symlinkConflict returns why the own symlink entries in kept can't be
+// used with the subtrees, or "" if they can. kept are the own entries
+// with the names they have in the tree, i.e. after canonicalizeDir.
+//
+// The Merkle tree merges the entries under a symlink into its target dir
+// (resolveSymlinkDir), which may be in a subtree, so no own entry and no
+// subtree may be at or under an own symlink. An own entry with the
+// symlink's name that isn't a symlink, such as the working dir, would
+// also make the tree resolve it, or drop the symlink, depending on the
+// order of the entries. Otherwise, the symlink is a node like any other
+// and the tree doesn't follow it.
+func symlinkConflict(kept []merkletree.Entry, subtrees []merkletree.TreeEntry) string {
+	names := slices.Clone(kept)
+	// canonicalizeDir changes the order, and the order of entries with
+	// the same name doesn't matter here.
+	slices.SortFunc(names, func(a, b merkletree.Entry) int { return cmp.Compare(a.Name, b.Name) })
+	var links []merkletree.Entry
+	for _, e := range names {
+		if e.IsSymlink() {
+			links = append(links, e)
+		}
+	}
+	for _, l := range links {
+		for _, st := range subtrees {
+			if st.Name.HasPrefix(l.Name) {
+				return fmt.Sprintf("symlink input %s: subtree %s under it", l.Name, st.Name)
+			}
+		}
+		// The names with l.Name as prefix sort from l.Name up to
+		// l.Name+"0", and "0" is the byte after "/".
+		lo, _ := slices.BinarySearchFunc(names, l.Name, func(e merkletree.Entry, n path.Path) int { return cmp.Compare(e.Name, n) })
+		end := l.Name + "0"
+		for _, e := range names[lo:] {
+			if e.Name >= end {
+				break
+			}
+			if e.Name == l.Name {
+				if !e.IsSymlink() {
+					return fmt.Sprintf("symlink input %s: input with its name", l.Name)
+				}
+				continue
+			}
+			if !e.Name.HasPrefix(l.Name) {
+				continue
+			}
+			return fmt.Sprintf("symlink input %s: input %s under it", l.Name, e.Name)
+		}
+	}
+	return ""
+}
+
 // withoutGroups computes the digest with the groups marked in drop added
 // to the own inputs, and the others spliced. spliced are the groups whose
 // subtrees it used, so it is partial if not empty. It falls back (nil
-// spliced) if all groups are dropped, or a dropped group has a symlink,
-// since an own symlink input falls back anyway.
+// spliced) if all groups are dropped, or a dropped group has a symlink.
 func (c *Cmd) withoutGroups(ctx context.Context, gc *InputGroupCache, gts []*groupSubtree, drop []bool, ndrop int) (d digest.Digest, spliced []InputGroup, mode spliceMode, err error) {
 	if ndrop == len(c.InputGroups) {
 		c.logGroupNotUsed(ctx, gc, "no usable group")
