@@ -103,6 +103,8 @@ type globals struct {
 
 	// groupPaths counts the paths of the group path lists in phonyMemo.
 	groupPaths atomic.Int64
+	// nestedPaths counts the paths of the nested groups in phonyMemo.
+	nestedPaths atomic.Int64
 
 	// caseSensitives lists all case sensitive input filenames.
 	caseSensitives map[string][]path.Path
@@ -584,6 +586,7 @@ func (g *Graph) reset(ctx context.Context) error {
 	g.globals.uncleanTargetsOnce = sync.Once{}
 	g.globals.uncleanTargets = nil
 	g.globals.groupPaths.Store(0)
+	g.globals.nestedPaths.Store(0)
 	return g.initGlobals(ctx)
 }
 

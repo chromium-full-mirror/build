@@ -941,3 +941,30 @@ func TestShouldVerifyKeyPerMode(t *testing.T) {
 		t.Errorf("confirmed partial key: ShouldVerifyKey=true; want false")
 	}
 }
+
+// TestInputGroupsNestedReason checks that the lookup keys and action
+// digests that splice a nested group are counted as nested.
+func TestInputGroupsNestedReason(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	writeFiles(t, dir, "src/a.cc", "tc/a/x.h", "tc/b/y.h")
+	hashFS := newTestHashFS(t)
+	gc := NewInputGroupCache("")
+	for _, nested := range []bool{false, true} {
+		group := InputGroup{Key: nested, Name: "tc", Paths: []path.Path{"tc/a/x.h", "tc/b/y.h"}, Nested: nested}
+		newCmd := func() *Cmd {
+			return &Cmd{ID: "cc", Args: []string{"cc"}, WorkspaceRoot: dir, WorkDir: ".", Pure: true, HashFS: hashFS, Inputs: []path.Path{"src/a.cc"}, InputGroups: []InputGroup{group}, InputGroupCache: gc}
+		}
+		if _, err := newCmd().Digest(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := newCmd().DigestWithInputGroups(ctx); err != nil || !ok {
+			t.Fatalf("DigestWithInputGroups=%t, %v; want spliced", ok, err)
+		}
+	}
+	for _, s := range []*groupStats{&gc.key, &gc.action} {
+		if rc := s.reasonCounts(); !slices.Equal(rc, []string{"nested=1"}) {
+			t.Errorf("reasons %q; want nested=1", rc)
+		}
+	}
+}

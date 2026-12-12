@@ -606,9 +606,10 @@ func (s *StepDef) ExpandedTriggerInputs(ctx context.Context) []path.Path {
 var minInputGroupPaths = 512
 
 // ExpandedTriggerInputGroups is like ExpandedTriggerInputs, but returns the
-// expansions of large phony inputs of source files as input groups. The
-// paths of own and groups together are the same set as
-// ExpandedTriggerInputs. own may also contain group paths.
+// expansions of large phony inputs of source files, also those nested in
+// other phony inputs, as input groups. The paths of own and groups together
+// are the same set as ExpandedTriggerInputs. own may also contain group
+// paths.
 func (s *StepDef) ExpandedTriggerInputGroups(ctx context.Context) (own []path.Path, groups []execute.InputGroup) {
 	return s.expandTriggerInputs(ctx, minInputGroupPaths)
 }
@@ -618,8 +619,9 @@ func (s *StepDef) ExpandedTriggerInputGroups(ctx context.Context) (own []path.Pa
 const noInputGroups = math.MaxInt
 
 // expandTriggerInputs returns the trigger inputs of the step with phony
-// targets expanded, except that the phony inputs that phonyGroup accepts
-// are returned as groups.
+// targets expanded, except that the phony inputs that phonyGroup accepts,
+// and the phony edges that it accepts in the other phony inputs
+// (nestedGroupsOf), are returned as groups.
 func (s *StepDef) expandTriggerInputs(ctx context.Context, minGroup int) ([]path.Path, []execute.InputGroup) {
 	globals := s.globals
 	inputs := s.edge.TriggerInputs()
@@ -654,6 +656,10 @@ func (s *StepDef) expandTriggerInputs(ctx context.Context, minGroup int) ([]path
 					groups = append(groups, execute.InputGroup{Key: inEdge, Name: string(p), Paths: paths})
 					continue
 				}
+				if n := globals.nestedGroupsOf(e, minGroup); n != nil {
+					targets, groups = globals.appendNestedGroups(ctx, n, visited, seen, targets, groups)
+					continue
+				}
 			}
 			targets = expandPhony(ctx, globals, visited, seen, p, inEdge, s.rule.Debug, targets)
 		}
@@ -665,6 +671,19 @@ func (s *StepDef) expandTriggerInputs(ctx context.Context, minGroup int) ([]path
 // maxGroupPaths bounds the paths of all group path lists of a build, like
 // the names of execute's group subtrees.
 const maxGroupPaths = 4 << 20
+
+// takeGroupBudget adds n to counter unless that would exceed maxGroupPaths.
+func takeGroupBudget(counter *atomic.Int64, n int64) bool {
+	for {
+		cur := counter.Load()
+		if cur+n > maxGroupPaths {
+			return false
+		}
+		if counter.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
 
 // phonyGroup returns the paths of the full expansion of e.edge in
 // replacePhony order if it can be an input group: it has at least minGroup
@@ -692,8 +711,7 @@ func (g *globals) phonyGroup(e *phonyMemoEntry, minGroup int) []path.Path {
 		}
 		// Unlike the memo, group path lists are flat, so bound their
 		// total like execute's group subtrees.
-		if g.groupPaths.Add(int64(len(paths))) > maxGroupPaths {
-			g.groupPaths.Add(-int64(len(paths)))
+		if !takeGroupBudget(&g.groupPaths, int64(len(paths))) {
 			return
 		}
 		e.group = slices.Clip(paths)
@@ -881,6 +899,10 @@ type phonyMemoEntry struct {
 	expandedOnce sync.Once
 	// expanded is the result of expandedGroupOf.
 	expanded *expandedGroup
+
+	nestedOnce sync.Once
+	// nested is the result of nestedGroupsOf.
+	nested *nestedGroups
 }
 
 // expandedGroup tells how ExpandedInputs treats the paths of a group
@@ -1739,7 +1761,8 @@ func expandPhony(ctx context.Context, globals *globals, visited map[*ninjautil.E
 
 // replacePhony appends the leaf inputs of the phony edge to inputs,
 // skipping those in seen and phony edges in visited.
-// Keep in sync with collectPhony and mergePhonyEntry.
+// Keep in sync with collectPhony, mergePhonyEntry, collectNested, and
+// appendNestedRest.
 func replacePhony(ctx context.Context, globals *globals, visited map[*ninjautil.Edge]bool, seen map[path.Path]bool, target path.Path, edge *ninjautil.Edge, debug bool, inputs []path.Path) []path.Path {
 	if visited[edge] {
 		return inputs

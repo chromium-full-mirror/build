@@ -38,6 +38,9 @@ type InputGroup struct {
 	// without duplicates. They are shared between steps and must not be
 	// modified.
 	Paths []path.Path
+	// Nested is true if the group was found inside another input of
+	// the step rather than being an input itself. It is only counted.
+	Nested bool
 }
 
 // groupSubtree is the Merkle subtree of an InputGroup. It is immutable,
@@ -163,7 +166,8 @@ type groupStats struct {
 	steps    atomic.Int64
 	expanded atomic.Int64
 	// reasons counts, per reason, the digests that didn't use groups
-	// (fallbacks) or split a group: string -> *atomic.Int64.
+	// (fallbacks), split a group or spliced a nested group: string ->
+	// *atomic.Int64.
 	reasons sync.Map
 }
 
@@ -393,7 +397,8 @@ func (gc *InputGroupCache) ActionStats() InputGroupStats {
 //	action input groups: steps=4766 expanded=12 digests=4766 spliced=4766 partial=12 fallbacks=0 verified=30 mismatches=0 off=false reasons: split=12
 //
 // where keys and digests = spliced + fallbacks, and reasons counts the
-// fallbacks and splits by reason. The lookup key line is logged if there
+// fallbacks and splits by reason, and the spliced digests with a nested
+// group (nested). The lookup key line is logged if there
 // were keys, the action line if there were steps or digests.
 func (gc *InputGroupCache) LogStats(ctx context.Context) {
 	logLine := func(st InputGroupStats, s *groupStats, format string, args ...any) {
@@ -818,6 +823,9 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 	}
 	if splitMsg != "" {
 		c.groupSplit(ctx, s, splitMsg)
+	}
+	if slices.ContainsFunc(spliced, func(g InputGroup) bool { return g.Nested }) {
+		s.countReason("nested")
 	}
 	return d, spliced, mode, nil
 }
