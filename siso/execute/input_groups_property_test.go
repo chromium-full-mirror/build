@@ -324,8 +324,9 @@ func inputGroupsPropertySeed(ctx context.Context, seed int64) (hits, fallbacks, 
 		}
 		groups := []InputGroup{group}
 		if rnd.Intn(6) == 0 {
-			// a second group: disjoint, nested or the same dir.
-			switch rnd.Intn(3) {
+			// a second group: disjoint, nested, the same dir, or a
+			// subset of the group.
+			switch rnd.Intn(5) {
 			case 0:
 				groups = append(groups, InputGroup{Key: "src", Name: "src", Paths: []path.Path{"src/b.h", "src/a.cc"}})
 			case 1:
@@ -336,6 +337,22 @@ func inputGroupsPropertySeed(ctx context.Context, seed int64) (hits, fallbacks, 
 					sub = append([]string{extras[rnd.Intn(len(extras))]}, sub...)
 				}
 				groups = append(groups, InputGroup{Key: fmt.Sprintf("sub%d", step), Name: "sub", Paths: path.Paths(sub)})
+			case 2, 3:
+				// some paths of the group, in any order, and
+				// maybe one that doesn't exist.
+				var sub []string
+				for _, i := range rnd.Perm(len(groupFiles))[:1+rnd.Intn(len(groupFiles))] {
+					sub = append(sub, groupFiles[i])
+				}
+				if rnd.Intn(3) == 0 {
+					sub = append(sub, stdJoin(gdir, "d0", "missing"))
+				}
+				g := InputGroup{Key: fmt.Sprintf("subset%d", step), Name: "subset", Paths: path.Paths(sub)}
+				if rnd.Intn(2) == 0 {
+					groups = append(groups, g)
+				} else {
+					groups = append([]InputGroup{g}, groups...)
+				}
 			default:
 				groups = append(groups, InputGroup{Key: "other", Name: "other", Paths: []path.Path{"other/x.h"}})
 			}

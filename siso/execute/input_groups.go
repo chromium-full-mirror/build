@@ -85,6 +85,16 @@ type groupTree struct {
 // InputGroupCache.
 const maxGroupTreeNames = 4 << 20
 
+// maxGroupPairs bounds the memoized relations between pairs of groups of
+// an InputGroupCache.
+const maxGroupPairs = 1 << 16
+
+// subtreePair is a pair of group subtrees, the key of the memos of
+// relations between two groups.
+type subtreePair struct {
+	outer, inner *groupSubtree
+}
+
 const (
 	// verifyFirstGroupUses is the number of first spliced lookup keys
 	// or action digests that are verified per group and spliceMode.
@@ -111,6 +121,11 @@ type InputGroupCache struct {
 	// treeNames counts the names held by trees.
 	treeNames atomic.Int64
 
+	// subsets memoizes containsGroup: subtreePair -> bool. pairs counts
+	// its entries.
+	subsets sync.Map
+	pairs   atomic.Int64
+
 	// broken is set on a verification mismatch.
 	broken atomic.Bool
 
@@ -132,6 +147,9 @@ const (
 	// spliceSymlinkDir is set if the tree merges own entries under an
 	// own symlink into its target dir.
 	spliceSymlinkDir
+	// spliceSubset is set if a group was dropped because another group
+	// has all its entries.
+	spliceSubset
 )
 
 // groupUse is a group spliced in a mode.
@@ -276,7 +294,7 @@ func (gc *InputGroupCache) KeyVerified(s GroupSplice) {
 // GroupSplice tells how Digest or DigestWithInputGroups spliced the
 // groups of a Cmd.
 type GroupSplice struct {
-	// Groups are the spliced groups.
+	// Groups are the spliced groups, including dropped subset groups.
 	Groups []InputGroup
 	mode   spliceMode
 }
@@ -697,7 +715,9 @@ func CommonDir(a, b string) string {
 // groups whose subtrees, or subtrees of whose subdirs (splicePartial), it
 // used, or none if a group or the step's own inputs don't allow it, in
 // which case the caller computes the digest from the flat inputs. It
-// counts the reasons in s.
+// counts the reasons in s. A group whose entries are all entries of
+// another group adds nothing to the tree and is dropped
+// (dropSubsetGroups).
 //
 // If a group dir holds an own input that is not a member, the group is
 // split (splitGroup): the members in the dirs from the group dir down to
@@ -727,12 +747,7 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 			c.groupsNotUsed(ctx, s, "unusable_group", "group %s is unusable", g.Name)
 			return digest.Digest{}, nil, 0, nil
 		}
-		for _, o := range gts {
-			if pathsOverlap(o.dir, gt.dir) {
-				c.groupsNotUsed(ctx, s, "overlapping_groups", "overlapping groups %s and %s", o.dir, gt.dir)
-				return digest.Digest{}, nil, 0, nil
-			}
-		}
+
 		if c.WorkDir.HasPrefix(gt.dir) {
 			c.groupsNotUsed(ctx, s, "workdir_in_group", "workdir %s in group dir %s", c.WorkDir, gt.dir)
 			return digest.Digest{}, nil, 0, nil
@@ -742,6 +757,18 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 			return digest.Digest{}, nil, 0, nil
 		}
 		gts = append(gts, gt)
+	}
+	// A group whose entries are all in another group adds nothing to
+	// the tree, so it is dropped. Groups are the groups used, and gts
+	// their subtrees.
+	groups, dropped, gts := gc.dropSubsetGroups(c.InputGroups, gts)
+	for i, gt := range gts {
+		for _, o := range gts[:i] {
+			if pathsOverlap(o.dir, gt.dir) {
+				c.groupsNotUsed(ctx, s, "overlapping_groups", "overlapping groups %s and %s", o.dir, gt.dir)
+				return digest.Digest{}, nil, 0, nil
+			}
+		}
 	}
 	buf, err := c.inputTree(ctx)
 	if err != nil {
@@ -773,7 +800,7 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 	for i, gt := range gts {
 		if len(nonMembers[i]) == 0 {
 			subtrees = append(subtrees, merkletree.TreeEntry{Name: gt.dir, Digest: gt.digest})
-			spliced = append(spliced, c.InputGroups[i])
+			spliced = append(spliced, groups[i])
 			continue
 		}
 		subs, fl, err := gc.splitGroup(ctx, c, gt, nonMembers[i])
@@ -781,13 +808,13 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 			return digest.Digest{}, nil, 0, err
 		}
 		if splitMsg == "" {
-			splitMsg = fmt.Sprintf("group %s: input %s in group dir %s: %d subtrees, %d own paths", c.InputGroups[i].Name, nonMembers[i][0], gt.dir, len(subs), len(fl))
+			splitMsg = fmt.Sprintf("group %s: input %s in group dir %s: %d subtrees, %d own paths", groups[i].Name, nonMembers[i][0], gt.dir, len(subs), len(fl))
 		}
 		mode |= splicePartial
 		flat = append(flat, fl...)
 		if len(subs) > 0 {
 			subtrees = append(subtrees, subs...)
-			spliced = append(spliced, c.InputGroups[i])
+			spliced = append(spliced, groups[i])
 		}
 	}
 	if len(spliced) == 0 {
@@ -818,6 +845,12 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 	if err != nil {
 		return digest.Digest{}, nil, 0, err
 	}
+	if len(dropped) > 0 {
+		// verified per group like the spliced ones.
+		spliced = append(spliced, dropped...)
+		mode |= spliceSubset
+		s.countReason("subset")
+	}
 	if cdir != "" {
 		mode |= spliceCanonicalized
 	}
@@ -828,6 +861,69 @@ func (c *Cmd) inputRootDigestWithGroups(ctx context.Context, gc *InputGroupCache
 		s.countReason("nested")
 	}
 	return d, spliced, mode, nil
+}
+
+// dropSubsetGroups splits groups and their subtrees gts into those used
+// (live, liveGts) and those dropped because another subtree in gts has
+// all their entries, which are in the tree with it. Of subtrees with the
+// same entries, the first is used.
+func (gc *InputGroupCache) dropSubsetGroups(groups []InputGroup, gts []*groupSubtree) (live, dropped []InputGroup, liveGts []*groupSubtree) {
+	if len(gts) < 2 {
+		return groups, nil, gts
+	}
+	for i, gt := range gts {
+		drop := false
+		for j, o := range gts {
+			if i == j || len(o.names) < len(gt.names) || (len(o.names) == len(gt.names) && j > i) {
+				continue
+			}
+			if gc.containsGroup(o, gt) {
+				drop = true
+				break
+			}
+		}
+		if drop {
+			if dropped == nil {
+				live = slices.Clone(groups[:i])
+				liveGts = slices.Clone(gts[:i])
+			}
+			dropped = append(dropped, groups[i])
+			continue
+		}
+		if dropped != nil {
+			live = append(live, groups[i])
+			liveGts = append(liveGts, gt)
+		}
+	}
+	if dropped == nil {
+		return groups, nil, gts
+	}
+	return live, dropped, liveGts
+}
+
+// containsGroup reports whether outer has all entries of inner, memoized
+// per pair (up to maxGroupPairs pairs).
+func (gc *InputGroupCache) containsGroup(outer, inner *groupSubtree) bool {
+	if len(inner.names) > len(outer.names) || !inner.dir.HasPrefix(outer.dir) {
+		return false
+	}
+	k := subtreePair{outer: outer, inner: inner}
+	if v, ok := gc.subsets.Load(k); ok {
+		return v.(bool)
+	}
+	contains := true
+	for _, n := range inner.members {
+		if _, ok := outer.names[n]; !ok {
+			contains = false
+			break
+		}
+	}
+	if addBudget(&gc.pairs, 1, maxGroupPairs) {
+		if _, loaded := gc.subsets.LoadOrStore(k, contains); loaded {
+			gc.pairs.Add(-1)
+		}
+	}
+	return contains
 }
 
 // mergeEntriesByName returns the entries of kept, sorted by name, and

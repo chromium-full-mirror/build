@@ -337,9 +337,17 @@ func TestCmdDigestInputGroups(t *testing.T) {
 			wantHits: 0,
 		},
 		{
-			name:     "overlapping_groups",
+			// tc-bin's entries are all in the toolchain, so it is
+			// dropped.
+			name:     "subset_group",
 			inputs:   []path.Path{"src/a.cc"},
 			groups:   []InputGroup{tcGroup, {Key: "tc-bin", Paths: []path.Path{path.Path(tc + "/bin/clang")}}},
+			wantHits: 1,
+		},
+		{
+			name:     "overlapping_groups",
+			inputs:   []path.Path{"src/a.cc"},
+			groups:   []InputGroup{tcGroup, {Key: "tc-lib", Paths: []path.Path{path.Path(tc + "/lib/libc++.so.1"), path.Path(tc + "/lib/notmember.h")}}},
 			wantHits: 0,
 		},
 	} {

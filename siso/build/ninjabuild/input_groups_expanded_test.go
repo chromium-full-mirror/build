@@ -251,18 +251,17 @@ build obj/h.sdump: abi ../../src/a.cpp | colh tc
 	for _, tc := range []struct {
 		out    string
 		groups []string
-		// partial is true if the digest splices only some groups.
+		// partial is true if the digest splits a group.
 		partial bool
-		// fallback is true if the digest can't splice the groups.
-		fallback bool
 	}{
 		{out: "obj/a.sdump", groups: []string{"out/Default/hdrs", "out/Default/tc"}},
 		{out: "obj/b.sdump", groups: []string{"out/Default/hdrs"}},
 		{out: "obj/b3.sdump", groups: []string{"out/Default/hdrs"}},
 		{out: "obj/c.sdump", groups: []string{"out/Default/hdrs"}},
 		{out: "obj/d.sdump", groups: []string{"out/Default/hdrs", "out/Default/tc"}, partial: true},
-		// tcbase and tc are groups in the same dir.
-		{out: "obj/e.sdump", groups: []string{"out/Default/tcbase", "out/Default/tc"}, fallback: true},
+		// tcbase and tc are groups in the same dir, and tc has all
+		// paths of tcbase.
+		{out: "obj/e.sdump", groups: []string{"out/Default/tcbase", "out/Default/tc"}},
 		// tc marks tcbase visited, so it isn't a group too.
 		{out: "obj/f.sdump", groups: []string{"out/Default/tc"}},
 		// tc marks tcbase seen, so replacing obj/r.stamp doesn't add
@@ -307,11 +306,8 @@ build obj/h.sdump: abi ../../src/a.cpp | colh tc
 				if err != nil {
 					t.Fatal(err)
 				}
-				if ok == tc.fallback {
-					t.Fatalf("canonicalize=%t: spliced=%t; want %t", canonicalize, ok, !tc.fallback)
-				}
 				if !ok {
-					continue
+					t.Fatalf("canonicalize=%t: spliced=false; want true", canonicalize)
 				}
 				if gotDigest != wantDigest {
 					t.Errorf("canonicalize=%t: digest with groups %s; want flat %s", canonicalize, gotDigest, wantDigest)
