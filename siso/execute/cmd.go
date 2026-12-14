@@ -109,19 +109,6 @@ type Cmd struct {
 	// deprecated: use scandeps.step_inputs to filter step inputs.
 	ToolInputs []path.Path
 
-	// InputGroups are large input sets shared by many steps, in addition
-	// to Inputs. See InputGroup.
-	InputGroups []InputGroup
-
-	// InputGroupCache holds the group subtrees for InputGroups. If nil,
-	// the group paths are used as inputs.
-	InputGroupCache *InputGroupCache
-
-	// splicedInputGroups are the InputGroups whose subtrees the last
-	// Digest or DigestWithInputGroups used, and spliceMode how.
-	splicedInputGroups []InputGroup
-	spliceMode         spliceMode
-
 	// TreeInputs are precomputed subtree inputs of the cmd.
 	TreeInputs []merkletree.TreeEntry
 
@@ -312,8 +299,6 @@ func (c *Cmd) Clone() *Cmd {
 	clone.remoteFallbackError = nil
 	clone.outputResult = ""
 	clone.AuxiliaryOutputDigests = nil
-	clone.splicedInputGroups = nil
-	clone.spliceMode = 0
 	// Re-initialize outfiles map from the shared Outputs slice.
 	clone.InitOutputs()
 	return &clone
@@ -558,59 +543,6 @@ func (c *Cmd) Digest(ctx context.Context, ds *blob.Store) (actionDigest digest.D
 	return actionDigest, err
 }
 
-// DigestWithInputGroups computes the action digest of c like Digest(ctx,
-// nil), but always anew and only by splicing the subtrees of
-// c.InputGroups from c.InputGroupCache. If it can't splice any group, or
-// the cache is broken (also if it broke while the digest was computed),
-// it returns false, and c has no action digest, so the caller computes it
-// from the flat inputs. On an error, c has no action digest either.
-// Unlike Digest, it counts the digests as action digests
-// (InputGroupCache.ActionStats).
-func (c *Cmd) DigestWithInputGroups(ctx context.Context) (actionDigest digest.Digest, ok bool, err error) {
-	c.actionDigest = digest.Digest{}
-	c.splicedInputGroups = nil
-	c.spliceMode = 0
-	if err := c.checkDigest(); err != nil {
-		return digest.Digest{}, false, err
-	}
-	gc := c.InputGroupCache
-	if gc == nil || len(c.InputGroups) == 0 {
-		return digest.Digest{}, false, nil
-	}
-	if gc.Broken() {
-		gc.action.fallbacks.Add(1)
-		return digest.Digest{}, false, nil
-	}
-	started := time.Now()
-	inputRootDigest, spliced, mode, err := c.inputRootDigestWithGroups(ctx, gc, &gc.action)
-	if err != nil {
-		return digest.Digest{}, false, err
-	}
-	if err := ctx.Err(); err != nil {
-		// HashFS may leave out entries whose digests a canceled ctx
-		// stopped.
-		return digest.Digest{}, false, err
-	}
-	if len(spliced) == 0 || gc.Broken() {
-		// a digest that started before the cache broke falls back
-		// too.
-		gc.action.fallbacks.Add(1)
-		return digest.Digest{}, false, nil
-	}
-	treeDuration := time.Since(started)
-	actionDigest, commandDigest, err := c.actionDigestWithInputRoot(ctx, inputRootDigest, nil)
-	if err != nil {
-		return digest.Digest{}, false, err
-	}
-	if mode&splicePartial != 0 {
-		gc.action.partial.Add(1)
-	}
-	gc.action.spliced.Add(1)
-	c.splicedInputGroups, c.spliceMode = spliced, mode
-	clog.Infof(ctx, "action: %s {command; %s inputRoot: %s spliced %d/%d groups %s}", actionDigest, commandDigest, inputRootDigest, len(spliced), len(c.InputGroups), treeDuration)
-	return actionDigest, true, nil
-}
-
 // checkDigest checks that an action digest can be computed for c.
 func (c *Cmd) checkDigest() error {
 	if !c.Pure {
@@ -668,38 +600,6 @@ func (c *Cmd) actionDigestWithInputRoot(ctx context.Context, inputRootDigest dig
 // inputRootDigest computes the input root digest of the cmd, storing the
 // tree's blobs in ds if ds is not nil.
 func (c *Cmd) inputRootDigest(ctx context.Context, ds *blob.Store) (digest.Digest, error) {
-	c.splicedInputGroups = nil
-	c.spliceMode = 0
-	if len(c.InputGroups) == 0 {
-		return c.inputRootDigestFlat(ctx, ds)
-	}
-	if gc := c.InputGroupCache; ds == nil && gc != nil && !gc.Broken() {
-		d, spliced, mode, err := c.inputRootDigestWithGroups(ctx, gc, &gc.key)
-		if err != nil {
-			return digest.Digest{}, err
-		}
-		if err := ctx.Err(); err != nil {
-			// HashFS may leave out entries whose digests a canceled
-			// ctx stopped.
-			return digest.Digest{}, err
-		}
-		if len(spliced) > 0 && !gc.Broken() {
-			gc.key.spliced.Add(1)
-			if mode&splicePartial != 0 {
-				gc.key.partial.Add(1)
-			}
-			c.splicedInputGroups, c.spliceMode = spliced, mode
-			return d, nil
-		}
-		gc.key.fallbacks.Add(1)
-	}
-	fc := *c
-	fc.Inputs = c.flattenInputGroups()
-	fc.InputGroups = nil
-	return fc.inputRootDigestFlat(ctx, ds)
-}
-
-func (c *Cmd) inputRootDigestFlat(ctx context.Context, ds *blob.Store) (digest.Digest, error) {
 	buf, err := c.inputTree(ctx)
 	if err != nil {
 		return digest.Digest{}, fmt.Errorf("failed to get input tree for %s: %w", c, err)
@@ -892,6 +792,11 @@ func (c *Cmd) dropSubtreeInputs(inputs []path.Path) []path.Path {
 		return inputs
 	}
 	return slices.DeleteFunc(slices.Clone(inputs), under)
+}
+
+// pathsOverlap reports whether a and b are equal or one is under the other.
+func pathsOverlap(a, b path.Path) bool {
+	return a.HasPrefix(b) || b.HasPrefix(a)
 }
 
 // treeDigest returns a digest for the Merkle tree entries.
