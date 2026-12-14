@@ -23,8 +23,13 @@ func preprocCmd(ctx context.Context, b *Builder, step *Step) error {
 	case "gcc", "msvc":
 		// depsCmd replaces the inputs; see ensureExpanded.
 	default:
-		if !b.prepareInputGroups(ctx, step) {
-			ensureExpanded(ctx, b, step)
+		if !b.prepareDirTrees(ctx, step) {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			if !b.prepareInputGroups(ctx, step) {
+				ensureExpanded(ctx, b, step)
+			}
 		}
 	}
 	step.setPhase(stepPreproc)

@@ -69,8 +69,8 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 	}
 	if ctx.Err() != nil {
 		// The step can't run, and execRemoteCache leaves the inputs
-		// of a step with input groups unexpanded then, so don't
-		// clone it to race it.
+		// of a step with input groups or DirTrees unexpanded then, so
+		// don't clone it to race it.
 		return context.Cause(ctx)
 	}
 

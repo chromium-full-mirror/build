@@ -1,0 +1,149 @@
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+package build
+
+import (
+	"context"
+
+	"go.chromium.org/build/hashigo/digest"
+
+	"go.chromium.org/build/siso/execute"
+	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/path"
+)
+
+type actionDirTreesStepDef interface {
+	ExpandedDirTrees(context.Context, *execute.DirTreeState) (own []path.Path, trees []execute.DirTreeInput)
+}
+
+type dirTreeStepInputs struct {
+	own       []path.Path
+	trees     []execute.DirTreeInput
+	numInputs int // exact distinct merged input count once digested
+}
+
+func (b *Builder) allowActionDirTrees(step *Step) (actionDirTreesStepDef, bool) {
+	dtc := b.dirTrees
+	cmd := step.cmd
+	if dtc == nil || dtc.Broken() || b.cache == nil || !b.reCacheEnableRead ||
+		!cmd.Pure || !b.allowRemote(step) || cmd.SkipCacheLookup ||
+		cmd.Platform["OSFamily"] == "Windows" ||
+		len(cmd.TreeInputs) > 0 || cmd.RemoteChroot() || len(cmd.RemoteInputs) > 0 || cmd.UseSystemInput {
+		return nil, false
+	}
+	if _, ok := depsProcessors[cmd.Deps]; ok {
+		return nil, false
+	}
+	dd, ok := step.def.(actionDirTreesStepDef)
+	return dd, ok
+}
+
+// prepareDirTrees prepares step's inputs for remote cache lookup using
+// persistent DirTrees while leaving step.cmd.Inputs unexpanded so
+// ensureExpanded can expand flat on verification, fallback, or cache miss.
+func (b *Builder) prepareDirTrees(ctx context.Context, step *Step) bool {
+	if step.depsExpanded {
+		return false
+	}
+	if step.dirTreeInputs != nil {
+		return true
+	}
+	dd, ok := b.allowActionDirTrees(step)
+	if !ok {
+		return false
+	}
+	own, trees := dd.ExpandedDirTrees(ctx, b.dirTrees)
+	if ctx.Err() != nil {
+		return false
+	}
+	inputs := mergeExpandedInputs(ctx, b, step.cmd.Inputs, own)
+	if len(trees) == 0 {
+		clog.Infof(ctx, "deps expands %d -> %d", len(step.cmd.Inputs), len(inputs))
+		step.depsExpanded = true
+		step.cmd.Inputs = inputs
+		return true
+	}
+	clog.Infof(ctx, "deps expands %d -> %d and %d dirtrees", len(step.cmd.Inputs), len(inputs), len(trees))
+	step.dirTreeInputs = &dirTreeStepInputs{own: inputs, trees: trees}
+	b.dirTrees.CountActionStep()
+	return true
+}
+
+// actionDigestWithDirTrees computes and sets step.cmd's action digest from
+// step.dirTreeInputs without expanding step.cmd.Inputs. If it falls back,
+// DirTree turns off, or verification triggers, it expands inputs flat and
+// computes the flat digest.
+func (b *Builder) actionDigestWithDirTrees(ctx context.Context, step *Step) (err error) {
+	di := step.dirTreeInputs
+	if di == nil || step.depsExpanded {
+		return nil
+	}
+	dtc := b.dirTrees
+	if dtc.Broken() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ensureExpanded(ctx, b, step)
+		return nil
+	}
+	cmd := step.cmd
+	defer func() {
+		if err != nil {
+			cmd.SetActionDigest(digest.Digest{})
+		}
+	}()
+	var d digest.Digest
+	var numInputs int
+	var ok bool
+	var derr error
+	if err = b.digestSema(ctx, func(ctx context.Context) error {
+		d, numInputs, ok, derr = cmd.DigestWithDirTrees(ctx, di.own, di.trees, dtc, execute.DirTreeAction)
+		return ctx.Err()
+	}); err != nil {
+		return err
+	}
+	if derr != nil || !ok || dtc.Broken() {
+		cmd.SetActionDigest(digest.Digest{})
+		if derr != nil {
+			clog.Warningf(ctx, "action digest with dirtree: %v", derr)
+		}
+		ensureExpanded(ctx, b, step)
+		return nil
+	}
+	di.numInputs = numInputs
+	finish, verify, verr := dtc.BeginVerify(ctx, execute.DirTreeAction, di.trees)
+	if verr != nil {
+		return verr
+	}
+	completed, matched := false, false
+	if finish != nil {
+		defer func() { finish(completed, matched) }()
+	}
+	if dtc.Broken() {
+		cmd.SetActionDigest(digest.Digest{})
+		ensureExpanded(ctx, b, step)
+		return nil
+	}
+	if !verify {
+		return nil
+	}
+	ensureExpanded(ctx, b, step)
+	var fd digest.Digest
+	if err = b.digestSema(ctx, func(ctx context.Context) error {
+		var err error
+		if fd, err = cmd.Digest(ctx, nil); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}); err != nil {
+		return err
+	}
+	completed = true
+	matched = d == fd
+	if !matched && !dtc.Broken() {
+		dtc.ReportMismatch(ctx, execute.DirTreeAction, step.String(), di.trees, d, fd)
+	}
+	return nil
+}

@@ -250,6 +250,10 @@ type Step struct {
 	// groups for its remote cache lookup, if not nil. Then cmd.Inputs
 	// are not expanded yet. See prepareInputGroups.
 	groupedInputs *groupedInputs
+
+	// dirTreeInputs holds step-own inputs and persistent DirTrees prepared for
+	// remote cache lookup before flat input expansion.
+	dirTreeInputs *dirTreeStepInputs
 }
 
 // Clone creates a shallow clone of the step with a cloned Cmd
@@ -273,6 +277,7 @@ func (s *Step) Clone() *Step {
 		matchedInputs:    s.matchedInputs,
 		hasMatchedInputs: s.hasMatchedInputs,
 		groupedInputs:    s.groupedInputs,
+		dirTreeInputs:    s.dirTreeInputs,
 	}
 }
 
@@ -286,6 +291,16 @@ func (s *Step) IDNum() int { return s.idnum }
 func (s *Step) numInputs() int {
 	if s.hasMatchedInputs {
 		return s.matchedInputs
+	}
+	if di := s.dirTreeInputs; di != nil && !s.depsExpanded {
+		if di.numInputs > 0 {
+			return di.numInputs
+		}
+		n := len(di.own)
+		for _, t := range di.trees {
+			n += t.Node.LeafCount()
+		}
+		return n
 	}
 	gi := s.groupedInputs
 	if gi == nil || s.depsExpanded {

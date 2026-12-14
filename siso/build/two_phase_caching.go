@@ -5,6 +5,7 @@
 package build
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"iter"
@@ -91,6 +92,12 @@ type inputGroupsStepDef interface {
 	ExpandedTriggerInputGroups(context.Context) ([]path.Path, []execute.InputGroup)
 }
 
+// dirTreesStepDef is a StepDef that can return reusable phony expansions of
+// source files as persistent DirTreeInputs.
+type dirTreesStepDef interface {
+	ExpandedTriggerDirTrees(context.Context, *execute.DirTreeState) ([]path.Path, []execute.DirTreeInput)
+}
+
 // disableInputGroups (SISO_DISABLE_INPUT_GROUPS) turns off input groups
 // for the two-phase cache lookup keys and the action digests (see
 // disableActionInputGroups).
@@ -144,6 +151,48 @@ func lookupKeyWithGroups(ctx context.Context, gc *execute.InputGroupCache, step 
 	return d.String(), nil
 }
 
+// lookupKeyWithDirTrees returns the lookup key of step computed from own inputs
+// and persistent DirTrees. If dtc.BeginVerify requests verification, it also
+// computes the key from ExpandedTriggerInputs; on a mismatch it reports it
+// (turning DirTrees off) and returns the flat key. If another step broke dtc
+// while this digest ran or waited, it returns the flat key without reporting
+// another mismatch.
+func lookupKeyWithDirTrees(ctx context.Context, dtc *execute.DirTreeState, step *Step, pcmd *execute.Cmd, own []path.Path, trees []execute.DirTreeInput) (string, error) {
+	d, _, ok, err := pcmd.DigestWithDirTrees(ctx, own, trees, dtc, execute.DirTreeKey)
+	if err := cmp.Or(err, ctx.Err()); err != nil {
+		return "", err
+	}
+	var finish func(completed, matched bool)
+	verify := false
+	if ok && !dtc.Broken() {
+		finish, verify, err = dtc.BeginVerify(ctx, execute.DirTreeKey, trees)
+		if err != nil {
+			return "", err
+		}
+		if !verify && !dtc.Broken() {
+			return d.String(), nil
+		}
+	}
+	completed, matched := false, false
+	if finish != nil {
+		defer func() { finish(completed, matched) }()
+	}
+	fcmd := cloneForLookupKey(step.cmd)
+	fcmd.Inputs = step.def.ExpandedTriggerInputs(ctx)
+	fd, err := fcmd.Digest(ctx, nil)
+	if err := cmp.Or(err, ctx.Err()); err != nil {
+		return "", err
+	}
+	if verify {
+		completed = true
+		matched = d == fd
+		if !matched && !dtc.Broken() {
+			dtc.ReportMismatch(ctx, execute.DirTreeKey, step.String(), trees, d, fd)
+		}
+	}
+	return fd.String(), nil
+}
+
 type reapiTwoPhaseCaching struct {
 	b              *Builder
 	actionCacheMap actionCacheMap
@@ -152,12 +201,23 @@ type reapiTwoPhaseCaching struct {
 func (rt reapiTwoPhaseCaching) ComputeLookupKey(ctx context.Context, step *Step) (string, error) {
 	pcmd := cloneForLookupKey(step.cmd)
 	if experiments.Enabled("expand-phony-trigger-inputs", "") {
-		gd, ok := step.def.(inputGroupsStepDef)
+		var dtc *execute.DirTreeState
 		var gc *execute.InputGroupCache
 		if rt.b != nil {
+			dtc = rt.b.dirTrees
 			gc = rt.b.inputGroups
 		}
-		if ok && gc != nil && !gc.Broken() {
+		if dd, ok := step.def.(dirTreesStepDef); ok && dtc != nil && !dtc.Broken() {
+			own, trees := dd.ExpandedTriggerDirTrees(ctx, dtc)
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			if len(trees) == 0 {
+				pcmd.Inputs = own
+			} else {
+				return lookupKeyWithDirTrees(ctx, dtc, step, pcmd, own, trees)
+			}
+		} else if gd, ok := step.def.(inputGroupsStepDef); ok && gc != nil && !gc.Broken() {
 			own, groups := gd.ExpandedTriggerInputGroups(ctx)
 			switch {
 			case len(groups) == 0:

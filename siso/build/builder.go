@@ -282,6 +282,10 @@ type Builder struct {
 	// are off.
 	inputGroups *execute.InputGroupCache
 
+	// dirTrees holds state and stats for persistent phony DirTree input-root
+	// hashing when SISO_EXPERIMENTS=dirtree is enabled.
+	dirTrees *execute.DirTreeState
+
 	explainWriter        io.Writer
 	ninjaLogWriter       io.Writer
 	failureSummaryWriter io.Writer
@@ -599,9 +603,14 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 			b.twoPhaseCaching = rt
 		}
 	}
-	if b.reapiclient != nil && !disableInputGroups {
-		// for the two-phase cache lookup keys and the action digests.
-		b.inputGroups = execute.NewInputGroupCache(b.buildOutDir(ctx))
+	useDirTree := experiments.Enabled("dirtree", "use persistent phony DirTrees")
+	if b.reapiclient != nil {
+		if useDirTree {
+			b.dirTrees = execute.NewDirTreeState(b.buildOutDir(ctx))
+		} else if !disableInputGroups {
+			// for the two-phase cache lookup keys and the action digests.
+			b.inputGroups = execute.NewInputGroupCache(b.buildOutDir(ctx))
+		}
 	}
 	return b, nil
 }
@@ -686,6 +695,9 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 	defer b.statusReporter.BuildFinished()
 	if b.inputGroups != nil {
 		defer b.inputGroups.LogStats(ctx)
+	}
+	if b.dirTrees != nil {
+		defer b.dirTrees.LogStats(ctx)
 	}
 
 	// pctx is parent context, that is used to check

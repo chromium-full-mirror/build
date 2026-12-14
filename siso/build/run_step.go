@@ -121,6 +121,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 		step.cmd = nil
 		step.droppedUnreachableGenerated = nil
 		step.groupedInputs = nil
+		step.dirTreeInputs = nil
 	}(span)
 
 	stepManifest := b.newStepManifest(ctx, step.def)

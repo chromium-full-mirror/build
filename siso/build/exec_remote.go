@@ -29,7 +29,7 @@ import (
 func (b *Builder) execRemoteExecute(ctx context.Context, step *Step) error {
 	ctx, span := trace.NewSpan(ctx, "exec-remote-execute")
 	defer span.Close(nil)
-	if step.groupedInputs != nil {
+	if step.groupedInputs != nil || step.dirTreeInputs != nil {
 		// The remote execution uploads the input tree of the flat
 		// inputs.
 		ensureExpanded(ctx, b, step)
@@ -204,13 +204,13 @@ func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error
 	ctx, span := trace.NewSpan(ctx, spanExecRemoteCache)
 	defer span.Close(nil)
 	defer func() {
-		if retErr != nil && step.groupedInputs != nil && ctx.Err() == nil {
+		if retErr != nil && (step.groupedInputs != nil || step.dirTreeInputs != nil) && ctx.Err() == nil {
 			// The caller runs the step then (or clones it to race
 			// it), which needs the flat inputs. Steps without
-			// groups may not be preprocessed yet (two-phase cache),
-			// so they are not expanded here. Neither is a step
-			// whose ctx is canceled, which can't run; the paths
-			// that run steps expand them.
+			// groups or DirTrees may not be preprocessed yet
+			// (two-phase cache), so they are not expanded here.
+			// Neither is a step whose ctx is canceled, which can't
+			// run; the paths that run steps expand them.
 			ensureExpanded(ctx, b, step)
 		}
 	}()
@@ -221,6 +221,9 @@ func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error
 		b.actionStartedSilent(step)
 		ctx, runSpan = trace.NewSpan(ctx, spanExecRemoteCacheCheck)
 		defer runSpan.Close(nil)
+		if err := b.actionDigestWithDirTrees(ctx, step); err != nil {
+			return err
+		}
 		if err := b.actionDigestWithInputGroups(ctx, step); err != nil {
 			return err
 		}

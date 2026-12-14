@@ -234,6 +234,13 @@ func ensureExpanded(ctx context.Context, b *Builder, step *Step) {
 			b.inputGroups.CountActionExpanded()
 		}
 	}
+	if step.dirTreeInputs != nil {
+		step.dirTreeInputs = nil
+		step.cmd.SetActionDigest(digest.Digest{})
+		if b.dirTrees != nil {
+			b.dirTrees.CountActionExpanded()
+		}
+	}
 	depsExpandInputs(ctx, b, step)
 	dedupInputs(ctx, step.cmd)
 }

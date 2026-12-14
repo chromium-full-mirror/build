@@ -32,6 +32,7 @@ var knownExperiments = map[string]string{
 	"auto-restat-content":         "(set restat_content=false on a rule to opt out)",
 	"cutoff-content":              "content-based early cutoff for remote outputs (set restat_content=false on a rule to opt out)",
 	"disable-ensure-output-dirs":  "",
+	"dirtree":                     "",
 	"exit-observer":               "spawn out-of-process check-stuck observer before exit",
 	"expand-phony-trigger-inputs": "",
 	"fail-on-stdouterr":           "",
