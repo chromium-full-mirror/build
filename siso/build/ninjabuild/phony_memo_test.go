@@ -268,6 +268,59 @@ func TestPhonyExpansion_concurrent(t *testing.T) {
 	}
 }
 
+func TestMultiOutputPhony_TargetPathsRace(t *testing.T) {
+	ctx := t.Context()
+	graph, state := newTestGraph(t, t.TempDir(), `rule r
+  command = x
+build ph1 ph2: phony ../../src/f0.h ../../src/f1.h
+build a.o: r | ph2
+build b.o: r | ph2
+`)
+	graph.globals.phony = make(map[string]bool)
+	// Schedule via non-first phony output ph2; Graph.Edge must record
+	// targetPaths and phony for all outputs (including ph1) before concurrent
+	// steps read Outputs()[0].
+	ph2Node, ok := state.LookupNodeByPath("ph2")
+	if !ok {
+		t.Fatal("ph2 not found")
+	}
+	if _, err := graph.Edge(ctx, build.Target(ph2Node.ID()), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.globals.phony["out/Default/ph1"] || !graph.globals.phony["out/Default/ph2"] {
+		t.Errorf("phony map = %v; want both ph1 and ph2 recorded", graph.globals.phony)
+	}
+	ph1Node, ok := state.LookupNodeByPath("ph1")
+	if !ok {
+		t.Fatal("ph1 not found")
+	}
+	if got := graph.globals.targetPaths[ph1Node.ID()]; got != "out/Default/ph1" {
+		t.Errorf("targetPaths[ph1] = %q; want %q", got, "out/Default/ph1")
+	}
+	sa := newTestStepDef(t, graph, state, "a.o")
+	sb := newTestStepDef(t, graph, state, "b.o")
+	// Pre-populate step inputs as the scheduler does for non-phony edges.
+	for _, name := range []string{"a.o", "b.o", "../../src/f0.h", "../../src/f1.h"} {
+		if n, ok := state.LookupNodeByPath(name); ok {
+			graph.globals.targetPath(n)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := range 16 {
+		s := sa
+		if i%2 == 1 {
+			s = sb
+		}
+		wg.Go(func() {
+			for range 20 {
+				_ = graph.globals.targetPath(ph1Node)
+				_ = s.ExpandedTriggerInputs(ctx)
+			}
+		})
+	}
+	wg.Wait()
+}
+
 // TestExpandedTriggerInputGroups_samePath checks phony edges with two
 // nodes of the same target path, within the group or between the group
 // and the step's other inputs. The flat expansion skips one of them as

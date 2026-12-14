@@ -876,7 +876,9 @@ func (g *Graph) Edge(ctx context.Context, target build.Target, next build.StepDe
 		return v, build.ErrDuplicateStep
 	}
 	if edge.IsPhony() {
-		g.globals.phony[string(g.globals.targetPath(n))] = true
+		for _, out := range edge.Outputs() {
+			g.globals.phony[string(g.globals.targetPath(out))] = true
+		}
 	}
 	stepDef := g.newStepDef(ctx, edge, next)
 	edgeInputs := edge.TriggerInputs()
