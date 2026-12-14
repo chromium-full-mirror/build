@@ -164,7 +164,7 @@ func (g *globals) appendNestedRest(ctx context.Context, n *nestedGroups, visited
 		}
 		seen[sub.target] = true
 		if !visited[sub.edge] {
-			inputs = expandPhony(ctx, g, visited, seen, sub.target, sub.edge, false, inputs)
+			inputs = expandPhony(ctx, g, visited, seen, sub.target, sub.edge, false, nil, inputs)
 		}
 	}
 	return inputs
@@ -191,7 +191,7 @@ func (s *StepDef) appendNestedExpandedGroups(ctx context.Context, n *nestedGroup
 	// between them, appendNestedRest expands the sub-phony if the
 	// wrapper has it too (shadowed).
 	for _, sub := range flat {
-		inputs = expandPhony(ctx, s.globals, visited, seen, sub.target, sub.edge, false, inputs)
+		inputs = expandPhony(ctx, s.globals, visited, seen, sub.target, sub.edge, false, nil, inputs)
 	}
 	inputs = s.globals.appendNestedRest(ctx, n, visited, seen, inputs)
 	return inputs, groups

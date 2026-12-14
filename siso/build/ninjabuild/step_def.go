@@ -597,8 +597,21 @@ func uniqueNodes(nodes []*ninjautil.Node) []idxid {
 // ExpandedTriggerInputs returns trigger inputs of the step with phony targets
 // expanded recursively to their underlying trigger inputs.
 func (s *StepDef) ExpandedTriggerInputs(ctx context.Context) []path.Path {
-	targets, _ := s.expandTriggerInputs(ctx, noInputGroups)
+	targets, _, _ := s.expandTriggerInputs(ctx, noInputGroups, nil)
 	return targets
+}
+
+// ExpandedTriggerDirTrees is like ExpandedTriggerInputs, returning reusable
+// phony expansions of source files as persistent DirTreeInputs. The paths of
+// own and trees together equal ExpandedTriggerInputs (modulo missing files);
+// own may overlap trees. Returns ExpandedTriggerInputs with nil trees when
+// dtc is nil, Broken, or Debug is set.
+func (s *StepDef) ExpandedTriggerDirTrees(ctx context.Context, dtc *execute.DirTreeState) (own []path.Path, trees []execute.DirTreeInput) {
+	if dtc == nil || dtc.Broken() || s.rule.Debug {
+		return s.ExpandedTriggerInputs(ctx), nil
+	}
+	own, _, trees = s.expandTriggerInputs(ctx, noInputGroups, dtc)
+	return own, trees
 }
 
 // minInputGroupPaths is the minimum size of a phony expansion that
@@ -612,7 +625,8 @@ var minInputGroupPaths = 512
 // are the same set as ExpandedTriggerInputs. own may also contain group
 // paths.
 func (s *StepDef) ExpandedTriggerInputGroups(ctx context.Context) (own []path.Path, groups []execute.InputGroup) {
-	return s.expandTriggerInputs(ctx, minInputGroupPaths)
+	own, groups, _ = s.expandTriggerInputs(ctx, minInputGroupPaths, nil)
+	return own, groups
 }
 
 // noInputGroups as minGroup of expandTriggerInputs and expandedInputs
@@ -620,10 +634,9 @@ func (s *StepDef) ExpandedTriggerInputGroups(ctx context.Context) (own []path.Pa
 const noInputGroups = math.MaxInt
 
 // expandTriggerInputs returns the trigger inputs of the step with phony
-// targets expanded, except that the phony inputs that phonyGroup accepts,
-// and the phony edges that it accepts in the other phony inputs
-// (nestedGroupsOf), are returned as groups.
-func (s *StepDef) expandTriggerInputs(ctx context.Context, minGroup int) ([]path.Path, []execute.InputGroup) {
+// targets expanded, returning cached subtrees as groups or DirTrees when
+// enabled.
+func (s *StepDef) expandTriggerInputs(ctx context.Context, minGroup int, dtc *execute.DirTreeState) ([]path.Path, []execute.InputGroup, []execute.DirTreeInput) {
 	globals := s.globals
 	inputs := s.edge.TriggerInputs()
 	inIDs := uniqueNodes(inputs)
@@ -639,6 +652,7 @@ func (s *StepDef) expandTriggerInputs(ctx context.Context, minGroup int) ([]path
 		targets = append(targets, p)
 	}
 	var groups []execute.InputGroup
+	var trees []execute.DirTreeInput
 	if len(phonyEdges) > 0 {
 		seen := getSeenSet()
 		defer putSeenSet(seen)
@@ -646,6 +660,10 @@ func (s *StepDef) expandTriggerInputs(ctx context.Context, minGroup int) ([]path
 			seen[p] = true
 		}
 		visited := make(map[*ninjautil.Edge]bool)
+		var col *dirTreeCollector
+		if dtc != nil {
+			col = &dirTreeCollector{dtc: dtc}
+		}
 		for _, inEdge := range phonyEdges {
 			p := globals.targetPath(inEdge.Outputs()[0])
 			if minGroup != noInputGroups && !s.rule.Debug && len(inEdge.TriggerInputs()) > 0 && !visited[inEdge] {
@@ -662,11 +680,14 @@ func (s *StepDef) expandTriggerInputs(ctx context.Context, minGroup int) ([]path
 					continue
 				}
 			}
-			targets = expandPhony(ctx, globals, visited, seen, p, inEdge, s.rule.Debug, targets)
+			targets = expandPhony(ctx, globals, visited, seen, p, inEdge, s.rule.Debug, col, targets)
+		}
+		if col != nil {
+			trees = col.trees
 		}
 	}
 	targets = s.addShellInputs(targets, nil)
-	return targets, groups
+	return targets, groups, trees
 }
 
 // maxGroupPaths bounds the paths of all group path lists of a build, like
@@ -985,6 +1006,11 @@ type phonyMemoEntry struct {
 	nestedOnce sync.Once
 	// nested is the result of nestedGroupsOf.
 	nested *nestedGroups
+
+	dirTreeKeyUses    atomic.Int32
+	dirTreeActionUses atomic.Int32
+	dirTree           atomic.Pointer[phonyDirTree]
+	dirTreeFlight     atomic.Pointer[dirTreeWaiter]
 }
 
 // expandedGroup tells how ExpandedInputs treats the paths of a group
@@ -1118,20 +1144,17 @@ func (s *StepDef) appendExpandedGroup(e *phonyMemoEntry, x *expandedGroup, name 
 	return inputs, groups
 }
 
-// mergePhonyExpansion appends the inputs of the non-empty phony edge to
-// inputs, the same as replacePhony without debug, but from the memoized
-// direct inputs of each phony edge, which are read from the graph once per
-// build rather than for every step.
-func (g *globals) mergePhonyExpansion(ctx context.Context, visited map[*ninjautil.Edge]bool, seen map[path.Path]bool, edge *ninjautil.Edge, inputs []path.Path) []path.Path {
-	if visited[edge] {
-		return inputs
-	}
-	return g.mergePhonyEntry(ctx, visited, seen, g.phonyMemoEntry(edge), inputs)
-}
-
 // mergePhonyEntry is replacePhony on the memoized expansion of e.edge.
+// When col is non-nil, reusable source subtrees are collected into col.trees.
 // Keep in sync with replacePhony.
-func (g *globals) mergePhonyEntry(ctx context.Context, visited map[*ninjautil.Edge]bool, seen map[path.Path]bool, e *phonyMemoEntry, inputs []path.Path) []path.Path {
+func (g *globals) mergePhonyEntry(ctx context.Context, visited map[*ninjautil.Edge]bool, seen map[path.Path]bool, e *phonyMemoEntry, col *dirTreeCollector, inputs []path.Path) []path.Path {
+	if col != nil {
+		var done bool
+		inputs, col, done = col.tryUse(ctx, g, visited, seen, e, inputs)
+		if done {
+			return inputs
+		}
+	}
 	exp := g.phonyExpansionOf(e)
 	visited[e.edge] = true
 	li := 0
@@ -1149,7 +1172,7 @@ func (g *globals) mergePhonyEntry(ctx context.Context, visited map[*ninjautil.Ed
 		if visited[sub.edge] {
 			continue
 		}
-		inputs = g.mergePhonyEntry(ctx, visited, seen, sub.entry, inputs)
+		inputs = g.mergePhonyEntry(ctx, visited, seen, sub.entry, col, inputs)
 	}
 	return appendUnseen(inputs, seen, exp.leaves[li:])
 }
@@ -1326,7 +1349,7 @@ func (s *StepDef) DepsBaseInputs(ctx context.Context, toolInputs []path.Path, in
 	for _, in := range nodes {
 		p := s.globals.targetPath(in)
 		if inEdge, ok := in.InEdge(); ok && inEdge.IsPhony() {
-			stepInputs = expandPhony(ctx, s.globals, visited, seen, p, inEdge, s.rule.Debug, stepInputs)
+			stepInputs = expandPhony(ctx, s.globals, visited, seen, p, inEdge, s.rule.Debug, nil, stepInputs)
 			if s.rule.Debug {
 				clog.Infof(ctx, "deps base input: expand phony %q", in)
 			}
@@ -1617,8 +1640,23 @@ func putDedupSet(dedup map[path.Path]bool, n int) {
 func (s *StepDef) ExpandedInputs(ctx context.Context) []path.Path {
 	ctx, span := trace.NewSpan(ctx, "stepdef-expanded-inputs")
 	defer span.Close(nil)
-	inputs, _ := s.expandedInputs(ctx, noInputGroups, nil)
+	inputs, _, _ := s.expandedInputs(ctx, noInputGroups, nil, nil)
 	return inputs
+}
+
+// ExpandedDirTrees is like ExpandedInputs, returning reusable phony expansions
+// of source files as persistent DirTreeInputs. The paths of own and trees
+// together equal ExpandedInputs (modulo missing files); own may overlap trees.
+// Returns ExpandedInputs with nil trees when dtc is nil, Broken, or Debug is
+// set.
+func (s *StepDef) ExpandedDirTrees(ctx context.Context, dtc *execute.DirTreeState) (own []path.Path, trees []execute.DirTreeInput) {
+	if dtc == nil || dtc.Broken() || s.rule.Debug {
+		return s.ExpandedInputs(ctx), nil
+	}
+	ctx, span := trace.NewSpan(ctx, "stepdef-expanded-dirtrees")
+	defer span.Close(nil)
+	own, _, trees = s.expandedInputs(ctx, noInputGroups, nil, dtc)
+	return own, trees
 }
 
 // ExpandedInputGroups is like ExpandedInputs, but returns the expansions
@@ -1632,14 +1670,13 @@ func (s *StepDef) ExpandedInputs(ctx context.Context) []path.Path {
 func (s *StepDef) ExpandedInputGroups(ctx context.Context, usable func(key any) bool) (own []path.Path, groups []execute.InputGroup) {
 	ctx, span := trace.NewSpan(ctx, "stepdef-expanded-input-groups")
 	defer span.Close(nil)
-	return s.expandedInputs(ctx, minInputGroupPaths, usable)
+	own, groups, _ = s.expandedInputs(ctx, minInputGroupPaths, usable, nil)
+	return own, groups
 }
 
-// expandedInputs implements ExpandedInputs and ExpandedInputGroups. Like
-// expandTriggerInputs, it returns the phony inputs that phonyGroup
-// accepts, and those nested in other phony inputs (unless minGroup is
-// noInputGroups), as groups if usableExpandedGroup allows it.
-func (s *StepDef) expandedInputs(ctx context.Context, minGroup int, usable func(key any) bool) ([]path.Path, []execute.InputGroup) {
+// expandedInputs implements ExpandedInputs, ExpandedInputGroups, and
+// ExpandedDirTrees.
+func (s *StepDef) expandedInputs(ctx context.Context, minGroup int, usable func(key any) bool, dtc *execute.DirTreeState) ([]path.Path, []execute.InputGroup, []execute.DirTreeInput) {
 
 	if s.rule.Debug {
 		clog.Infof(ctx, "expanded inputs")
@@ -1680,8 +1717,15 @@ func (s *StepDef) expandedInputs(ctx context.Context, minGroup int, usable func(
 		}
 		inputs = append(inputs, p)
 	}
+	var ruleInputsSet map[path.Path]bool
 	for _, rp := range s.rule.Inputs {
 		p := path.Path(rp)
+		if dtc != nil && len(phonyEdges) > 0 {
+			if ruleInputsSet == nil {
+				ruleInputsSet = make(map[path.Path]bool, len(s.rule.Inputs))
+			}
+			ruleInputsSet[p] = true
+		}
 		if seen[p] {
 			continue
 		}
@@ -1711,8 +1755,17 @@ func (s *StepDef) expandedInputs(ctx context.Context, minGroup int, usable func(
 		// and need to expand inputs for toolchain input etc.
 	}
 	var groups []execute.InputGroup
+	var trees []execute.DirTreeInput
 	if len(phonyEdges) > 0 {
 		visited := make(map[*ninjautil.Edge]bool)
+		var col *dirTreeCollector
+		if dtc != nil {
+			col = &dirTreeCollector{dtc: dtc, actionMode: true, ruleInputsSet: ruleInputsSet}
+			if len(s.rule.ExcludeInputPatterns) > 0 {
+				col.excludeKey = strings.Join(s.rule.ExcludeInputPatterns, "\x00")
+				col.matchers = excludeMatchers(s.rule.ExcludeInputPatterns)
+			}
+		}
 		for _, inEdge := range phonyEdges {
 			// replace phony inputs here before ExpandInput,
 			// since ExpandInputs removes non-exist inputs.
@@ -1729,10 +1782,12 @@ func (s *StepDef) expandedInputs(ctx context.Context, minGroup int, usable func(
 					continue
 				}
 			}
-			inputs = replacePhony(ctx, globals, visited, seen, p, inEdge, s.rule.Debug, inputs)
+			inputs = expandPhony(ctx, globals, visited, seen, p, inEdge, s.rule.Debug, col, inputs)
+		}
+		if col != nil {
+			trees = col.trees
 		}
 	}
-
 	inputs = globals.stepConfig.ExpandInputs(ctx, globals.path, globals.hashFS, inputs)
 	var newInputs []path.Path
 	changed := false
@@ -1827,22 +1882,25 @@ func (s *StepDef) expandedInputs(ctx context.Context, minGroup int, usable func(
 	if changed {
 		result := make([]path.Path, len(newInputsPaths))
 		copy(result, newInputsPaths)
-		return result, groups
+		return result, groups, trees
 	}
 	if s.rule.Debug {
 		clog.Infof(ctx, "expanded inputs -> %d", len(newInputsPaths))
 	}
-	return newInputsPaths, groups
+	return newInputsPaths, groups, trees
 }
 
 // expandPhony appends the inputs of the phony edge to inputs like
-// replacePhony, using the phony expansion memo unless debug is set or the
-// edge is empty.
-func expandPhony(ctx context.Context, globals *globals, visited map[*ninjautil.Edge]bool, seen map[path.Path]bool, target path.Path, edge *ninjautil.Edge, debug bool, inputs []path.Path) []path.Path {
+// replacePhony, using the phony expansion memo (and optional DirTree collector)
+// unless debug is set or the edge is empty.
+func expandPhony(ctx context.Context, globals *globals, visited map[*ninjautil.Edge]bool, seen map[path.Path]bool, target path.Path, edge *ninjautil.Edge, debug bool, col *dirTreeCollector, inputs []path.Path) []path.Path {
 	if debug || len(edge.TriggerInputs()) == 0 {
 		return replacePhony(ctx, globals, visited, seen, target, edge, debug, inputs)
 	}
-	return globals.mergePhonyExpansion(ctx, visited, seen, edge, inputs)
+	if visited[edge] {
+		return inputs
+	}
+	return globals.mergePhonyEntry(ctx, visited, seen, globals.phonyMemoEntry(edge), col, inputs)
 }
 
 // replacePhony appends the leaf inputs of the phony edge to inputs,

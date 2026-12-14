@@ -110,6 +110,15 @@ type globals struct {
 	// nestedPaths counts the paths of the nested groups in phonyMemo.
 	nestedPaths atomic.Int64
 
+	// dirOutputIndex maps each cleaned local directory-output path (without
+	// trailing "/") and its strict ancestors to dirOutputKind, lazily built
+	// from nstate.DirOutputs().
+	dirOutputIdxOnce sync.Once
+	dirOutputIndex   map[path.Path]dirOutputKind
+
+	// dirTreeEntries bounds total entries retained across cached phony DirNodes.
+	dirTreeEntries atomic.Int64
+
 	// caseSensitives lists all case sensitive input filenames.
 	caseSensitives map[string][]path.Path
 
@@ -594,6 +603,9 @@ func (g *Graph) reset(ctx context.Context) error {
 	g.globals.groupIntern = nil
 	g.globals.groupInternMu.Unlock()
 	g.globals.nestedPaths.Store(0)
+	g.globals.dirOutputIdxOnce = sync.Once{}
+	g.globals.dirOutputIndex = nil
+	g.globals.dirTreeEntries.Store(0)
 	return g.initGlobals(ctx)
 }
 
