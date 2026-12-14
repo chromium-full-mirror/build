@@ -30,6 +30,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
+	"go.chromium.org/build/siso/reapi/reapitest"
 	"go.chromium.org/build/siso/sync/semaphore"
 )
 
@@ -170,17 +171,59 @@ func skipIfVerifyDirTreeAll(t *testing.T) {
 	}
 }
 
-func TestExperimentDirTreeRegistered(t *testing.T) {
-	SetExperimentForTest("dirtree,two-phase-caching")
-	t.Cleanup(func() { SetExperimentForTest("") })
-	got := EnabledExperiments()
-	if !slices.Contains(got, "dirtree") {
-		t.Fatalf("EnabledExperiments() = %q; missing dirtree", got)
+func TestBuilderDirTreeDefaultAndKillSwitch(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hfs.Close(context.WithoutCancel(ctx)) })
+	reclient := reapitest.New(ctx, t, &reapitest.Fake{})
+	t.Cleanup(func() { _ = reclient.Close() })
+	opts := Options{
+		Path:        NewPath(dir, "out/Default"),
+		HashFS:      hfs,
+		REAPIClient: reclient,
+	}
+
+	saved := disableDirTree
+	t.Cleanup(func() { disableDirTree = saved })
+	disableDirTree = false
+	for _, env := range []string{"SISO_DISABLE_DIRTREE", "SISO_DISABLE_INPUT_GROUPS", "SISO_DISABLE_ACTION_INPUT_GROUPS"} {
+		t.Setenv(env, "")
+	}
+
+	b, err := New(ctx, fakeGraph{}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.dirTrees == nil {
+		t.Errorf("default Builder.New: dirTrees=nil; want non-nil")
+	}
+	if b.inputGroups != nil {
+		t.Errorf("default Builder.New: inputGroups!=nil; want nil")
+	}
+
+	for _, env := range []string{"SISO_DISABLE_DIRTREE", "SISO_DISABLE_INPUT_GROUPS", "SISO_DISABLE_ACTION_INPUT_GROUPS"} {
+		t.Run(env, func(t *testing.T) {
+			t.Setenv(env, "1")
+			bOff, err := New(ctx, fakeGraph{}, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bOff.dirTrees != nil {
+				t.Errorf("%s=1: dirTrees!=nil; want nil", env)
+			}
+			if bOff.inputGroups != nil {
+				t.Errorf("%s=1: inputGroups!=nil; want nil", env)
+			}
+		})
 	}
 }
 
 func TestComputeLookupKeyWithDirTrees(t *testing.T) {
-	SetExperimentForTest("expand-phony-trigger-inputs,dirtree")
+	SetExperimentForTest("expand-phony-trigger-inputs")
 	t.Cleanup(func() { SetExperimentForTest("") })
 
 	ctx := t.Context()
@@ -375,6 +418,25 @@ func TestComputeLookupKeyWithDirTrees(t *testing.T) {
 		}
 	})
 
+	t.Run("kill_switch_falls_back_to_flat", func(t *testing.T) {
+		saved := disableDirTree
+		disableDirTree = true
+		t.Cleanup(func() { disableDirTree = saved })
+		dtc := execute.NewDirTreeState("out")
+		rt := reapiTwoPhaseCaching{b: &Builder{dirTrees: dtc}}
+		def := dirTreeTestStepDef{own: own, trees: []execute.DirTreeInput{tcTree}, flat: flat}
+		want := flatKey(flat)
+		got, err := rt.ComputeLookupKey(ctx, newStep(def))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("key %s; want flat %s", got, want)
+		}
+		if st := dtc.Stats(); st.Key.Used != 0 || st.Key.Fallbacks != 0 {
+			t.Errorf("stats = %+v; want zero when disabled", st)
+		}
+	})
 }
 
 func TestActionDirTrees(t *testing.T) {
@@ -953,6 +1015,15 @@ func TestActionDirTrees(t *testing.T) {
 				}
 			})
 		}
+		t.Run("disabled", func(t *testing.T) {
+			saved := disableDirTree
+			disableDirTree = true
+			t.Cleanup(func() { disableDirTree = saved })
+			b := newBuilder(t, &dirTreeLookupStore{})
+			if b.prepareDirTrees(ctx, newStep(def)) {
+				t.Errorf("prepareDirTrees=true; want false when SISO_DISABLE_DIRTREE is set")
+			}
+		})
 	})
 
 	t.Run("no_trees", func(t *testing.T) {

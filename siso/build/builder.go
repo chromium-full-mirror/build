@@ -283,7 +283,7 @@ type Builder struct {
 	inputGroups *execute.InputGroupCache
 
 	// dirTrees holds state and stats for persistent phony DirTree input-root
-	// hashing when SISO_EXPERIMENTS=dirtree is enabled.
+	// hashing. nil if DirTree is off (SISO_DISABLE_DIRTREE).
 	dirTrees *execute.DirTreeState
 
 	explainWriter        io.Writer
@@ -603,14 +603,9 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 			b.twoPhaseCaching = rt
 		}
 	}
-	useDirTree := experiments.Enabled("dirtree", "use persistent phony DirTrees")
-	if b.reapiclient != nil {
-		if useDirTree {
-			b.dirTrees = execute.NewDirTreeState(b.buildOutDir(ctx))
-		} else if !disableInputGroups {
-			// for the two-phase cache lookup keys and the action digests.
-			b.inputGroups = execute.NewInputGroupCache(b.buildOutDir(ctx))
-		}
+	if b.reapiclient != nil && !dirTreeDisabled(ctx) {
+		// for the two-phase cache lookup keys and the action digests.
+		b.dirTrees = execute.NewDirTreeState(b.buildOutDir(ctx))
 	}
 	return b, nil
 }

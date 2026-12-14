@@ -98,11 +98,6 @@ type dirTreesStepDef interface {
 	ExpandedTriggerDirTrees(context.Context, *execute.DirTreeState) ([]path.Path, []execute.DirTreeInput)
 }
 
-// disableInputGroups (SISO_DISABLE_INPUT_GROUPS) turns off input groups
-// for the two-phase cache lookup keys and the action digests (see
-// disableActionInputGroups).
-var disableInputGroups = os.Getenv("SISO_DISABLE_INPUT_GROUPS") != ""
-
 func cloneForLookupKey(cmd *execute.Cmd) *execute.Cmd {
 	pcmd := cmd.Clone()
 	pcmd.TreeInputs = nil // preprocCmd populates TreeInputs in place
@@ -207,7 +202,7 @@ func (rt reapiTwoPhaseCaching) ComputeLookupKey(ctx context.Context, step *Step)
 			dtc = rt.b.dirTrees
 			gc = rt.b.inputGroups
 		}
-		if dd, ok := step.def.(dirTreesStepDef); ok && dtc != nil && !dtc.Broken() {
+		if dd, ok := step.def.(dirTreesStepDef); ok && dtc != nil && !disableDirTree && !dtc.Broken() {
 			own, trees := dd.ExpandedTriggerDirTrees(ctx, dtc)
 			if err := ctx.Err(); err != nil {
 				return "", err
