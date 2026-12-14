@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -32,15 +31,6 @@ import (
 func TestExpandedTriggerInputs_phonyMemo(t *testing.T) {
 	ctx := t.Context()
 	var nmemo int
-	saved := minInputGroupPaths
-	minInputGroupPaths = 2
-	t.Cleanup(func() { minInputGroupPaths = saved })
-	ngroups := 0
-	defer func() {
-		if ngroups == 0 {
-			t.Errorf("no input groups were tested")
-		}
-	}()
 	for seed := int64(1); seed <= 40; seed++ {
 		rnd := rand.New(rand.NewSource(seed))
 		dir := t.TempDir()
@@ -174,29 +164,6 @@ func TestExpandedTriggerInputs_phonyMemo(t *testing.T) {
 			if diff := cmp.Diff(want, got); diff != "" {
 				t.Fatalf("seed %d t%d: ExpandedTriggerInputs diff -ref +memo:\n%s\nmanifest:\n%s", seed, i, diff, manifest)
 			}
-			// ExpandedTriggerInputGroups: same set of paths.
-			wantSet := map[string]bool{}
-			for _, p := range want {
-				wantSet[p] = true
-			}
-			for name, step := range map[string]*StepDef{"memo": s, "reference": refStep} {
-				own, groups := step.ExpandedTriggerInputGroups(ctx)
-				gotSet := map[string]bool{}
-				for _, p := range own {
-					gotSet[string(p)] = true
-				}
-				for _, g := range groups {
-					for _, p := range g.Paths {
-						gotSet[string(p)] = true
-					}
-				}
-				if diff := cmp.Diff(wantSet, gotSet); diff != "" {
-					t.Fatalf("seed %d t%d: ExpandedTriggerInputGroups set diff -ref +%s:\n%s\nmanifest:\n%s", seed, i, name, diff, manifest)
-				}
-				if step == s {
-					ngroups += len(groups)
-				}
-			}
 		}
 		refGraph.globals.phonyMemo.Range(func(k, v any) bool {
 			t.Fatalf("seed %d: memo of the reference graph has an entry", seed)
@@ -321,82 +288,6 @@ build b.o: r | ph2
 	wg.Wait()
 }
 
-// TestExpandedTriggerInputGroups_samePath checks phony edges with two
-// nodes of the same target path, within the group or between the group
-// and the step's other inputs. The flat expansion skips one of them as
-// seen, so such an edge is not a group.
-func TestExpandedTriggerInputGroups_samePath(t *testing.T) {
-	saved := minInputGroupPaths
-	minInputGroupPaths = 2
-	t.Cleanup(func() { minInputGroupPaths = saved })
-	for _, tc := range []struct {
-		name     string
-		manifest string
-	}{
-		{
-			// within the group.
-			name: "phony_in_group",
-			manifest: `build ../../tc/s.h ph_b: phony ../../tc/x0.h ../../tc/x1.h
-build grp: phony ../../tc/f0.h ../../tc/f1.h ../../tc/./s.h ../../tc/s.h
-build out: r | grp ph_b
-`,
-		},
-		{
-			// a phony in the group has the path of an own input.
-			name: "phony_in_group_own_input",
-			manifest: `build ../../tc/./s.h: phony ../../tc/x0.h ../../tc/x1.h
-build grp: phony ../../tc/f0.h ../../tc/f1.h ../../tc/./s.h
-build out: r ../../tc/s.h | grp
-`,
-		},
-		{
-			// a clean path that leaves the build dir and comes back in
-			// has the path of an own input.
-			name: "phony_in_group_via_build_dir",
-			manifest: `build ../Default/ph: phony ../../tc/x0.h ../../tc/x1.h
-build grp: phony ../../tc/f0.h ../../tc/f1.h ../Default/ph
-build out: r ph | grp
-`,
-		},
-		{
-			// a directory target.
-			name: "phony_dir_in_group_own_input",
-			manifest: `build ../../tc/./dir/: phony ../../tc/x0.h ../../tc/x1.h
-build grp: phony ../../tc/f0.h ../../tc/f1.h ../../tc/./dir/
-build out: r ../../tc/dir/ | grp
-`,
-		},
-		{
-			// a group leaf has the path of a later phony input.
-			name: "leaf_later_phony",
-			manifest: `build grp: phony ../../tc/f0.h ../../tc/f1.h
-build ../../tc/./f0.h: phony ../../tc/y0.h ../../tc/y1.h
-build out: r | grp ../../tc/./f0.h
-`,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			graph, state := newTestGraph(t, t.TempDir(), "rule r\n  command = x\n"+tc.manifest)
-			s := newTestStepDef(t, graph, state, "out")
-			want := path.Strings(s.ExpandedTriggerInputs(ctx))
-			own, groups := s.ExpandedTriggerInputGroups(ctx)
-			got := path.Strings(own)
-			for _, g := range groups {
-				if g.Name == "out/Default/grp" {
-					t.Errorf("grp is a group: %v", g.Paths)
-				}
-				got = append(got, path.Strings(g.Paths)...)
-			}
-			slices.Sort(want)
-			slices.Sort(got)
-			if diff := cmp.Diff(want, got); diff != "" {
-				t.Errorf("ExpandedTriggerInputGroups paths diff -flat +own and groups:\n%s", diff)
-			}
-		})
-	}
-}
-
 func TestCanonicalNodePath(t *testing.T) {
 	base := []string{"out", "Default"}
 	for _, tc := range []struct {
@@ -448,53 +339,5 @@ func TestCanonicalNodePath(t *testing.T) {
 		if allocs != 0 {
 			t.Errorf("canonicalNodePath(%q, %q) allocs = %.1f; want 0", base, p, allocs)
 		}
-	}
-}
-
-// TestPhonyGroupPathsBounded checks that a group whose paths don't fit in
-// maxGroupPaths is expanded as plain paths.
-func TestPhonyGroupPathsBounded(t *testing.T) {
-	ctx := t.Context()
-	saved := minInputGroupPaths
-	minInputGroupPaths = 2
-	t.Cleanup(func() { minInputGroupPaths = saved })
-	graph, state := newTestGraph(t, t.TempDir(), `rule r
-  command = x
-build grp: phony ../../tc/f0.h ../../tc/f1.h
-build out: r | grp
-`)
-	graph.globals.groupPaths.Store(maxGroupPaths - 1)
-	s := newTestStepDef(t, graph, state, "out")
-	own, groups := s.ExpandedTriggerInputGroups(ctx)
-	if len(groups) != 0 {
-		t.Errorf("groups=%v; want none", groups)
-	}
-	if want := path.Strings(s.ExpandedTriggerInputs(ctx)); !slices.Equal(path.Strings(own), want) {
-		t.Errorf("own=%q; want %q", own, want)
-	}
-	if n := graph.globals.groupPaths.Load(); n != maxGroupPaths-1 {
-		t.Errorf("groupPaths=%d; want %d", n, maxGroupPaths-1)
-	}
-}
-
-// TestPhonyGroupRejectedNoBudget checks that phony edges whose paths
-// GroupDir rejects don't use up maxGroupPaths.
-func TestPhonyGroupRejectedNoBudget(t *testing.T) {
-	ctx := t.Context()
-	saved := minInputGroupPaths
-	minInputGroupPaths = 2
-	t.Cleanup(func() { minInputGroupPaths = saved })
-	graph, state := newTestGraph(t, t.TempDir(), `rule r
-  command = x
-build dirs: phony ../../tc/d/ ../../tc/e/
-build above: phony ../../../sdk/f0.h ../../../sdk/f1.h
-build out: r | dirs above
-`)
-	s := newTestStepDef(t, graph, state, "out")
-	if _, groups := s.ExpandedTriggerInputGroups(ctx); len(groups) != 0 {
-		t.Errorf("groups=%v; want none", groups)
-	}
-	if n := graph.globals.groupPaths.Load(); n != 0 {
-		t.Errorf("groupPaths=%d; want 0", n)
 	}
 }

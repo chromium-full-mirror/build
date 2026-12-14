@@ -277,11 +277,6 @@ type Builder struct {
 	twoPhaseCachingSema *semaphore.Semaphore
 	twoPhaseCaching     twoPhaseCaching
 
-	// inputGroups holds the input group subtrees of the two-phase
-	// cache lookup keys and the action digests. nil if input groups
-	// are off.
-	inputGroups *execute.InputGroupCache
-
 	// dirTrees holds state and stats for persistent phony DirTree input-root
 	// hashing. nil if DirTree is off (SISO_DISABLE_DIRTREE).
 	dirTrees *execute.DirTreeState
@@ -688,9 +683,6 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 	started := time.Now()
 	b.statusReporter.BuildStarted()
 	defer b.statusReporter.BuildFinished()
-	if b.inputGroups != nil {
-		defer b.inputGroups.LogStats(ctx)
-	}
 	if b.dirTrees != nil {
 		defer b.dirTrees.LogStats(ctx)
 	}

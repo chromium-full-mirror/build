@@ -219,21 +219,14 @@ func scanReachable(ctx context.Context, b *Builder, step *Step, workspaceRoot st
 // lookup, so a two phase cache hit, which replaces the inputs with the
 // matched action's input root, never expands them.
 //
-// If the step's inputs were prepared with input groups
-// (prepareInputGroups), it drops them and the action digest computed
-// with them, and expands step.cmd.Inputs like any other step.
+// If the step's inputs were prepared with DirTrees (prepareDirTrees), it drops
+// them and the action digest computed with them, and expands step.cmd.Inputs
+// like any other step.
 func ensureExpanded(ctx context.Context, b *Builder, step *Step) {
 	if step.depsExpanded {
 		return
 	}
 	step.depsExpanded = true
-	if step.groupedInputs != nil {
-		step.groupedInputs = nil
-		step.cmd.SetActionDigest(digest.Digest{})
-		if b.inputGroups != nil {
-			b.inputGroups.CountActionExpanded()
-		}
-	}
 	if step.dirTreeInputs != nil {
 		step.dirTreeInputs = nil
 		step.cmd.SetActionDigest(digest.Digest{})

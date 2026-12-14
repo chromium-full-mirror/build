@@ -101,15 +101,6 @@ type globals struct {
 	uncleanTargetsOnce sync.Once
 	uncleanTargets     map[path.Path]bool
 
-	// groupPaths counts the paths of the group path lists in phonyMemo.
-	groupPaths atomic.Int64
-	// groupIntern deduplicates phonyGroup path sets by hash so wrappers
-	// with identical expanded paths share one group key and subtree.
-	groupInternMu sync.Mutex
-	groupIntern   map[uint64][]*phonyMemoEntry
-	// nestedPaths counts the paths of the nested groups in phonyMemo.
-	nestedPaths atomic.Int64
-
 	// dirOutputIndex maps each cleaned local directory-output path (without
 	// trailing "/") and its strict ancestors to dirOutputKind, lazily built
 	// from nstate.DirOutputs().
@@ -598,11 +589,6 @@ func (g *Graph) reset(ctx context.Context) error {
 	g.globals.closures.reset()
 	g.globals.uncleanTargetsOnce = sync.Once{}
 	g.globals.uncleanTargets = nil
-	g.globals.groupPaths.Store(0)
-	g.globals.groupInternMu.Lock()
-	g.globals.groupIntern = nil
-	g.globals.groupInternMu.Unlock()
-	g.globals.nestedPaths.Store(0)
 	g.globals.dirOutputIdxOnce = sync.Once{}
 	g.globals.dirOutputIndex = nil
 	g.globals.dirTreeEntries.Store(0)

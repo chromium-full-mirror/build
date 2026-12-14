@@ -246,11 +246,6 @@ type Step struct {
 	// cleared when the step finishes.
 	droppedUnreachableGenerated []sisopath.Path
 
-	// groupedInputs are the inputs of the step prepared with input
-	// groups for its remote cache lookup, if not nil. Then cmd.Inputs
-	// are not expanded yet. See prepareInputGroups.
-	groupedInputs *groupedInputs
-
 	// dirTreeInputs holds step-own inputs and persistent DirTrees prepared for
 	// remote cache lookup before flat input expansion.
 	dirTreeInputs *dirTreeStepInputs
@@ -276,7 +271,6 @@ func (s *Step) Clone() *Step {
 		depsExpanded:     s.depsExpanded,
 		matchedInputs:    s.matchedInputs,
 		hasMatchedInputs: s.hasMatchedInputs,
-		groupedInputs:    s.groupedInputs,
 		dirTreeInputs:    s.dirTreeInputs,
 	}
 }
@@ -286,8 +280,8 @@ func (s *Step) IDNum() int { return s.idnum }
 
 // numInputs returns the step's input count, using matchedInputs when two-phase
 // caching verified the input root without materializing step.cmd.Inputs, or
-// counting the group paths (also those that are own inputs or don't exist)
-// when the inputs are prepared with groups and not expanded yet.
+// counting the DirTree leaf counts when the inputs are prepared with DirTrees
+// and not expanded yet.
 func (s *Step) numInputs() int {
 	if s.hasMatchedInputs {
 		return s.matchedInputs
@@ -302,15 +296,7 @@ func (s *Step) numInputs() int {
 		}
 		return n
 	}
-	gi := s.groupedInputs
-	if gi == nil || s.depsExpanded {
-		return len(s.cmd.Inputs)
-	}
-	n := len(gi.own)
-	for _, g := range gi.groups {
-		n += len(g.Paths)
-	}
-	return n
+	return len(s.cmd.Inputs)
 }
 
 // Metrics is the collection of metrics for the step.

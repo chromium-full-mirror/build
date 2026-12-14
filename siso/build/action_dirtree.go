@@ -169,3 +169,11 @@ func (b *Builder) actionDigestWithDirTrees(ctx context.Context, step *Step) (err
 	}
 	return nil
 }
+
+// digestSema runs f under the cache-digest semaphore, if b has a cache.
+func (b *Builder) digestSema(ctx context.Context, f func(context.Context) error) error {
+	if b.cache == nil || b.cache.sema == nil {
+		return f(ctx)
+	}
+	return b.cache.sema.Do(ctx, f)
+}

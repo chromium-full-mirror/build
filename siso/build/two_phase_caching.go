@@ -86,12 +86,6 @@ type actionCacheMap interface {
 	List(context.Context, string, int) iter.Seq2[*rpb.Action, error]
 }
 
-// inputGroupsStepDef is a StepDef that can return large phony expansions
-// as input groups (see execute.InputGroup).
-type inputGroupsStepDef interface {
-	ExpandedTriggerInputGroups(context.Context) ([]path.Path, []execute.InputGroup)
-}
-
 // dirTreesStepDef is a StepDef that can return reusable phony expansions of
 // source files as persistent DirTreeInputs.
 type dirTreesStepDef interface {
@@ -103,47 +97,6 @@ func cloneForLookupKey(cmd *execute.Cmd) *execute.Cmd {
 	pcmd.TreeInputs = nil // preprocCmd populates TreeInputs in place
 	pcmd.Pure = true      // not pure, but to make calculate digest.
 	return pcmd
-}
-
-// lookupKeyWithGroups returns the lookup key of step computed with pcmd's
-// input groups. If gc.ShouldVerifyKey says so, it also computes the key
-// from ExpandedTriggerInputs; on a mismatch it reports it, which turns
-// input groups off, and returns that key. If input groups are off after
-// pcmd.Digest, e.g. because a mismatch of another step turned them off
-// while it ran, it returns the key from ExpandedTriggerInputs, since
-// the mismatch may be in the grouped expansion.
-func lookupKeyWithGroups(ctx context.Context, gc *execute.InputGroupCache, step *Step, pcmd *execute.Cmd) (string, error) {
-	d, err := pcmd.Digest(ctx, nil)
-	if err != nil {
-		return "", err
-	}
-	// HashFS may leave out entries whose digests a canceled ctx stopped.
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	broken := gc.Broken()
-	splice := pcmd.GroupSplice()
-	if !broken && !gc.ShouldVerifyKey(splice) {
-		return d.String(), nil
-	}
-	fcmd := cloneForLookupKey(step.cmd)
-	fcmd.Inputs = step.def.ExpandedTriggerInputs(ctx)
-	fd, err := fcmd.Digest(ctx, nil)
-	if err != nil {
-		return "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if broken {
-		return fd.String(), nil
-	}
-	if d != fd {
-		gc.ReportMismatch(ctx, step.String(), pcmd.InputGroups, d.String(), fd.String())
-		return fd.String(), nil
-	}
-	gc.KeyVerified(splice)
-	return d.String(), nil
 }
 
 // lookupKeyWithDirTrees returns the lookup key of step computed from own inputs
@@ -197,10 +150,8 @@ func (rt reapiTwoPhaseCaching) ComputeLookupKey(ctx context.Context, step *Step)
 	pcmd := cloneForLookupKey(step.cmd)
 	if experiments.Enabled("expand-phony-trigger-inputs", "") {
 		var dtc *execute.DirTreeState
-		var gc *execute.InputGroupCache
 		if rt.b != nil {
 			dtc = rt.b.dirTrees
-			gc = rt.b.inputGroups
 		}
 		if dd, ok := step.def.(dirTreesStepDef); ok && dtc != nil && !disableDirTree && !dtc.Broken() {
 			own, trees := dd.ExpandedTriggerDirTrees(ctx, dtc)
@@ -211,17 +162,6 @@ func (rt reapiTwoPhaseCaching) ComputeLookupKey(ctx context.Context, step *Step)
 				pcmd.Inputs = own
 			} else {
 				return lookupKeyWithDirTrees(ctx, dtc, step, pcmd, own, trees)
-			}
-		} else if gd, ok := step.def.(inputGroupsStepDef); ok && gc != nil && !gc.Broken() {
-			own, groups := gd.ExpandedTriggerInputGroups(ctx)
-			switch {
-			case len(groups) == 0:
-				pcmd.Inputs = own
-			case gc.SkipUnusable(groups):
-				pcmd.Inputs = step.def.ExpandedTriggerInputs(ctx)
-			default:
-				pcmd.Inputs, pcmd.InputGroups, pcmd.InputGroupCache = own, groups, gc
-				return lookupKeyWithGroups(ctx, gc, step, pcmd)
 			}
 		} else {
 			pcmd.Inputs = step.def.ExpandedTriggerInputs(ctx)

@@ -27,9 +27,7 @@ func preprocCmd(ctx context.Context, b *Builder, step *Step) error {
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
 			}
-			if !b.prepareInputGroups(ctx, step) {
-				ensureExpanded(ctx, b, step)
-			}
+			ensureExpanded(ctx, b, step)
 		}
 	}
 	step.setPhase(stepPreproc)

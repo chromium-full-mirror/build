@@ -201,9 +201,6 @@ func TestBuilderDirTreeDefaultAndKillSwitch(t *testing.T) {
 	if b.dirTrees == nil {
 		t.Errorf("default Builder.New: dirTrees=nil; want non-nil")
 	}
-	if b.inputGroups != nil {
-		t.Errorf("default Builder.New: inputGroups!=nil; want nil")
-	}
 
 	for _, env := range []string{"SISO_DISABLE_DIRTREE", "SISO_DISABLE_INPUT_GROUPS", "SISO_DISABLE_ACTION_INPUT_GROUPS"} {
 		t.Run(env, func(t *testing.T) {
@@ -214,9 +211,6 @@ func TestBuilderDirTreeDefaultAndKillSwitch(t *testing.T) {
 			}
 			if bOff.dirTrees != nil {
 				t.Errorf("%s=1: dirTrees!=nil; want nil", env)
-			}
-			if bOff.inputGroups != nil {
-				t.Errorf("%s=1: inputGroups!=nil; want nil", env)
 			}
 		})
 	}
