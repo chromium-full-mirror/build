@@ -762,16 +762,43 @@ func (g *globals) sharesTargetPath(p path.Path) bool {
 		if b := stdpath.Clean(filepath.ToSlash(g.path.BaseDir)); b != "." {
 			base = strings.Split(b, "/")
 		}
-		for id := range g.nstate.NumNodes() {
-			n, ok := g.nstate.LookupNode(id)
-			if !ok || canonicalNodePath(base, n.Path()) {
-				continue
+		numNodes := g.nstate.NumNodes()
+		scan := func(start, end int) (unclean []string) {
+			for id := start; id < end; id++ {
+				if n, ok := g.nstate.LookupNode(id); ok && !canonicalNodePath(base, n.Path()) {
+					unclean = append(unclean, n.Path())
+				}
 			}
-			if g.uncleanTargets == nil {
-				g.uncleanTargets = make(map[path.Path]bool)
+			return unclean
+		}
+		workers := 1
+		if numNodes >= 65536 {
+			workers = min(runtime.GOMAXPROCS(0), 16)
+		}
+		results := make([][]string, workers)
+		if workers == 1 {
+			results[0] = scan(0, numNodes)
+		} else {
+			var wg sync.WaitGroup
+			chunk := (numNodes + workers - 1) / workers
+			for w := range workers {
+				start := w * chunk
+				if start >= numNodes {
+					break
+				}
+				end := min(start+chunk, numNodes)
+				wg.Go(func() { results[w] = scan(start, end) })
 			}
-			// not g.targetPath, which caches it and may race with steps.
-			g.uncleanTargets[g.targetPathOf(n.Path())] = true
+			wg.Wait()
+		}
+		for _, raws := range results {
+			for _, raw := range raws {
+				if g.uncleanTargets == nil {
+					g.uncleanTargets = make(map[path.Path]bool)
+				}
+				// not g.targetPath, which caches it and may race with steps.
+				g.uncleanTargets[g.targetPathOf(raw)] = true
+			}
 		}
 	})
 	return g.uncleanTargets[p]
@@ -784,27 +811,46 @@ func (g *globals) sharesTargetPath(p path.Path) bool {
 // with different canonical paths have different target paths.
 func canonicalNodePath(base []string, raw string) bool {
 	if filepath.IsAbs(raw) {
-		// targetPath keeps absolute paths as they are.
 		return true
 	}
-	if strings.HasPrefix(raw, "/") || strings.Contains(raw, `\`) || filepath.VolumeName(raw) != "" {
-		// e.g. "/x" on Windows, which targetPath joins to the build dir.
+	if raw == "" || raw[0] == '/' || strings.Contains(raw, `\`) || filepath.VolumeName(raw) != "" {
 		return false
 	}
 	p := strings.TrimSuffix(raw, "/")
-	if stdpath.Clean(p) != p {
-		return false
-	}
-	up := 0
-	for p == ".." || strings.HasPrefix(p, "../") {
-		up++
-		p = strings.TrimPrefix(strings.TrimPrefix(p, ".."), "/")
-	}
-	if up == 0 || up > len(base) || p == "" {
+	if p == "." {
 		return true
 	}
-	first, _, _ := strings.Cut(p, "/")
-	return first != base[len(base)-up]
+	up, i := 0, 0
+	for strings.HasPrefix(p[i:], "../") {
+		up++
+		i += 3
+	}
+	if p[i:] == ".." {
+		return true
+	}
+	firstStart, firstEnd, segStart := i, -1, i
+	for ; i < len(p); i++ {
+		if p[i] == '/' {
+			seg := p[segStart:i]
+			if seg == "" || seg == "." || seg == ".." {
+				return false
+			}
+			if firstEnd < 0 {
+				firstEnd = i
+			}
+			segStart = i + 1
+		}
+	}
+	if tail := p[segStart:]; tail == "" || tail == "." || tail == ".." {
+		return false
+	}
+	if up == 0 || up > len(base) {
+		return true
+	}
+	if firstEnd < 0 {
+		firstEnd = len(p)
+	}
+	return p[firstStart:firstEnd] != base[len(base)-up]
 }
 
 // groupCandidate checks e.edge for phonyGroup without collecting its
