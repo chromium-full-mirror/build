@@ -600,23 +600,13 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		}
 	}
 	if b.reapiclient != nil && !dirTreeDisabled(ctx) {
-		// for the two-phase cache lookup keys and the action digests.
-		var p2Enable, p2Verify bool
-		switch v := os.Getenv("SISO_DIRTREE_PHASE2"); v {
-		case "", "0":
-		case "1":
-			p2Enable = true
-		case "verify":
-			p2Enable, p2Verify = true, true
-		default:
-			return nil, fmt.Errorf("invalid SISO_DIRTREE_PHASE2=%q (want 0, 1, or verify)", v)
-		}
+		// for two-phase cache lookup keys, action digests, and phase 2 skipping.
 		outDir, externalOut := b.buildOutDir()
 		b.dirTrees = execute.NewDirTreeState(outDir)
-		if p2Enable && b.twoPhaseCaching != nil && b.cache != nil && b.reCacheEnableRead {
+		if !experiments.Enabled("disable-dirtree-phase2", "") && b.twoPhaseCaching != nil && b.cache != nil && b.reCacheEnableRead {
 			if outDir == "" && !externalOut {
 				clog.Infof(ctx, "dirtree-phase2: disabled because build output dir is not separate from workspace root")
-			} else if err := b.dirTrees.EnableDirIndex(b.hashFS.DigestFunction(), p2Verify); err != nil {
+			} else if err := b.dirTrees.EnableDirIndex(b.hashFS.DigestFunction(), experiments.Enabled("verify-dirtree-phase2", "")); err != nil {
 				return nil, err
 			}
 		}

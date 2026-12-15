@@ -28,6 +28,7 @@ var knownExperiments = map[string]string{
 	"allow-fallback-high":         "",
 	"allow-fallback-low":          "",
 	"cutoff-content":              "content-based early cutoff for remote outputs (set restat_content=false on a rule to opt out)",
+	"disable-dirtree-phase2":      "",
 	"disable-ensure-output-dirs":  "",
 	"exit-observer":               "spawn out-of-process check-stuck observer before exit",
 	"expand-phony-trigger-inputs": "",
@@ -54,7 +55,8 @@ var knownExperiments = map[string]string{
 	"scandeps-drop-unreachable-generated": "",
 	"simulate-remote-cache-misses":        "",
 
-	"two-phase-caching": "",
+	"two-phase-caching":     "",
+	"verify-dirtree-phase2": "",
 }
 
 type experimentFeature struct {

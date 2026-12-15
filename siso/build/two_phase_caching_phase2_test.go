@@ -234,51 +234,54 @@ func TestMatchInputRootPhase2_BuilderWiring(t *testing.T) {
 		t.Setenv(env, "")
 	}
 	for _, tc := range []struct {
-		name, env, baseDir, builddir               string
-		tpc                                        bool
-		cache                                      *Cache
-		enableRead, wantErr, wantOn, wantVerifyAll bool
-		wantExclude                                path.Path
+		name, disDT, extraExp, baseDir, builddir        string
+		tpc                                             bool
+		cache                                           *Cache
+		enableRead, wantNilState, wantOn, wantVerifyAll bool
+		wantExclude                                     path.Path
 	}{
-		{"unset_off", "", "out/Default", "", true, cache, true, false, false, false, "out/Default"},
-		{"zero_off", "0", "out/Default", "", true, cache, true, false, false, false, "out/Default"},
-		{"one_on", "1", "out/Default", "", true, cache, true, false, true, false, "out/Default"},
-		{"verify", "verify", "out/Default", "", true, cache, true, false, true, true, "out/Default"},
-		{"unknown_errors", "bogus", "out/Default", "", true, cache, true, true, false, false, ""},
-		{"tpc_disabled", "1", "out/Default", "", false, cache, true, false, false, false, "out/Default"},
-		{"cache_nil", "1", "out/Default", "", true, nil, true, false, false, false, "out/Default"},
-		{"cache_read_disabled", "1", "out/Default", "", true, cache, false, false, false, false, "out/Default"},
-		{"soong_local_out", "1", ".", "out", true, cache, true, false, true, false, "out"},
-		{"in_tree_empty_builddir", "1", ".", "", true, cache, true, false, false, false, ""},
-		{"in_tree_dot_builddir", "1", ".", ".", true, cache, true, false, false, false, ""},
-		{"in_tree_empty_basedir", "1", "", "", true, cache, true, false, false, false, ""},
-		{"in_tree_abs_ws", "1", ".", dir, true, cache, true, false, false, false, ""},
-		{"in_tree_dotdot_to_root", "1", "out/Default", "../..", true, cache, true, false, false, false, ""},
-		{"in_tree_ancestor_rel", "1", ".", "..", true, cache, true, false, false, false, ""},
-		{"in_tree_ancestor_abs", "1", ".", filepath.Dir(dir), true, cache, true, false, false, false, ""},
-		{"in_tree_verify_disabled", "verify", ".", "", true, cache, true, false, false, false, ""},
-		{"in_tree_unknown_still_errors", "bogus", ".", "", true, cache, true, true, false, false, ""},
-		{"external_abs_out", "1", ".", extOut, true, cache, true, false, true, false, ""},
-		{"external_rel_out", "1", ".", "../ext_out", true, cache, true, false, true, false, ""},
-		{"step_out_and_back_in_rel", "1", ".", "../" + wsName + "/out", true, cache, true, false, true, false, "out"},
-		{"step_out_and_back_in_root", "1", ".", "../" + wsName, true, cache, true, false, false, false, ""},
-		{"step_out_and_back_in_abs", "1", ".", filepath.FromSlash(dir + "/../" + wsName + "/out"), true, cache, true, false, true, false, "out"},
+		{"default_on", "", "", "out/Default", "", true, cache, true, false, true, false, "out/Default"},
+		{"disable_phase2", "", "disable-dirtree-phase2", "out/Default", "", true, cache, true, false, false, false, "out/Default"},
+		{"verify_phase2", "", "verify-dirtree-phase2", "out/Default", "", true, cache, true, false, true, true, "out/Default"},
+		{"disable_beats_verify", "", "disable-dirtree-phase2,verify-dirtree-phase2", "out/Default", "", true, cache, true, false, false, false, "out/Default"},
+		{"disable_dirtree", "1", "", "out/Default", "", true, cache, true, true, false, false, ""},
+		{"tpc_disabled", "", "", "out/Default", "", false, cache, true, false, false, false, "out/Default"},
+		{"cache_nil", "", "", "out/Default", "", true, nil, true, false, false, false, "out/Default"},
+		{"cache_read_disabled", "", "", "out/Default", "", true, cache, false, false, false, false, "out/Default"},
+		{"soong_local_out", "", "", ".", "out", true, cache, true, false, true, false, "out"},
+		{"in_tree_empty_builddir", "", "", ".", "", true, cache, true, false, false, false, ""},
+		{"in_tree_dot_builddir", "", "", ".", ".", true, cache, true, false, false, false, ""},
+		{"in_tree_empty_basedir", "", "", "", "", true, cache, true, false, false, false, ""},
+		{"in_tree_abs_ws", "", "", ".", dir, true, cache, true, false, false, false, ""},
+		{"in_tree_dotdot_to_root", "", "", "out/Default", "../..", true, cache, true, false, false, false, ""},
+		{"in_tree_ancestor_rel", "", "", ".", "..", true, cache, true, false, false, false, ""},
+		{"in_tree_ancestor_abs", "", "", ".", filepath.Dir(dir), true, cache, true, false, false, false, ""},
+		{"in_tree_verify_disabled", "", "verify-dirtree-phase2", ".", "", true, cache, true, false, false, false, ""},
+		{"external_abs_out", "", "", ".", extOut, true, cache, true, false, true, false, ""},
+		{"external_rel_out", "", "", ".", "../ext_out", true, cache, true, false, true, false, ""},
+		{"step_out_and_back_in_rel", "", "", ".", "../" + wsName + "/out", true, cache, true, false, true, false, "out"},
+		{"step_out_and_back_in_root", "", "", ".", "../" + wsName, true, cache, true, false, false, false, ""},
+		{"step_out_and_back_in_abs", "", "", ".", filepath.FromSlash(dir + "/../" + wsName + "/out"), true, cache, true, false, true, false, "out"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("SISO_DIRTREE_PHASE2", tc.env)
-			exp := ""
+			t.Setenv("SISO_DISABLE_DIRTREE", tc.disDT)
+			var exps []string
 			if tc.tpc {
-				exp = "two-phase-caching"
+				exps = append(exps, "two-phase-caching")
 			}
-			SetExperimentForTest(exp)
+			if tc.extraExp != "" {
+				exps = append(exps, tc.extraExp)
+			}
+			SetExperimentForTest(strings.Join(exps, ","))
 			t.Cleanup(func() { SetExperimentForTest("") })
 			b, err := New(ctx, builddirGraph{builddir: tc.builddir}, Options{
 				Path: NewPath(dir, tc.baseDir), HashFS: hfs, REAPIClient: rc, Cache: tc.cache, RECacheEnableRead: tc.enableRead,
 			})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("New() err=%v; wantErr=%t", err, tc.wantErr)
-			}
-			if tc.wantErr {
+			p2Must(t, err)
+			if tc.wantNilState {
+				if b.dirTrees != nil {
+					t.Errorf("dirTrees != nil; want nil")
+				}
 				return
 			}
 			if got := b.dirTrees.ExcludeDir(); got != tc.wantExclude {
