@@ -6,10 +6,13 @@ package ninjautil
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -388,5 +391,302 @@ func TestRecord_SnapshotIsolation(t *testing.T) {
 	}
 	if !mtime.Equal(t3) {
 		t.Errorf("RetrievePaths mtime after NewDepsLog+Record=%v; want %v", mtime, t3)
+	}
+}
+
+func TestRecord_DropsInputsAndDeduplicates(t *testing.T) {
+	if got := unsafe.Sizeof(depsRecord{}); got > 48 {
+		t.Errorf("sizeof(depsRecord) = %d, want <= 48", got)
+	}
+	ctx := t.Context()
+	fname := filepath.Join(t.TempDir(), "mydepslog")
+	t1 := time.Unix(10, 0)
+	t2 := time.Unix(20, 0)
+
+	dl, err := NewDepsLog(ctx, fname)
+	if err != nil {
+		t.Fatalf("NewDepsLog: %v", err)
+	}
+	defer func() {
+		if err := dl.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	updated, err := dl.Record(ctx, "out.o", t1, []string{"a.h", "b.h"})
+	if err != nil || !updated {
+		t.Fatalf("Record(1) = %t, %v; want true, nil", updated, err)
+	}
+	outID := dl.pathIdx["out.o"]
+	if dr := dl.deps[outID]; !dr.dropped || dr.inputs != nil {
+		t.Errorf("record after Record: dropped=%t inputs=%v; want dropped=true, inputs=nil", dr.dropped, dr.inputs)
+	}
+
+	// Exact duplicate must not rewrite.
+	updated, err = dl.Record(ctx, "out.o", t1, []string{"a.h", "b.h"})
+	if err != nil || updated {
+		t.Fatalf("Record(dup) = %t, %v; want false, nil", updated, err)
+	}
+
+	// Reordered deps with same length and mtime must update.
+	updated, err = dl.Record(ctx, "out.o", t1, []string{"b.h", "a.h"})
+	if err != nil || !updated {
+		t.Fatalf("Record(reordered) = %t, %v; want true, nil", updated, err)
+	}
+
+	// Different mtime must update.
+	updated, err = dl.Record(ctx, "out.o", t2, []string{"b.h", "a.h"})
+	if err != nil || !updated {
+		t.Fatalf("Record(mtime) = %t, %v; want true, nil", updated, err)
+	}
+
+	// Empty deps list round-trips cleanly.
+	updated, err = dl.Record(ctx, "empty.o", t1, nil)
+	if err != nil || !updated {
+		t.Fatalf("Record(empty) = %t, %v; want true, nil", updated, err)
+	}
+	updated, err = dl.Record(ctx, "empty.o", t1, nil)
+	if err != nil || updated {
+		t.Fatalf("Record(empty dup) = %t, %v; want false, nil", updated, err)
+	}
+
+	// Reset reloads from disk and exposes full inputs for RetrievePaths and Recompact.
+	dl.Reset()
+	got, mtime, err := dl.RetrievePaths(ctx, "out.o")
+	if err != nil {
+		t.Fatalf("RetrievePaths(out.o) after Reset: %v", err)
+	}
+	if diff := cmp.Diff([]string{"b.h", "a.h"}, got); diff != "" {
+		t.Errorf("RetrievePaths(out.o) mismatch (-want +got):\n%s", diff)
+	}
+	if !mtime.Equal(t2) {
+		t.Errorf("mtime = %v; want %v", mtime, t2)
+	}
+	gotEmpty, _, err := dl.RetrievePaths(ctx, "empty.o")
+	if err != nil || len(gotEmpty) != 0 {
+		t.Errorf("RetrievePaths(empty.o) = %v, %v; want empty, nil", gotEmpty, err)
+	}
+	if err := dl.Recompact(ctx); err != nil {
+		t.Fatalf("Recompact: %v", err)
+	}
+	got2, _, err := dl.RetrievePaths(ctx, "out.o")
+	if err != nil {
+		t.Fatalf("RetrievePaths(out.o) after Recompact: %v", err)
+	}
+	if diff := cmp.Diff([]string{"b.h", "a.h"}, got2); diff != "" {
+		t.Errorf("RetrievePaths(out.o) after Recompact mismatch (-want +got):\n%s", diff)
+	}
+
+	// Recording > 1000 overwrites of one target and calling Reset must propagate needsRecompact.
+	for i := range 1005 {
+		if _, err := dl.Record(ctx, "out.o", time.Unix(int64(100+i), 0), []string{"a.h"}); err != nil {
+			t.Fatalf("Record overwrite %d: %v", i, err)
+		}
+	}
+	dl.Reset()
+	if !dl.NeedsRecompact() {
+		t.Errorf("NeedsRecompact() after >1000 overwrites + Reset = false; want true")
+	}
+}
+
+func TestDepsLog_RecordThenRecompactWithoutReset(t *testing.T) {
+	ctx := t.Context()
+	fname := filepath.Join(t.TempDir(), "mydepslog")
+	t1 := time.Unix(10, 0)
+	t2 := time.Unix(20, 0)
+	t3 := time.Unix(30, 0)
+
+	// Seed pre-build snapshot on disk.
+	seed, err := NewDepsLog(ctx, fname)
+	if err != nil {
+		t.Fatalf("NewDepsLog(seed): %v", err)
+	}
+	if _, err := seed.Record(ctx, "orig.o", t1, []string{"a.h", "b.h"}); err != nil {
+		t.Fatalf("seed.Record: %v", err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatalf("seed.Close: %v", err)
+	}
+
+	dl, err := NewDepsLog(ctx, fname)
+	if err != nil {
+		t.Fatalf("NewDepsLog: %v", err)
+	}
+	defer func() {
+		if err := dl.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	// Record a new entry (dropping its inputs), then Recompact directly without Reset.
+	if _, err := dl.Record(ctx, "new.o", t2, []string{"c.h"}); err != nil {
+		t.Fatalf("Record(new.o): %v", err)
+	}
+	if err := dl.Recompact(ctx); err != nil {
+		t.Fatalf("Recompact: %v", err)
+	}
+	// Recompact rewrites from the pre-build snapshot d.rDeps using keepInputs=true,
+	// so orig.o must retain its full input slice in memory and on disk.
+	got, mtime, err := dl.RetrievePaths(ctx, "orig.o")
+	if err != nil {
+		t.Fatalf("RetrievePaths(orig.o) after Recompact: %v", err)
+	}
+	if diff := cmp.Diff([]string{"a.h", "b.h"}, got); diff != "" {
+		t.Errorf("RetrievePaths(orig.o) after Recompact mismatch (-want +got):\n%s", diff)
+	}
+	if !mtime.Equal(t1) {
+		t.Errorf("orig.o mtime = %v; want %v", mtime, t1)
+	}
+	if origID, ok := dl.pathIdx["orig.o"]; !ok || dl.deps[origID].dropped {
+		t.Errorf("orig.o after Recompact: ok=%t dropped=%v; want ok=true, dropped=false", ok, ok && dl.deps[origID].dropped)
+	}
+
+	// Recording after Recompact (which closed d.w and renamed the file) must reopen and persist.
+	if updated, err := dl.Record(ctx, "after.o", t3, []string{"d.h", "e.h"}); err != nil || !updated {
+		t.Fatalf("Record(after.o) = %t, %v; want true, nil", updated, err)
+	}
+	dl.Reset()
+	gotAfter, mtimeAfter, err := dl.RetrievePaths(ctx, "after.o")
+	if err != nil {
+		t.Fatalf("RetrievePaths(after.o) after Reset: %v", err)
+	}
+	if diff := cmp.Diff([]string{"d.h", "e.h"}, gotAfter); diff != "" {
+		t.Errorf("RetrievePaths(after.o) mismatch (-want +got):\n%s", diff)
+	}
+	if !mtimeAfter.Equal(t3) {
+		t.Errorf("after.o mtime = %v; want %v", mtimeAfter, t3)
+	}
+}
+
+func TestDepsLog_ConcurrentRecordAndRetrieve(t *testing.T) {
+	ctx := t.Context()
+	fname := filepath.Join(t.TempDir(), "mydepslog")
+	t1 := time.Unix(10, 0)
+
+	seed, err := NewDepsLog(ctx, fname)
+	if err != nil {
+		t.Fatalf("NewDepsLog(seed): %v", err)
+	}
+	for i := range 8 {
+		out := fmt.Sprintf("pre_%d.o", i)
+		deps := []string{fmt.Sprintf("pre_%d_a.h", i), fmt.Sprintf("pre_%d_b.h", i)}
+		if _, err := seed.Record(ctx, out, t1, deps); err != nil {
+			t.Fatalf("seed.Record(%s): %v", out, err)
+		}
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatalf("seed.Close: %v", err)
+	}
+
+	dl, err := NewDepsLog(ctx, fname)
+	if err != nil {
+		t.Fatalf("NewDepsLog: %v", err)
+	}
+	defer func() {
+		if err := dl.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			for iter := range 16 {
+				out := fmt.Sprintf("w%d_%d.o", w, iter)
+				deps := []string{"shared.h", fmt.Sprintf("w%d_%d.h", w, iter)}
+				if _, err := dl.Record(ctx, out, time.Unix(int64(100+iter), 0), deps); err != nil {
+					t.Errorf("Record(%s): %v", out, err)
+					return
+				}
+			}
+		})
+	}
+	for range 4 {
+		wg.Go(func() {
+			for iter := range 32 {
+				idx := iter % 8
+				out := fmt.Sprintf("pre_%d.o", idx)
+				ids, _, err := dl.RetrieveIDs(ctx, out)
+				if err != nil || len(ids) != 2 {
+					t.Errorf("RetrieveIDs(%s) = %v, %v; want len 2", out, ids, err)
+					return
+				}
+				for _, id := range ids {
+					if _, err := dl.Path(int(id)); err != nil {
+						t.Errorf("Path(%d): %v", id, err)
+						return
+					}
+				}
+				paths, _, err := dl.RetrievePaths(ctx, out)
+				if err != nil || len(paths) != 2 {
+					t.Errorf("RetrievePaths(%s) = %v, %v; want len 2", out, paths, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	dl.Reset()
+	if err := dl.Recompact(ctx); err != nil {
+		t.Fatalf("Recompact: %v", err)
+	}
+	got, _, err := dl.RetrievePaths(ctx, "w0_0.o")
+	if err != nil {
+		t.Fatalf("RetrievePaths(w0_0.o) after Reset+Recompact: %v", err)
+	}
+	if diff := cmp.Diff([]string{"shared.h", "w0_0.h"}, got); diff != "" {
+		t.Errorf("RetrievePaths(w0_0.o) mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestDepsLog_OversizedRecordDoesNotCorruptState(t *testing.T) {
+	ctx := t.Context()
+	fname := filepath.Join(t.TempDir(), "mydepslog")
+	t1 := time.Unix(10, 0)
+	t2 := time.Unix(20, 0)
+
+	dl, err := NewDepsLog(ctx, fname)
+	if err != nil {
+		t.Fatalf("NewDepsLog: %v", err)
+	}
+	defer func() {
+		if err := dl.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	if updated, err := dl.Record(ctx, "good.o", t1, []string{"a.h"}); err != nil || !updated {
+		t.Fatalf("Record(good.o) = %t, %v; want true, nil", updated, err)
+	}
+	goodID := dl.pathIdx["good.o"]
+	origRec := dl.deps[goodID]
+
+	// Exceed maxRecordSize using one repeated dep path so recordDeps rejects it before writing.
+	oversized := make([]string, maxRecordSize/4+1)
+	for i := range oversized {
+		oversized[i] = "a.h"
+	}
+	if updated, err := dl.Record(ctx, "good.o", t2, oversized); err == nil || updated {
+		t.Fatalf("Record(oversized) = %t, %v; want false, error", updated, err)
+	}
+	if dl.deps[goodID] != origRec {
+		t.Errorf("oversized Record mutated d.deps[good.o]")
+	}
+	if len(dl.depIDsBuf) != 0 {
+		t.Errorf("len(depIDsBuf) after oversized Record = %d; want 0", len(dl.depIDsBuf))
+	}
+
+	// Deduplication of good.o and recording a fresh target still work cleanly.
+	if updated, err := dl.Record(ctx, "good.o", t1, []string{"a.h"}); err != nil || updated {
+		t.Errorf("Record(good.o dup) = %t, %v; want false, nil", updated, err)
+	}
+	if updated, err := dl.Record(ctx, "ok.o", t2, []string{"b.h"}); err != nil || !updated {
+		t.Errorf("Record(ok.o) = %t, %v; want true, nil", updated, err)
+	}
+	dl.Reset()
+	got, mtime, err := dl.RetrievePaths(ctx, "good.o")
+	if err != nil || !mtime.Equal(t1) || cmp.Diff([]string{"a.h"}, got) != "" {
+		t.Errorf("RetrievePaths(good.o) = %v, %v, %v; want [a.h], %v, nil", got, mtime, err, t1)
 	}
 }

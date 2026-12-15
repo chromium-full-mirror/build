@@ -37,10 +37,13 @@ type DepsLog struct {
 	rPathIdx map[string]int
 	rDeps    []*depsRecord
 
-	mu      sync.Mutex
-	paths   []string
-	pathIdx map[string]int
-	deps    []*depsRecord
+	mu               sync.Mutex
+	paths            []string
+	pathIdx          map[string]int
+	deps             []*depsRecord
+	depIDsBuf        []int32
+	keepInputs       bool
+	hasDroppedInputs bool
 
 	w *os.File
 
@@ -69,8 +72,11 @@ func (h recordHeader) RecordSize() int {
 }
 
 type depsRecord struct {
-	mtime  int64
-	inputs []int32 // index of depsLog.rPaths
+	mtime      int64
+	inputs     []int32 // index of depsLog.rPaths; nil when dropped is true
+	inputsHash uint64  // FNV-1a hash of little-endian input IDs when dropped is true
+	ninputs    int32
+	dropped    bool
 }
 
 func verifySignature(ctx context.Context, f io.Reader) error {
@@ -296,10 +302,30 @@ readLoop:
 // Reset resets deps log, so recorded entries is available for RetrievePaths/IDs.
 func (d *DepsLog) Reset() {
 	d.mu.Lock()
-	d.rPaths = d.paths
-	maps.Copy(d.rPathIdx, d.pathIdx)
-	d.rDeps = slices.Clone(d.deps)
-	d.mu.Unlock()
+	defer d.mu.Unlock()
+	if !d.hasDroppedInputs {
+		d.rPaths = d.paths
+		maps.Copy(d.rPathIdx, d.pathIdx)
+		d.rDeps = slices.Clone(d.deps)
+		return
+	}
+	// d.w stays open for append while d.fname is reloaded here; this is safe
+	// because d.w writes unbuffered directly to the OS file and nothing replaces
+	// d.fname underneath (Recompact closes d.w first). If buffered writes are
+	// ever added to DepsLog, flush d.w before reloading.
+	nd, err := NewDepsLog(context.Background(), d.fname)
+	if err != nil {
+		clog.Errorf(context.Background(), "failed to reload deps log %s on Reset: %v", d.fname, err)
+		return
+	}
+	d.rPaths = nd.rPaths
+	d.rPathIdx = nd.rPathIdx
+	d.rDeps = nd.rDeps
+	d.paths = nd.paths
+	d.pathIdx = nd.pathIdx
+	d.deps = nd.deps
+	d.needsRecompact = nd.needsRecompact
+	d.hasDroppedInputs = false
 }
 
 // NeedsRecompact reports whether it needs recompact or not.
@@ -322,9 +348,10 @@ func (d *DepsLog) Recompact(ctx context.Context) error {
 	os.Remove(tempPath)
 	createNewDepsLogFile(ctx, tempPath)
 	nd := &DepsLog{
-		fname:    tempPath,
-		rPathIdx: make(map[string]int),
-		pathIdx:  make(map[string]int),
+		fname:      tempPath,
+		rPathIdx:   make(map[string]int),
+		pathIdx:    make(map[string]int),
+		keepInputs: true,
 	}
 	err = nd.openForWrite()
 	if err != nil {
@@ -373,6 +400,7 @@ func (d *DepsLog) Recompact(ctx context.Context) error {
 	d.paths = nd.paths
 	d.pathIdx = nd.pathIdx
 	d.deps = nd.deps
+	d.hasDroppedInputs = false
 	d.mu.Unlock()
 
 	d.needsRecompact = false
@@ -497,6 +525,26 @@ func (d *DepsLog) openForWrite() error {
 	return err
 }
 
+func hashDepIDs(ids []int32) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, id := range ids {
+		u := uint32(id)
+		h ^= uint64(byte(u))
+		h *= prime64
+		h ^= uint64(byte(u >> 8))
+		h *= prime64
+		h ^= uint64(byte(u >> 16))
+		h *= prime64
+		h ^= uint64(byte(u >> 24))
+		h *= prime64
+	}
+	return h
+}
+
 // Record records deps log for the output. This will write to disk.
 // Returns whether any deps were updated.
 func (d *DepsLog) Record(ctx context.Context, output string, mtime time.Time, deps []string) (bool, error) {
@@ -526,14 +574,21 @@ func (d *DepsLog) Record(ctx context.Context, output string, mtime time.Time, de
 			return false, fmt.Errorf("failed to record for output %s: %w", output, err)
 		}
 	}
-	depIDs := make([]int32, 0, len(deps))
-	for i, dep := range deps {
+	depIDs := d.depIDsBuf[:0]
+	defer func() {
+		if cap(depIDs) <= 1<<18 {
+			d.depIDsBuf = depIDs[:0]
+		} else {
+			d.depIDsBuf = nil
+		}
+	}()
+	for j, dep := range deps {
 		dep = filepath.ToSlash(dep)
 		di, added := d.uniquePathIdx(dep)
 		if di > math.MaxInt32 {
 			return false, fmt.Errorf("too many paths in deps log: %d", di)
 		}
-		deps[i] = d.paths[di]
+		deps[j] = d.paths[di]
 		if added {
 			willUpdateDeps = true
 			err := d.recordPath(di, dep)
@@ -543,32 +598,45 @@ func (d *DepsLog) Record(ctx context.Context, output string, mtime time.Time, de
 		}
 		depIDs = append(depIDs, int32(di))
 	}
+	var sum uint64
+	var hasSum bool
 	if !willUpdateDeps {
 		dr, err := d.lookupDepRecord(i)
 		if err != nil {
 			willUpdateDeps = true
-		} else {
-			// Verify the stored record.
-			if len(depIDs) != len(dr.inputs) {
-				willUpdateDeps = true
-			} else if mtime.UnixNano() != dr.mtime {
+		} else if dr.dropped {
+			if len(depIDs) != int(dr.ninputs) || mtime.UnixNano() != dr.mtime {
 				willUpdateDeps = true
 			} else {
-				for i, di := range dr.inputs {
-					if di != depIDs[i] {
-						willUpdateDeps = true
-					}
+				sum = hashDepIDs(depIDs)
+				hasSum = true
+				if sum != dr.inputsHash {
+					willUpdateDeps = true
 				}
 			}
+		} else if len(depIDs) != len(dr.inputs) || mtime.UnixNano() != dr.mtime || !slices.Equal(dr.inputs, depIDs) {
+			willUpdateDeps = true
 		}
 	}
 	if !willUpdateDeps {
 		return false, nil
 	}
-	d.update(ctx, int32(i), &depsRecord{mtime: mtime.UnixNano(), inputs: depIDs})
-	err := d.recordDeps(i, mtime, depIDs)
-	if err != nil {
+	if err := d.recordDeps(i, mtime, depIDs); err != nil {
 		return false, err
+	}
+	if d.keepInputs {
+		d.update(ctx, int32(i), &depsRecord{mtime: mtime.UnixNano(), inputs: slices.Clone(depIDs)})
+	} else {
+		if !hasSum {
+			sum = hashDepIDs(depIDs)
+		}
+		d.update(ctx, int32(i), &depsRecord{
+			mtime:      mtime.UnixNano(),
+			ninputs:    int32(len(depIDs)),
+			dropped:    true,
+			inputsHash: sum,
+		})
+		d.hasDroppedInputs = true
 	}
 	return true, nil
 }
