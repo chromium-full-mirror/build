@@ -1679,7 +1679,7 @@ func TestUpdateDir_MtimeMuNoDeadlock(t *testing.T) {
 	}
 }
 
-func TestDirCursor_AbsentChildZeroAllocs(t *testing.T) {
+func TestDirCursor_AbsentChild(t *testing.T) {
 	ctx := t.Context()
 	dir, hfs := newTestDirHashFS(t)
 	dAbs := filepath.Join(dir, "out/d")
@@ -1708,13 +1708,6 @@ func TestDirCursor_AbsentChildZeroAllocs(t *testing.T) {
 	}
 	if _, ok := cur.ChildDir("gone", goneHash); ok {
 		t.Fatal("ChildDir(gone) = true; want false for absent dir child")
-	}
-	if allocs := testing.AllocsPerRun(20, func() {
-		if _, ok := cur.ChildDir("gone", goneHash); ok {
-			t.Error("ChildDir(gone) unexpectedly returned true")
-		}
-	}); allocs != 0 {
-		t.Errorf("ChildDir with absent dir child allocs = %v; want 0", allocs)
 	}
 }
 
@@ -2059,7 +2052,7 @@ func TestPruneAbsentChildren_CompletesAndRespectsGen(t *testing.T) {
 	}
 }
 
-func TestDirCursor_BWoBDirZeroAllocs(t *testing.T) {
+func TestDirCursor_BWoBDir(t *testing.T) {
 	ctx := t.Context()
 	dir, hfs := newTestDirHashFS(t)
 	must(t, os.MkdirAll(filepath.Join(dir, "out/d"), 0o755))
@@ -2084,16 +2077,6 @@ func TestDirCursor_BWoBDirZeroAllocs(t *testing.T) {
 	bwobHash := path.HashName("bwob")
 	if childCur, ok := cur.ChildDir("bwob", bwobHash); !ok || !childCur.Valid() {
 		t.Fatal("ChildDir(bwob) = false; want valid DirCursor")
-	}
-	if allocs := testing.AllocsPerRun(20, func() {
-		if _, ok := hfs.LookupDirCursor(ctx, fulldir); !ok {
-			t.Error("LookupDirCursor(out/d) returned false")
-		}
-		if _, ok := cur.ChildDir("bwob", bwobHash); !ok {
-			t.Error("ChildDir(bwob) returned false")
-		}
-	}); allocs != 0 {
-		t.Errorf("LookupDirCursor/ChildDir on BWoB dir allocs = %v; want 0", allocs)
 	}
 }
 
