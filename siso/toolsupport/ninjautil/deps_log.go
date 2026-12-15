@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -69,7 +70,7 @@ func (h recordHeader) RecordSize() int {
 
 type depsRecord struct {
 	mtime  int64
-	inputs []int // index of depsLog.rPaths
+	inputs []int32 // index of depsLog.rPaths
 }
 
 func verifySignature(ctx context.Context, f io.Reader) error {
@@ -120,14 +121,14 @@ func readDepsRecord(ctx context.Context, buf []byte, depsLogPaths []string) (int
 	outID := int32(word(0))
 	mtime := int64(word(2))<<32 | int64(word(1))
 	n := size/4 - 3
-	deps := &depsRecord{mtime: mtime, inputs: make([]int, n)}
+	deps := &depsRecord{mtime: mtime, inputs: make([]int32, n)}
 	for i := range n {
 		id := int(word(3 + i))
 		if id >= len(depsLogPaths) {
 			clog.Warningf(ctx, "bad path id=%d (depsLog.paths=%d)", id, len(depsLogPaths))
 			return -1, nil, nil
 		}
-		deps.inputs[i] = id
+		deps.inputs[i] = int32(id)
 	}
 
 	return outID, deps, nil
@@ -421,7 +422,7 @@ func (d *DepsLog) RetrievePaths(ctx context.Context, output string) ([]string, t
 	}
 	deps := make([]string, len(ids))
 	for i, id := range ids {
-		path, err := d.Path(id)
+		path, err := d.Path(int(id))
 		if err != nil {
 			return nil, mtime, fmt.Errorf("inputs[%d]=%d: %w", i, id, err)
 		}
@@ -431,7 +432,7 @@ func (d *DepsLog) RetrievePaths(ctx context.Context, output string) ([]string, t
 }
 
 // RetrieveIDs returns deps log for the output.
-func (d *DepsLog) RetrieveIDs(ctx context.Context, output string) ([]int, time.Time, error) {
+func (d *DepsLog) RetrieveIDs(ctx context.Context, output string) ([]int32, time.Time, error) {
 	var mtime time.Time
 	if d == nil {
 		return nil, mtime, errors.New("no deps log")
@@ -515,6 +516,9 @@ func (d *DepsLog) Record(ctx context.Context, output string, mtime time.Time, de
 
 	willUpdateDeps := false
 	i, added := d.uniquePathIdx(output)
+	if i > math.MaxInt32 {
+		return false, fmt.Errorf("too many paths in deps log: %d", i)
+	}
 	if added {
 		willUpdateDeps = true
 		err := d.recordPath(i, output)
@@ -522,10 +526,13 @@ func (d *DepsLog) Record(ctx context.Context, output string, mtime time.Time, de
 			return false, fmt.Errorf("failed to record for output %s: %w", output, err)
 		}
 	}
-	depIDs := make([]int, 0, len(deps))
+	depIDs := make([]int32, 0, len(deps))
 	for i, dep := range deps {
 		dep = filepath.ToSlash(dep)
 		di, added := d.uniquePathIdx(dep)
+		if di > math.MaxInt32 {
+			return false, fmt.Errorf("too many paths in deps log: %d", di)
+		}
 		deps[i] = d.paths[di]
 		if added {
 			willUpdateDeps = true
@@ -534,7 +541,7 @@ func (d *DepsLog) Record(ctx context.Context, output string, mtime time.Time, de
 				return false, fmt.Errorf("failed to record for dep %s: %w", dep, err)
 			}
 		}
-		depIDs = append(depIDs, di)
+		depIDs = append(depIDs, int32(di))
 	}
 	if !willUpdateDeps {
 		dr, err := d.lookupDepRecord(i)
@@ -620,7 +627,7 @@ func (d *DepsLog) recordPath(i int, path string) error {
 	return err
 }
 
-func (d *DepsLog) recordDeps(i int, mtime time.Time, inputs []int) error {
+func (d *DepsLog) recordDeps(i int, mtime time.Time, inputs []int32) error {
 	size := 4 + 4 + 4 + 4*len(inputs)
 	if size > maxRecordSize {
 		return fmt.Errorf("too large record %d for %s", size, d.paths[i])
@@ -641,7 +648,7 @@ func (d *DepsLog) recordDeps(i int, mtime time.Time, inputs []int) error {
 	mtimeHi := int32(t >> 32)
 	binary.Write(&buf, binary.LittleEndian, mtimeHi)
 	for _, id := range inputs {
-		binary.Write(&buf, binary.LittleEndian, int32(id))
+		binary.Write(&buf, binary.LittleEndian, id)
 	}
 	_, err := d.w.Write(buf.Bytes())
 	return err

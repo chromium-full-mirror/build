@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -186,7 +187,7 @@ func (d *DepsLog) RetrievePaths(ctx context.Context, output string) ([]string, D
 }
 
 // RetrieveIDs returns deps log for the output.
-func (d *DepsLog) RetrieveIDs(ctx context.Context, out string) ([]int, DepsLogKey, error) {
+func (d *DepsLog) RetrieveIDs(ctx context.Context, out string) ([]int32, DepsLogKey, error) {
 	switch {
 	case d.depsLog != nil:
 		return d.depsLog.RetrieveIDs(ctx, out)
@@ -298,7 +299,7 @@ type depsLog struct {
 type depsRecord struct {
 	mtime  int64
 	digest digest.Digest
-	inputs []int // index of depsLog.rPaths/paths.
+	inputs []int32 // index of depsLog.rPaths/paths.
 }
 
 var errUnexpectedSignature = errors.New("unexpected signature")
@@ -394,14 +395,14 @@ readLoop:
 				broken = true
 				continue
 			}
-			inputs := make([]int, len(deps.InputIds))
+			inputs := make([]int32, len(deps.InputIds))
 			for i, input := range deps.InputIds {
-				if input < 0 || input >= int64(len(d.paths)) {
+				if input < 0 || input >= int64(len(d.paths)) || input > math.MaxInt32 {
 					clog.Warningf(ctx, "bad path id=%d (d.paths=%d)", input, len(d.paths))
 					broken = true
 					continue depsRecordLoop
 				}
-				inputs[i] = int(input)
+				inputs[i] = int32(input)
 			}
 			rec := &depsRecord{
 				mtime: deps.OutMtime,
@@ -627,7 +628,7 @@ func (d *depsLog) RetrievePaths(ctx context.Context, output string) ([]string, D
 	}
 	deps := make([]string, len(ids))
 	for i, id := range ids {
-		path, err := d.Path(id)
+		path, err := d.Path(int(id))
 		if err != nil {
 			return nil, key, fmt.Errorf("inputs[%d]=%d: %w", i, id, err)
 		}
@@ -637,7 +638,7 @@ func (d *depsLog) RetrievePaths(ctx context.Context, output string) ([]string, D
 }
 
 // RetrieveIDs returns deps log for the output.
-func (d *depsLog) RetrieveIDs(ctx context.Context, output string) ([]int, DepsLogKey, error) {
+func (d *depsLog) RetrieveIDs(ctx context.Context, output string) ([]int32, DepsLogKey, error) {
 	var key DepsLogKey
 	if d == nil {
 		return nil, key, errors.New("no deps log")
@@ -726,6 +727,9 @@ func (d *depsLog) Record(ctx context.Context, key DepsLogKey, deps []string) (bo
 
 	var rec *pb.DepsLogRecord
 	i, added := d.uniquePathIdx(output)
+	if i > math.MaxInt32 {
+		return false, fmt.Errorf("too many paths in deps log: %d", i)
+	}
 	if added {
 		rec = &pb.DepsLogRecord{}
 		rec.Paths = append(rec.Paths, &pb.PathRecord{
@@ -734,10 +738,13 @@ func (d *depsLog) Record(ctx context.Context, key DepsLogKey, deps []string) (bo
 		})
 	}
 	inputs := make([]int64, 0, len(deps))
-	depIDs := make([]int, 0, len(deps))
+	depIDs := make([]int32, 0, len(deps))
 	for i, dep := range deps {
 		dep = filepath.ToSlash(dep)
 		di, added := d.uniquePathIdx(dep)
+		if di > math.MaxInt32 {
+			return false, fmt.Errorf("too many paths in deps log: %d", di)
+		}
 		deps[i] = d.paths[di]
 		if added {
 			if rec == nil {
@@ -749,7 +756,7 @@ func (d *depsLog) Record(ctx context.Context, key DepsLogKey, deps []string) (bo
 			})
 		}
 		inputs = append(inputs, int64(di))
-		depIDs = append(depIDs, di)
+		depIDs = append(depIDs, int32(di))
 	}
 	if rec == nil {
 		dr, err := d.lookupDepRecord(i)

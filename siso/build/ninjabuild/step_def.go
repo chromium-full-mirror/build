@@ -891,7 +891,7 @@ func depInputs(ctx context.Context, s *StepDef) (iter.Seq[path.Path], error) {
 		}
 		out := outputs[0].Path()
 		var key DepsLogKey
-		var depIDs []int
+		var depIDs []int32
 		depIDs, key, err = s.globals.depsLog.RetrieveIDs(ctx, out)
 		if err != nil {
 			return nil, fmt.Errorf("%w: failed to lookup deps log %s: %w", build.ErrMissingDeps, out, err)
@@ -909,7 +909,8 @@ func depInputs(ctx context.Context, s *StepDef) (iter.Seq[path.Path], error) {
 			return nil, fmt.Errorf("wrong deps log state for %q: state=%s %v", out, state, err)
 		}
 		return func(yield func(path.Path) bool) {
-			for _, depID := range depIDs {
+			for _, id := range depIDs {
+				depID := int(id)
 				if depID < 0 || depID >= len(s.globals.depsPaths) {
 					in, err := s.globals.depsLog.Path(depID)
 					if err != nil {
