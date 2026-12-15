@@ -197,3 +197,28 @@ func TestExponentialBackoff_Do_Reuse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRetriableCode(t *testing.T) {
+	for _, tc := range []struct {
+		code codes.Code
+		want bool
+	}{
+		{codes.OK, false},
+		{codes.Canceled, false},
+		{codes.Unknown, true},
+		{codes.InvalidArgument, false},
+		{codes.DeadlineExceeded, false},
+		{codes.NotFound, false},
+		{codes.PermissionDenied, false},
+		{codes.ResourceExhausted, true},
+		{codes.FailedPrecondition, false},
+		{codes.Aborted, true},
+		{codes.Internal, true},
+		{codes.Unavailable, true},
+		{codes.Unauthenticated, false},
+	} {
+		if got := retry.RetriableCode(tc.code); got != tc.want {
+			t.Errorf("RetriableCode(%v) = %v, want %v", tc.code, got, tc.want)
+		}
+	}
+}

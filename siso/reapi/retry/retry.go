@@ -34,6 +34,22 @@ type ExponentialBackoff struct {
 	authRetry bool
 }
 
+// RetriableCode reports whether a gRPC status code represents a transient
+// error that should be retried (excluding one-shot auth retries for
+// Unauthenticated and PermissionDenied).
+func RetriableCode(code codes.Code) bool {
+	// https://github.com/bazelbuild/bazel/blob/7.1.1/src/main/java/com/google/devtools/build/lib/remote/RemoteRetrier.java#L47
+	switch code {
+	case codes.ResourceExhausted,
+		codes.Internal,
+		codes.Unavailable,
+		codes.Aborted,
+		codes.Unknown:
+		return true
+	}
+	return false
+}
+
 func (b *ExponentialBackoff) retriableError(err error) bool {
 	if b.RetriableError != nil {
 		return b.RetriableError(err)
@@ -43,13 +59,7 @@ func (b *ExponentialBackoff) retriableError(err error) bool {
 		st = status.FromContextError(err)
 	}
 
-	// https://github.com/bazelbuild/bazel/blob/7.1.1/src/main/java/com/google/devtools/build/lib/remote/RemoteRetrier.java#L47
 	switch st.Code() {
-	case codes.ResourceExhausted,
-		codes.Internal,
-		codes.Unavailable,
-		codes.Aborted:
-		return true
 	case codes.Unknown:
 		// unknown grpc error should retry, but non grpc error should not.
 		return ok
@@ -76,8 +86,9 @@ func (b *ExponentialBackoff) retriableError(err error) bool {
 		retry := b.authRetry
 		b.authRetry = true
 		return !retry
+	default:
+		return RetriableCode(st.Code())
 	}
-	return false
 }
 
 // Next returns next backoff delay.

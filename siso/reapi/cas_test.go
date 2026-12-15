@@ -17,13 +17,17 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/klauspost/compress/zstd"
 	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
@@ -651,21 +655,22 @@ func (f *fakeBatchReadCAS) requests() []*rpb.BatchReadBlobsRequest {
 	return slices.Clone(f.reqs)
 }
 
-func newBatchReadTestClient(t *testing.T, casSrv rpb.ContentAddressableStorageServer, opt Option) *Client {
+func newBatchReadTestClient(ctx context.Context, t *testing.T, casSrv rpb.ContentAddressableStorageServer, opt Option, dialOpts ...grpc.DialOption) *Client {
 	t.Helper()
-	ctx := t.Context()
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
 	rpb.RegisterContentAddressableStorageServer(srv, casSrv)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 
-	conn, err := grpc.NewClient("passthrough:///bufnet",
+	dopts := []grpc.DialOption{
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return lis.DialContext(ctx)
 		}),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
+	}
+	dopts = append(dopts, dialOpts...)
+	conn, err := grpc.NewClient("passthrough:///bufnet", dopts...)
 	if err != nil {
 		t.Fatalf("grpc.NewClient: %v", err)
 	}
@@ -820,7 +825,7 @@ func TestGetWithBatchReadBlobs(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			fake := &fakeBatchReadCAS{fn: tc.fn}
-			c := newBatchReadTestClient(t, fake, tc.opt)
+			c := newBatchReadTestClient(ctx, t, fake, tc.opt)
 
 			got, err := c.getWithBatchReadBlobs(ctx, d, "test-blob")
 			if err != nil {
@@ -1002,7 +1007,7 @@ func TestGetWithBatchReadBlobs_Error(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			fake := &fakeBatchReadCAS{fn: tc.fn}
-			c := newBatchReadTestClient(t, fake, Option{})
+			c := newBatchReadTestClient(ctx, t, fake, Option{})
 
 			got, err := c.getWithBatchReadBlobs(ctx, d, "test-blob")
 			if err == nil {
@@ -1064,7 +1069,7 @@ func TestGetWithBatchReadBlobs_LocalCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLocalCache: %v", err)
 	}
-	c := newBatchReadTestClient(t, fake, Option{LocalCache: lc})
+	c := newBatchReadTestClient(ctx, t, fake, Option{LocalCache: lc})
 
 	// Cache miss: fetches from CAS and populates local cache.
 	got, err := c.getWithBatchReadBlobs(ctx, d, "cached-blob")
@@ -1161,5 +1166,908 @@ func TestMissingErrorUnwrap_LocalError(t *testing.T) {
 	want := fmt.Sprintf("upload: missing 2 blobs: %v", errBlobNotInReq)
 	if got := err.Error(); got != want {
 		t.Errorf("err.Error() = %q; want %q", got, want)
+	}
+}
+
+type fakeBatchUpdateCAS struct {
+	rpb.UnimplementedContentAddressableStorageServer
+
+	mu          sync.Mutex
+	updateReqs  []*rpb.BatchUpdateBlobsRequest
+	missingReqs []*rpb.FindMissingBlobsRequest
+	updateFn    func(ctx context.Context, req *rpb.BatchUpdateBlobsRequest, call int) (*rpb.BatchUpdateBlobsResponse, error)
+	missingFn   func(ctx context.Context, req *rpb.FindMissingBlobsRequest, call int) (*rpb.FindMissingBlobsResponse, error)
+}
+
+func (f *fakeBatchUpdateCAS) BatchUpdateBlobs(ctx context.Context, req *rpb.BatchUpdateBlobsRequest) (*rpb.BatchUpdateBlobsResponse, error) {
+	f.mu.Lock()
+	call := len(f.updateReqs)
+	f.updateReqs = append(f.updateReqs, req)
+	fn := f.updateFn
+	f.mu.Unlock()
+	return fn(ctx, req, call)
+}
+
+func (f *fakeBatchUpdateCAS) FindMissingBlobs(ctx context.Context, req *rpb.FindMissingBlobsRequest) (*rpb.FindMissingBlobsResponse, error) {
+	f.mu.Lock()
+	call := len(f.missingReqs)
+	f.missingReqs = append(f.missingReqs, req)
+	fn := f.missingFn
+	f.mu.Unlock()
+	if fn == nil {
+		return &rpb.FindMissingBlobsResponse{}, nil
+	}
+	return fn(ctx, req, call)
+}
+
+func (f *fakeBatchUpdateCAS) updateDigestBatches() [][]digest.Digest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([][]digest.Digest, len(f.updateReqs))
+	for i, req := range f.updateReqs {
+		ds := make([]digest.Digest, len(req.GetRequests()))
+		for j, r := range req.GetRequests() {
+			ds[j] = digest.FromProto(r.GetDigest())
+		}
+		out[i] = ds
+	}
+	return out
+}
+
+func (f *fakeBatchUpdateCAS) missingCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.missingReqs)
+}
+
+type batchUpdateTestEnv struct {
+	c         *Client
+	casClient rpb.ContentAddressableStorageClient
+	batchReq  *rpb.BatchUpdateBlobsRequest
+	uploads   map[digest.Digest]*uploadOp
+	ds        *blob.Store
+	missing   *missingBlobs
+}
+
+func newBatchUpdateTestEnv(ctx context.Context, t *testing.T, fake *fakeBatchUpdateCAS, opt Option, payloads ...[]byte) *batchUpdateTestEnv {
+	t.Helper()
+	c := newBatchReadTestClient(ctx, t, fake, opt)
+	ds := blob.NewStore()
+	uploads := make(map[digest.Digest]*uploadOp, len(payloads))
+	batchReq := &rpb.BatchUpdateBlobsRequest{
+		InstanceName:   c.opt.Instance,
+		DigestFunction: c.digestFn.Value(),
+	}
+	for i, p := range payloads {
+		data := blob.FromBytes(digest.SHA256, fmt.Sprintf("blob-%d", i), p)
+		d := data.Digest()
+		ds.Set(data)
+		uop := newUploadOp(c, d)
+		uploads[d] = uop
+		c.knownDigests.Store(d, uop)
+		batchReq.Requests = append(batchReq.Requests, &rpb.BatchUpdateBlobsRequest_Request{
+			Digest: d.Proto(),
+			Data:   p,
+		})
+	}
+	return &batchUpdateTestEnv{
+		c:         c,
+		casClient: rpb.NewContentAddressableStorageClient(c.casConn),
+		batchReq:  batchReq,
+		uploads:   uploads,
+		ds:        ds,
+		missing:   &missingBlobs{},
+	}
+}
+
+func (e *batchUpdateTestEnv) process(ctx context.Context) error {
+	return e.c.processBatchUpdateBlobsReq(ctx, e.casClient, e.batchReq, e.uploads, e.ds, e.missing)
+}
+
+func (e *batchUpdateTestEnv) uploadOpState(d digest.Digest) uploadOpState {
+	return inspectUploadOp(e.c, e.uploads, d)
+}
+
+func batchUpdateRespEntry(d digest.Digest, code codes.Code, msg string) *rpb.BatchUpdateBlobsResponse_Response {
+	return &rpb.BatchUpdateBlobsResponse_Response{
+		Digest: d.Proto(),
+		Status: &statuspb.Status{Code: int32(code), Message: msg},
+	}
+}
+
+type uploadOpState struct {
+	done  bool
+	code  codes.Code
+	known string
+}
+
+func inspectUploadOp(c *Client, uploads map[digest.Digest]*uploadOp, d digest.Digest) uploadOpState {
+	uop := uploads[d]
+	st := uploadOpState{known: "absent"}
+	select {
+	case <-uop.ch:
+		st.done = true
+		st.code = status.Code(uop.err)
+	default:
+	}
+	if v, ok := c.knownDigests.Load(d); ok {
+		switch v.(type) {
+		case bool:
+			st.known = "known"
+		case *uploadOp:
+			st.known = "pending"
+		default:
+			st.known = fmt.Sprintf("%T", v)
+		}
+	}
+	return st
+}
+
+func TestProcessBatchUpdateBlobsReq_PerBlobTransientRetry(t *testing.T) {
+	t.Parallel()
+	pA, pB, pC := []byte("blob-a"), []byte("blob-bb"), []byte("blob-ccc")
+	dA := digest.SHA256.FromBytes(pA)
+	dB := digest.SHA256.FromBytes(pB)
+	dC := digest.SHA256.FromBytes(pC)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, call int) (*rpb.BatchUpdateBlobsResponse, error) {
+			switch call {
+			case 0:
+				return &rpb.BatchUpdateBlobsResponse{
+					Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+						batchUpdateRespEntry(dA, codes.OK, ""),
+						batchUpdateRespEntry(dB, codes.Unavailable, "transient b"),
+						batchUpdateRespEntry(dC, codes.Aborted, "aborted c"),
+					},
+				}, nil
+			case 1:
+				return &rpb.BatchUpdateBlobsResponse{
+					Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+						batchUpdateRespEntry(dB, codes.OK, ""),
+						batchUpdateRespEntry(dC, codes.Internal, "internal c"),
+					},
+				}, nil
+			default:
+				return &rpb.BatchUpdateBlobsResponse{
+					Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+						batchUpdateRespEntry(dC, codes.OK, ""),
+					},
+				}, nil
+			}
+		},
+	}
+	ctx := t.Context()
+	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 3}, pA, pB, pC)
+
+	if err := env.process(ctx); err != nil {
+		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
+	}
+	if got := env.missing.get(); len(got) != 0 {
+		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want empty", got)
+	}
+	wantBatches := [][]digest.Digest{
+		{dA, dB, dC},
+		{dB, dC},
+		{dC},
+	}
+	if diff := cmp.Diff(wantBatches, fake.updateDigestBatches()); diff != "" {
+		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+	}
+	wantOK := uploadOpState{done: true, code: codes.OK, known: "known"}
+	for _, d := range []digest.Digest{dA, dB, dC} {
+		if got := env.uploadOpState(d); got != wantOK {
+			t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, wantOK)
+		}
+	}
+	stats := env.c.m.Stats()
+	wantBytes := int64(len(pA) + len(pB) + len(pC))
+	if stats.WOps != 3 || stats.WErrs != 0 || stats.WBytes != wantBytes {
+		t.Errorf("iometrics = (WOps=%d, WErrs=%d, WBytes=%d), want (3, 0, %d)", stats.WOps, stats.WErrs, stats.WBytes, wantBytes)
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_PerBlobDeadlineExceededNotRetried(t *testing.T) {
+	t.Parallel()
+	pA, pB := []byte("ok-blob"), []byte("timeout-blob")
+	dA := digest.SHA256.FromBytes(pA)
+	dB := digest.SHA256.FromBytes(pB)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, _ int) (*rpb.BatchUpdateBlobsResponse, error) {
+			return &rpb.BatchUpdateBlobsResponse{
+				Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+					batchUpdateRespEntry(dA, codes.OK, ""),
+					batchUpdateRespEntry(dB, codes.DeadlineExceeded, "per-blob timeout"),
+				},
+			}, nil
+		},
+	}
+	ctx := t.Context()
+	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA, pB)
+
+	if err := env.process(ctx); err != nil {
+		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
+	}
+	if diff := cmp.Diff([][]digest.Digest{{dA, dB}}, fake.updateDigestBatches()); diff != "" {
+		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+	}
+	mbs := env.missing.get()
+	if len(mbs) != 1 || mbs[0].Digest != dB || status.Code(mbs[0].Err) != codes.DeadlineExceeded {
+		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want [{%s DeadlineExceeded}]", mbs, dB)
+	}
+	wantStates := map[digest.Digest]uploadOpState{
+		dA: {done: true, code: codes.OK, known: "known"},
+		dB: {done: true, code: codes.DeadlineExceeded, known: "absent"},
+	}
+	for d, want := range wantStates {
+		if got := env.uploadOpState(d); got != want {
+			t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, want)
+		}
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_MixedPermanentAndTransient(t *testing.T) {
+	t.Parallel()
+	pA, pB, pC := []byte("ok-blob"), []byte("bad-blob"), []byte("retry-blob")
+	dA := digest.SHA256.FromBytes(pA)
+	dB := digest.SHA256.FromBytes(pB)
+	dC := digest.SHA256.FromBytes(pC)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, call int) (*rpb.BatchUpdateBlobsResponse, error) {
+			if call == 0 {
+				return &rpb.BatchUpdateBlobsResponse{
+					Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+						batchUpdateRespEntry(dA, codes.OK, ""),
+						batchUpdateRespEntry(dB, codes.InvalidArgument, "digest mismatch"),
+						batchUpdateRespEntry(dC, codes.ResourceExhausted, "throttled"),
+					},
+				}, nil
+			}
+			return &rpb.BatchUpdateBlobsResponse{
+				Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+					batchUpdateRespEntry(dC, codes.OK, ""),
+				},
+			}, nil
+		},
+	}
+	ctx := t.Context()
+	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA, pB, pC)
+
+	if err := env.process(ctx); err != nil {
+		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
+	}
+	wantBatches := [][]digest.Digest{
+		{dA, dB, dC},
+		{dC},
+	}
+	if diff := cmp.Diff(wantBatches, fake.updateDigestBatches()); diff != "" {
+		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+	}
+	mbs := env.missing.get()
+	if len(mbs) != 1 || mbs[0].Digest != dB || status.Code(mbs[0].Err) != codes.InvalidArgument {
+		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want [{%s InvalidArgument}]", mbs, dB)
+	}
+	wantStates := map[digest.Digest]uploadOpState{
+		dA: {done: true, code: codes.OK, known: "known"},
+		dB: {done: true, code: codes.InvalidArgument, known: "absent"},
+		dC: {done: true, code: codes.OK, known: "known"},
+	}
+	for d, want := range wantStates {
+		if got := env.uploadOpState(d); got != want {
+			t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, want)
+		}
+	}
+	stats := env.c.m.Stats()
+	if stats.WOps != 3 || stats.WErrs != 1 {
+		t.Errorf("iometrics = (WOps=%d, WErrs=%d), want (3, 1)", stats.WOps, stats.WErrs)
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_NoResponseMissingRetries(t *testing.T) {
+	t.Parallel()
+	pA, pB := []byte("acked"), []byte("omitted")
+	dA := digest.SHA256.FromBytes(pA)
+	dB := digest.SHA256.FromBytes(pB)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, call int) (*rpb.BatchUpdateBlobsResponse, error) {
+			if call == 0 {
+				return &rpb.BatchUpdateBlobsResponse{
+					Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+						batchUpdateRespEntry(dA, codes.OK, ""),
+					},
+				}, nil
+			}
+			return &rpb.BatchUpdateBlobsResponse{
+				Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+					batchUpdateRespEntry(dB, codes.OK, ""),
+				},
+			}, nil
+		},
+		missingFn: func(_ context.Context, req *rpb.FindMissingBlobsRequest, _ int) (*rpb.FindMissingBlobsResponse, error) {
+			return &rpb.FindMissingBlobsResponse{
+				MissingBlobDigests: req.GetBlobDigests(),
+			}, nil
+		},
+	}
+	ctx := t.Context()
+	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA, pB)
+
+	if err := env.process(ctx); err != nil {
+		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
+	}
+	if got := env.missing.get(); len(got) != 0 {
+		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want empty", got)
+	}
+	wantBatches := [][]digest.Digest{
+		{dA, dB},
+		{dB},
+	}
+	if diff := cmp.Diff(wantBatches, fake.updateDigestBatches()); diff != "" {
+		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+	}
+	if got := fake.missingCallCount(); got != 1 {
+		t.Errorf("FindMissingBlobs calls = %d, want 1", got)
+	}
+	wantOK := uploadOpState{done: true, code: codes.OK, known: "known"}
+	for _, d := range []digest.Digest{dA, dB} {
+		if got := env.uploadOpState(d); got != wantOK {
+			t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, wantOK)
+		}
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_NoResponseExistsSkipsRetry(t *testing.T) {
+	t.Parallel()
+	pA, pB := []byte("acked"), []byte("exists-in-cas")
+	dA := digest.SHA256.FromBytes(pA)
+	dB := digest.SHA256.FromBytes(pB)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, _ int) (*rpb.BatchUpdateBlobsResponse, error) {
+			return &rpb.BatchUpdateBlobsResponse{
+				Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+					batchUpdateRespEntry(dA, codes.OK, ""),
+				},
+			}, nil
+		},
+		missingFn: func(_ context.Context, _ *rpb.FindMissingBlobsRequest, _ int) (*rpb.FindMissingBlobsResponse, error) {
+			return &rpb.FindMissingBlobsResponse{}, nil
+		},
+	}
+	ctx := t.Context()
+	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA, pB)
+
+	if err := env.process(ctx); err != nil {
+		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
+	}
+	if got := env.missing.get(); len(got) != 0 {
+		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want empty", got)
+	}
+	if diff := cmp.Diff([][]digest.Digest{{dA, dB}}, fake.updateDigestBatches()); diff != "" {
+		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+	}
+	wantOK := uploadOpState{done: true, code: codes.OK, known: "known"}
+	for _, d := range []digest.Digest{dA, dB} {
+		if got := env.uploadOpState(d); got != wantOK {
+			t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, wantOK)
+		}
+	}
+	stats := env.c.m.Stats()
+	wantBytes := int64(len(pA) + len(pB))
+	if stats.WOps != 2 || stats.WErrs != 0 || stats.WBytes != wantBytes {
+		t.Errorf("iometrics = (WOps=%d, WErrs=%d, WBytes=%d), want (2, 0, %d)", stats.WOps, stats.WErrs, stats.WBytes, wantBytes)
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_NoResponseRecheckTimeoutRetries(t *testing.T) {
+	t.Parallel()
+	pA, pB := []byte("acked"), []byte("recheck-timeout")
+	dA := digest.SHA256.FromBytes(pA)
+	dB := digest.SHA256.FromBytes(pB)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, call int) (*rpb.BatchUpdateBlobsResponse, error) {
+			if call == 0 {
+				return &rpb.BatchUpdateBlobsResponse{
+					Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+						batchUpdateRespEntry(dA, codes.OK, ""),
+					},
+				}, nil
+			}
+			return &rpb.BatchUpdateBlobsResponse{
+				Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+					batchUpdateRespEntry(dB, codes.OK, ""),
+				},
+			}, nil
+		},
+		missingFn: func(_ context.Context, _ *rpb.FindMissingBlobsRequest, _ int) (*rpb.FindMissingBlobsResponse, error) {
+			return nil, status.Error(codes.DeadlineExceeded, "find missing timed out")
+		},
+	}
+	ctx := t.Context()
+	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA, pB)
+
+	if err := env.process(ctx); err != nil {
+		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
+	}
+	if got := env.missing.get(); len(got) != 0 {
+		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want empty", got)
+	}
+	wantBatches := [][]digest.Digest{
+		{dA, dB},
+		{dB},
+	}
+	if diff := cmp.Diff(wantBatches, fake.updateDigestBatches()); diff != "" {
+		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+	}
+	wantOK := uploadOpState{done: true, code: codes.OK, known: "known"}
+	for _, d := range []digest.Digest{dA, dB} {
+		if got := env.uploadOpState(d); got != wantOK {
+			t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, wantOK)
+		}
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_NoResponseRecheckNonRetriable(t *testing.T) {
+	t.Parallel()
+	pA, pB := []byte("acked"), []byte("recheck-invalid")
+	dA := digest.SHA256.FromBytes(pA)
+	dB := digest.SHA256.FromBytes(pB)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, _ int) (*rpb.BatchUpdateBlobsResponse, error) {
+			return &rpb.BatchUpdateBlobsResponse{
+				Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+					batchUpdateRespEntry(dA, codes.OK, ""),
+				},
+			}, nil
+		},
+		missingFn: func(_ context.Context, _ *rpb.FindMissingBlobsRequest, _ int) (*rpb.FindMissingBlobsResponse, error) {
+			return nil, status.Error(codes.InvalidArgument, "bad request")
+		},
+	}
+	ctx := t.Context()
+	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA, pB)
+
+	if err := env.process(ctx); err != nil {
+		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
+	}
+	if diff := cmp.Diff([][]digest.Digest{{dA, dB}}, fake.updateDigestBatches()); diff != "" {
+		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+	}
+	mbs := env.missing.get()
+	if len(mbs) != 1 || mbs[0].Digest != dB || status.Code(mbs[0].Err) != codes.InvalidArgument {
+		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want [{%s InvalidArgument}]", mbs, dB)
+	}
+	wantStates := map[digest.Digest]uploadOpState{
+		dA: {done: true, code: codes.OK, known: "known"},
+		dB: {done: true, code: codes.InvalidArgument, known: "absent"},
+	}
+	for d, want := range wantStates {
+		if got := env.uploadOpState(d); got != want {
+			t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, want)
+		}
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_PerBlobRetryExhausted(t *testing.T) {
+	t.Parallel()
+	pA, pB := []byte("ok-once"), []byte("always-unavailable")
+	dA := digest.SHA256.FromBytes(pA)
+	dB := digest.SHA256.FromBytes(pB)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, req *rpb.BatchUpdateBlobsRequest, _ int) (*rpb.BatchUpdateBlobsResponse, error) {
+			resp := &rpb.BatchUpdateBlobsResponse{}
+			for _, r := range req.GetRequests() {
+				d := digest.FromProto(r.GetDigest())
+				if d == dA {
+					resp.Responses = append(resp.Responses, batchUpdateRespEntry(d, codes.OK, ""))
+				} else {
+					resp.Responses = append(resp.Responses, batchUpdateRespEntry(d, codes.Unavailable, "still unavailable"))
+				}
+			}
+			return resp, nil
+		},
+	}
+	ctx := t.Context()
+	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA, pB)
+
+	if err := env.process(ctx); err != nil {
+		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
+	}
+	wantBatches := [][]digest.Digest{
+		{dA, dB},
+		{dB},
+		{dB},
+	}
+	if diff := cmp.Diff(wantBatches, fake.updateDigestBatches()); diff != "" {
+		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+	}
+	mbs := env.missing.get()
+	if len(mbs) != 1 || mbs[0].Digest != dB || status.Code(mbs[0].Err) != codes.Unavailable {
+		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want [{%s Unavailable}]", mbs, dB)
+	}
+	wantStates := map[digest.Digest]uploadOpState{
+		dA: {done: true, code: codes.OK, known: "known"},
+		dB: {done: true, code: codes.Unavailable, known: "absent"},
+	}
+	for d, want := range wantStates {
+		if got := env.uploadOpState(d); got != want {
+			t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, want)
+		}
+	}
+	stats := env.c.m.Stats()
+	if stats.WOps != 2 || stats.WErrs != 1 {
+		t.Errorf("iometrics = (WOps=%d, WErrs=%d), want (2, 1)", stats.WOps, stats.WErrs)
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_NoResponseRetryExhausted(t *testing.T) {
+	t.Parallel()
+	pA := []byte("always-omitted")
+	dA := digest.SHA256.FromBytes(pA)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, _ int) (*rpb.BatchUpdateBlobsResponse, error) {
+			return &rpb.BatchUpdateBlobsResponse{}, nil
+		},
+		missingFn: func(_ context.Context, req *rpb.FindMissingBlobsRequest, _ int) (*rpb.FindMissingBlobsResponse, error) {
+			return &rpb.FindMissingBlobsResponse{
+				MissingBlobDigests: req.GetBlobDigests(),
+			}, nil
+		},
+	}
+	ctx := t.Context()
+	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA)
+
+	if err := env.process(ctx); err != nil {
+		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
+	}
+	wantBatches := [][]digest.Digest{
+		{dA},
+		{dA},
+		{dA},
+	}
+	if diff := cmp.Diff(wantBatches, fake.updateDigestBatches()); diff != "" {
+		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+	}
+	mbs := env.missing.get()
+	if len(mbs) != 1 || mbs[0].Digest != dA || !errors.Is(mbs[0].Err, errUploadNoResponse) {
+		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want [{%s %v}]", mbs, dA, errUploadNoResponse)
+	}
+	want := uploadOpState{done: true, code: codes.Unavailable, known: "absent"}
+	if got := env.uploadOpState(dA); got != want {
+		t.Errorf("uploadOp[%s] = %+v, want %+v", dA, got, want)
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_RPCUnavailableThenOK(t *testing.T) {
+	t.Parallel()
+	pA, pB := []byte("a"), []byte("b")
+	dA := digest.SHA256.FromBytes(pA)
+	dB := digest.SHA256.FromBytes(pB)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, call int) (*rpb.BatchUpdateBlobsResponse, error) {
+			if call == 0 {
+				return nil, status.Error(codes.Unavailable, "transient rpc error")
+			}
+			return &rpb.BatchUpdateBlobsResponse{
+				Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+					batchUpdateRespEntry(dA, codes.OK, ""),
+					batchUpdateRespEntry(dB, codes.OK, ""),
+				},
+			}, nil
+		},
+	}
+	ctx := t.Context()
+	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA, pB)
+
+	if err := env.process(ctx); err != nil {
+		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
+	}
+	wantBatches := [][]digest.Digest{
+		{dA, dB},
+		{dA, dB},
+	}
+	if diff := cmp.Diff(wantBatches, fake.updateDigestBatches()); diff != "" {
+		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+	}
+	wantOK := uploadOpState{done: true, code: codes.OK, known: "known"}
+	for _, d := range []digest.Digest{dA, dB} {
+		if got := env.uploadOpState(d); got != wantOK {
+			t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, wantOK)
+		}
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_RPCError(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		maxRetries int
+		rpcCode    codes.Code
+		wantCalls  int
+	}{
+		{
+			name:       "non_retriable",
+			maxRetries: 2,
+			rpcCode:    codes.InvalidArgument,
+			wantCalls:  1,
+		},
+		{
+			name:       "auth_retried_once",
+			maxRetries: 5,
+			rpcCode:    codes.PermissionDenied,
+			wantCalls:  2,
+		},
+		{
+			name:       "deadline_exceeded_not_retried",
+			maxRetries: 2,
+			rpcCode:    codes.DeadlineExceeded,
+			wantCalls:  1,
+		},
+		{
+			name:       "unavailable_exhausted",
+			maxRetries: 2,
+			rpcCode:    codes.Unavailable,
+			wantCalls:  3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := &fakeBatchUpdateCAS{
+				updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, _ int) (*rpb.BatchUpdateBlobsResponse, error) {
+					return nil, status.Error(tc.rpcCode, "rpc failure")
+				},
+			}
+			ctx := t.Context()
+			env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: tc.maxRetries}, []byte("a"))
+
+			err := env.process(ctx)
+			if got := status.Code(err); got != tc.rpcCode {
+				t.Errorf("processBatchUpdateBlobsReq() err = %v (code=%v), want code %v", err, got, tc.rpcCode)
+			}
+			if got := len(fake.updateDigestBatches()); got != tc.wantCalls {
+				t.Errorf("BatchUpdateBlobs calls for %v = %d, want %d", tc.rpcCode, got, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_PartialOKThenRPCError(t *testing.T) {
+	t.Parallel()
+	pA, pB := []byte("first-ok"), []byte("second-rpc-fail")
+	dA := digest.SHA256.FromBytes(pA)
+	dB := digest.SHA256.FromBytes(pB)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, call int) (*rpb.BatchUpdateBlobsResponse, error) {
+			if call == 0 {
+				return &rpb.BatchUpdateBlobsResponse{
+					Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+						batchUpdateRespEntry(dA, codes.OK, ""),
+						batchUpdateRespEntry(dB, codes.Unavailable, "retry b"),
+					},
+				}, nil
+			}
+			return nil, status.Error(codes.InvalidArgument, "rpc failure on retry")
+		},
+	}
+	ctx := t.Context()
+	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA, pB)
+
+	err := env.process(ctx)
+	if got := status.Code(err); got != codes.InvalidArgument {
+		t.Errorf("processBatchUpdateBlobsReq() = %v (code=%v), want code InvalidArgument", err, got)
+	}
+	wantBatches := [][]digest.Digest{
+		{dA, dB},
+		{dB},
+	}
+	if diff := cmp.Diff(wantBatches, fake.updateDigestBatches()); diff != "" {
+		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+	}
+	// Blob A already succeeded in attempt 0 and must remain done.
+	wantA := uploadOpState{done: true, code: codes.OK, known: "known"}
+	if got := env.uploadOpState(dA); got != wantA {
+		t.Errorf("uploadOp[%s] = %+v, want %+v", dA, got, wantA)
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_ContextCanceledAfterResponse(t *testing.T) {
+	t.Parallel()
+	pA := []byte("cancel-after-response")
+	dA := digest.SHA256.FromBytes(pA)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, _ int) (*rpb.BatchUpdateBlobsResponse, error) {
+			return &rpb.BatchUpdateBlobsResponse{
+				Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+					batchUpdateRespEntry(dA, codes.Unavailable, "transient"),
+				},
+			}, nil
+		},
+	}
+	interceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		err := invoker(ctx, method, req, reply, cc, opts...)
+		if method == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
+			cancel()
+		}
+		return err
+	})
+	c := newBatchReadTestClient(t.Context(), t, fake, Option{MaxRetries: 5}, interceptor)
+	ds := blob.NewStore()
+	ds.Set(blob.FromBytes(digest.SHA256, "blob-0", pA))
+	uop := newUploadOp(c, dA)
+	uploads := map[digest.Digest]*uploadOp{dA: uop}
+	c.knownDigests.Store(dA, uop)
+	batchReq := &rpb.BatchUpdateBlobsRequest{
+		InstanceName:   c.opt.Instance,
+		DigestFunction: c.digestFn.Value(),
+		Requests:       []*rpb.BatchUpdateBlobsRequest_Request{{Digest: dA.Proto(), Data: pA}},
+	}
+	missing := &missingBlobs{}
+
+	err := c.processBatchUpdateBlobsReq(ctx, rpb.NewContentAddressableStorageClient(c.casConn), batchReq, uploads, ds, missing)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("processBatchUpdateBlobsReq() = %v, want context.Canceled", err)
+	}
+	if got := len(fake.updateDigestBatches()); got != 1 {
+		t.Errorf("BatchUpdateBlobs calls = %d, want 1", got)
+	}
+	if got := missing.get(); len(got) != 0 {
+		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want empty", got)
+	}
+	want := uploadOpState{done: false, known: "pending"}
+	if got := inspectUploadOp(c, uploads, dA); got != want {
+		t.Errorf("uploadOp[%s] = %+v, want %+v", dA, got, want)
+	}
+}
+
+func TestProcessBatchUpdateBlobsReq_ContextCanceledDuringBackoff(t *testing.T) {
+	t.Parallel()
+	pA := []byte("cancel-during-backoff")
+	dA := digest.SHA256.FromBytes(pA)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, _ int) (*rpb.BatchUpdateBlobsResponse, error) {
+			return &rpb.BatchUpdateBlobsResponse{
+				Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+					batchUpdateRespEntry(dA, codes.Unavailable, "transient"),
+				},
+			}, nil
+		},
+	}
+	interceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		err := invoker(ctx, method, req, reply, cc, opts...)
+		if method == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
+			time.AfterFunc(50*time.Millisecond, cancel)
+		}
+		return err
+	})
+	c := newBatchReadTestClient(t.Context(), t, fake, Option{MaxRetries: 5}, interceptor)
+	ds := blob.NewStore()
+	ds.Set(blob.FromBytes(digest.SHA256, "blob-0", pA))
+	uop := newUploadOp(c, dA)
+	uploads := map[digest.Digest]*uploadOp{dA: uop}
+	c.knownDigests.Store(dA, uop)
+	batchReq := &rpb.BatchUpdateBlobsRequest{
+		InstanceName:   c.opt.Instance,
+		DigestFunction: c.digestFn.Value(),
+		Requests:       []*rpb.BatchUpdateBlobsRequest_Request{{Digest: dA.Proto(), Data: pA}},
+	}
+	missing := &missingBlobs{}
+
+	err := c.processBatchUpdateBlobsReq(ctx, rpb.NewContentAddressableStorageClient(c.casConn), batchReq, uploads, ds, missing)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("processBatchUpdateBlobsReq() = %v, want context.Canceled", err)
+	}
+	if got := len(fake.updateDigestBatches()); got != 1 {
+		t.Errorf("BatchUpdateBlobs calls = %d, want 1", got)
+	}
+}
+
+// TestProcessBatchUpdateBlobsReq_LargeBatchRPCErrorWithServiceConfig verifies
+// that batches larger than grpc-go's 256 KiB default maxRetryRPCBufferSize
+// (which gRPC commits on SendMsg and does not retry via service_config.json)
+// are still retried by processBatchUpdateBlobsReq.
+func TestProcessBatchUpdateBlobsReq_LargeBatchRPCErrorWithServiceConfig(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	payload := bytes.Repeat([]byte("x"), 512*1024)
+	d := digest.SHA256.FromBytes(payload)
+
+	fake := &fakeBatchUpdateCAS{
+		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, call int) (*rpb.BatchUpdateBlobsResponse, error) {
+			if call == 0 {
+				return nil, status.Error(codes.Unavailable, "transient error on large batch")
+			}
+			return &rpb.BatchUpdateBlobsResponse{
+				Responses: []*rpb.BatchUpdateBlobsResponse_Response{
+					batchUpdateRespEntry(d, codes.OK, ""),
+				},
+			}, nil
+		},
+	}
+
+	lis := bufconn.Listen(2 << 20)
+	srv := grpc.NewServer()
+	rpb.RegisterContentAddressableStorageServer(srv, fake)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+
+	var clientCalls atomic.Int32
+	countInterceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if method == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
+			clientCalls.Add(1)
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+	dopts := append(DialOptions(keepalive.ClientParameters{}),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		countInterceptor,
+	)
+	conn, err := grpc.NewClient("passthrough:///bufnet", dopts...)
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	c, err := NewFromConn(ctx, Option{
+		Instance:   "projects/test/instances/default",
+		MaxRetries: 2,
+	}, cred.Cred{}, conn, conn, conn)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("NewFromConn: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("Client.Close: %v", err)
+		}
+	})
+
+	ds := blob.NewStore()
+	data := blob.FromBytes(digest.SHA256, "large-batch-blob", payload)
+	ds.Set(data)
+	uop := newUploadOp(c, d)
+	uploads := map[digest.Digest]*uploadOp{d: uop}
+	c.knownDigests.Store(d, uop)
+	batchReq := &rpb.BatchUpdateBlobsRequest{
+		InstanceName:   c.opt.Instance,
+		DigestFunction: c.digestFn.Value(),
+		Requests: []*rpb.BatchUpdateBlobsRequest_Request{
+			{Digest: d.Proto(), Data: payload},
+		},
+	}
+	missing := &missingBlobs{}
+	casClient := rpb.NewContentAddressableStorageClient(c.casConn)
+
+	if err := c.processBatchUpdateBlobsReq(ctx, casClient, batchReq, uploads, ds, missing); err != nil {
+		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
+	}
+	if got := missing.get(); len(got) != 0 {
+		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want empty", got)
+	}
+	if got := clientCalls.Load(); got != 2 {
+		t.Errorf("client BatchUpdateBlobs calls = %d, want 2 (retried by processBatchUpdateBlobsReq, not service config)", got)
+	}
+	if got := len(fake.updateDigestBatches()); got != 2 {
+		t.Errorf("server BatchUpdateBlobs calls = %d, want 2", got)
+	}
+	want := uploadOpState{done: true, code: codes.OK, known: "known"}
+	if got := inspectUploadOp(c, uploads, d); got != want {
+		t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, want)
 	}
 }

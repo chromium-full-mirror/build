@@ -963,86 +963,173 @@ func (c *Client) uploadWithBatchUpdateBlobs(ctx context.Context, digests []diges
 	return missingBlobs.get(), nil
 }
 
-// processBatchUpdateBlobsReq sends one BatchUpdateBlobs RPC and reconciles the response.
+// processBatchUpdateBlobsReq sends one BatchUpdateBlobs RPC and reconciles the
+// response, retrying transient RPC and per-blob errors for any blobs not yet
+// uploaded.
+//
+// gRPC's service_config retry cannot replace this loop: grpc-go's default
+// per-RPC retry buffer is 256 KiB (batches reach 4 MiB, committing on SendMsg
+// with no gRPC retry), and per-blob failures arrive inside an OK RPC response.
 func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.ContentAddressableStorageClient, batchReq *rpb.BatchUpdateBlobsRequest, uploads map[digest.Digest]*uploadOp, ds *blob.Store, missingBlobs *missingBlobs) error {
-	var batchResp *rpb.BatchUpdateBlobsResponse
-	checkBlobs := make(map[digest.Digest]struct{}, len(batchReq.Requests))
-	for _, req := range batchReq.Requests {
-		checkBlobs[digest.FromProto(req.Digest)] = struct{}{}
-	}
-	// TODO(b/328332495): grpc should retry by service config?
-	err := retry.Do(ctx, func() error {
-		var err error
-		batchResp, err = casClient.BatchUpdateBlobs(ctx, batchReq)
-		return err
-	})
-	if err != nil {
-		c.m.WriteDone(0, err)
-		return status.Errorf(status.Code(err), "batch update blobs: %v", err)
+	curReq := batchReq
+	var retryBlobErrs map[digest.Digest]error
+
+	backoff := retry.ExponentialBackoff{
+		MaxRetries: c.opt.MaxRetries,
 	}
 
-	for _, res := range batchResp.Responses {
-		blob := digest.FromProto(res.Digest)
-		delete(checkBlobs, blob)
-		data, ok := ds.Get(blob)
-		if !ok {
-			clog.Warningf(ctx, "Not found %s in store", blob)
-			missingBlobs.append(missingBlob{
-				Digest: blob,
-				Err:    errBlobNotInReq,
-			})
-			continue
+	err := backoff.Do(ctx, func() error {
+		retryBlobErrs = nil
+		batchResp, err := casClient.BatchUpdateBlobs(ctx, curReq)
+		if err != nil {
+			return err
 		}
-		st := status.FromProto(res.GetStatus())
-		if st.Code() != codes.OK {
-			clog.Warningf(ctx, "Failed to batch-update %s: %v", data, st)
-			err := status.Errorf(st.Code(), "batch update blobs: %v", res.Status)
-			missingBlobs.append(missingBlob{
-				Digest: blob,
-				Err:    err,
-			})
-			c.m.WriteDone(int(res.Digest.SizeBytes), err)
-			uploads[blob].done(ctx, ds, err)
-			continue
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
-		clog.Infof(ctx, "uploaded in batch: %s", data)
-		c.m.WriteDone(int(res.Digest.SizeBytes), nil)
-		uploads[blob].done(ctx, ds, nil)
-	}
-	clog.Infof(ctx, "upload by batch %d->%d blobs (noresp:%d) (missing:%d)", len(batchReq.Requests), len(batchResp.Responses), len(checkBlobs), missingBlobs.Size())
-	if len(checkBlobs) == 0 {
-		return nil
-	}
-	// check again if digest is missing in batchResp.
-	checks := slices.Collect(maps.Keys(checkBlobs))
-	clog.Warningf(ctx, "batch no response for %s", checks)
-	missings, err := c.Missing(ctx, checks)
+
+		checkBlobs := make(map[digest.Digest]*rpb.BatchUpdateBlobsRequest_Request, len(curReq.Requests))
+		for _, req := range curReq.Requests {
+			checkBlobs[digest.FromProto(req.Digest)] = req
+		}
+		var retryReqs []*rpb.BatchUpdateBlobsRequest_Request
+		var nextRetryErrs map[digest.Digest]error
+		var retryErr error
+		addRetry := func(d digest.Digest, req *rpb.BatchUpdateBlobsRequest_Request, berr, triggerErr error) {
+			if nextRetryErrs == nil {
+				nextRetryErrs = make(map[digest.Digest]error)
+			}
+			retryReqs = append(retryReqs, req)
+			nextRetryErrs[d] = berr
+			if retryErr == nil {
+				retryErr = triggerErr
+			}
+		}
+
+		for _, res := range batchResp.GetResponses() {
+			blob := digest.FromProto(res.Digest)
+			req, inReq := checkBlobs[blob]
+			delete(checkBlobs, blob)
+			data, ok := ds.Get(blob)
+			if !ok {
+				clog.Warningf(ctx, "Not found %s in store", blob)
+				missingBlobs.append(missingBlob{
+					Digest: blob,
+					Err:    errBlobNotInReq,
+				})
+				continue
+			}
+			if !inReq {
+				clog.Warningf(ctx, "Unexpected/duplicate batch-update response for %s", blob)
+				continue
+			}
+			st := status.FromProto(res.GetStatus())
+			if st.Code() != codes.OK {
+				err := status.Errorf(st.Code(), "batch update blobs: %v", res.Status)
+				if retry.RetriableCode(st.Code()) {
+					clog.Warningf(ctx, "Transient failure to batch-update %s (will retry): %v", data, st)
+					addRetry(blob, req, err, err)
+					continue
+				}
+				clog.Warningf(ctx, "Failed to batch-update %s: %v", data, st)
+				missingBlobs.append(missingBlob{
+					Digest: blob,
+					Err:    err,
+				})
+				c.m.WriteDone(int(blob.SizeBytes), err)
+				uploads[blob].done(ctx, ds, err)
+				continue
+			}
+			clog.Infof(ctx, "uploaded in batch: %s", data)
+			c.m.WriteDone(int(blob.SizeBytes), nil)
+			uploads[blob].done(ctx, ds, nil)
+		}
+		clog.Infof(ctx, "upload by batch %d->%d blobs (noresp:%d) (retry:%d) (missing:%d)", len(curReq.Requests), len(batchResp.GetResponses()), len(checkBlobs), len(retryReqs), missingBlobs.Size())
+		if len(checkBlobs) > 0 {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			// check again if digest is missing in batchResp.
+			checks := slices.Collect(maps.Keys(checkBlobs))
+			clog.Warningf(ctx, "batch no response for %s", checks)
+			missings, err := c.Missing(ctx, checks)
+			if err != nil {
+				if ctx.Err() != nil {
+					return context.Cause(ctx)
+				}
+				clog.Warningf(ctx, "recheck missing %s: %v", checks, err)
+				// c.Missing already retries transient gRPC errors (except
+				// DeadlineExceeded), so only fall back to re-uploading on
+				// DeadlineExceeded (matching uploadNewBlobs).
+				if status.Code(err) == codes.DeadlineExceeded {
+					for _, d := range checks {
+						addRetry(d, checkBlobs[d], err, errUploadNoResponse)
+					}
+				} else {
+					for _, d := range checks {
+						c.m.WriteDone(int(d.SizeBytes), err)
+						uploads[d].done(ctx, ds, err)
+						missingBlobs.append(missingBlob{
+							Digest: d,
+							Err:    err,
+						})
+					}
+				}
+			} else {
+				for _, d := range missings {
+					req, ok := checkBlobs[d]
+					if !ok {
+						continue
+					}
+					clog.Warningf(ctx, "recheck missing %s: not uploaded (will retry)", d)
+					addRetry(d, req, errUploadNoResponse, errUploadNoResponse)
+					delete(checkBlobs, d)
+				}
+				// checkBlobs has blobs that are not reported in BatchUpdateBlobsResponse,
+				// but not reported as missing by FindMissing, so we can believe them
+				// exists in CAS.
+				for d := range checkBlobs {
+					clog.Warningf(ctx, "recheck missing %s: exists", d)
+					c.m.WriteDone(int(d.SizeBytes), nil)
+					uploads[d].done(ctx, ds, nil)
+				}
+			}
+		}
+		if len(retryReqs) == 0 {
+			return nil
+		}
+		curReq = &rpb.BatchUpdateBlobsRequest{
+			InstanceName:   batchReq.InstanceName,
+			DigestFunction: batchReq.DigestFunction,
+			Requests:       retryReqs,
+		}
+		retryBlobErrs = nextRetryErrs
+		return retryErr
+	})
 	if err != nil {
-		clog.Warningf(ctx, "recheck missing %s: %v", checks, err)
-		for _, d := range checks {
-			uploads[d].done(ctx, ds, err)
-			missingBlobs.append(missingBlob{
-				Digest: d,
-				Err:    err,
-			})
+		if ctx.Err() != nil {
+			cerr := context.Cause(ctx)
+			c.m.WriteDone(0, cerr)
+			return fmt.Errorf("batch update blobs: %w", cerr)
 		}
-		return nil
-	}
-	for _, d := range missings {
-		clog.Warningf(ctx, "recheck missing %s: not uploaded", d)
-		uploads[d].done(ctx, ds, errUploadNoResponse)
-		missingBlobs.append(missingBlob{
-			Digest: d,
-			Err:    errUploadNoResponse,
-		})
-		delete(checkBlobs, d)
-	}
-	// checkBlobs has blobs that are not reported in BatchUpdateBlobsResponse,
-	// but not reported as missing by FindMissing, so we can believe them
-	// exists in CAS.
-	for d := range checkBlobs {
-		clog.Warningf(ctx, "recheck missing %s: exists", d)
-		uploads[d].done(ctx, ds, nil)
+		if len(retryBlobErrs) == 0 {
+			c.m.WriteDone(0, err)
+			return fmt.Errorf("batch update blobs: %w", err)
+		}
+		for _, req := range curReq.Requests {
+			blob := digest.FromProto(req.Digest)
+			berr := retryBlobErrs[blob]
+			if berr == nil {
+				berr = err
+			}
+			clog.Warningf(ctx, "Failed to batch-update %s (%v): %v", blob, err, berr)
+			missingBlobs.append(missingBlob{
+				Digest: blob,
+				Err:    berr,
+			})
+			c.m.WriteDone(int(blob.SizeBytes), berr)
+			uploads[blob].done(ctx, ds, berr)
+		}
 	}
 	return nil
 }
