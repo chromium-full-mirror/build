@@ -731,3 +731,52 @@ func TestDirNodePropertyVsMerkleTree(t *testing.T) {
 		t.Errorf("property coverage gaps: errCases=%d preHashed=%d explicitDirs=%d", errCases, preHashed, explicitDirs)
 	}
 }
+
+func TestDirNodeAccessorsAndDigestFastPath(t *testing.T) {
+	for _, n := range []*DirNode{nil, {}} {
+		if n.DirectLeafCount() != 0 || n.NumDirs() != 0 {
+			t.Errorf("%v counts = (%d, %d); want (0, 0)", n, n.DirectLeafCount(), n.NumDirs())
+		}
+		if got, err := n.Digest(digest.SHA256); err != nil || got != digest.SHA256.Empty() {
+			t.Errorf("%v.Digest = (%s, %v); want (%s, nil)", n, got, err, digest.SHA256.Empty())
+		}
+	}
+	root, err := BuildDirNode([]Entry{
+		{Name: "top.txt", Data: testBlobData("top")},
+		{Name: "top.lnk", Target: "top.txt"},
+		{Name: "z/f.h", Data: testBlobData("z")},
+		{Name: "a/f.h", Data: testBlobData("a")},
+		{Name: "a/empty"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n0, d0 := root.Dir(0)
+	n1, d1 := root.Dir(1)
+	if root.DirectLeafCount() != 2 || root.NumDirs() != 2 || n0 != "a" || n1 != "z" ||
+		d0.DirectLeafCount() != 1 || d0.NumDirs() != 1 || d1.DirectLeafCount() != 1 || d1.NumDirs() != 0 {
+		t.Fatalf("unexpected accessors: root=(%d,%d) dirs=[%s(%d,%d), %s(%d,%d)]",
+			root.DirectLeafCount(), root.NumDirs(), n0, d0.DirectLeafCount(), d0.NumDirs(), n1, d1.DirectLeafCount(), d1.NumDirs())
+	}
+	sha1, err := root.Digest(digest.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha2, err := root.Digest(digest.SHA256); err != nil || sha2 != sha1 {
+		t.Errorf("cached Digest(SHA256) = (%s, %v); want (%s, nil)", sha2, err, sha1)
+	}
+	blake3, err := digest.ParseFunction("blake3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b3, err := root.Digest(blake3); err != nil || b3 == sha1 {
+		t.Errorf("Digest(blake3) = (%s, %v); want distinct from SHA256 %s", b3, err, sha1)
+	}
+	colliding, err := BuildDirNode([]Entry{{Name: "link", Target: "real"}, {Name: "link/a.h", Data: testBlobData("a")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := colliding.Digest(digest.SHA256); !errors.Is(err, ErrSymlinkDir) {
+		t.Errorf("colliding.Digest = %v; want ErrSymlinkDir", err)
+	}
+}

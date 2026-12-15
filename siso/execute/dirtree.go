@@ -6,6 +6,7 @@ package execute
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	stdpath "path"
@@ -102,6 +103,7 @@ type DirTreeStats struct {
 // ninjabuild's phony memo entries.
 type DirTreeState struct {
 	excludeDir                                              path.Path
+	dirIndex                                                *DirTreeIndex
 	broken                                                  atomic.Bool
 	_                                                       cpu.CacheLinePad
 	modes                                                   [2]dirTreeModeCounters
@@ -114,6 +116,33 @@ func NewDirTreeState(excludeDir path.Path) *DirTreeState {
 	return &DirTreeState{excludeDir: excludeDir}
 }
 
+// EnableDirIndex enables the build-scoped phase 2 directory index with digest
+// function fn and cleans excludeDir via path.New. When verifyAll is true,
+// ShouldVerify returns true for every walk instead of sampling 1 in
+// verifyDirTreeEvery. Returns an error if fn is zero or excludeDir cleans to
+// "." (in-tree builds); an empty excludeDir is for output directories outside
+// the workspace.
+func (s *DirTreeState) EnableDirIndex(fn digest.Function, verifyAll bool) error {
+	if fn.IsZero() {
+		return errors.New("dirtree phase 2 requires a non-zero digest function")
+	}
+	excludeDir := path.New(string(s.excludeDir))
+	if excludeDir == "." {
+		return errors.New("dirtree phase 2 cannot be enabled for in-tree builds")
+	}
+	s.excludeDir = excludeDir
+	s.dirIndex = &DirTreeIndex{
+		excludeDir: excludeDir,
+		verifyAll:  verifyAll,
+		digestFn:   fn,
+		broken:     &s.broken,
+		maxEntries: maxDirTreeIndexEntries,
+		seenRoots:  make(map[digest.Digest]struct{}),
+		trieNodes:  1,
+	}
+	return nil
+}
+
 // ExcludeDir returns the build output directory excluded from cached phony
 // DirNodes, or "" if unknown.
 func (s *DirTreeState) ExcludeDir() path.Path { return s.excludeDir }
@@ -122,6 +151,9 @@ func (s *DirTreeState) ExcludeDir() path.Path { return s.excludeDir }
 // of the build.
 func (s *DirTreeState) Broken() bool { return s.broken.Load() }
 
+// DirIndex returns the phase 2 directory index, or nil if disabled.
+func (s *DirTreeState) DirIndex() *DirTreeIndex { return s.dirIndex }
+
 // BeginVerify coordinates first-use and sampled verification for trees in mode.
 // When any tree key is unverified, one caller claims it and receives
 // verify=true while concurrent callers wait (respecting ctx) until the claim
@@ -129,7 +161,8 @@ func (s *DirTreeState) Broken() bool { return s.broken.Load() }
 // keys, avoiding wait cycles on multi-tree steps. When verify is true, the
 // caller must invoke finish before returning; Verified increments only when
 // completed is true, and incomplete claims are released so a subsequent caller
-// verifies.
+// verifies. When phase 2 indexing is enabled, newly claimed trees are indexed
+// on finish(true, true) before waiters wake.
 func (s *DirTreeState) BeginVerify(ctx context.Context, mode DirTreeMode, trees []DirTreeInput) (finish func(completed, matched bool), verify bool, err error) {
 	if s.Broken() {
 		return nil, false, nil
@@ -139,6 +172,7 @@ func (s *DirTreeState) BeginVerify(ctx context.Context, mode DirTreeMode, trees 
 	for {
 		var claimedKeys []any
 		var claimedFlights []*dirTreeVerifyFlight
+		var claimedNodes []*merkletree.DirNode
 		var pending *dirTreeVerifyFlight
 		for _, t := range trees {
 			if t.Key == nil {
@@ -154,6 +188,9 @@ func (s *DirTreeState) BeginVerify(ctx context.Context, mode DirTreeMode, trees 
 			if v, loaded := m.verifyFlights.LoadOrStore(t.Key, f); !loaded {
 				claimedKeys = append(claimedKeys, t.Key)
 				claimedFlights = append(claimedFlights, f)
+				if s.dirIndex != nil {
+					claimedNodes = append(claimedNodes, t.Node)
+				}
 			} else if ef := v.(*dirTreeVerifyFlight); ef != dirTreeVerifiedOK && !ef.ok.Load() && pending == nil {
 				pending = ef
 			}
@@ -164,6 +201,11 @@ func (s *DirTreeState) BeginVerify(ctx context.Context, mode DirTreeMode, trees 
 				once.Do(func() {
 					if completed {
 						m.verified.Add(1)
+					}
+					if completed && matched && !s.Broken() {
+						for _, n := range claimedNodes {
+							s.dirIndex.register(n)
+						}
 					}
 					for i, f := range claimedFlights {
 						if completed && matched {
@@ -228,8 +270,11 @@ func (s *DirTreeState) Stats() DirTreeStats {
 	}
 }
 
-// LogStats logs a one-line build summary if any DirTree activity occurred.
+// LogStats logs a build summary (and phase 2 summary if enabled) when active.
 func (s *DirTreeState) LogStats(ctx context.Context) {
+	if s.dirIndex != nil {
+		defer s.dirIndex.logStats(ctx)
+	}
 	st := s.Stats()
 	keys, actions := st.Key.Used+st.Key.Fallbacks, st.Action.Used+st.Action.Fallbacks
 	if keys == 0 && actions == 0 && st.CachedTrees == 0 {
@@ -304,7 +349,8 @@ func (c *Cmd) inputRootDigestWithDirTrees(ctx context.Context, own []path.Path, 
 	if len(trees) == 0 {
 		return digest.Digest{}, 0, false, nil
 	}
-	if (dtc != nil && dtc.Broken()) || len(c.TreeInputs) > 0 || c.RemoteChroot() || len(c.RemoteInputs) > 0 || c.UseSystemInput {
+	if (dtc != nil && (dtc.Broken() || (dtc.dirIndex != nil && c.HashFS.DigestFunction() != dtc.dirIndex.digestFn))) ||
+		len(c.TreeInputs) > 0 || c.RemoteChroot() || len(c.RemoteInputs) > 0 || c.UseSystemInput {
 		return fallback()
 	}
 

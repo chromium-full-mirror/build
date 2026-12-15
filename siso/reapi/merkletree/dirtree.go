@@ -113,6 +113,27 @@ func (n *DirNode) LeafCount() int {
 	return int(n.leafCount)
 }
 
+// DirectLeafCount returns the number of direct files and symlinks in n.
+func (n *DirNode) DirectLeafCount() int {
+	if n == nil {
+		return 0
+	}
+	return len(n.files) + len(n.symlinks)
+}
+
+// NumDirs returns the number of direct child directories in n.
+func (n *DirNode) NumDirs() int {
+	if n == nil {
+		return 0
+	}
+	return len(n.dirs)
+}
+
+// Dir returns n's i-th direct child directory in ascending name order.
+func (n *DirNode) Dir(i int) (string, *DirNode) {
+	return n.dirs[i].name, n.dirs[i].node
+}
+
 // HasSymlink reports whether n or any descendant contains a symlink.
 func (n *DirNode) HasSymlink() bool { return n != nil && n.flags&dirFlagHasSymlink != 0 }
 
