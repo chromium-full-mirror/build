@@ -79,7 +79,7 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 
 	generator := stepDef.Binding("generator") != ""
 
-	out0, outmtime, cmdhash, edgehash := outputMtime(ctx, b, stepManifest.outputs, stepManifest.edgeHashOutput, stepDef.Binding("restat") != "" || stepCutoffContent(stepDef))
+	out0, outmtime, cmdhash, edgehash := outputMtime(ctx, b, stepManifest.outputs, stepManifest.edgeHashOutput)
 	lastIn, inmtime, err := inputMtime(ctx, b, stepDef)
 
 	// TODO(b/288419130): make sure it covers all cases as ninja does.
@@ -205,10 +205,12 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 	return true
 }
 
-// outputMtime returns the oldest modified output, its timestamp and
-// command hash / edge hash that produced the outputs of the step.
+// outputMtime returns the oldest output, its UpdatedTime, and the command
+// hash / edge hash that produced the outputs of the step.
+// UpdatedTime equals ModTime unless restat, restat_content, or cutoff-content
+// preserved an older ModTime to skip dependents.
 // It reads the edge hash from edgeHashOutput.
-func outputMtime(ctx context.Context, b *Builder, outputs []path.Path, edgeHashOutput path.Path, restat bool) (path.Path, time.Time, []byte, []byte) {
+func outputMtime(ctx context.Context, b *Builder, outputs []path.Path, edgeHashOutput path.Path) (path.Path, time.Time, []byte, []byte) {
 	var oerr error
 	var outmtime time.Time
 	var outcmdhash []byte
@@ -239,13 +241,7 @@ func outputMtime(ctx context.Context, b *Builder, outputs []path.Path, edgeHashO
 		if path.New(statPath) == edgeHashOutput {
 			edgehash = fi.EdgeHash()
 		}
-		var t time.Time
-		if restat {
-			t = fi.UpdatedTime()
-		} else {
-			t = fi.ModTime()
-		}
-		t, walkErr := effectiveMtime(b.hashFS.FileSystem(ctx, b.path.WorkspaceRoot), statPath, t, IsDirTarget(string(outPath)))
+		t, walkErr := effectiveMtime(b.hashFS.FileSystem(ctx, b.path.WorkspaceRoot), statPath, fi.UpdatedTime(), IsDirTarget(string(outPath)))
 		if walkErr != nil {
 			// Can't determine the output's mtime: signal not-up-to-date.
 			if oerr == nil {

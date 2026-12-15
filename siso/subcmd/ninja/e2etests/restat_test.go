@@ -542,6 +542,113 @@ func TestBuild_Restat_RestatContent(t *testing.T) {
 	}()
 }
 
+// Test restat and restat_content without Ninja restat=1: unchanged local
+// outputs keep their old ModTime to skip dependents, while UpdatedTime keeps
+// subsequent confirm no-op builds clean (crbug.com/596748762).
+func TestBuild_Restat_NoNinjaRestat(t *testing.T) {
+	if !runInSubProcess(t) {
+		return
+	}
+	ctx := t.Context()
+	testDataName := t.Name()
+
+	build.SetExperimentForTest("")
+	t.Cleanup(func() { build.SetExperimentForTest("") })
+
+	for _, target := range []string{
+		"starlark_restat_content",
+		"ninja_restat_content",
+		"starlark_restat",
+	} {
+		t.Run(target, func(t *testing.T) {
+			dir := tempDir(t)
+			fooOut := target + "_foo.out"
+			barOut := target + "_bar.out"
+
+			hashfsOpts := hashfs.Option{
+				StateFile: ".siso_fs_state",
+			}
+			runNinja := func(t *testing.T) (build.Stats, []string) {
+				t.Helper()
+				opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
+				defer cleanup()
+				var metricsBuffer syncBuffer
+				opt.MetricsJSONWriter = &metricsBuffer
+
+				stat, err := ninjabuild.Run(ctx, graph, opt, []string{target}, ninjabuild.RunNinjaOpts{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var outs []string
+				dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+				for dec.More() {
+					var m build.StepMetric
+					if err := dec.Decode(&m); err != nil {
+						t.Errorf("decode %v", err)
+					}
+					if m.StepID == "" {
+						continue
+					}
+					if m.Err {
+						t.Errorf("%s err=%t; want false", m.Output(), m.Err)
+					}
+					outs = append(outs, filepath.Base(m.Output()))
+				}
+				sort.Strings(outs)
+				return stat, outs
+			}
+
+			setupFiles(t, dir, testDataName, nil)
+
+			t.Logf("first build")
+			_, outs := runNinja(t)
+			if want := []string{barOut, fooOut}; !slices.Equal(outs, want) {
+				t.Fatalf("first build ran %q; want %q", outs, want)
+			}
+
+			t.Logf("second build: touch base/foo.in, expect only %s to run", fooOut)
+			touchFile(t, dir, "base/foo.in")
+			stat, outs := runNinja(t)
+			if stat.Skipped != 2 { // phony target and barOut
+				t.Errorf("second build Skipped=%d; want 2", stat.Skipped)
+			}
+			if want := []string{fooOut}; !slices.Equal(outs, want) {
+				t.Errorf("second build ran %q; want %q", outs, want)
+			}
+
+			t.Logf("third build: confirm no-op after unchanged output")
+			stat, outs = runNinja(t)
+			if stat.Skipped != 3 { // phony target, fooOut, and barOut
+				t.Errorf("no-op build Skipped=%d; want 3", stat.Skipped)
+			}
+			if len(outs) != 0 {
+				t.Errorf("no-op build ran %q; want none", outs)
+			}
+
+			t.Logf("fourth build: modify base/foo.in, expect both %s and %s to run", fooOut, barOut)
+			modifyFile(t, dir, "base/foo.in", func(buf []byte) []byte {
+				return append(buf, []byte(" modified")...)
+			})
+			stat, outs = runNinja(t)
+			if stat.Skipped != 1 { // phony target
+				t.Errorf("fourth build Skipped=%d; want 1", stat.Skipped)
+			}
+			if want := []string{barOut, fooOut}; !slices.Equal(outs, want) {
+				t.Errorf("fourth build ran %q; want %q", outs, want)
+			}
+
+			t.Logf("fifth build: confirm no-op after modified output")
+			stat, outs = runNinja(t)
+			if stat.Skipped != 3 {
+				t.Errorf("fifth build Skipped=%d; want 3", stat.Skipped)
+			}
+			if len(outs) != 0 {
+				t.Errorf("fifth build ran %q; want none", outs)
+			}
+		})
+	}
+}
+
 // Test the auto-restat-content experiment: restat=1 is treated as
 // restat_content for both remote and local outputs, unless
 // restat_content=false is set explicitly.

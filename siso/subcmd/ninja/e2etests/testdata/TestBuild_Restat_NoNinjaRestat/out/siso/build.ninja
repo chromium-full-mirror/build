@@ -1,0 +1,30 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+rule action
+   command = python3 ../../tools/action.py --output=${out} ${in}
+
+rule starlark_restat_content
+   command = python3 ../../tools/action.py --output=${out} ${in}
+
+rule ninja_restat_content
+   command = python3 ../../tools/action.py --output=${out} ${in}
+   restat_content = true
+
+rule starlark_restat
+   command = python3 ../../tools/action.py --skip-unchanged --output=${out} ${in}
+
+build starlark_restat_content_foo.out: starlark_restat_content ../../base/foo.in
+build starlark_restat_content_bar.out: action ../../base/bar.in starlark_restat_content_foo.out
+build starlark_restat_content: phony starlark_restat_content_bar.out
+
+build ninja_restat_content_foo.out: ninja_restat_content ../../base/foo.in
+build ninja_restat_content_bar.out: action ../../base/bar.in ninja_restat_content_foo.out
+build ninja_restat_content: phony ninja_restat_content_bar.out
+
+build starlark_restat_foo.out: starlark_restat ../../base/foo.in
+build starlark_restat_bar.out: action ../../base/bar.in starlark_restat_foo.out
+build starlark_restat: phony starlark_restat_bar.out
+
+build build.ninja: phony
