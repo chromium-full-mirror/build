@@ -1162,13 +1162,12 @@ type inMemorySource struct {
 	hfs    *HashFS
 	fname  path.Path
 	lready chan bool
-	buf    []byte
 }
 
 // ReadAll implements blob's allBytesReader optimization so DataToBytes avoids
 // Open/ReadFull overhead when batch-uploading in-memory blobs.
-func (s inMemorySource) ReadAll(context.Context) ([]byte, error) {
-	return slices.Clone(s.buf), nil
+func (s inMemorySource) ReadAll(ctx context.Context) ([]byte, error) {
+	return blob.DataToBytes(ctx, s.Data)
 }
 
 // Persist marks the live entry as persisted in remote CAS (no longer local-only
@@ -1183,7 +1182,6 @@ func (s inMemorySource) Persist(ctx context.Context) {
 		ne := cur.clone()
 		ne.local = false
 		ne.src = s.Data
-		ne.publishMetaState()
 		swapped, evicted := parentDir.trySwapChild(entryBaseName(resolved), cur, ne)
 		if evicted {
 			return
@@ -1248,7 +1246,6 @@ func (hfs *HashFS) writeFile(ctx context.Context, root string, fname path.Path, 
 			hfs:    hfs,
 			fname:  fullname,
 			lready: lready,
-			buf:    b,
 		}
 	}
 	e.publishMetaState()
@@ -1362,7 +1359,6 @@ func (hfs *HashFS) Copy(ctx context.Context, root string, src, dst path.Path, mt
 			hfs:    hfs,
 			fname:  dstfname,
 			lready: lready,
-			buf:    e.buf,
 		}
 	}
 	newEnt.publishMetaState()

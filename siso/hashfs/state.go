@@ -1913,7 +1913,9 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 				continue
 			}
 			if e.isMemOnly() {
-				clog.Infof(ctx, "ignore %s: memOnly", name)
+				if log.V(1) {
+					clog.Infof(ctx, "ignore %s: memOnly", name)
+				}
 				continue
 			}
 			if runtime.GOOS == "windows" {
