@@ -296,6 +296,9 @@ func FromContext(ctx context.Context) *Logger {
 type Logger struct {
 	// Formatter is a formatter of the entry for glog.
 	// Default to `clog.Message(e)`.
+	// On glog-only loggers (no cloud or OTel logger), Info/Warning helpers
+	// pass a zero Timestamp and nil SourceLocation because glog captures
+	// its own timestamp and caller.
 	Formatter func(e logging.Entry) string
 
 	// Additional log writer if non-nil
@@ -609,46 +612,61 @@ func LogSync(ctx context.Context, e logging.Entry) error {
 	return FromContext(ctx).LogSync(ctx, e)
 }
 
+// logText logs a plain-text message, skipping Entry's caller-frame lookup and
+// timestamp when output goes only to glog (which captures its own caller and
+// timestamp).
+func (l *Logger) logText(severity logging.Severity, msg string) {
+	if l != nil && l.logger == nil && l.otelLogger == nil {
+		l.glogEntry(logging.Entry{
+			Severity: severity,
+			Payload:  msg,
+			Labels:   l.labels,
+			Trace:    l.trace,
+			SpanID:   l.spanID,
+		})
+		return
+	}
+	l.log(l.Entry(severity, msg))
+}
+
 // Info logs at info log level in the manner of fmt.Print.
 func (l *Logger) Info(args ...any) {
-	l.log(l.Entry(logging.Info, fmt.Sprint(args...)))
+	l.logText(logging.Info, fmt.Sprint(args...))
 }
 
 // Infoln logs at info log level in the manner of fmt.Println.
 func (l *Logger) Infoln(args ...any) {
-	l.log(l.Entry(logging.Info, fmt.Sprintln(args...)))
+	l.logText(logging.Info, fmt.Sprintln(args...))
 }
 
 // Infof logs at info log level in the manner of fmt.Printf.
 func (l *Logger) Infof(format string, args ...any) {
-	l.log(l.Entry(logging.Info, fmt.Sprintf(format, args...)))
+	l.logText(logging.Info, fmt.Sprintf(format, args...))
 }
 
 // Infof logs at info log level in the manner of fmt.Printf.
 func Infof(ctx context.Context, format string, args ...any) {
-	logger := FromContext(ctx)
-	logger.log(logger.Entry(logging.Info, fmt.Sprintf(format, args...)))
+	FromContext(ctx).logText(logging.Info, fmt.Sprintf(format, args...))
 }
 
 // Warning logs at warning log level in the manner of fmt.Print.
 func (l *Logger) Warning(args ...any) {
-	l.log(l.Entry(logging.Warning, fmt.Sprint(args...)))
+	l.logText(logging.Warning, fmt.Sprint(args...))
 }
 
 // Warningln logs at warning log level in the manner of fmt.Println.
 func (l *Logger) Warningln(args ...any) {
-	l.log(l.Entry(logging.Warning, fmt.Sprintln(args...)))
+	l.logText(logging.Warning, fmt.Sprintln(args...))
 }
 
 // Warningf logs at warning log level in the manner of fmt.Printf.
 func (l *Logger) Warningf(format string, args ...any) {
-	l.log(l.Entry(logging.Warning, fmt.Sprintf(format, args...)))
+	l.logText(logging.Warning, fmt.Sprintf(format, args...))
 }
 
 // Warningf logs at warning log level in the manner of fmt.Printf.
 func Warningf(ctx context.Context, format string, args ...any) {
-	logger := FromContext(ctx)
-	logger.log(logger.Entry(logging.Warning, fmt.Sprintf(format, args...)))
+	FromContext(ctx).logText(logging.Warning, fmt.Sprintf(format, args...))
 }
 
 // Error logs at error log level in the manner of fmt.Print.
@@ -741,8 +759,14 @@ func errorReportEntry(err error, metricsLabels string, stack []byte) map[string]
 
 // Message returns message in logging.
 func Message(e logging.Entry) string {
-	if m, ok := e.Payload.(map[string]any); ok {
-		return fmt.Sprintf("%v", m["message"])
+	switch v := e.Payload.(type) {
+	case string:
+		return v
+	case map[string]any:
+		if s, ok := v["message"].(string); ok {
+			return s
+		}
+		return fmt.Sprintf("%v", v["message"])
 	}
 	return fmt.Sprintf("%v", e.Payload)
 }

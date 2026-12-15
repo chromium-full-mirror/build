@@ -22,7 +22,7 @@ func logFormat(e logging.Entry) string {
 	if stepID == "" {
 		return m
 	}
-	return fmt.Sprintf("%s %v", stepID, m)
+	return stepID + " " + m
 }
 
 // panicLocation returns the first location just before runtime/panic.go
