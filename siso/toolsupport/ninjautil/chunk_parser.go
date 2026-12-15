@@ -60,6 +60,7 @@ type chunk struct {
 	edgePathSlab slab[*Node]
 
 	freezeBytesArena bumpArena[byte]
+	buildBytesArena  bumpArena[byte]
 	freezeStmtsArena bumpArena[buildStmt]
 
 	// env evaluates the paths of the statement that is being parsed.
@@ -103,6 +104,7 @@ func splitIntoChunks(ctx context.Context, buf []byte) []chunk {
 			start:            start,
 			end:              next,
 			freezeBytesArena: bumpArena[byte]{initialBlock: byteArenaInitialBlock, maxBlock: byteArenaMaxBlock},
+			buildBytesArena:  bumpArena[byte]{initialBlock: byteArenaInitialBlock, maxBlock: buildByteArenaMaxBlock},
 			freezeStmtsArena: bumpArena[buildStmt]{initialBlock: statementArenaInitialBlock, maxBlock: statementArenaMaxBlock},
 		})
 		start = next
@@ -649,7 +651,7 @@ func (ch *chunk) compactBuildStatements(buf []byte, stmts []statement) ([]byte, 
 	if uint64(end-start) > math.MaxUint32 {
 		return nil, nil, fmt.Errorf("build bindings too large: %d bytes", end-start)
 	}
-	out := freezeBytes(&ch.freezeBytesArena, buf[start:end])
+	out := freezeBytes(&ch.buildBytesArena, buf[start:end])
 	adj := ch.freezeStmtsArena.alloc(len(stmts))
 	rebaseBuildStatements(adj, stmts, start)
 	return out, adj, nil
@@ -702,8 +704,9 @@ func (a *bumpArena[T]) alloc(n int) []T {
 const (
 	byteArenaInitialBlock      = 256
 	byteArenaMaxBlock          = 64 * 1024
+	buildByteArenaMaxBlock     = 16 * 1024
 	statementArenaInitialBlock = 16
-	statementArenaMaxBlock     = 4096
+	statementArenaMaxBlock     = 256
 )
 
 // freezeBytes copies src into a so the result lives independently of src.

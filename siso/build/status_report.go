@@ -12,9 +12,10 @@ type StatusReporter interface {
 	PlanHasTotalSteps(total int)
 
 	// BuildActionStarted is called when build action started.
-	// Step.Desc, IsConsole, ExitCode, Stdout, Stderr and OutputResult
-	// may be called only until BuildActionFinished returns for the step,
-	// as runStep drops the step's Cmd after that.
+	// Step.Desc, Command, Binding, IsConsole, ExitCode, Stdout, Stderr and
+	// OutputResult may be called only until BuildActionFinished returns for
+	// the step, as runStep drops the step's Cmd and releases its edge
+	// bindings after that.
 	BuildActionStarted(*Step, time.Time)
 
 	// BuildActionFinished is called when build action finished.

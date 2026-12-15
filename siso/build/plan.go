@@ -254,6 +254,12 @@ type edgeReleaser interface {
 	ReleaseEdges()
 }
 
+// unscheduledBindingReleaser is an optional interface of Graph that drops
+// per-edge bindings for edges excluded from the scheduled plan.
+type unscheduledBindingReleaser interface {
+	ReleaseUnscheduledEdgeBindings()
+}
+
 // plan maintains which step to execute next.
 type plan struct {
 	mu     sync.Mutex
@@ -327,6 +333,11 @@ type schedulerOption struct {
 	// LocallyNeeded, if non-nil, is filled at plan finalization with the
 	// outputs a downstream local step consumes. Must be unfrozen when passed.
 	LocallyNeeded *LocallyNeededSet
+
+	// ReleaseUnscheduledBindings drops bindings on graph edges that were
+	// not scheduled once scheduling completes. Leave false when the graph
+	// will be reused (for example, during manifest rebuild).
+	ReleaseUnscheduledBindings bool
 }
 
 // scheduler creates a plan.
@@ -357,6 +368,8 @@ type scheduler struct {
 	prepareHeaderOnly bool
 
 	enableTrace bool
+
+	releaseUnscheduledBindings bool
 }
 
 func targetPath(ctx context.Context, g Graph, t Target) path.Path {
@@ -778,11 +791,12 @@ func newScheduler(ctx context.Context, opt schedulerOption) *scheduler {
 			targets:       targets,
 			targetsSorted: make([]Target, 0, opt.NumTargets),
 		},
-		locallyNeeded:     opt.LocallyNeeded,
-		stepWeight:        opt.StepWeight,
-		prepare:           opt.Prepare,
-		prepareHeaderOnly: prepareHeaderOnly,
-		enableTrace:       opt.EnableTrace,
+		locallyNeeded:              opt.LocallyNeeded,
+		stepWeight:                 opt.StepWeight,
+		prepare:                    opt.Prepare,
+		prepareHeaderOnly:          prepareHeaderOnly,
+		enableTrace:                opt.EnableTrace,
+		releaseUnscheduledBindings: opt.ReleaseUnscheduledBindings,
 	}
 }
 
@@ -944,6 +958,11 @@ func (s *scheduler) finish(ctx context.Context, started time.Time, graph Graph) 
 	s.plan.targets = nil
 	if r, ok := graph.(edgeReleaser); ok {
 		r.ReleaseEdges()
+	}
+	if s.releaseUnscheduledBindings {
+		if r, ok := graph.(unscheduledBindingReleaser); ok {
+			r.ReleaseUnscheduledEdgeBindings()
+		}
 	}
 
 	s.plan.pushReadyUnlocked()

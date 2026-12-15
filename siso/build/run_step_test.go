@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
@@ -286,4 +288,283 @@ func TestHashFSWriteFilePersistedByReapiUploadAll(t *testing.T) {
 			t.Errorf("State()[%q] = %v; want non-nil with Local=false", full, ent)
 		}
 	}
+}
+
+type bindingSpyStepDef struct {
+	fakeStepDef
+	phony            bool
+	events           *[]string
+	bindingsReleased bool
+	handleFn         func(context.Context, *execute.Cmd) error
+	ensureRuleFn     func(context.Context)
+}
+
+func (s *bindingSpyStepDef) IsPhony() bool { return s.phony }
+
+func (s *bindingSpyStepDef) EnsureRule(ctx context.Context) {
+	if s.ensureRuleFn != nil {
+		s.ensureRuleFn(ctx)
+	}
+}
+
+func (s *bindingSpyStepDef) Binding(name string) string {
+	if s.bindingsReleased {
+		return ""
+	}
+	return s.fakeStepDef.Binding(name)
+}
+
+func (s *bindingSpyStepDef) HoldCommand() {}
+
+func (s *bindingSpyStepDef) ReleaseCommand() {
+	*s.events = append(*s.events, "ReleaseCommand")
+}
+
+func (s *bindingSpyStepDef) ReleaseBindings() {
+	s.bindingsReleased = true
+	*s.events = append(*s.events, "ReleaseBindings")
+}
+
+func (s *bindingSpyStepDef) Handle(ctx context.Context, cmd *execute.Cmd) error {
+	if s.handleFn != nil {
+		return s.handleFn(ctx, cmd)
+	}
+	return nil
+}
+
+type recordingStatusReporter struct {
+	noopStatusReporter
+	events           *[]string
+	finishedBinding  string
+	finishedCommand  string
+	finishedBindingK string
+}
+
+func (r *recordingStatusReporter) BuildActionFinished(step *Step) {
+	*r.events = append(*r.events, "BuildActionFinished")
+	r.finishedCommand = step.Command()
+	if r.finishedBindingK != "" {
+		r.finishedBinding = step.Binding(r.finishedBindingK)
+	}
+}
+
+func TestRunStep_ReleaseBindings(t *testing.T) {
+	t.Run("normal_completion_order", func(t *testing.T) {
+		ctx := t.Context()
+		fakere := &reapitest.Fake{}
+		env := newRacingTestEnv(t, fakere)
+
+		content := []byte("built")
+		outRel := "out/siso/out.txt"
+		data := blob.FromBytes(digest.SHA256, outRel, content)
+		if _, err := fakere.Put(ctx, content); err != nil {
+			t.Fatal(err)
+		}
+		cache, err := NewCache(ctx, CacheOptions{
+			Store:      env.cachestore,
+			EnableRead: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var events []string
+		reporter := &recordingStatusReporter{
+			events:           &events,
+			finishedBindingK: "custom",
+		}
+		b := env.newBuilder(t, func(opts *Options) {
+			opts.Cache = cache
+			opts.RECacheEnableRead = true
+		})
+		b.statusReporter = reporter
+		b.plan = &plan{closed: true}
+		b.stats = newStats(1)
+
+		def := &bindingSpyStepDef{
+			actionName: "gen",
+			command:    "touch out.txt",
+			outputs:    []path.Path{path.Path(outRel)},
+			pure:       true,
+			platform:   map[string]string{"container-image": "docker://ubuntu"},
+			bindings:   map[string]string{"custom": "val"},
+			events:     &events,
+		}
+		manifest := b.newStepManifest(ctx, def)
+		seedCmd := newCmd(ctx, b, def, manifest)
+		ds := blob.NewStore()
+		actionDigest, err := seedCmd.Digest(ctx, ds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.reclient.UploadAll(ctx, ds); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.cachestore.SetActionResult(ctx, actionDigest, &rpb.ActionResult{
+			OutputFiles: []*rpb.OutputFile{{Path: "out.txt", Digest: data.Digest().Proto()}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.cachestore.SetContent(ctx, data.Digest(), "out.txt", content); err != nil {
+			t.Fatal(err)
+		}
+
+		step := &Step{state: &stepState{}, def: def}
+		if err := b.runStep(ctx, step); err != nil {
+			t.Fatalf("runStep=%v; want nil", err)
+		}
+		if !step.metrics.Cached || step.metrics.Fallback {
+			t.Fatalf("Cached=%t Fallback=%t; want true, false", step.metrics.Cached, step.metrics.Fallback)
+		}
+		wantEvents := []string{"BuildActionFinished", "ReleaseCommand", "ReleaseBindings"}
+		if diff := cmp.Diff(wantEvents, events); diff != "" {
+			t.Errorf("event order mismatch (-want +got):\n%s", diff)
+		}
+		if reporter.finishedBinding != "val" {
+			t.Errorf("Binding during BuildActionFinished = %q; want %q", reporter.finishedBinding, "val")
+		}
+		if reporter.finishedCommand != "touch out.txt" {
+			t.Errorf("Command during BuildActionFinished = %q; want %q", reporter.finishedCommand, "touch out.txt")
+		}
+	})
+
+	t.Run("handler_completion", func(t *testing.T) {
+		ctx := t.Context()
+		env := newRacingTestEnv(t, &reapitest.Fake{})
+		b := env.newBuilder(t, nil)
+		b.plan = &plan{closed: true}
+		b.stats = newStats(1)
+
+		var events []string
+		def := &bindingSpyStepDef{
+			actionName: "gen",
+			command:    "touch out/siso/gen.txt",
+			outputs:    []path.Path{"out/siso/gen.txt"},
+			events:     &events,
+			handleFn: func(_ context.Context, cmd *execute.Cmd) error {
+				cmd.SetActionResult(&rpb.ActionResult{}, false)
+				return nil
+			},
+		}
+		step := &Step{state: &stepState{}, def: def}
+		if err := b.runStep(ctx, step); err != nil {
+			t.Fatalf("runStep=%v; want nil", err)
+		}
+		wantEvents := []string{"ReleaseCommand", "ReleaseBindings"}
+		if diff := cmp.Diff(wantEvents, events); diff != "" {
+			t.Errorf("event order mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("skipped", func(t *testing.T) {
+		ctx := t.Context()
+		env := newRacingTestEnv(t, &reapitest.Fake{})
+		b := env.newBuilder(t, nil)
+		b.plan = &plan{closed: true}
+		b.stats = newStats(1)
+
+		var events []string
+		def := &bindingSpyStepDef{
+			actionName: "phony",
+			outputs:    []path.Path{"out/siso/phony"},
+			phony:      true,
+			events:     &events,
+		}
+		step := &Step{state: &stepState{}, def: def}
+		if err := b.runStep(ctx, step); err != nil {
+			t.Fatalf("runStep=%v; want nil", err)
+		}
+		if !step.metrics.skip {
+			t.Fatalf("step.metrics.skip = false; want true")
+		}
+		if def.bindingsReleased {
+			t.Errorf("ReleaseBindings called for skipped step")
+		}
+	})
+
+	t.Run("error", func(t *testing.T) {
+		ctx := t.Context()
+		env := newRacingTestEnv(t, &reapitest.Fake{})
+		b := env.newBuilder(t, nil)
+		b.plan = &plan{closed: true}
+		b.stats = newStats(1)
+
+		var events []string
+		def := &bindingSpyStepDef{
+			actionName: "gen",
+			command:    "touch out/siso/gen.txt",
+			outputs:    []path.Path{"out/siso/gen.txt"},
+			events:     &events,
+			handleFn: func(context.Context, *execute.Cmd) error {
+				return errors.New("boom")
+			},
+		}
+		step := &Step{state: &stepState{}, def: def}
+		if err := b.runStep(ctx, step); err == nil {
+			t.Fatalf("runStep=nil; want error")
+		}
+		if def.bindingsReleased {
+			t.Errorf("ReleaseBindings called for failed step")
+		}
+	})
+
+	t.Run("rebuild_manifest", func(t *testing.T) {
+		ctx := t.Context()
+		env := newRacingTestEnv(t, &reapitest.Fake{})
+		b := env.newBuilder(t, func(opts *Options) {
+			opts.RebuildManifest = "build.ninja"
+		})
+		b.plan = &plan{closed: true}
+		b.stats = newStats(1)
+
+		var events []string
+		def := &bindingSpyStepDef{
+			actionName: "gen",
+			command:    "touch out/siso/gen.txt",
+			outputs:    []path.Path{"out/siso/gen.txt"},
+			events:     &events,
+			handleFn: func(_ context.Context, cmd *execute.Cmd) error {
+				cmd.SetActionResult(&rpb.ActionResult{}, false)
+				return nil
+			},
+		}
+		step := &Step{state: &stepState{}, def: def}
+		if err := b.runStep(ctx, step); err != nil {
+			t.Fatalf("runStep=%v; want nil", err)
+		}
+		if def.bindingsReleased {
+			t.Errorf("ReleaseBindings called during RebuildManifest")
+		}
+	})
+
+	t.Run("panic_before_ensure_rule", func(t *testing.T) {
+		ctx := t.Context()
+		env := newRacingTestEnv(t, &reapitest.Fake{})
+		b := env.newBuilder(t, nil)
+		b.plan = &plan{closed: true}
+		b.stats = newStats(1)
+
+		var events []string
+		def := &bindingSpyStepDef{
+			actionName: "gen",
+			command:    "touch out/siso/gen.txt",
+			outputs:    []path.Path{"out/siso/gen.txt"},
+			events:     &events,
+			ensureRuleFn: func(context.Context) {
+				panic("simulated panic before EnsureRule completes")
+			},
+		}
+		step := &Step{state: &stepState{}, def: def}
+		var panicked any
+		func() {
+			defer func() { panicked = recover() }()
+			_ = b.runStep(ctx, step)
+		}()
+		if panicked == nil {
+			t.Fatalf("runStep did not panic")
+		}
+		if def.bindingsReleased {
+			t.Errorf("ReleaseBindings called during panic unwinding")
+		}
+	})
 }

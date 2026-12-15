@@ -64,6 +64,11 @@ type Graph struct {
 type globals struct {
 	nstate *ninjautil.State
 
+	// bindingsReleased reports whether edge bindings were dropped for
+	// this build, so Reset must reload the manifest instead of reusing
+	// the in-memory ninja state.
+	bindingsReleased atomic.Bool
+
 	path    *build.Path
 	hashFS  *hashfs.HashFS
 	depsLog *DepsLog
@@ -567,6 +572,9 @@ func (g *Graph) Reload(ctx context.Context) error {
 
 // Reset resets graph status and hashfs.
 func (g *Graph) Reset(ctx context.Context) error {
+	if g.globals.bindingsReleased.Load() {
+		return g.Reload(ctx)
+	}
 	// need to refresh hashfs to clear dirty state.
 	err := g.globals.hashFS.Refresh(ctx)
 	if err != nil {
@@ -577,6 +585,7 @@ func (g *Graph) Reset(ctx context.Context) error {
 
 func (g *Graph) reset(ctx context.Context) error {
 	g.visited = make(map[*ninjautil.Edge]*build.Edge)
+	g.globals.bindingsReleased.Store(false)
 	g.globals.depsLog.Reset()
 	g.globals.targetPaths = make([]path.Path, g.globals.nstate.NumNodes())
 	g.globals.depsPaths = make([]atomic.Pointer[depsPath], g.globals.depsLog.NumPaths())
@@ -927,6 +936,17 @@ func (g *Graph) Edge(ctx context.Context, target build.Target, next build.StepDe
 func (g *Graph) ReleaseEdges() {
 	for e := range g.visited {
 		g.visited[e] = nil
+	}
+}
+
+// ReleaseUnscheduledEdgeBindings drops per-build variable bindings on every
+// ninja edge that was not visited during scheduling.
+func (g *Graph) ReleaseUnscheduledEdgeBindings() {
+	g.globals.bindingsReleased.Store(true)
+	for _, e := range g.globals.nstate.Edges() {
+		if _, ok := g.visited[e]; !ok {
+			e.ReleaseBindings()
+		}
 	}
 }
 

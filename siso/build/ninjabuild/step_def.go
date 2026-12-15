@@ -92,6 +92,18 @@ func (s *StepDef) ReleaseCommand() {
 	s.command.Store(nil)
 }
 
+// ReleaseBindings drops the underlying ninja edge's per-build bindings once
+// the step has completed and its rule metadata has been cached on edgeRule.
+func (s *StepDef) ReleaseBindings() {
+	if s.edge == nil || s.edge.IsPhony() {
+		return
+	}
+	if s.globals != nil {
+		s.globals.bindingsReleased.Store(true)
+	}
+	s.edge.ReleaseBindings()
+}
+
 // cmdline returns the command binding of the step.
 func (s *StepDef) cmdline() string {
 	c := s.command.Load()
@@ -153,9 +165,12 @@ type edgeRule struct {
 
 	mu          sync.Mutex
 	ruleChecked bool
-	// replace, accumulate are valid once ruleChecked.
-	// these are StepConfig's Replace and Accumulate respectively.
+	// replace, accumulate, solibs are valid once ruleChecked.
+	// replace and accumulate are StepConfig's Replace and Accumulate;
+	// solibs caches edge.Binding("solibs") so downstream steps do not read
+	// edge bindings after the upstream step releases them.
 	replace, accumulate bool
+	solibs              string
 }
 
 // ensure ensures edgeRule checks pure/replace/accumulate of siso rule for the edge.
@@ -168,7 +183,8 @@ func (er *edgeRule) ensure(ctx context.Context, globals *globals) (gotRule bool,
 	}
 	er.ruleChecked = true
 	rule, pure = globals.stepConfig.Lookup(ctx, globals.path, er.edge)
-	if !pure && er.edge.Binding("solibs") == "" {
+	solibs := er.edge.Binding("solibs")
+	if !pure && solibs == "" {
 		// remove edgeRule for all outputs of the edge from edgeRules
 		// for non-pure and no solibs step.
 		for _, output := range er.edge.Outputs() {
@@ -178,6 +194,7 @@ func (er *edgeRule) ensure(ctx context.Context, globals *globals) (gotRule bool,
 	}
 	er.replace = rule.Replace
 	er.accumulate = rule.Accumulate
+	er.solibs = solibs
 	return true, rule, true
 }
 
@@ -497,8 +514,11 @@ func (s *StepDef) Rspfile(ctx context.Context) path.Path {
 }
 
 func edgeSolibs(edge *ninjautil.Edge) iter.Seq[string] {
+	return splitSolibs(edge.Binding("solibs"))
+}
+
+func splitSolibs(solibsStr string) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		solibsStr := edge.Binding("solibs")
 		if solibsStr == "" {
 			return
 		}
@@ -1412,7 +1432,7 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 		er.ensure(ctx, globals)
 		if s.rule.Debug {
 			solibs := 0
-			for range edgeSolibs(er.edge) {
+			for range splitSolibs(er.solibs) {
 				solibs += 1
 			}
 			clog.Infof(ctx, "check edgeRule for %s inputs=%d solibs=%d replace=%t accumulate=%t", inputs[i], len(er.edge.Inputs()), solibs, er.replace, er.accumulate)
@@ -1440,7 +1460,7 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 		}
 		newInputs = append(newInputs, inputs[i])
 		var solibsIns []path.Path
-		for in := range edgeSolibs(er.edge) {
+		for in := range splitSolibs(er.solibs) {
 			p := path.New(globals.path.MaybeFromRelative(ctx, in))
 			if seen[p] {
 				continue

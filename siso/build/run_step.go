@@ -56,6 +56,20 @@ func (e StepError) Unwrap() error {
 // can control the flows with the experiment ids, defined in experiments.go.
 func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 	step.startTime = time.Now()
+	completed := false
+	if b.rebuildManifest == "" {
+		if r, ok := step.def.(bindingReleaser); ok {
+			// Register before ReleaseCommand and the logging defer below so
+			// bindings stay available until all post-step logging finishes.
+			// Gate on completed so panic unwinding (where retErr stays nil)
+			// does not release bindings before EnsureRule completes.
+			defer func() {
+				if completed && retErr == nil && !step.metrics.skip {
+					r.ReleaseBindings()
+				}
+			}()
+		}
+	}
 	if h, ok := step.def.(commandHolder); ok {
 		// release after the deferred func below, which logs the command.
 		h.HoldCommand()
@@ -169,6 +183,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 		}
 		ui.Default.Printf("%s\n", step.def.Binding("command"))
 		b.plan.completeStep(ctx, step)
+		completed = true
 		return nil
 	}
 
@@ -206,6 +221,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 				b.hashFS.UpdateBuildLabelMask(ctx, b.path.AbsBase(), b.buildLabel, step.outputPaths)
 			}
 			b.plan.completeStep(ctx, step)
+			completed = true
 			return nil
 		}
 		b.hashFS.ForgetOutputs(ctx, step.cmd.WorkspaceRoot, step.cmd.AllOutputs())
@@ -308,6 +324,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 	b.teardownRSP(ctx, step)
 
 	b.plan.completeStep(ctx, step)
+	completed = true
 	return nil
 }
 

@@ -772,12 +772,13 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		clog.Infof(ctx, "loaded %d output weights (%d matched graph targets), %d action rules (default=%d, fast_local_max_weight=%d) from %q in %s", len(sw.outputs), matchedWeights, len(sw.rules), sw.defaultWeight, b.fastLocalMaxWeight, b.weightsFile, time.Since(weightsStart))
 	}
 	schedOpts := schedulerOption{
-		NumTargets:    b.graph.NumTargets(),
-		Path:          b.path,
-		HashFS:        b.hashFS,
-		Prepare:       b.prepare,
-		StepWeight:    stepWeightFn,
-		LocallyNeeded: b.locallyNeeded,
+		NumTargets:                 b.graph.NumTargets(),
+		Path:                       b.path,
+		HashFS:                     b.hashFS,
+		Prepare:                    b.prepare,
+		StepWeight:                 stepWeightFn,
+		LocallyNeeded:              b.locallyNeeded,
+		ReleaseUnscheduledBindings: b.rebuildManifest == "",
 	}
 	sched := newScheduler(ctx, schedOpts)
 	err = schedule(ctx, sched, b.graph, args...)

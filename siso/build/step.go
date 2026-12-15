@@ -167,6 +167,12 @@ type commandHolder interface {
 	ReleaseCommand()
 }
 
+// bindingReleaser is implemented by a StepDef that can drop per-edge
+// manifest bindings once its step has run to completion.
+type bindingReleaser interface {
+	ReleaseBindings()
+}
+
 // Edge contains StepDef and the dependency targets of the edge.
 type Edge struct {
 	StepDef     StepDef

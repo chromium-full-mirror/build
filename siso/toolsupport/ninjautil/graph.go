@@ -239,6 +239,13 @@ func (e *Edge) Binding(name string) string {
 	return env.Lookup(name)
 }
 
+// ReleaseBindings drops the edge's per-build variable bindings so their
+// backing arena blocks can be collected once the edge will no longer be
+// queried for bindings.
+func (e *Edge) ReleaseBindings() {
+	e.env = buildScope{}
+}
+
 // UnescapedBinding returns binding value without shell escape.
 func (e *Edge) UnescapedBinding(name string) string {
 	env := edgeEnv{edge: e, shellEscape: false}

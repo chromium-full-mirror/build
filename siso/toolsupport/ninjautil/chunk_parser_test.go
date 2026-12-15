@@ -319,7 +319,7 @@ func TestCompactBuildStatements_BufferIndependent(t *testing.T) {
 // land contiguously after the first call's bytes.
 func TestCompactBuildStatements_ArenaReuse(t *testing.T) {
 	ch := &chunk{
-		freezeBytesArena: bumpArena[byte]{initialBlock: byteArenaInitialBlock, maxBlock: byteArenaMaxBlock},
+		buildBytesArena:  bumpArena[byte]{initialBlock: byteArenaInitialBlock, maxBlock: buildByteArenaMaxBlock},
 		freezeStmtsArena: bumpArena[buildStmt]{initialBlock: statementArenaInitialBlock, maxBlock: statementArenaMaxBlock},
 	}
 	stmt := []statement{{t: statementBuildVar, s: 0, v: 0, e: 4}}
@@ -332,8 +332,8 @@ func TestCompactBuildStatements_ArenaReuse(t *testing.T) {
 		t.Fatalf("compactBuildStatements(2): %v", err)
 	}
 
-	if got := len(ch.freezeBytesArena.blocks); got != 1 {
-		t.Errorf("freezeBytesArena blocks = %d; want 1 (arena should reuse)", got)
+	if got := len(ch.buildBytesArena.blocks); got != 1 {
+		t.Errorf("buildBytesArena blocks = %d; want 1 (arena should reuse)", got)
 	}
 	if string(out1) != "aaaa" || string(out2) != "bbbb" {
 		t.Errorf("outputs corrupted: out1=%q out2=%q", out1, out2)
