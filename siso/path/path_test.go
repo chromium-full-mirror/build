@@ -6,8 +6,11 @@ package path
 
 import (
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 )
 
 func TestNew(t *testing.T) {
@@ -464,6 +467,7 @@ func BenchmarkJoinRootMiss(b *testing.B) {
 			b.StopTimer()
 			for s := range joinShards {
 				joinShards[s].mu.Lock()
+				clear(joinShards[s].primary)
 				clear(joinShards[s].m)
 				joinShards[s].mu.Unlock()
 			}
@@ -475,20 +479,47 @@ func BenchmarkJoinRootMiss(b *testing.B) {
 }
 
 func TestJoinRootCacheConcurrent(t *testing.T) {
-	const root = "/home/user/chromium/src"
-	rels := make([]Path, 2048)
+	for i := range joinShards {
+		joinShards[i].mu.Lock()
+		joinShards[i].primaryRoot = ""
+		joinShards[i].primary = nil
+		joinShards[i].m = nil
+		joinShards[i].roots = nil
+		joinShards[i].mu.Unlock()
+	}
+	roots := []string{
+		"/home/user/chromium/src",
+		"/home/user/chromium/src/",
+		"/home/user/other/ws",
+		"/home/user/third/ws",
+	}
+	type relCase struct {
+		rel   Path
+		clean string
+	}
+	rels := make([]relCase, 512)
 	for i := range rels {
-		rels[i] = Path(fmt.Sprintf("out/Default/obj/pkg%d/file%d.o", i/32, i))
+		if i%4 == 0 {
+			rels[i] = relCase{
+				rel:   Path(fmt.Sprintf("out/Default/./obj/pkg%d/file%d.o", i/32, i)),
+				clean: fmt.Sprintf("out/Default/obj/pkg%d/file%d.o", i/32, i),
+			}
+		} else {
+			c := fmt.Sprintf("out/Default/obj/pkg%d/file%d.o", i/32, i)
+			rels[i] = relCase{rel: Path(c), clean: c}
+		}
 	}
 	var wg sync.WaitGroup
-	for range 16 {
+	for g := range 16 {
+		root := roots[g%len(roots)]
+		wantPrefix := strings.TrimRight(root, "/") + "/"
 		wg.Go(func() {
 			for range 4 {
-				for _, rel := range rels {
-					p := JoinRoot(root, rel)
-					want := Path(root + "/" + string(rel))
+				for _, tc := range rels {
+					p := JoinRoot(root, tc.rel)
+					want := Path(wantPrefix + tc.clean)
 					if p != want {
-						t.Errorf("JoinRoot(%q, %q) = %q, want %q", root, rel, p, want)
+						t.Errorf("JoinRoot(%q, %q) = %q, want %q", root, tc.rel, p, want)
 						return
 					}
 				}
@@ -529,6 +560,111 @@ func TestSymlinkStaysBelow(t *testing.T) {
 	} {
 		if got := SymlinkStaysBelow(tc.depth, tc.target); got != tc.want {
 			t.Errorf("SymlinkStaysBelow(%d, %q)=%t; want %t", tc.depth, tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestJoinDot(t *testing.T) {
+	backslashFooWant := Path(`\foo`)
+	backslashUNCWant := Path(`\\server\share`)
+	if runtime.GOOS == "windows" {
+		backslashFooWant = "foo"
+		backslashUNCWant = "server/share"
+	}
+	for _, tc := range []struct {
+		elem string
+		want Path
+	}{
+		{"", "."},
+		{".", "."},
+		{"..", ".."},
+		{"out/a/b.o", "out/a/b.o"},
+		{"out/./b.o", "out/b.o"},
+		{"/foo", "foo"},
+		{"//server/share", "server/share"},
+		{`\foo`, backslashFooWant},
+		{`\\server\share`, backslashUNCWant},
+	} {
+		if got := Path(".").Join(tc.elem); got != tc.want {
+			t.Errorf(`Path(".").Join(%q) = %q, want %q`, tc.elem, got, tc.want)
+		}
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = Path(".").Join("out/soong/a/b.o") }); n != 0 {
+		t.Errorf(`Path(".").Join(clean): %v allocs, want 0`, n)
+	}
+}
+
+func TestJoinRootCacheKey(t *testing.T) {
+	// Reset shards so root1 exercises the primary single-root map and
+	// root2 exercises the fallback map[joinKey]Path.
+	for i := range joinShards {
+		joinShards[i].mu.Lock()
+		joinShards[i].primaryRoot = ""
+		joinShards[i].primary = nil
+		joinShards[i].m = nil
+		joinShards[i].roots = nil
+		joinShards[i].mu.Unlock()
+	}
+	buf := "xxx out/a/b.o out/./c.o"
+	for i, root := range []string{"/home/user/joinrootkey1", "/home/user/joinrootkey2"} {
+		for _, tc := range []struct {
+			rel        Path
+			want       Path
+			sharesPath bool
+		}{
+			{Path(buf[4:13]), Path(root + "/out/a/b.o"), true},
+			{Path(buf[14:]), Path(root + "/out/c.o"), false},
+		} {
+			p := JoinRoot(root, tc.rel)
+			if p != tc.want {
+				t.Errorf("JoinRoot(%q, %q) = %q, want %q", root, tc.rel, p, tc.want)
+			}
+			// Second call must hit the cache and return the same value.
+			if p2 := JoinRoot(root, tc.rel); p2 != p {
+				t.Errorf("JoinRoot(%q, %q) second call = %q, want %q", root, tc.rel, p2, p)
+			}
+			s := joinShardFor(string(tc.rel))
+			s.mu.RLock()
+			var gotKey string
+			var found bool
+			if i == 0 {
+				if s.primaryRoot != root {
+					t.Errorf("JoinRoot(%q, %q): primaryRoot = %q, want %q", root, tc.rel, s.primaryRoot, root)
+				}
+				if s.m != nil {
+					t.Errorf("JoinRoot(%q, %q): fallback map allocated for primary root", root, tc.rel)
+				}
+				for k := range s.primary {
+					if k == string(tc.rel) {
+						gotKey = k
+						found = true
+					}
+				}
+			} else {
+				if s.primaryRoot == root {
+					t.Errorf("JoinRoot(%q, %q): secondary root unexpectedly became primaryRoot", root, tc.rel)
+				}
+				for k := range s.m {
+					if k.root == root && k.rel == string(tc.rel) {
+						gotKey = k.rel
+						found = true
+					}
+				}
+			}
+			s.mu.RUnlock()
+			if !found {
+				t.Fatalf("no cache entry for (%q, %q)", root, tc.rel)
+			}
+			keyData := unsafe.StringData(gotKey)
+			pStart := unsafe.StringData(string(p))
+			inPath := uintptr(unsafe.Pointer(keyData)) >= uintptr(unsafe.Pointer(pStart)) &&
+				uintptr(unsafe.Pointer(keyData)) < uintptr(unsafe.Pointer(pStart))+uintptr(len(p))
+			if inPath != tc.sharesPath {
+				t.Errorf("JoinRoot(%q, %q): key rel in joined path = %t, want %t", root, tc.rel, inPath, tc.sharesPath)
+			}
+			if keyData == unsafe.StringData(string(tc.rel)) {
+				t.Errorf("JoinRoot(%q, %q): key rel shares caller buffer", root, tc.rel)
+			}
 		}
 	}
 }

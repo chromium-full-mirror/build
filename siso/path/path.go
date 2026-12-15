@@ -39,11 +39,14 @@ type joinKey struct {
 
 // joinShard is one shard of the JoinRoot cache: an RWMutex-protected
 // plain map. Sharded maps keep warm reads contention-free without
-// sync.Map's atomic overhead.
+// sync.Map's atomic overhead. The first root seen gets a dedicated
+// map[string]Path so single-root builds avoid storing root per entry.
 type joinShard struct {
-	mu sync.RWMutex
-	m  map[joinKey]Path
-	// roots interns root key strings: one build uses one workspace root.
+	mu          sync.RWMutex
+	primaryRoot string
+	primary     map[string]Path
+	m           map[joinKey]Path
+	// roots interns non-primary root key strings.
 	roots map[string]string
 }
 
@@ -126,6 +129,9 @@ func (p Path) Join(elem string) Path {
 	}
 	if elem == "" {
 		return p
+	}
+	if p == "." && elem[0] != '/' && (runtime.GOOS != "windows" || elem[0] != '\\') {
+		return New(elem)
 	}
 	if p == "/" {
 		// Do not fabricate a leading "//": it reads as a UNC root.
@@ -377,10 +383,15 @@ func JoinRoot(root string, rel Path) Path {
 	if rel == "." {
 		return New(root)
 	}
-	k := joinKey{root, string(rel)}
-	s := joinShardFor(k.rel)
+	relStr := string(rel)
+	s := joinShardFor(relStr)
 	s.mu.RLock()
-	if p, ok := s.m[k]; ok {
+	if root == s.primaryRoot {
+		if p, ok := s.primary[relStr]; ok {
+			s.mu.RUnlock()
+			return p
+		}
+	} else if p, ok := s.m[joinKey{root, relStr}]; ok {
 		s.mu.RUnlock()
 		return p
 	}
@@ -390,15 +401,29 @@ func JoinRoot(root string, rel Path) Path {
 		r := root
 		var str string
 		if r[len(r)-1] == '/' {
-			str = r + string(rel)
+			str = r + relStr
 		} else {
-			str = r + "/" + string(rel)
+			str = r + "/" + relStr
 		}
 		p = cleanSlashPath(str)
 	} else {
-		p = New(filepath.Join(root, string(rel)))
+		p = New(filepath.Join(root, relStr))
 	}
 	s.mu.Lock()
+	if s.primaryRoot == "" {
+		s.primaryRoot = strings.Clone(root)
+		s.primary = make(map[string]Path)
+	}
+	if root == s.primaryRoot {
+		if existing, ok := s.primary[relStr]; ok {
+			s.mu.Unlock()
+			return existing
+		}
+		s.primary[sliceOrCloneRel(p, relStr)] = p
+		s.mu.Unlock()
+		return p
+	}
+	k := joinKey{root, relStr}
 	if existing, ok := s.m[k]; ok {
 		s.mu.Unlock()
 		return existing
@@ -411,14 +436,24 @@ func JoinRoot(root string, rel Path) Path {
 	// Clone the key strings so a cache entry never pins a larger buffer
 	// they may be sliced from; root repeats across entries, so intern it
 	// per shard instead of cloning each time.
-	iroot, ok := s.roots[k.root]
+	iroot, ok := s.roots[root]
 	if !ok {
-		iroot = strings.Clone(k.root)
+		iroot = strings.Clone(root)
 		s.roots[iroot] = iroot
 	}
-	s.m[joinKey{iroot, strings.Clone(k.rel)}] = p
+	s.m[joinKey{iroot, sliceOrCloneRel(p, relStr)}] = p
 	s.mu.Unlock()
 	return p
+}
+
+// sliceOrCloneRel returns rel without pinning the caller's backing buffer.
+// When rel is the tail of p (already retained as the cache value), slice it
+// from p instead of allocating a copy.
+func sliceOrCloneRel(p Path, rel string) string {
+	if strings.HasSuffix(string(p), rel) {
+		return string(p[len(p)-len(rel):])
+	}
+	return strings.Clone(rel)
 }
 
 // Strings converts a slice of Paths to a slice of strings.
