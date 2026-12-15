@@ -294,7 +294,7 @@ func dirTreePropertySeed(ctx context.Context, seed int64) (hits, fallbacks, comp
 		}
 	}
 
-	dtc := NewDirTreeState("out")
+	dtc := NewDirTreeState("out", false)
 	workDirs := []path.Path{".", "", "out/Default", "abuild/Default", "zbuild/Default", "src/wd", "pre/tc"}
 	modes := []DirTreeMode{DirTreeAction, DirTreeKey}
 	for step := range 4 {

@@ -71,7 +71,7 @@ func newP2HFS(ctx context.Context, t *testing.T) *hashfs.HashFS {
 
 func newP2State(t *testing.T, excludeDir path.Path, enable, verifyAll bool, nodes ...*merkletree.DirNode) *execute.DirTreeState {
 	t.Helper()
-	s := execute.NewDirTreeState(excludeDir)
+	s := execute.NewDirTreeState(excludeDir, false)
 	if !enable {
 		return s
 	}
@@ -227,9 +227,6 @@ func TestMatchInputRootPhase2_BuilderWiring(t *testing.T) {
 	rc := reapitest.New(ctx, t, &reapitest.Fake{})
 	cache, err := NewCache(ctx, CacheOptions{Store: &dirTreeLookupStore{}, EnableRead: true})
 	p2Must(t, err)
-	saved := disableDirTree
-	disableDirTree = false
-	t.Cleanup(func() { disableDirTree = saved })
 	for _, env := range []string{"SISO_DISABLE_DIRTREE", "SISO_DISABLE_INPUT_GROUPS", "SISO_DISABLE_ACTION_INPUT_GROUPS"} {
 		t.Setenv(env, "")
 	}
@@ -245,6 +242,7 @@ func TestMatchInputRootPhase2_BuilderWiring(t *testing.T) {
 		{"verify_phase2", "", "verify-dirtree-phase2", "out/Default", "", true, cache, true, false, true, true, "out/Default"},
 		{"disable_beats_verify", "", "disable-dirtree-phase2,verify-dirtree-phase2", "out/Default", "", true, cache, true, false, false, false, "out/Default"},
 		{"disable_dirtree", "1", "", "out/Default", "", true, cache, true, true, false, false, ""},
+		{"disable_dirtree_experiment", "", "disable-dirtree", "out/Default", "", true, cache, true, true, false, false, ""},
 		{"tpc_disabled", "", "", "out/Default", "", false, cache, true, false, false, false, "out/Default"},
 		{"cache_nil", "", "", "out/Default", "", true, nil, true, false, false, false, "out/Default"},
 		{"cache_read_disabled", "", "", "out/Default", "", true, cache, false, false, false, false, "out/Default"},
@@ -358,13 +356,9 @@ func TestMatchInputRootPhase2_SkipAndVerify(t *testing.T) {
 		})
 	}
 
-	t.Run("disable_dirtree_bypasses", func(t *testing.T) {
-		prev := disableDirTree
-		disableDirTree = true
-		t.Cleanup(func() { disableDirTree = prev })
-		dtc := newP2State(t, "out", true, false, phonyNode)
-		if got, err := newP2RT(dir, refHFS, rc, dtc).matchInputRootCount(ctx, rootD); err != nil || got != wantCount || dtc.DirIndex().Stats().Walks != 0 {
-			t.Fatalf("count=(%d, %v) stats=%+v", got, err, dtc.DirIndex().Stats())
+	t.Run("nil_dirtree_state_bypasses", func(t *testing.T) {
+		if got, err := newP2RT(dir, refHFS, rc, nil).matchInputRootCount(ctx, rootD); err != nil || got != wantCount {
+			t.Fatalf("count=(%d, %v); want (%d, nil)", got, err, wantCount)
 		}
 	})
 

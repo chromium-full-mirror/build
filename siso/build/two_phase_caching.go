@@ -173,7 +173,7 @@ func (rt reapiTwoPhaseCaching) ComputeLookupKey(ctx context.Context, step *Step)
 		if rt.b != nil {
 			dtc = rt.b.dirTrees
 		}
-		if dd, ok := step.def.(dirTreesStepDef); ok && dtc != nil && !disableDirTree && !dtc.Broken() {
+		if dd, ok := step.def.(dirTreesStepDef); ok && dtc != nil && !dtc.Broken() {
 			own, trees := dd.ExpandedTriggerDirTrees(ctx, dtc)
 			if err := ctx.Err(); err != nil {
 				return "", err
@@ -505,7 +505,7 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 	defer span.Close(nil)
 
 	var dirIdx *execute.DirTreeIndex
-	if !collectInputs && !disableDirTree && rt.b.dirTrees != nil && !rt.b.dirTrees.Broken() {
+	if !collectInputs && rt.b.dirTrees != nil && !rt.b.dirTrees.Broken() {
 		dirIdx = rt.b.dirTrees.DirIndex()
 	}
 	verify := dirIdx != nil && dirIdx.ShouldVerify(inputRootDigest)

@@ -28,6 +28,7 @@ var knownExperiments = map[string]string{
 	"allow-fallback-high":         "",
 	"allow-fallback-low":          "",
 	"cutoff-content":              "content-based early cutoff for remote outputs (set restat_content=false on a rule to opt out)",
+	"disable-dirtree":             "",
 	"disable-dirtree-phase2":      "",
 	"disable-ensure-output-dirs":  "",
 	"exit-observer":               "spawn out-of-process check-stuck observer before exit",
@@ -56,6 +57,7 @@ var knownExperiments = map[string]string{
 	"simulate-remote-cache-misses":        "",
 
 	"two-phase-caching":     "",
+	"verify-dirtree":        "",
 	"verify-dirtree-phase2": "",
 }
 

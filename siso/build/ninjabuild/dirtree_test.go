@@ -222,7 +222,7 @@ build obj/u1.o: cc ../../src/a.cc | umbrella_small
 build obj/u2.o: cc ../../src/b.cc | umbrella_small
 `
 	g, state, hfs, _ := setupDirTreeTestGraph(t, dir, manifest, nil)
-	dtc := execute.NewDirTreeState("out/Default")
+	dtc := execute.NewDirTreeState("out/Default", false)
 
 	s1 := newTestStepDef(t, g, state, "obj/s1.o")
 	if verifyStepDirTreeDigest(t, g, s1, dtc, dir, execute.DirTreeKey) {
@@ -315,7 +315,7 @@ build u.o: r ../../src/a.cc | tc with_out
 build v.o: r ../../src/a.cc | with_dirout
 `
 	g, state, hfs, _ := setupDirTreeTestGraph(t, dir, manifest, nil)
-	dtc := execute.NewDirTreeState("out/Default")
+	dtc := execute.NewDirTreeState("out/Default", false)
 
 	// 1. Generated file outside excludeDir stays in own.
 	st := newTestStepDef(t, g, state, "t.o")
@@ -336,7 +336,7 @@ build v.o: r ../../src/a.cc | with_dirout
 	// 3. Members of Ninja directory output outside excludeDir stay in own (and
 	// also when excludeDir is "").
 	for _, exDir := range []path.Path{"out/Default", ""} {
-		d := execute.NewDirTreeState(exDir)
+		d := execute.NewDirTreeState(exDir, false)
 		// Fresh graph per excludeDir so cached nodes match exDir.
 		g2, state2, hfs2, _ := setupDirTreeTestGraph(t, dir, manifest, nil)
 		sv := newTestStepDef(t, g2, state2, "v.o")
@@ -443,7 +443,7 @@ build obj/c.o: cc ../../src/a.cc | empty_exists wrap
 		Rules:     []*StepRule{{Name: "cc", ActionName: "^cc$"}},
 	}
 	g, state, _, _ := setupDirTreeTestGraph(t, dir, manifest, sc)
-	dtc := execute.NewDirTreeState("out/Default")
+	dtc := execute.NewDirTreeState("out/Default", false)
 	for _, out := range []string{"obj/a.o", "obj/b.o", "obj/c.o"} {
 		t.Run(out, func(t *testing.T) {
 			s := newTestStepDef(t, g, state, out)
@@ -484,7 +484,7 @@ build obj/a.o: cc ../../src/a.cc | tc
 	if err := os.RemoveAll(filepath.Join(dir, "tc/vdir")); err != nil {
 		t.Fatal(err)
 	}
-	dtc := execute.NewDirTreeState("out/Default")
+	dtc := execute.NewDirTreeState("out/Default", false)
 	s := newTestStepDef(t, g, state, "obj/a.o")
 	if _, trees := s.ExpandedDirTrees(ctx, dtc); len(trees) != 0 {
 		t.Fatalf("expected missing cached dir phony to be unusable, got %d trees", len(trees))
@@ -544,7 +544,7 @@ build out: r | grp ../../tc/./f0.h
 			g, state, _, _ := setupDirTreeTestGraph(t, dir, `rule r
   command = x
 `+tc.manifest, nil)
-			dtc := execute.NewDirTreeState("out/Default")
+			dtc := execute.NewDirTreeState("out/Default", false)
 			s := newTestStepDef(t, g, state, "out")
 			_, trees := s.ExpandedTriggerDirTrees(t.Context(), dtc)
 			for _, tr := range trees {
@@ -580,7 +580,7 @@ build out_dirs: r ../../src/a.cc | dirs
 	t.Run("bounded", func(t *testing.T) {
 		g, state, _, _ := setupDirTreeTestGraph(t, dir, manifest, nil)
 		g.globals.dirTreeEntries.Store(maxDirTreeOwnEntries - 1)
-		dtc := execute.NewDirTreeState("out/Default")
+		dtc := execute.NewDirTreeState("out/Default", false)
 		s := newTestStepDef(t, g, state, "out")
 		if _, trees := s.ExpandedTriggerDirTrees(ctx, dtc); len(trees) != 0 {
 			t.Errorf("trees=%v; want none when budget is full", trees)
@@ -592,7 +592,7 @@ build out_dirs: r ../../src/a.cc | dirs
 	})
 	t.Run("wrapper_only_bounded", func(t *testing.T) {
 		g, state, _, _ := setupDirTreeTestGraph(t, dir, manifest, nil)
-		dtc := execute.NewDirTreeState("out/Default")
+		dtc := execute.NewDirTreeState("out/Default", false)
 		// Warm grp first so wrap has ownCount == 0.
 		sGrp := newTestStepDef(t, g, state, "out")
 		if _, trees := sGrp.ExpandedTriggerDirTrees(ctx, dtc); len(trees) != 1 {
@@ -613,7 +613,7 @@ build out_dirs: r ../../src/a.cc | dirs
 	})
 	t.Run("rejected_no_budget", func(t *testing.T) {
 		g, state, _, _ := setupDirTreeTestGraph(t, dir, manifest, nil)
-		dtc := execute.NewDirTreeState("out/Default")
+		dtc := execute.NewDirTreeState("out/Default", false)
 		s := newTestStepDef(t, g, state, "out_dirs")
 		if _, trees := s.ExpandedTriggerDirTrees(ctx, dtc); len(trees) != 0 {
 			t.Errorf("trees=%v; want none for trailing-slash dir leaves", trees)
@@ -638,7 +638,7 @@ build o%d: r ../../src/a.cc | p%d
 		}
 		g, state, _, _ := setupDirTreeTestGraph(t, dir, mb.String(), nil)
 		g.globals.dirTreeEntries.Store(maxDirTreeOwnEntries - 2)
-		dtc := execute.NewDirTreeState("out/Default")
+		dtc := execute.NewDirTreeState("out/Default", false)
 		defs := make([]*StepDef, 16)
 		for i := range defs {
 			defs[i] = newTestStepDef(t, g, state, fmt.Sprintf("o%d", i))
@@ -665,7 +665,7 @@ build o%d: r ../../src/a.cc | p%d
 			e := g.globals.phonyMemoEntry(grpEdge)
 			e.dirTree.Store(nil)
 			g.globals.dirTreeEntries.Store(maxDirTreeOwnEntries - 2)
-			dtc := execute.NewDirTreeState("out/Default")
+			dtc := execute.NewDirTreeState("out/Default", false)
 			var wg sync.WaitGroup
 			start := make(chan struct{})
 			for range 16 {
@@ -704,7 +704,7 @@ build p0: phony ../../tc/a.h ../../tc/b.h ../../tc/c.h
 	}
 	fmt.Fprintf(&mb, "build obj/a.o: cc ../../src/a.cc | p%d\n", depth)
 	g, state, _, _ := setupDirTreeTestGraph(t, dir, mb.String(), nil)
-	dtc := execute.NewDirTreeState("out/Default")
+	dtc := execute.NewDirTreeState("out/Default", false)
 	s := newTestStepDef(t, g, state, "obj/a.o")
 	_, trees := s.ExpandedDirTrees(t.Context(), dtc)
 	if len(trees) != 1 {
@@ -725,7 +725,7 @@ func TestGetOrBuildPhonyDirTree_CycleDoesNotDeadlock(t *testing.T) {
 build p2: phony p1
 `
 	g, state, _, _ := setupDirTreeTestGraph(t, dir, manifest, nil)
-	dtc := execute.NewDirTreeState("out/Default")
+	dtc := execute.NewDirTreeState("out/Default", false)
 	p1Node, _ := state.LookupNodeByPath("p1")
 	p1Edge, _ := p1Node.InEdge()
 	dt := g.globals.getOrBuildPhonyDirTree(t.Context(), dtc, g.globals.phonyMemoEntry(p1Edge), nil)
@@ -772,7 +772,7 @@ build obj/col.o: cc ../../src/a.cc | colh tc
 		},
 	}
 	g, state, _, _ := setupDirTreeTestGraph(t, dir, manifest, sc)
-	dtc := execute.NewDirTreeState("out/Default")
+	dtc := execute.NewDirTreeState("out/Default", false)
 
 	for _, out := range []string{"obj/a.o", "obj/a2.o"} {
 		s := newTestStepDef(t, g, state, out)
@@ -841,7 +841,7 @@ build obj/b.o: cc ../../src/b.cc | wrap
 	}
 	g, state, _, _ := setupDirTreeTestGraph(t, dir, manifest, sc)
 	newTestStepDef(t, g, state, "gen/foo.stamp")
-	dtc := execute.NewDirTreeState("out/Default")
+	dtc := execute.NewDirTreeState("out/Default", false)
 
 	sa := newTestStepDef(t, g, state, "obj/a.o")
 	if !verifyStepDirTreeDigest(t, g, sa, dtc, dir, execute.DirTreeAction) || !verifyStepDirTreeDigest(t, g, sa, dtc, dir, execute.DirTreeKey) {
@@ -941,7 +941,7 @@ build obj/me4.o: cc ../../src/c.cc | WE4 P2
 		},
 	}
 	g, state, _, _ := setupDirTreeTestGraph(t, dir, manifest, sc)
-	dtc := execute.NewDirTreeState("out/Default")
+	dtc := execute.NewDirTreeState("out/Default", false)
 
 	// Identical wrappers (cc_dedup_1, cc_dedup_2, wrap_1, wrap_2) share child
 	// DirNodes with 0 additional direct source entries counted.
@@ -1006,7 +1006,7 @@ build obj/a.o: cc ../../src/a.cc | tc
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			g, state, _, _ := setupDirTreeTestGraph(t, dir, manifest, nil)
-			dtc := execute.NewDirTreeState("out/Default")
+			dtc := execute.NewDirTreeState("out/Default", false)
 			s := newTestStepDef(t, g, state, "obj/a.o")
 
 			tcNode, ok := state.LookupNodeByPath("tc")
@@ -1100,7 +1100,7 @@ build diamond: phony tc sys gen/g.h
 build obj/a.o: cc ../../src/a.cc | diamond tc
 `
 	g, state, _, _ := setupDirTreeTestGraph(t, dir, manifest, nil)
-	dtc := execute.NewDirTreeState("out/Default")
+	dtc := execute.NewDirTreeState("out/Default", false)
 	s := newTestStepDef(t, g, state, "obj/a.o")
 
 	ctx := t.Context()
@@ -1361,7 +1361,7 @@ build empty_miss: phony
 			return 0, 0, 0, fmt.Errorf("seed %d %s: %w", seed, target, err)
 		}
 	}
-	dtc := execute.NewDirTreeState(dtTestBuildDir)
+	dtc := execute.NewDirTreeState(dtTestBuildDir, false)
 
 	stepDefs := make([]*StepDef, numSteps)
 	for i := range numSteps {
@@ -1443,7 +1443,7 @@ build obj/w.o: abi ../../src/a.cpp | cc_dedup_1
 
 	g, state, _, _ := setupDirTreeTestGraph(b, dir, m.String(), &StepConfig{Rules: []*StepRule{{Name: "abi", ActionName: "^abi$"}}})
 	ctx := b.Context()
-	dtc := execute.NewDirTreeState(dtTestBuildDir)
+	dtc := execute.NewDirTreeState(dtTestBuildDir, false)
 	sAbi := newTestStepDef(b, g, state, "obj/a.sdump")
 	sWrap := newTestStepDef(b, g, state, "obj/w.o")
 	// Warm phonyDirTree caches (uses >= 2).
@@ -1554,7 +1554,7 @@ func BenchmarkDirOutputsCacheableLeaf(b *testing.B) {
 			})
 			b.Run("build_phony_tree", func(b *testing.B) {
 				ctx := b.Context()
-				dtc := execute.NewDirTreeState(dtTestBuildDir)
+				dtc := execute.NewDirTreeState(dtTestBuildDir, false)
 				tcNode, _ := state.LookupNodeByPath("tc")
 				tcEdge, _ := tcNode.InEdge()
 				e := g.globals.phonyMemoEntry(tcEdge)

@@ -279,7 +279,7 @@ type Builder struct {
 	twoPhaseCaching     twoPhaseCaching
 
 	// dirTrees holds state and stats for persistent phony DirTree input-root
-	// hashing. nil if DirTree is off (SISO_DISABLE_DIRTREE).
+	// hashing. nil if DirTree is off.
 	dirTrees *execute.DirTreeState
 
 	explainWriter        io.Writer
@@ -602,7 +602,7 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 	if b.reapiclient != nil && !dirTreeDisabled(ctx) {
 		// for two-phase cache lookup keys, action digests, and phase 2 skipping.
 		outDir, externalOut := b.buildOutDir()
-		b.dirTrees = execute.NewDirTreeState(outDir)
+		b.dirTrees = execute.NewDirTreeState(outDir, dirTreeVerifyAll(ctx))
 		if !experiments.Enabled("disable-dirtree-phase2", "") && b.twoPhaseCaching != nil && b.cache != nil && b.reCacheEnableRead {
 			if outDir == "" && !externalOut {
 				clog.Infof(ctx, "dirtree-phase2: disabled because build output dir is not separate from workspace root")

@@ -299,3 +299,22 @@ func BenchmarkGNPhony_DepsBaseInputs(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkCanonicalNodePath(b *testing.B) {
+	base := []string{"out", "Default"}
+	paths := []string{
+		"out/soong/.intermediates/foo/bar.o",
+		"frameworks/base/core/java/Foo.java",
+		"../../src/a.cc",
+		"../Other/a.cc",
+		"base:base",
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, p := range paths {
+			if !canonicalNodePath(base, p) {
+				b.Fatalf("canonicalNodePath(%q, %q) = false", base, p)
+			}
+		}
+	}
+}

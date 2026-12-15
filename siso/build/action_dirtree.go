@@ -25,23 +25,33 @@ type dirTreeStepInputs struct {
 	numInputs int // exact distinct merged input count once digested
 }
 
-// disableDirTree (SISO_DISABLE_DIRTREE) turns off persistent DirTree hashing
-// for both two-phase cache lookup keys and remote action digests, falling back
-// to flat input expansion.
-var disableDirTree = os.Getenv("SISO_DISABLE_DIRTREE") != ""
-
 // dirTreeDisabled reports whether DirTree hashing is disabled by
-// SISO_DISABLE_DIRTREE or by the deprecated compatibility aliases
-// SISO_DISABLE_INPUT_GROUPS / SISO_DISABLE_ACTION_INPUT_GROUPS.
+// SISO_EXPERIMENTS=disable-dirtree, SISO_DISABLE_DIRTREE, or the deprecated
+// compatibility aliases SISO_DISABLE_INPUT_GROUPS /
+// SISO_DISABLE_ACTION_INPUT_GROUPS.
 func dirTreeDisabled(ctx context.Context) bool {
-	if disableDirTree || os.Getenv("SISO_DISABLE_DIRTREE") != "" {
+	if experiments.Enabled("disable-dirtree", "") || os.Getenv("SISO_DISABLE_DIRTREE") != "" {
 		return true
 	}
 	for _, name := range []string{"SISO_DISABLE_INPUT_GROUPS", "SISO_DISABLE_ACTION_INPUT_GROUPS"} {
 		if os.Getenv(name) != "" {
-			clog.Warningf(ctx, "%s is deprecated; disabling DirTree (use SISO_DISABLE_DIRTREE instead)", name)
+			clog.Warningf(ctx, "%s is deprecated; disabling DirTree (use SISO_EXPERIMENTS=disable-dirtree or SISO_DISABLE_DIRTREE instead)", name)
 			return true
 		}
+	}
+	return false
+}
+
+// dirTreeVerifyAll reports whether every DirTree digest should be verified
+// against the flat digest, via SISO_EXPERIMENTS=verify-dirtree,
+// SISO_VERIFY_DIRTREE, or the deprecated alias SISO_VERIFY_INPUT_GROUPS.
+func dirTreeVerifyAll(ctx context.Context) bool {
+	if experiments.Enabled("verify-dirtree", "") || os.Getenv("SISO_VERIFY_DIRTREE") != "" {
+		return true
+	}
+	if os.Getenv("SISO_VERIFY_INPUT_GROUPS") != "" {
+		clog.Warningf(ctx, "SISO_VERIFY_INPUT_GROUPS is deprecated; verifying DirTree (use SISO_EXPERIMENTS=verify-dirtree or SISO_VERIFY_DIRTREE instead)")
+		return true
 	}
 	return false
 }
@@ -49,7 +59,7 @@ func dirTreeDisabled(ctx context.Context) bool {
 func (b *Builder) allowActionDirTrees(step *Step) (actionDirTreesStepDef, bool) {
 	dtc := b.dirTrees
 	cmd := step.cmd
-	if dtc == nil || disableDirTree || dtc.Broken() || b.cache == nil || !b.reCacheEnableRead ||
+	if dtc == nil || dtc.Broken() || b.cache == nil || !b.reCacheEnableRead ||
 		!cmd.Pure || !b.allowRemote(step) || cmd.SkipCacheLookup ||
 		cmd.Platform["OSFamily"] == "Windows" ||
 		len(cmd.TreeInputs) > 0 || cmd.RemoteChroot() || len(cmd.RemoteInputs) > 0 || cmd.UseSystemInput {

@@ -90,8 +90,9 @@ type globals struct {
 
 	phony map[string]bool
 
-	// phonyMemo memoizes phony edge expansions for ExpandedTriggerInputs
-	// and DepsBaseInputs: *ninjautil.Edge -> *phonyMemoEntry.
+	// phonyMemo memoizes phony edge expansions (ExpandedTriggerInputs,
+	// ExpandedInputs, DepsBaseInputs) and cached DirTree state:
+	// *ninjautil.Edge -> *phonyMemoEntry.
 	phonyMemo sync.Map
 
 	closures closureCache

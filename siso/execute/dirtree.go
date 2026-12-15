@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	stdpath "path"
 	"path/filepath"
 	"slices"
@@ -49,16 +48,7 @@ func (m DirTreeMode) label() string {
 	return "lookup key"
 }
 
-const verifyDirTreeEvery = 1024 // sample 1 in N digests when SISO_VERIFY_DIRTREE is unset
-
-// verifyDirTree (SISO_VERIFY_DIRTREE, or deprecated alias
-// SISO_VERIFY_INPUT_GROUPS) verifies every digest computed with DirTrees
-// against the flat digest.
-var verifyDirTree = verifyDirTreeFromEnv()
-
-func verifyDirTreeFromEnv() bool {
-	return os.Getenv("SISO_VERIFY_DIRTREE") != "" || os.Getenv("SISO_VERIFY_INPUT_GROUPS") != ""
-}
+const verifyDirTreeEvery = 1024 // sample 1 in N digests when verifyAll is false
 
 type dirTreeVerifyFlight struct {
 	done chan struct{}
@@ -103,6 +93,7 @@ type DirTreeStats struct {
 // ninjabuild's phony memo entries.
 type DirTreeState struct {
 	excludeDir                                              path.Path
+	verifyAll                                               bool
 	dirIndex                                                *DirTreeIndex
 	broken                                                  atomic.Bool
 	_                                                       cpu.CacheLinePad
@@ -111,9 +102,11 @@ type DirTreeState struct {
 }
 
 // NewDirTreeState returns a DirTreeState whose cached phony DirNodes exclude
-// paths at, under, or above excludeDir.
-func NewDirTreeState(excludeDir path.Path) *DirTreeState {
-	return &DirTreeState{excludeDir: excludeDir}
+// paths at, under, or above excludeDir. When verifyAll is true, BeginVerify
+// verifies every DirTree digest against the flat digest instead of sampling 1
+// in verifyDirTreeEvery.
+func NewDirTreeState(excludeDir path.Path, verifyAll bool) *DirTreeState {
+	return &DirTreeState{excludeDir: excludeDir, verifyAll: verifyAll}
 }
 
 // EnableDirIndex enables the build-scoped phase 2 directory index with digest
@@ -168,7 +161,7 @@ func (s *DirTreeState) BeginVerify(ctx context.Context, mode DirTreeMode, trees 
 		return nil, false, nil
 	}
 	m := &s.modes[mode]
-	sample := verifyDirTree || m.samples.Add(1)%verifyDirTreeEvery == 0
+	sample := s.verifyAll || m.samples.Add(1)%verifyDirTreeEvery == 0
 	for {
 		var claimedKeys []any
 		var claimedFlights []*dirTreeVerifyFlight

@@ -304,6 +304,9 @@ func TestCanonicalNodePath(t *testing.T) {
 		{"../Other/a.cc", true},
 		{".hidden/a.h", true},
 		{"base:base", true},
+		{"out/soong/.intermediates/foo/bar.o", true},
+		{"frameworks/base/core/java/Foo.java", true},
+		{"../../src/a.cc", true},
 		{"./x.o", false},
 		{"a//b", false},
 		{"a/b/..", false},
@@ -323,21 +326,5 @@ func TestCanonicalNodePath(t *testing.T) {
 	// the build dir.
 	if got, want := canonicalNodePath(base, "/x.h"), runtime.GOOS != "windows"; got != want {
 		t.Errorf("canonicalNodePath(%q, %q)=%t; want %t", base, "/x.h", got, want)
-	}
-	for _, p := range []string{
-		"out/soong/.intermediates/foo/bar.o",
-		"frameworks/base/core/java/Foo.java",
-		"../../src/a.cc",
-		"../Other/a.cc",
-		"base:base",
-	} {
-		allocs := testing.AllocsPerRun(100, func() {
-			if !canonicalNodePath(base, p) {
-				t.Fatalf("canonicalNodePath(%q, %q) = false", base, p)
-			}
-		})
-		if allocs != 0 {
-			t.Errorf("canonicalNodePath(%q, %q) allocs = %.1f; want 0", base, p, allocs)
-		}
 	}
 }

@@ -198,7 +198,7 @@ func TestCmdDigestWithDirTrees(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dtc := NewDirTreeState("")
+			dtc := NewDirTreeState("", false)
 			for _, mode := range []DirTreeMode{DirTreeKey, DirTreeAction} {
 				c := &Cmd{ID: tt.name, Args: []string{"cc"}, WorkspaceRoot: dir, WorkDir: workDir, Pure: true, HashFS: hfs}
 				got, _, ok, err := c.DigestWithDirTrees(ctx, tt.inputs, trees, dtc, mode)
@@ -252,7 +252,7 @@ func TestCmdDigestWithDirTrees(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dtc := NewDirTreeState("")
+		dtc := NewDirTreeState("", false)
 		c := &Cmd{ID: "ext", Args: []string{"cc"}, WorkspaceRoot: wsDir, WorkDir: ".", Pure: true, HashFS: extHFS}
 		got, _, ok, err := c.DigestWithDirTrees(ctx, own, []DirTreeInput{tree}, dtc, DirTreeAction)
 		if err != nil {
@@ -289,7 +289,7 @@ func TestDirTreesSymlinkUnderSymlink(t *testing.T) {
 			hfs := dtNewHashFS(t)
 			paths := []path.Path{"tc/a/link", "tc/a/link/inner", tc.extra}
 			tree := buildTestDirTree(t, hfs, dir, "tc", "tc", paths)
-			dtc := NewDirTreeState("")
+			dtc := NewDirTreeState("", false)
 			c := &Cmd{ID: "cc", Args: []string{"cc"}, WorkspaceRoot: dir, WorkDir: ".", Pure: true, HashFS: hfs}
 			got, _, ok, err := c.DigestWithDirTrees(ctx, []path.Path{"src/a.cc"}, []DirTreeInput{tree}, dtc, DirTreeAction)
 			if err != nil {
@@ -387,7 +387,7 @@ func TestCmdDigestWithDirTreesCanonicalize(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dtc := NewDirTreeState("")
+			dtc := NewDirTreeState("", false)
 			c := newCmd()
 			got, _, ok, err := c.DigestWithDirTrees(ctx, own, trees, dtc, DirTreeAction)
 			if err != nil || ok == tt.wantFallback {
@@ -447,7 +447,7 @@ func TestDigestWithDirTreesNoDigest(t *testing.T) {
 	}
 
 	t.Run("command_error", func(t *testing.T) {
-		dtc := NewDirTreeState("")
+		dtc := NewDirTreeState("", false)
 		c := newCmd()
 		c.Args = nil
 		d, _, ok, err := c.DigestWithDirTrees(ctx, []path.Path{"src/a.cc"}, []DirTreeInput{tcTree}, dtc, DirTreeAction)
@@ -457,7 +457,7 @@ func TestDigestWithDirTreesNoDigest(t *testing.T) {
 		check(t, c, dtc, d, ok, 0, 0, 0)
 	})
 	t.Run("impure", func(t *testing.T) {
-		dtc := NewDirTreeState("")
+		dtc := NewDirTreeState("", false)
 		c := newCmd()
 		c.Pure = false
 		d, _, ok, err := c.DigestWithDirTrees(ctx, []path.Path{"src/a.cc"}, []DirTreeInput{tcTree}, dtc, DirTreeAction)
@@ -467,7 +467,7 @@ func TestDigestWithDirTreesNoDigest(t *testing.T) {
 		check(t, c, dtc, d, ok, 0, 0, 0)
 	})
 	t.Run("nil_hashfs", func(t *testing.T) {
-		dtc := NewDirTreeState("")
+		dtc := NewDirTreeState("", false)
 		c := newCmd()
 		c.HashFS = nil
 		d, _, ok, err := c.DigestWithDirTrees(ctx, []path.Path{"src/a.cc"}, []DirTreeInput{tcTree}, dtc, DirTreeAction)
@@ -477,7 +477,7 @@ func TestDigestWithDirTreesNoDigest(t *testing.T) {
 		check(t, c, dtc, d, ok, 0, 0, 0)
 	})
 	t.Run("bad_docker_chroot_path", func(t *testing.T) {
-		dtc := NewDirTreeState("")
+		dtc := NewDirTreeState("", false)
 		c := newCmd()
 		c.Platform = map[string]string{"dockerChrootPath": ".."}
 		d, _, ok, err := c.DigestWithDirTrees(ctx, []path.Path{"src/a.cc"}, []DirTreeInput{tcTree}, dtc, DirTreeAction)
@@ -496,7 +496,7 @@ func TestDigestWithDirTreesNoDigest(t *testing.T) {
 		{name: "remote_inputs", setup: func(c *Cmd) { c.RemoteInputs = map[path.Path]path.Path{"a": "b"} }},
 	} {
 		t.Run("fallback_"+fb.name, func(t *testing.T) {
-			dtc := NewDirTreeState("")
+			dtc := NewDirTreeState("", false)
 			c := newCmd()
 			fb.setup(c)
 			d, _, ok, err := c.DigestWithDirTrees(ctx, []path.Path{"src/a.cc"}, []DirTreeInput{tcTree}, dtc, DirTreeAction)
@@ -507,7 +507,7 @@ func TestDigestWithDirTreesNoDigest(t *testing.T) {
 		})
 	}
 	t.Run("broken", func(t *testing.T) {
-		dtc := NewDirTreeState("")
+		dtc := NewDirTreeState("", false)
 		dtc.ReportMismatch(ctx, DirTreeAction, "other", nil, digest.Digest{Hash: "a"}, digest.Digest{Hash: "b"})
 		c := newCmd()
 		d, _, ok, err := c.DigestWithDirTrees(ctx, []path.Path{"src/a.cc"}, []DirTreeInput{tcTree}, dtc, DirTreeAction)
@@ -517,7 +517,7 @@ func TestDigestWithDirTreesNoDigest(t *testing.T) {
 		check(t, c, dtc, d, ok, 0, 1, 1)
 	})
 	t.Run("broken_while_computing", func(t *testing.T) {
-		dtc := NewDirTreeState("")
+		dtc := NewDirTreeState("", false)
 		broken := false
 		hfsIgnore, err := hashfs.New(ctx, hashfs.Option{
 			Ignore: func(context.Context, string) bool {
@@ -548,7 +548,7 @@ func TestDigestWithDirTreesNoDigest(t *testing.T) {
 		check(t, c, dtc, d, ok, 0, 1, 0)
 	})
 	t.Run("canceled", func(t *testing.T) {
-		dtc := NewDirTreeState("")
+		dtc := NewDirTreeState("", false)
 		c := newCmd()
 		cctx, cancel := context.WithCancel(ctx)
 		cancel()
@@ -559,7 +559,7 @@ func TestDigestWithDirTreesNoDigest(t *testing.T) {
 		check(t, c, dtc, d, ok, 0, 0, 0)
 	})
 	t.Run("canceled_with_fallback_guard_does_not_count_fallback", func(t *testing.T) {
-		dtc := NewDirTreeState("")
+		dtc := NewDirTreeState("", false)
 		c := newCmd()
 		c.UseSystemInput = true
 		cctx, cancel := context.WithCancel(ctx)
@@ -571,7 +571,7 @@ func TestDigestWithDirTreesNoDigest(t *testing.T) {
 		check(t, c, dtc, d, ok, 0, 0, 0)
 	})
 	t.Run("canceled_warm", func(t *testing.T) {
-		dtc := NewDirTreeState("")
+		dtc := NewDirTreeState("", false)
 		warm := newCmd()
 		if _, _, ok, err := warm.DigestWithDirTrees(ctx, []path.Path{"src/a.cc"}, []DirTreeInput{tcTree}, dtc, DirTreeAction); err != nil || !ok {
 			t.Fatalf("warm = (%t, %v); want ok", ok, err)
@@ -645,7 +645,7 @@ func TestCmdDigestWithDirTreesSAbiDumpLike(t *testing.T) {
 		{name: "symlink_under_dir_symlink", own: append(slices.Clone(own), "frameworks/native/include/gui/link"), trees: []DirTreeInput{hdrTree, tcTree}, flatMore: slices.Concat(headers, tc), wantOK: false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			dtc := NewDirTreeState("out")
+			dtc := NewDirTreeState("out", false)
 			c := &Cmd{
 				ID:            "sabi",
 				Args:          []string{string(ct + "/bin/header-abi-dumper"), "external/x/a.cpp"},
@@ -766,7 +766,7 @@ func TestCmdDigestWithDirTreesOverlapAndSubset(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dtc := NewDirTreeState("out/Default")
+			dtc := NewDirTreeState("out/Default", false)
 			for _, mode := range []DirTreeMode{DirTreeKey, DirTreeAction} {
 				c := newCmd()
 				got, _, ok, err := c.DigestWithDirTrees(ctx, tc.own, trees, dtc, mode)
@@ -831,7 +831,7 @@ func runDirTreeSymlinkCases(t *testing.T, cases []dtSymlinkCase) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dtc := NewDirTreeState("")
+			dtc := NewDirTreeState("", false)
 			for _, mode := range []DirTreeMode{DirTreeKey, DirTreeAction} {
 				c := newCmd()
 				got, _, ok, err := c.DigestWithDirTrees(ctx, tc.inputs, trees, dtc, mode)
@@ -1034,16 +1034,12 @@ func TestCmdDigestWithDirTreesOwnSymlinks(t *testing.T) {
 }
 
 func TestDirTreeStateVerify(t *testing.T) {
-	saved := verifyDirTree
-	verifyDirTree = false
-	t.Cleanup(func() { verifyDirTree = saved })
-
 	ctx := t.Context()
 	trees := []DirTreeInput{{Key: "k1", Name: "tc"}}
 
 	t.Run("single_flight_and_independent_states", func(t *testing.T) {
-		dtc1 := NewDirTreeState("out")
-		dtc2 := NewDirTreeState("other")
+		dtc1 := NewDirTreeState("out", false)
+		dtc2 := NewDirTreeState("other", false)
 		var actionVer, keyVer atomic.Int64
 		var wg sync.WaitGroup
 		for range 32 {
@@ -1082,7 +1078,7 @@ func TestDirTreeStateVerify(t *testing.T) {
 	})
 
 	t.Run("waiters_block_until_confirmed_or_broken", func(t *testing.T) {
-		dtc := NewDirTreeState("out")
+		dtc := NewDirTreeState("out", false)
 		fin, ver, err := dtc.BeginVerify(ctx, DirTreeAction, trees)
 		if err != nil || !ver {
 			t.Fatalf("first BeginVerify = (%t, %v); want true, nil", ver, err)
@@ -1114,7 +1110,7 @@ func TestDirTreeStateVerify(t *testing.T) {
 	})
 
 	t.Run("canceled_verifier_releases_claim_and_does_not_count", func(t *testing.T) {
-		dtc := NewDirTreeState("out")
+		dtc := NewDirTreeState("out", false)
 		fin, ver, err := dtc.BeginVerify(ctx, DirTreeKey, trees)
 		if err != nil || !ver {
 			t.Fatalf("first BeginVerify = (%t, %v); want true, nil", ver, err)
@@ -1136,7 +1132,7 @@ func TestDirTreeStateVerify(t *testing.T) {
 	})
 
 	t.Run("waiter_respects_ctx_cancel", func(t *testing.T) {
-		dtc := NewDirTreeState("out")
+		dtc := NewDirTreeState("out", false)
 		fin, ver, err := dtc.BeginVerify(ctx, DirTreeAction, trees)
 		if err != nil || !ver {
 			t.Fatalf("first BeginVerify = (%t, %v); want true, nil", ver, err)
@@ -1150,7 +1146,7 @@ func TestDirTreeStateVerify(t *testing.T) {
 	})
 
 	t.Run("multi_tree_no_ab_ba_deadlock", func(t *testing.T) {
-		dtc := NewDirTreeState("out")
+		dtc := NewDirTreeState("out", false)
 		t1 := DirTreeInput{Key: "k1", Name: "t1"}
 		t2 := DirTreeInput{Key: "k2", Name: "t2"}
 		var wg sync.WaitGroup
@@ -1173,8 +1169,8 @@ func TestDirTreeStateVerify(t *testing.T) {
 		wg.Wait()
 	})
 
-	t.Run("periodic_sampling_and_full_verify_env", func(t *testing.T) {
-		dtc := NewDirTreeState("out")
+	t.Run("periodic_sampling_and_verify_all", func(t *testing.T) {
+		dtc := NewDirTreeState("out", false)
 		var triggered []int
 		for i := 1; i <= verifyDirTreeEvery+2; i++ {
 			fin, ver, err := dtc.BeginVerify(ctx, DirTreeAction, trees)
@@ -1190,26 +1186,14 @@ func TestDirTreeStateVerify(t *testing.T) {
 		if !slices.Equal(triggered, want) {
 			t.Errorf("triggered on calls %v; want %v", triggered, want)
 		}
-		// Full verify verifies every call.
-		verifyDirTree = true
+		// verifyAll verifies every call.
+		dtcAll := NewDirTreeState("out", true)
 		for i := range 3 {
-			fin, ver, err := dtc.BeginVerify(ctx, DirTreeAction, trees)
+			fin, ver, err := dtcAll.BeginVerify(ctx, DirTreeAction, trees)
 			if err != nil || !ver {
-				t.Fatalf("full verify call %d = (%t, %v); want true, nil", i, ver, err)
+				t.Fatalf("verifyAll call %d = (%t, %v); want true, nil", i, ver, err)
 			}
 			fin(true, true)
-		}
-		verifyDirTree = false
-
-		// Deprecated SISO_VERIFY_INPUT_GROUPS alias.
-		t.Setenv("SISO_VERIFY_DIRTREE", "")
-		t.Setenv("SISO_VERIFY_INPUT_GROUPS", "")
-		if verifyDirTreeFromEnv() {
-			t.Errorf("verifyDirTreeFromEnv=true when both env vars unset")
-		}
-		t.Setenv("SISO_VERIFY_INPUT_GROUPS", "1")
-		if !verifyDirTreeFromEnv() {
-			t.Errorf("verifyDirTreeFromEnv=false when SISO_VERIFY_INPUT_GROUPS=1")
 		}
 	})
 }
@@ -1265,7 +1249,7 @@ func BenchmarkActionDigestDirTree(b *testing.B) {
 		}
 	}
 
-	dtc := NewDirTreeState("out")
+	dtc := NewDirTreeState("out", false)
 	for _, mode := range []string{"flat", "dirtree", "dirtree_split_dir", "dirtree_wrapper", "dirtree_3way_overlap"} {
 		b.Run(mode, func(b *testing.B) {
 			b.ReportAllocs()
@@ -1315,7 +1299,7 @@ func BenchmarkActionDigestDirTree(b *testing.B) {
 
 func BenchmarkDirTreeStateBeginVerify(b *testing.B) {
 	ctx := b.Context()
-	s := NewDirTreeState("out")
+	s := NewDirTreeState("out", false)
 	trees := []DirTreeInput{{Key: "tc", Name: "tc"}, {Key: "hdrs", Name: "hdrs"}}
 	finish, verify, err := s.BeginVerify(ctx, DirTreeKey, trees)
 	if err != nil || !verify {

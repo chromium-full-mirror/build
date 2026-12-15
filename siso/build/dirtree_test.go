@@ -164,13 +164,6 @@ func buildTestDirTreeFixture(tb testing.TB) (dir string, hfs *hashfs.HashFS, own
 	return dir, hfs, own, tcTree, flat
 }
 
-func skipIfVerifyDirTreeAll(t *testing.T) {
-	t.Helper()
-	if os.Getenv("SISO_VERIFY_DIRTREE") != "" || os.Getenv("SISO_VERIFY_INPUT_GROUPS") != "" {
-		t.Skip("SISO_VERIFY_DIRTREE verifies every digest")
-	}
-}
-
 func TestBuilderDirTreeDefaultAndKillSwitch(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -187,11 +180,31 @@ func TestBuilderDirTreeDefaultAndKillSwitch(t *testing.T) {
 		REAPIClient: reclient,
 	}
 
-	saved := disableDirTree
-	t.Cleanup(func() { disableDirTree = saved })
-	disableDirTree = false
-	for _, env := range []string{"SISO_DISABLE_DIRTREE", "SISO_DISABLE_INPUT_GROUPS", "SISO_DISABLE_ACTION_INPUT_GROUPS"} {
+	SetExperimentForTest("")
+	t.Cleanup(func() { SetExperimentForTest("") })
+	for _, env := range []string{
+		"SISO_DISABLE_DIRTREE", "SISO_DISABLE_INPUT_GROUPS", "SISO_DISABLE_ACTION_INPUT_GROUPS",
+		"SISO_VERIFY_DIRTREE", "SISO_VERIFY_INPUT_GROUPS",
+	} {
 		t.Setenv(env, "")
+	}
+
+	verifySecondCall := func(t *testing.T, s *execute.DirTreeState) bool {
+		t.Helper()
+		trees := []execute.DirTreeInput{{Key: "k", Name: "tc"}}
+		fin, ver, err := s.BeginVerify(ctx, execute.DirTreeKey, trees)
+		if err != nil || !ver {
+			t.Fatalf("first BeginVerify = (%t, %v); want (true, nil)", ver, err)
+		}
+		fin(true, true)
+		fin2, ver2, err := s.BeginVerify(ctx, execute.DirTreeKey, trees)
+		if err != nil {
+			t.Fatalf("second BeginVerify: %v", err)
+		}
+		if ver2 {
+			fin2(true, true)
+		}
+		return ver2
 	}
 
 	b, err := New(ctx, fakeGraph{}, opts)
@@ -199,7 +212,10 @@ func TestBuilderDirTreeDefaultAndKillSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	if b.dirTrees == nil {
-		t.Errorf("default Builder.New: dirTrees=nil; want non-nil")
+		t.Fatalf("default Builder.New: dirTrees=nil; want non-nil")
+	}
+	if verifySecondCall(t, b.dirTrees) {
+		t.Errorf("default Builder.New: second BeginVerify=true; want sampled (false)")
 	}
 
 	for _, env := range []string{"SISO_DISABLE_DIRTREE", "SISO_DISABLE_INPUT_GROUPS", "SISO_DISABLE_ACTION_INPUT_GROUPS"} {
@@ -214,6 +230,41 @@ func TestBuilderDirTreeDefaultAndKillSwitch(t *testing.T) {
 			}
 		})
 	}
+	t.Run("experiment_disable_dirtree", func(t *testing.T) {
+		SetExperimentForTest("disable-dirtree")
+		t.Cleanup(func() { SetExperimentForTest("") })
+		bOff, err := New(ctx, fakeGraph{}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bOff.dirTrees != nil {
+			t.Errorf("disable-dirtree experiment: dirTrees!=nil; want nil")
+		}
+	})
+
+	for _, env := range []string{"SISO_VERIFY_DIRTREE", "SISO_VERIFY_INPUT_GROUPS"} {
+		t.Run(env, func(t *testing.T) {
+			t.Setenv(env, "1")
+			bVer, err := New(ctx, fakeGraph{}, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bVer.dirTrees == nil || !verifySecondCall(t, bVer.dirTrees) {
+				t.Errorf("%s=1: verifyAll not active", env)
+			}
+		})
+	}
+	t.Run("experiment_verify_dirtree", func(t *testing.T) {
+		SetExperimentForTest("verify-dirtree")
+		t.Cleanup(func() { SetExperimentForTest("") })
+		bVer, err := New(ctx, fakeGraph{}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bVer.dirTrees == nil || !verifySecondCall(t, bVer.dirTrees) {
+			t.Errorf("verify-dirtree experiment: verifyAll not active")
+		}
+	})
 }
 
 func TestComputeLookupKeyWithDirTrees(t *testing.T) {
@@ -248,8 +299,7 @@ func TestComputeLookupKeyWithDirTrees(t *testing.T) {
 	}
 
 	t.Run("equal_and_verified_once", func(t *testing.T) {
-		skipIfVerifyDirTreeAll(t)
-		dtc := execute.NewDirTreeState("out")
+		dtc := execute.NewDirTreeState("out", false)
 		rt := reapiTwoPhaseCaching{b: &Builder{dirTrees: dtc}}
 		def := dirTreeTestStepDef{own: own, trees: []execute.DirTreeInput{tcTree}, flat: flat}
 		want := flatKey(flat)
@@ -269,8 +319,7 @@ func TestComputeLookupKeyWithDirTrees(t *testing.T) {
 	})
 
 	t.Run("fallbacks_dont_use_first_verifications", func(t *testing.T) {
-		skipIfVerifyDirTreeAll(t)
-		dtc := execute.NewDirTreeState("out")
+		dtc := execute.NewDirTreeState("out", false)
 		rt := reapiTwoPhaseCaching{b: &Builder{dirTrees: dtc}}
 		def := dirTreeTestStepDef{own: own, trees: []execute.DirTreeInput{tcTree}, flat: flat}
 		want := flatKey(flat)
@@ -299,7 +348,7 @@ func TestComputeLookupKeyWithDirTrees(t *testing.T) {
 	})
 
 	t.Run("expansion_mismatch", func(t *testing.T) {
-		dtc := execute.NewDirTreeState("out")
+		dtc := execute.NewDirTreeState("out", false)
 		rt := reapiTwoPhaseCaching{b: &Builder{dirTrees: dtc}}
 		def := dirTreeTestStepDef{own: []path.Path{"src/a.cc"}, trees: []execute.DirTreeInput{tcTree}, flat: flat}
 		want := flatKey(flat)
@@ -316,7 +365,7 @@ func TestComputeLookupKeyWithDirTrees(t *testing.T) {
 			t.Errorf("stats = %+v broken=%t; want mismatches=1 broken=true", st, dtc.Broken())
 		}
 		// Another Builder's DirTreeState stays healthy.
-		odtc := execute.NewDirTreeState("out")
+		odtc := execute.NewDirTreeState("out", false)
 		ort := reapiTwoPhaseCaching{b: &Builder{dirTrees: odtc}}
 		gdef := dirTreeTestStepDef{own: own, trees: []execute.DirTreeInput{tcTree}, flat: flat}
 		if _, err := ort.ComputeLookupKey(ctx, newStep(gdef)); err != nil {
@@ -328,7 +377,7 @@ func TestComputeLookupKeyWithDirTrees(t *testing.T) {
 	})
 
 	t.Run("canceled_first_verifier_retries_on_next_step", func(t *testing.T) {
-		dtc := execute.NewDirTreeState("out")
+		dtc := execute.NewDirTreeState("out", false)
 		rt := reapiTwoPhaseCaching{b: &Builder{dirTrees: dtc}}
 		cctx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -359,7 +408,7 @@ func TestComputeLookupKeyWithDirTrees(t *testing.T) {
 	})
 
 	t.Run("broken_after_entry_check", func(t *testing.T) {
-		dtc := execute.NewDirTreeState("out")
+		dtc := execute.NewDirTreeState("out", false)
 		def := dirTreeTestStepDef{own: []path.Path{"src/a.cc"}, trees: []execute.DirTreeInput{tcTree}, flat: flat}
 		step := newStep(def)
 		pcmd := cloneForLookupKey(step.cmd)
@@ -377,8 +426,7 @@ func TestComputeLookupKeyWithDirTrees(t *testing.T) {
 	})
 
 	t.Run("ignores_tree_inputs", func(t *testing.T) {
-		skipIfVerifyDirTreeAll(t)
-		dtc := execute.NewDirTreeState("out")
+		dtc := execute.NewDirTreeState("out", false)
 		rt := reapiTwoPhaseCaching{b: &Builder{dirTrees: dtc}}
 		def := dirTreeTestStepDef{own: own, trees: []execute.DirTreeInput{tcTree}, flat: flat}
 		step := newStep(def)
@@ -412,12 +460,8 @@ func TestComputeLookupKeyWithDirTrees(t *testing.T) {
 		}
 	})
 
-	t.Run("kill_switch_falls_back_to_flat", func(t *testing.T) {
-		saved := disableDirTree
-		disableDirTree = true
-		t.Cleanup(func() { disableDirTree = saved })
-		dtc := execute.NewDirTreeState("out")
-		rt := reapiTwoPhaseCaching{b: &Builder{dirTrees: dtc}}
+	t.Run("nil_state_falls_back_to_flat", func(t *testing.T) {
+		rt := reapiTwoPhaseCaching{b: &Builder{dirTrees: nil}}
 		def := dirTreeTestStepDef{own: own, trees: []execute.DirTreeInput{tcTree}, flat: flat}
 		want := flatKey(flat)
 		got, err := rt.ComputeLookupKey(ctx, newStep(def))
@@ -426,9 +470,6 @@ func TestComputeLookupKeyWithDirTrees(t *testing.T) {
 		}
 		if got != want {
 			t.Errorf("key %s; want flat %s", got, want)
-		}
-		if st := dtc.Stats(); st.Key.Used != 0 || st.Key.Fallbacks != 0 {
-			t.Errorf("stats = %+v; want zero when disabled", st)
 		}
 	})
 }
@@ -446,7 +487,7 @@ func TestActionDirTrees(t *testing.T) {
 		return &Builder{
 			path:              NewPath(dir, "out"),
 			hashFS:            hfs,
-			dirTrees:          execute.NewDirTreeState("out"),
+			dirTrees:          execute.NewDirTreeState("out", false),
 			cache:             cache,
 			cacheSema:         semaphore.New("test-cache", 4),
 			preprocSema:       semaphore.NewPrioritized("test-preproc", 4),
@@ -502,7 +543,6 @@ func TestActionDirTrees(t *testing.T) {
 	}
 
 	t.Run("lookup_miss_expands_for_exec", func(t *testing.T) {
-		skipIfVerifyDirTreeAll(t)
 		store := &dirTreeLookupStore{results: map[digest.Digest]*rpb.ActionResult{}}
 		b := newBuilder(t, store)
 		expands := new(atomic.Int64)
@@ -609,7 +649,6 @@ func TestActionDirTrees(t *testing.T) {
 	})
 
 	t.Run("hit_and_missing_output", func(t *testing.T) {
-		skipIfVerifyDirTreeAll(t)
 		store := &dirTreeLookupStore{results: map[digest.Digest]*rpb.ActionResult{}}
 		b := newBuilder(t, store)
 		expands := new(atomic.Int64)
@@ -664,7 +703,6 @@ func TestActionDirTrees(t *testing.T) {
 	})
 
 	t.Run("distinct_num_inputs_on_overlap", func(t *testing.T) {
-		skipIfVerifyDirTreeAll(t)
 		store := &dirTreeLookupStore{results: map[digest.Digest]*rpb.ActionResult{}}
 		b := newBuilder(t, store)
 		// Repeat a file from tcTree inside own so naive len(own)+LeafCount would overcount.
@@ -701,7 +739,6 @@ func TestActionDirTrees(t *testing.T) {
 	})
 
 	t.Run("concurrent_first_use_blocks_unverified_window", func(t *testing.T) {
-		skipIfVerifyDirTreeAll(t)
 		store := &dirTreeLookupStore{results: map[digest.Digest]*rpb.ActionResult{}}
 		b := newBuilder(t, store)
 		// Poison the cache with the WRONG DirTree digest (missing src/b.h).
@@ -909,7 +946,6 @@ func TestActionDirTrees(t *testing.T) {
 	})
 
 	t.Run("canceled_lookup", func(t *testing.T) {
-		skipIfVerifyDirTreeAll(t)
 		store := &dirTreeLookupStore{}
 		b := newBuilder(t, store)
 		b.reExecEnable = true
@@ -1009,15 +1045,6 @@ func TestActionDirTrees(t *testing.T) {
 				}
 			})
 		}
-		t.Run("disabled", func(t *testing.T) {
-			saved := disableDirTree
-			disableDirTree = true
-			t.Cleanup(func() { disableDirTree = saved })
-			b := newBuilder(t, &dirTreeLookupStore{})
-			if b.prepareDirTrees(ctx, newStep(def)) {
-				t.Errorf("prepareDirTrees=true; want false when SISO_DISABLE_DIRTREE is set")
-			}
-		})
 	})
 
 	t.Run("no_trees", func(t *testing.T) {
@@ -1037,7 +1064,6 @@ func TestActionDirTrees(t *testing.T) {
 	})
 
 	t.Run("concurrent_race", func(t *testing.T) {
-		skipIfVerifyDirTreeAll(t)
 		store := &dirTreeLookupStore{results: map[digest.Digest]*rpb.ActionResult{}}
 		b := newBuilder(t, store)
 		expands := new(atomic.Int64)
@@ -1086,7 +1112,7 @@ func BenchmarkActionDirTrees(b *testing.B) {
 	bld := &Builder{
 		path:              NewPath(dir, "out"),
 		hashFS:            hfs,
-		dirTrees:          execute.NewDirTreeState("out"),
+		dirTrees:          execute.NewDirTreeState("out", false),
 		cache:             cache,
 		cacheSema:         semaphore.New("bench-cache", 1),
 		preprocSema:       semaphore.NewPrioritized("bench-preproc", 1),

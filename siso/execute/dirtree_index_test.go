@@ -59,7 +59,7 @@ func mustDigest(t *testing.T, n *merkletree.DirNode) digest.Digest {
 
 func newTestIndex(t *testing.T, excludeDir path.Path, verifyAll bool) (*DirTreeState, *DirTreeIndex) {
 	t.Helper()
-	s := NewDirTreeState(excludeDir)
+	s := NewDirTreeState(excludeDir, false)
 	if err := s.EnableDirIndex(digest.SHA256, verifyAll); err != nil {
 		t.Fatal(err)
 	}
@@ -85,12 +85,12 @@ func (b *syncBuf) String() string {
 
 func TestDirTreeIndex(t *testing.T) {
 	t.Run("enable_validation", func(t *testing.T) {
-		s := NewDirTreeState("out")
+		s := NewDirTreeState("out", false)
 		if err := s.EnableDirIndex(digest.Function{}, false); err == nil || s.DirIndex() != nil {
 			t.Fatalf("zero fn: err=%v idx=%v; want error and nil", err, s.DirIndex())
 		}
 		for _, inTree := range []path.Path{".", "./"} {
-			s := NewDirTreeState(inTree)
+			s := NewDirTreeState(inTree, false)
 			if err := s.EnableDirIndex(digest.SHA256, false); err == nil || s.DirIndex() != nil {
 				t.Fatalf("in-tree excludeDir=%q: err=%v idx=%v; want error and nil", inTree, err, s.DirIndex())
 			}
@@ -351,10 +351,6 @@ func TestDirTreeIndex(t *testing.T) {
 }
 
 func TestDirTreeStateBeginVerifyIndexesOnlyOnMatch(t *testing.T) {
-	saved := verifyDirTree
-	verifyDirTree = false
-	t.Cleanup(func() { verifyDirTree = saved })
-
 	node := mustDirNode(t, testFile("tc/a.h", "a"))
 	dTC := mustDigest(t, mustSubdir(t, node, "tc"))
 	tree := DirTreeInput{Key: "k1", Name: "tc", Node: node}
