@@ -1,0 +1,15 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Pinned CIPD package for static libseccomp, used by PRESUBMIT.py and the
+# buildinfra, buildinfra_packager, and build_codesearch recipes.
+#
+# To update libseccomp.versions after modifying this file:
+#   cipd ensure-file-resolve -ensure-file siso-tap/libseccomp.ensure
+
+$ResolvedVersions libseccomp.versions
+
+$VerifiedPlatform linux-amd64 linux-arm64 linux-armv6l linux-riscv64
+
+infra/3pp/static_libs/libseccomp/${platform} version:3@2.6.2

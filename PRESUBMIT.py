@@ -129,11 +129,41 @@ LINUX_ONLY_GO_MODULES = [
 ]
 
 
+LIBSECCOMP_ENSURE = "siso-tap/libseccomp.ensure"
+LIBSECCOMP_VERSIONS = "siso-tap/libseccomp.versions"
+
+
+def CheckCipdManifests(input_api, output_api):
+  affected = input_api.AffectedFiles(
+    include_deletes=True,
+    file_filter=lambda f: (
+      f.UnixLocalPath() in (LIBSECCOMP_ENSURE, LIBSECCOMP_VERSIONS)
+    ),
+  )
+  if not affected:
+    return []
+  ensure_path = input_api.os_path.join(
+    input_api.change.RepositoryRoot(), "siso-tap", "libseccomp.ensure"
+  )
+  if not input_api.os_path.exists(ensure_path):
+    return [output_api.PresubmitError(f"Missing {LIBSECCOMP_ENSURE}.")]
+  return input_api.RunTests(
+    [
+      input_api.canned_checks.CheckCIPDManifest(
+        input_api, output_api, path=ensure_path
+      )
+    ]
+  )
+
+
 def CheckGoChanges(input_api, output_api):
   def file_filter(path):
     return input_api.FilterSourceFile(
       path,
-      files_to_check=[r".*\.go$"],
+      files_to_check=[
+        r".*\.go$",
+        r"^siso-tap/libseccomp\.(ensure|versions)$",
+      ],
       files_to_skip=THIRD_PARTY_DIRS + [r".*\.pb\.go$", r".*\.gen\.go$"],
     )
 
@@ -202,19 +232,13 @@ def CheckGoChanges(input_api, output_api):
     )
     go = input_api.os_path.join(cipd_root, "bin", "go")
     env["PATH"] = input_api.os_path.join(cipd_root, "bin") + ":" + env["PATH"]
+  seccomp_ensure = None
   if input_api.platform.startswith("linux"):
-    ensure_file_content += (
-      "infra/3pp/static_libs/libseccomp/${platform} latest\n"
+    seccomp_ensure = input_api.os_path.join(
+      input_api.change.RepositoryRoot(), "siso-tap", "libseccomp.ensure"
     )
-    seccomp_include = input_api.os_path.join(cipd_root, "include")
-    seccomp_lib = input_api.os_path.join(cipd_root, "lib")
-    seccomp_pkgconfig = input_api.os_path.join(seccomp_lib, "pkgconfig")
-    env["CGO_ENABLED"] = "1"
-    env["CGO_CFLAGS"] = f"-I{seccomp_include}"
-    env["CGO_LDFLAGS"] = f"-L{seccomp_lib} -lseccomp"
-    env["PKG_CONFIG_PATH"] = seccomp_pkgconfig + (
-      ":" + env["PKG_CONFIG_PATH"] if "PKG_CONFIG_PATH" in env else ""
-    )
+    if not input_api.os_path.exists(seccomp_ensure):
+      return [output_api.PresubmitError(f"Missing {LIBSECCOMP_ENSURE}.")]
   input_api.subprocess.check_call(
     [
       "cipd",
@@ -229,6 +253,32 @@ def CheckGoChanges(input_api, output_api):
     stdin=ensure_file_content.encode("utf-8"),
     cwd=input_api.change.RepositoryRoot(),
   )
+  if seccomp_ensure:
+    seccomp_root = input_api.os_path.join(
+      input_api.change.RepositoryRoot(), ".cipd_libseccomp"
+    )
+    input_api.subprocess.check_call(
+      [
+        "cipd",
+        "ensure",
+        "-log-level",
+        "warning",
+        "-root",
+        str(seccomp_root),
+        "-ensure-file",
+        str(seccomp_ensure),
+      ],
+      cwd=input_api.change.RepositoryRoot(),
+    )
+    seccomp_include = input_api.os_path.join(seccomp_root, "include")
+    seccomp_lib = input_api.os_path.join(seccomp_root, "lib")
+    seccomp_pkgconfig = input_api.os_path.join(seccomp_lib, "pkgconfig")
+    env["CGO_ENABLED"] = "1"
+    env["CGO_CFLAGS"] = f"-I{seccomp_include}"
+    env["CGO_LDFLAGS"] = f"-L{seccomp_lib} -lseccomp"
+    env["PKG_CONFIG_PATH"] = seccomp_pkgconfig + (
+      ":" + env["PKG_CONFIG_PATH"] if "PKG_CONFIG_PATH" in env else ""
+    )
 
   # Make sure Go is available on $PATH.
   try:

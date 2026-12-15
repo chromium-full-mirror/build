@@ -1,5 +1,6 @@
 # Ignore CIPD packages.
 /.cipd_bin/
+/.cipd_libseccomp/
 
 # https://go.dev/ref/mod#go-work-file doesn't recommend to commit go.work files.
 # Run `go work init $(git ls-files | fgrep go.mod | xargs dirname)` to generate
