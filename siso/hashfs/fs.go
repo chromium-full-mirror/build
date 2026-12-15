@@ -1070,8 +1070,30 @@ func probeAtEOF(rd io.Reader) bool {
 	return n == 0 && err == io.EOF
 }
 
+const maxPooledReadFileBuf = 4 << 20
+
+var readFileBufPool = sync.Pool{
+	New: func() any {
+		var b []byte
+		return &b
+	},
+}
+
+func noopRelease() {}
+
 // ReadFile reads a contents of root/fname.
 func (hfs *HashFS) ReadFile(ctx context.Context, root string, fname path.Path) ([]byte, error) {
+	buf, _, err := hfs.readFile(ctx, root, fname, false)
+	return buf, err
+}
+
+// ReadFilePooled reads root/fname, using a pooled buffer when reading from
+// local disk up to 4 MiB. Callers must not retain buf past release().
+func (hfs *HashFS) ReadFilePooled(ctx context.Context, root string, fname path.Path) (buf []byte, release func(), err error) {
+	return hfs.readFile(ctx, root, fname, true)
+}
+
+func (hfs *HashFS) readFile(ctx context.Context, root string, fname path.Path, pooled bool) ([]byte, func(), error) {
 	ctx, span := trace.NewSpan(ctx, "read-file")
 	defer span.Close(nil)
 	if log.V(1) {
@@ -1081,13 +1103,13 @@ func (hfs *HashFS) ReadFile(ctx context.Context, root string, fname path.Path) (
 	span.SetAttr("fname", string(origFullname))
 	e, fullname, err := hfs.getOrCreateEntry(ctx, origFullname)
 	if err != nil {
-		return nil, fmt.Errorf("read file %s: %w", fullname, err)
+		return nil, noopRelease, fmt.Errorf("read file %s: %w", fullname, err)
 	}
 	if e.isAbsentDir() {
-		return nil, fmt.Errorf("read file %s: %w", fullname, fs.ErrNotExist)
+		return nil, noopRelease, fmt.Errorf("read file %s: %w", fullname, fs.ErrNotExist)
 	}
 	if len(e.buf) > 0 {
-		return e.buf, nil
+		return e.buf, noopRelease, nil
 	}
 	e.mu.RLock()
 	ed := e.d
@@ -1104,7 +1126,7 @@ func (hfs *HashFS) ReadFile(ctx context.Context, root string, fname path.Path) (
 			if log.V(1) {
 				clog.Infof(ctx, "readfile(%s) %s: %v", ed, fullname, err)
 			}
-			return buf, err
+			return buf, noopRelease, err
 		}
 		// already flushed. reading from local disk is faster.
 	}
@@ -1112,30 +1134,63 @@ func (hfs *HashFS) ReadFile(ctx context.Context, root string, fname path.Path) (
 		relFname, err := filepath.Rel(root, string(fullname))
 		if err != nil || !filepath.IsLocal(relFname) {
 			clog.Warningf(ctx, "readfile: symlink rel root %q: %v", fullname, err)
-			return nil, SymlinkError{Path: string(fullname), Target: e.target}
+			return nil, noopRelease, SymlinkError{Path: string(fullname), Target: e.target}
 		}
-		return nil, SymlinkError{Path: relFname, Target: e.target}
+		return nil, noopRelease, SymlinkError{Path: relFname, Target: e.target}
 	}
 	if e.src == nil {
-		return nil, fmt.Errorf("readfile %s: no src", fullname)
+		return nil, noopRelease, fmt.Errorf("readfile %s: no src", fullname)
 	}
 	src := hfs.OS.FileSource(string(fullname), -1)
 	rd, err := src.Open(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("readfile %s: %w", fullname, err)
+		return nil, noopRelease, fmt.Errorf("readfile %s: %w", fullname, err)
 	}
 	defer rd.Close()
 	hfs.clearAbsentAncestorsResolved(fullname, origFullname)
 	size := max(e.size, 0)
-	buf := make([]byte, size)
+	var bp *[]byte
+	var buf []byte
+	if pooled && size <= maxPooledReadFileBuf {
+		bp = readFileBufPool.Get().(*[]byte)
+		if int64(cap(*bp)) < size {
+			*bp = make([]byte, size)
+		} else {
+			*bp = (*bp)[:size]
+		}
+		buf = *bp
+	} else {
+		buf = make([]byte, size)
+	}
 	_, err = io.ReadFull(rd, buf)
 	if log.V(1) {
 		clog.Infof(ctx, "readfile(disk) %s: %v", fullname, err)
 	}
+	if err != nil {
+		hfs.digester.lazyCompute(ctx, string(fullname), e)
+		if bp != nil {
+			*bp = (*bp)[:0]
+			readFileBufPool.Put(bp)
+			return nil, noopRelease, err
+		}
+		return buf, noopRelease, err
+	}
+	release := noopRelease
+	if bp != nil {
+		release = func() {
+			if bp == nil {
+				return
+			}
+			p := bp
+			bp = nil
+			*p = (*p)[:0]
+			readFileBufPool.Put(p)
+		}
+	}
 	// If buf is the whole file (probeAtEOF), digest it now to save the async
 	// reopen+reread; a stale e.size leaves more on disk, so defer to lazyCompute.
 	// noLazyForTests is honored here too, matching lazyCompute.
-	if err == nil && (noLazyForTests == nil || !noLazyForTests[string(fullname)]) && probeAtEOF(rd) {
+	if (noLazyForTests == nil || !noLazyForTests[string(fullname)]) && probeAtEOF(rd) {
 		if ctx.Err() == nil {
 			e.markReferenced()
 		}
@@ -1143,7 +1198,7 @@ func (hfs *HashFS) ReadFile(ctx context.Context, root string, fname path.Path) (
 		needDigest := e.d.IsZero()
 		e.mu.RUnlock()
 		if needDigest {
-			d := blob.FromBytes(hfs.opt.DigestFunction, string(fullname), buf).Digest()
+			d := hfs.opt.DigestFunction.FromBytes(buf)
 			e.mu.Lock()
 			if e.err == nil && e.d.IsZero() {
 				e.d = d
@@ -1151,10 +1206,10 @@ func (hfs *HashFS) ReadFile(ctx context.Context, root string, fname path.Path) (
 			}
 			e.mu.Unlock()
 		}
-		return buf, err
+		return buf, release, nil
 	}
 	hfs.digester.lazyCompute(ctx, string(fullname), e)
-	return buf, err
+	return buf, release, nil
 }
 
 type inMemorySource struct {

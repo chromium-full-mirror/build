@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -2140,5 +2141,197 @@ func TestIsPersistUpgrade(t *testing.T) {
 				t.Errorf("isPersistUpgrade(%s) = %t; want %t", tc.name, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestReadFilePooled(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newTestDirHashFS(t)
+	body := []byte("out.o: a.h b.h c.h\n")
+	fname := filepath.Join(dir, "out.o.d")
+	writePastFile(t, fname, string(body))
+
+	got, release, err := hfs.ReadFilePooled(ctx, dir, "out.o.d")
+	if err != nil {
+		t.Fatalf("ReadFilePooled: %v", err)
+	}
+	if !bytes.Equal(got, body) {
+		t.Errorf("ReadFilePooled = %q; want %q", got, body)
+	}
+	// Calling release twice must be idempotent and must not double-put the buffer.
+	release()
+	release()
+
+	bodyA := []byte("alpha-content-00001")
+	bodyB := []byte("beta--content-00002")
+	writePastFile(t, filepath.Join(dir, "a.d"), string(bodyA))
+	writePastFile(t, filepath.Join(dir, "b.d"), string(bodyB))
+	gotA, relA, err := hfs.ReadFilePooled(ctx, dir, "a.d")
+	if err != nil {
+		t.Fatalf("ReadFilePooled(a.d): %v", err)
+	}
+	gotB, relB, err := hfs.ReadFilePooled(ctx, dir, "b.d")
+	if err != nil {
+		t.Fatalf("ReadFilePooled(b.d): %v", err)
+	}
+	if !bytes.Equal(gotA, bodyA) || !bytes.Equal(gotB, bodyB) {
+		t.Errorf("concurrent pooled reads aliased: gotA=%q gotB=%q", gotA, gotB)
+	}
+	relA()
+	relB()
+
+	// Embedded-buffer entry (WriteFile) must not corrupt e.buf on release.
+	memBody := []byte("in-memory depfile")
+	if err := hfs.WriteFile(ctx, dir, "mem.d", memBody, false, time.Now(), nil, nil); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	gotMem, releaseMem, err := hfs.ReadFilePooled(ctx, dir, "mem.d")
+	if err != nil {
+		t.Fatalf("ReadFilePooled(mem.d): %v", err)
+	}
+	if !bytes.Equal(gotMem, memBody) {
+		t.Errorf("ReadFilePooled(mem.d) = %q; want %q", gotMem, memBody)
+	}
+	releaseMem()
+	gotAgain, err := hfs.ReadFile(ctx, dir, "mem.d")
+	if err != nil || !bytes.Equal(gotAgain, memBody) {
+		t.Errorf("ReadFile(mem.d) after release = %q, %v; want %q", gotAgain, err, memBody)
+	}
+
+	// Short read (file truncated on disk after e.size was cached, before digest
+	// is computed) must return io.ErrUnexpectedEOF with nil buf, a safe
+	// release(), and an uncorrupted pool. Use getOrCreateEntry directly so
+	// lazyCompute cannot populate e.d before the truncation.
+	truncPath := filepath.Join(dir, "trunc.d")
+	writePastFile(t, truncPath, strings.Repeat("abcdefgh", 16))
+	if _, _, err := hfs.getOrCreateEntry(ctx, makeFullpath(dir, "trunc.d")); err != nil {
+		t.Fatalf("getOrCreateEntry(trunc.d): %v", err)
+	}
+	if err := os.WriteFile(truncPath, []byte("short"), 0o644); err != nil {
+		t.Fatalf("truncate trunc.d: %v", err)
+	}
+	gotShort, relShort, err := hfs.ReadFilePooled(ctx, dir, "trunc.d")
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("ReadFilePooled(trunc.d) err = %v; want io.ErrUnexpectedEOF", err)
+	}
+	if gotShort != nil {
+		t.Errorf("ReadFilePooled(trunc.d) buf len = %d; want nil on pooled error", len(gotShort))
+	}
+	relShort()
+	gotAfterShort, relAfterShort, err := hfs.ReadFilePooled(ctx, dir, "out.o.d")
+	if err != nil || !bytes.Equal(gotAfterShort, body) {
+		t.Errorf("ReadFilePooled(out.o.d) after short read = %q, %v; want %q", gotAfterShort, err, body)
+	}
+	relAfterShort()
+
+	// Oversized file (> maxPooledReadFileBuf) falls back to an unpooled buffer.
+	bigBody := bytes.Repeat([]byte("z"), maxPooledReadFileBuf+1)
+	writePastFile(t, filepath.Join(dir, "big.d"), string(bigBody))
+	gotBig, relBig, err := hfs.ReadFilePooled(ctx, dir, "big.d")
+	if err != nil {
+		t.Fatalf("ReadFilePooled(big.d): %v", err)
+	}
+	if !bytes.Equal(gotBig, bigBody) {
+		t.Errorf("ReadFilePooled(big.d) len=%d mismatch; want len=%d", len(gotBig), len(bigBody))
+	}
+	relBig()
+
+	// Concurrent pooled reads and releases must not race or alias buffers.
+	const nConc = 16
+	concBodies := make([][]byte, nConc)
+	for i := range nConc {
+		concBodies[i] = fmt.Appendf(nil, "out_%02d.o: header_%02d.h %s\n", i, i, strings.Repeat("x", i*17+3))
+		writePastFile(t, filepath.Join(dir, fmt.Sprintf("conc_%02d.d", i)), string(concBodies[i]))
+	}
+	var wg sync.WaitGroup
+	for g := range nConc {
+		wg.Go(func() {
+			for iter := range 16 {
+				idx := (g + iter) % nConc
+				name := path.Path(fmt.Sprintf("conc_%02d.d", idx))
+				got, rel, err := hfs.ReadFilePooled(ctx, dir, name)
+				if err != nil {
+					t.Errorf("g=%d iter=%d: ReadFilePooled(%q): %v", g, iter, name, err)
+					return
+				}
+				if !bytes.Equal(got, concBodies[idx]) {
+					t.Errorf("g=%d iter=%d: ReadFilePooled(%q) = %q; want %q", g, iter, name, got, concBodies[idx])
+					rel()
+					return
+				}
+				rel()
+			}
+		})
+	}
+	wg.Wait()
+}
+
+type readAllTrackingSource struct {
+	data         []byte
+	openCalls    atomic.Int32
+	readAllCalls atomic.Int32
+}
+
+func (s *readAllTrackingSource) Open(context.Context) (io.ReadCloser, error) {
+	s.openCalls.Add(1)
+	return io.NopCloser(bytes.NewReader(s.data)), nil
+}
+
+func (s *readAllTrackingSource) ReadAll(context.Context) ([]byte, error) {
+	s.readAllCalls.Add(1)
+	return bytes.Clone(s.data), nil
+}
+
+func (s *readAllTrackingSource) String() string { return "readAllTrackingSource" }
+
+// TestReadFile_RemoteUpdateUsesOpen verifies that reading an unflushed remote
+// Update entry streams through Source.Open rather than allBytesReader.ReadAll.
+// Unwrapping e.src from blob.Data would route remote .d reads in Chrome from
+// zstd-compressed ByteStream.Read onto uncompressed BatchReadBlobs.
+func TestReadFile_RemoteUpdateUsesOpen(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newTestDirHashFS(t)
+	body := []byte("out.o: a.h b.h c.h\n")
+	d := digest.SHA256.FromBytes(body)
+	src := &readAllTrackingSource{data: body}
+
+	err := hfs.Update(ctx, dir, []UpdateEntry{{
+		Name: "out.o.d",
+		Entry: &merkletree.Entry{
+			Name: "out.o.d",
+			Data: blob.NewData(src, d),
+		},
+		Mode:    0o644,
+		ModTime: time.Now(),
+	}})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out.o.d")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected unflushed remote entry, stat err = %v", err)
+	}
+
+	got, err := hfs.ReadFile(ctx, dir, "out.o.d")
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !bytes.Equal(got, body) {
+		t.Errorf("ReadFile = %q; want %q", got, body)
+	}
+
+	gotPooled, release, err := hfs.ReadFilePooled(ctx, dir, "out.o.d")
+	if err != nil {
+		t.Fatalf("ReadFilePooled: %v", err)
+	}
+	if !bytes.Equal(gotPooled, body) {
+		t.Errorf("ReadFilePooled = %q; want %q", gotPooled, body)
+	}
+	release()
+
+	if got := src.readAllCalls.Load(); got != 0 {
+		t.Errorf("ReadAll calls = %d; want 0", got)
+	}
+	if got := src.openCalls.Load(); got != 2 {
+		t.Errorf("Open calls = %d; want 2", got)
 	}
 }

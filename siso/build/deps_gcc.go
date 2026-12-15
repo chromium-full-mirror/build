@@ -111,7 +111,7 @@ func (depsGCC) DepsAfterRun(ctx context.Context, b *Builder, step *Step) (_ []st
 	if step.cmd.Deps != "gcc" {
 		return nil, fmt.Errorf("gcc-deps; unexpected deps=%q %s", step.cmd.Deps, step)
 	}
-	buf, err := b.hashFS.ReadFile(ctx, step.cmd.WorkspaceRoot, step.cmd.Depfile)
+	buf, release, err := b.hashFS.ReadFilePooled(ctx, step.cmd.WorkspaceRoot, step.cmd.Depfile)
 	if err != nil {
 		return nil, fmt.Errorf("gcc-deps: failed to get depfile %q of %s: %w", step.cmd.Depfile, step, err)
 	}
@@ -120,6 +120,7 @@ func (depsGCC) DepsAfterRun(ctx context.Context, b *Builder, step *Step) (_ []st
 
 	_, dspan := trace.NewSpan(ctx, "parse-deps")
 	deps, err := makeutil.ParseDeps(ctx, buf)
+	release()
 	if err != nil {
 		return nil, DepsError{Err: fmt.Errorf("gcc-deps: failed to parse depfile %q: %w", step.cmd.Depfile, err)}
 	}
