@@ -17,6 +17,8 @@ import (
 	"time"
 
 	log "github.com/golang/glog"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"go.chromium.org/build/hashigo/digest"
 
@@ -26,6 +28,7 @@ import (
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/merkletree"
+	"go.chromium.org/build/siso/reapi/retry"
 )
 
 func treeInputs(ctx context.Context, fn func(context.Context, string) (merkletree.TreeEntry, error), precomputedDirs, dirs []string) []merkletree.TreeEntry {
@@ -228,10 +231,13 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 	defer ready()
 	var evict bool
 	defer func() {
-		if st.err != nil || ctx.Err() != nil || evict {
+		if ctx.Err() != nil || evict {
 			// Evict st so subsequent callers get a fresh *subtree.
-			b.trees.CompareAndDelete(key, st)
-			clog.Warningf(ctx, "evict subtree key=%s %q", key, dir)
+			// Non-canceled pre-upload errors (config/tree errors) and
+			// permanent foreground upload errors remain cached in b.trees.
+			if b.trees.CompareAndDelete(key, st) {
+				clog.Warningf(ctx, "evict subtree key=%s %q", key, dir)
+			}
 		}
 	}()
 	if ctx.Err() != nil {
@@ -306,42 +312,94 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 	rootDS.Set(data)
 	ds.Delete(st.d)
 	missings, err := b.reapiclient.Missing(ctx, []digest.Digest{st.d})
+	// UploadAll already retries transient RPC errors, so only retry
+	// DeadlineExceeded (e.g. timeout in service config) while ctx is alive.
 	fullUpload := func(ctx context.Context) error {
-		if ctx.Err() != nil {
+		backoff := retry.ExponentialBackoff{
+			MaxRetries: 3,
+			RetriableError: func(err error) bool {
+				if ctx.Err() != nil {
+					return false
+				}
+				return status.Code(err) == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded)
+			},
+		}
+		err := backoff.Do(ctx, func() error {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			started := time.Now()
+			// upload non-root digest first
+			n, err := b.reapiclient.UploadAll(ctx, ds)
+			if err != nil {
+				return fmt.Errorf("upload subtree data %s: %w", dir, err)
+			}
+
+			// upload root digest last.
+			m, err := b.reapiclient.UploadAll(ctx, rootDS)
+			if err != nil {
+				return fmt.Errorf("upload subtree root %s: %w", dir, err)
+			}
+			clog.Infof(ctx, "upload subtree data %s %d+%d in %s", dir, n, m, time.Since(started))
+			return nil
+		})
+		if err != nil && ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		started := time.Now()
-		// upload non-root digest first
-		n, err := b.reapiclient.UploadAll(ctx, ds)
-		if err != nil {
-			clog.Warningf(ctx, "failed to upload subtree data %s: %v", dir, err)
-			return err
-		}
-		// upload root digest last.
-		m, err := b.reapiclient.UploadAll(ctx, rootDS)
-		if err != nil {
-			clog.Warningf(ctx, "failed to upload subtree root %s: %v", dir, err)
-			return err
-		}
-		clog.Infof(ctx, "upload subtree data %s %d+%d in %s", dir, n, m, time.Since(started))
-		return nil
+		return err
 	}
 	if err == nil && len(missings) == 0 {
 		clog.Infof(ctx, "subtree data is ready %s %s", dir, st.d)
 		ready()
 		// make sure all data are uploaded in background.
 		if err := fullUpload(ctx); err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() != nil {
 				clog.Warningf(ctx, "subtree is canceled %s %s: %v", dir, st.d, err)
-			} else {
-				clog.Warningf(ctx, "subtree is broken %s %s: %v", dir, st.d, err)
+				evict = true
+				return
 			}
-			evict = true
+			clog.Warningf(ctx, "subtree is broken %s %s: %v", dir, st.d, err)
+			// On permanent upload errors, keep st cached (st.err == nil)
+			// rather than evicting (which would rebuild and fail repeatedly)
+			// or failing st (since the root digest is already in CAS, so the
+			// subtree may still be usable).
+			if !isPermanentUploadError(err) {
+				evict = true
+			}
 			return
 		}
 		clog.Infof(ctx, "subtree data confirmed %s %s", dir, st.d)
 		return
 	}
 	clog.Infof(ctx, "need to upload subtree data %s (missings=%d): %v", dir, len(missings), err)
-	st.err = fullUpload(ctx)
+	if err := fullUpload(ctx); err != nil {
+		if ctx.Err() != nil {
+			clog.Warningf(ctx, "subtree upload is canceled %s %s: %v", dir, st.d, err)
+		} else {
+			clog.Warningf(ctx, "failed to upload subtree %s %s: %v", dir, st.d, err)
+		}
+		st.err = err
+		if !isPermanentUploadError(err) {
+			evict = true
+		}
+	}
+}
+
+func isPermanentUploadError(err error) bool {
+	s, ok := status.FromError(err)
+	if !ok {
+		return false
+	}
+	switch s.Code() {
+	case codes.InvalidArgument,
+		codes.NotFound,
+		codes.AlreadyExists,
+		codes.PermissionDenied,
+		codes.FailedPrecondition,
+		codes.OutOfRange,
+		codes.Unimplemented,
+		codes.Unauthenticated:
+		return true
+	}
+	return false
 }

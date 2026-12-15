@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -133,15 +135,15 @@ func (e *treeInputTestEnv) buildExpectedSubtree(t *testing.T) (digest.Digest, []
 	return rootDigest, raw
 }
 
-func (e *treeInputTestEnv) assertSubtreeInCAS(t *testing.T, ti merkletree.TreeEntry) {
-	t.Helper()
-	ctx := t.Context()
+func (e *treeInputTestEnv) checkSubtreeInCAS(ctx context.Context, ti merkletree.TreeEntry) error {
 	tree := reapitest.InputTree{CAS: e.fake.CAS, Root: ti.Digest.Proto()}
+	var errs []error
 	for _, name := range []string{"include/foo.h", "include/bar.h"} {
 		if _, err := tree.LookupFileNode(ctx, name); err != nil {
-			t.Errorf("LookupFileNode(%q) = %v; want nil", name, err)
+			errs = append(errs, fmt.Errorf("LookupFileNode(%q): %w", name, err))
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // TestTreeInput_UploadAndReuse verifies that treeInput uploads a subtree to
@@ -168,7 +170,9 @@ func TestTreeInput_UploadAndReuse(t *testing.T) {
 	if ti1.Name != path.Path(env.dir) {
 		t.Errorf("TreeEntry.Name = %q; want %q", ti1.Name, env.dir)
 	}
-	env.assertSubtreeInCAS(t, ti1)
+	if err := env.checkSubtreeInCAS(ctx, ti1); err != nil {
+		t.Errorf("checkSubtreeInCAS(%s) = %v; want nil", ti1.Digest, err)
+	}
 
 	fmAfterFirst := findMissingCalls.Load()
 	batchAfterFirst := batchCalls.Load()
@@ -235,7 +239,9 @@ func TestTreeInput_FirstCallerCancel(t *testing.T) {
 	if res2.ti.Name != path.Path(env.dir) {
 		t.Errorf("TreeEntry.Name = %q; want %q", res2.ti.Name, env.dir)
 	}
-	env.assertSubtreeInCAS(t, res2.ti)
+	if err := env.checkSubtreeInCAS(ctx, res2.ti); err != nil {
+		t.Errorf("checkSubtreeInCAS(%s) = %v; want nil", res2.ti.Digest, err)
+	}
 }
 
 // TestTreeInput_FirstCallerCancelThenInitFailsEvicts verifies that if the
@@ -289,13 +295,15 @@ func TestTreeInput_FirstCallerCancelThenInitFailsEvicts(t *testing.T) {
 	if ti2.Name != path.Path(env.dir) {
 		t.Errorf("TreeEntry.Name = %q; want %q", ti2.Name, env.dir)
 	}
-	env.assertSubtreeInCAS(t, ti2)
+	if err := env.checkSubtreeInCAS(ctx, ti2); err != nil {
+		t.Errorf("checkSubtreeInCAS(%s) = %v; want nil", ti2.Digest, err)
+	}
 }
 
 // TestTreeInput_BackgroundFullUploadFailureEvictsWithoutPoisoning verifies that
-// when the root digest is already in CAS and the background fullUpload fails,
-// st is evicted without setting st.err so callers never observe a poisoned
-// error and drop the subtree (b/591812413).
+// when the root digest is already in CAS and the background fullUpload fails
+// with a transient error, st is evicted without setting st.err so callers never
+// observe a poisoned error and drop the subtree (b/591812413).
 func TestTreeInput_BackgroundFullUploadFailureEvictsWithoutPoisoning(t *testing.T) {
 	ctx := t.Context()
 	var batchCalls atomic.Int32
@@ -304,10 +312,22 @@ func TestTreeInput_BackgroundFullUploadFailureEvictsWithoutPoisoning(t *testing.
 	interceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if method == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
 			if batchCalls.Add(1) == 1 {
-				// Return a non-retriable error so the background fullUpload fails
-				// immediately without waiting on backoff.
+				// Return a per-blob Unavailable error so the background
+				// fullUpload fails immediately as a transient error without
+				// waiting on backoff.
 				defer bgFailedOnce.Do(func() { close(bgFailed) })
-				return status.Error(codes.InvalidArgument, "simulated bg upload failure")
+				breq := req.(*rpb.BatchUpdateBlobsRequest)
+				bresp := reply.(*rpb.BatchUpdateBlobsResponse)
+				for _, r := range breq.Requests {
+					bresp.Responses = append(bresp.Responses, &rpb.BatchUpdateBlobsResponse_Response{
+						Digest: r.Digest,
+						Status: &statuspb.Status{
+							Code:    int32(codes.Unavailable),
+							Message: "simulated transient bg upload failure",
+						},
+					})
+				}
+				return nil
 			}
 		}
 		return invoker(ctx, method, req, reply, cc, opts...)
@@ -373,7 +393,72 @@ func TestTreeInput_BackgroundFullUploadFailureEvictsWithoutPoisoning(t *testing.
 
 	// Wait for the second background fullUpload to finish without canceling it.
 	env.b.subtreeUploader.wg.Wait()
-	env.assertSubtreeInCAS(t, ti2)
+	if err := env.checkSubtreeInCAS(ctx, ti2); err != nil {
+		t.Errorf("checkSubtreeInCAS(%s) = %v; want nil", ti2.Digest, err)
+	}
+}
+
+// TestTreeInput_BackgroundFullUploadPermanentFailureKeepsSubtree verifies that
+// when the root digest is already in CAS and the background fullUpload fails
+// with a permanent error, st remains cached in b.trees with st.err == nil so
+// subsequent callers reuse it without dropping the subtree or triggering
+// rebuild/re-upload churn.
+func TestTreeInput_BackgroundFullUploadPermanentFailureKeepsSubtree(t *testing.T) {
+	ctx := t.Context()
+	var findMissingCalls, batchCalls atomic.Int32
+	interceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		switch method {
+		case rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName:
+			findMissingCalls.Add(1)
+		case rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName:
+			batchCalls.Add(1)
+			return status.Error(codes.InvalidArgument, "simulated permanent bg upload failure")
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+
+	env := newTreeInputTestEnv(t, interceptor)
+	rootDigest, rootBytes := env.buildExpectedSubtree(t)
+	if _, err := env.fake.Put(ctx, rootBytes); err != nil {
+		t.Fatalf("fake.Put(root): %v", err)
+	}
+
+	ti1, err := env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+	if err != nil {
+		t.Fatalf("first treeInput() = %v; want nil", err)
+	}
+	if ti1.Digest != rootDigest {
+		t.Fatalf("first TreeEntry.Digest = %s; want %s", ti1.Digest, rootDigest)
+	}
+	v1, loaded := env.b.trees.Load(env.dir)
+	if !loaded {
+		t.Fatal("subtree missing from b.trees after first treeInput")
+	}
+
+	// Wait for background fullUpload to finish failing without evicting or
+	// replacing st.
+	env.b.subtreeUploader.wg.Wait()
+	if cur, loaded := env.b.trees.Load(env.dir); !loaded || cur != v1 {
+		t.Errorf("b.trees entry was evicted or replaced after permanent bg failure")
+	}
+	fmAfterFirst := findMissingCalls.Load()
+	batchAfterFirst := batchCalls.Load()
+
+	// Subsequent callers should reuse the cached subtree without
+	// rebuilding or issuing additional CAS RPCs.
+	ti2, err := env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+	if err != nil {
+		t.Fatalf("second treeInput() = %v; want nil", err)
+	}
+	if ti2.Digest != rootDigest {
+		t.Errorf("second TreeEntry.Digest = %s; want %s", ti2.Digest, rootDigest)
+	}
+	if got := findMissingCalls.Load(); got != fmAfterFirst {
+		t.Errorf("FindMissingBlobs calls after permanent bg failure = %d; want %d", got, fmAfterFirst)
+	}
+	if got := batchCalls.Load(); got != batchAfterFirst {
+		t.Errorf("BatchUpdateBlobs calls after permanent bg failure = %d; want %d", got, batchAfterFirst)
+	}
 }
 
 // TestTreeInput_StopCancelsInflight verifies that subtreeUploader.stop cancels
@@ -480,6 +565,304 @@ func TestTreeInput_StopConcurrentRun(t *testing.T) {
 	}
 }
 
+// TestTreeInput_FullUploadRetryDeadlineExceeded verifies that fullUpload
+// retries when BatchUpdateBlobs fails with DeadlineExceeded (e.g., CAS timeout
+// from service_config.json).
+func TestTreeInput_FullUploadRetryDeadlineExceeded(t *testing.T) {
+	ctx := t.Context()
+	var batchCalls atomic.Int32
+	interceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if method == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
+			if batchCalls.Add(1) == 1 {
+				return status.Error(codes.DeadlineExceeded, "simulated 5m CAS timeout")
+			}
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+
+	env := newTreeInputTestEnv(t, interceptor)
+	ti, err := env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+	if err != nil {
+		t.Fatalf("treeInput() = %v; want nil after DeadlineExceeded retry", err)
+	}
+	if got := batchCalls.Load(); got < 3 {
+		t.Errorf("BatchUpdateBlobs calls = %d; want >= 3", got)
+	}
+	if err := env.checkSubtreeInCAS(ctx, ti); err != nil {
+		t.Errorf("checkSubtreeInCAS(%s) = %v; want nil", ti.Digest, err)
+	}
+}
+
+// TestTreeInput_FullUploadRetryMissingError verifies that fullUpload retries
+// when UploadAll returns a missingError wrapping DeadlineExceeded in
+// BatchUpdateBlobsResponse.
+func TestTreeInput_FullUploadRetryMissingError(t *testing.T) {
+	ctx := t.Context()
+	var batchCalls atomic.Int32
+	interceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if method == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
+			if batchCalls.Add(1) == 1 {
+				breq := req.(*rpb.BatchUpdateBlobsRequest)
+				bresp := reply.(*rpb.BatchUpdateBlobsResponse)
+				for _, r := range breq.Requests {
+					bresp.Responses = append(bresp.Responses, &rpb.BatchUpdateBlobsResponse_Response{
+						Digest: r.Digest,
+						Status: &statuspb.Status{
+							Code:    int32(codes.DeadlineExceeded),
+							Message: "simulated per-blob failure",
+						},
+					})
+				}
+				return nil
+			}
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+
+	env := newTreeInputTestEnv(t, interceptor)
+	ti, err := env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+	if err != nil {
+		t.Fatalf("treeInput() = %v; want nil after missingError(DeadlineExceeded) retry", err)
+	}
+	if got := batchCalls.Load(); got < 3 {
+		t.Errorf("BatchUpdateBlobs calls = %d; want >= 3", got)
+	}
+	if err := env.checkSubtreeInCAS(ctx, ti); err != nil {
+		t.Errorf("checkSubtreeInCAS(%s) = %v; want nil", ti.Digest, err)
+	}
+}
+
+// TestTreeInput_FullUploadNoOuterRetryForOtherRetriableErrors verifies that
+// fullUpload's ExponentialBackoff only retries DeadlineExceeded and does not
+// retry other gRPC errors (Unavailable, Internal, Canceled), while preserving
+// the original gRPC status code and evicting the failed entry. Per-blob
+// BatchUpdateBlobsResponse statuses are injected so UploadAll returns them in
+// a single call without whole-RPC retries.
+func TestTreeInput_FullUploadNoOuterRetryForOtherRetriableErrors(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unavailable, codes.Internal, codes.Canceled} {
+		t.Run(code.String(), func(t *testing.T) {
+			ctx := t.Context()
+			var batchCalls atomic.Int32
+			interceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if method == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
+					if batchCalls.Add(1) == 1 {
+						breq := req.(*rpb.BatchUpdateBlobsRequest)
+						bresp := reply.(*rpb.BatchUpdateBlobsResponse)
+						for _, r := range breq.Requests {
+							bresp.Responses = append(bresp.Responses, &rpb.BatchUpdateBlobsResponse_Response{
+								Digest: r.Digest,
+								Status: &statuspb.Status{
+									Code:    int32(code),
+									Message: "simulated per-blob failure",
+								},
+							})
+						}
+						return nil
+					}
+				}
+				return invoker(ctx, method, req, reply, cc, opts...)
+			})
+
+			env := newTreeInputTestEnv(t, interceptor)
+			_, err := env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+			if err == nil {
+				t.Fatalf("treeInput() = nil; want %v error", code)
+			}
+			if got := status.Code(err); got != code {
+				t.Errorf("status.Code(%v) = %v; want %v", err, got, code)
+			}
+			if got := batchCalls.Load(); got != 1 {
+				t.Errorf("BatchUpdateBlobs calls = %d; want 1 (no outer retry in fullUpload)", got)
+			}
+
+			// Transient gRPC error should still have evicted the subtree entry
+			// so a subsequent treeInput call succeeds.
+			ti, err := env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+			if err != nil {
+				t.Fatalf("second treeInput() = %v; want nil after transient eviction", err)
+			}
+			if err := env.checkSubtreeInCAS(ctx, ti); err != nil {
+				t.Errorf("checkSubtreeInCAS(%s) = %v; want nil", ti.Digest, err)
+			}
+		})
+	}
+}
+
+// TestTreeInput_NonGRPCUploadErrorEvicts verifies that a non-gRPC transient
+// error from UploadAll (e.g. io.ErrUnexpectedEOF) is not cached permanently
+// in b.trees and a subsequent treeInput call succeeds.
+func TestTreeInput_NonGRPCUploadErrorEvicts(t *testing.T) {
+	ctx := t.Context()
+	var failed atomic.Bool
+	interceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if method == rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName {
+			fbreq := req.(*rpb.FindMissingBlobsRequest)
+			if len(fbreq.BlobDigests) > 1 && failed.CompareAndSwap(false, true) {
+				return io.ErrUnexpectedEOF
+			}
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+
+	env := newTreeInputTestEnv(t, interceptor)
+	_, err := env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("first treeInput() = %v; want %v", err, io.ErrUnexpectedEOF)
+	}
+	if _, ok := status.FromError(err); ok {
+		t.Fatalf("status.FromError(%v) ok = true; want false (non-gRPC error)", err)
+	}
+
+	ti, err := env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+	if err != nil {
+		t.Fatalf("second treeInput() = %v; want nil after non-gRPC error eviction", err)
+	}
+	if err := env.checkSubtreeInCAS(ctx, ti); err != nil {
+		t.Errorf("checkSubtreeInCAS(%s) = %v; want nil", ti.Digest, err)
+	}
+}
+
+// TestTreeInput_MissingFallbackAfterUploadAllFailure verifies that when
+// BatchUpdateBlobs commits blobs in CAS and then fails with DeadlineExceeded,
+// retrying UploadAll discovers the blobs via FindMissingBlobs and skips
+// re-uploading them.
+func TestTreeInput_MissingFallbackAfterUploadAllFailure(t *testing.T) {
+	ctx := t.Context()
+	var batchCalls atomic.Int32
+	interceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if method == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
+			batchCalls.Add(1)
+			// Let the real server commit the blobs, then return DeadlineExceeded
+			// so retry must find them in CAS without re-uploading.
+			if err := invoker(ctx, method, req, reply, cc, opts...); err != nil {
+				return err
+			}
+			return status.Error(codes.DeadlineExceeded, "simulated post-commit error")
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+
+	env := newTreeInputTestEnv(t, interceptor)
+	ti, err := env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+	if err != nil {
+		t.Fatalf("treeInput() = %v; want nil after post-commit DeadlineExceeded retry", err)
+	}
+	// Expect exactly 2 BatchUpdateBlobs calls: 1 for leaf blobs, 1 for root blob.
+	if got := batchCalls.Load(); got != 2 {
+		t.Errorf("BatchUpdateBlobs calls = %d; want 2 (1 leaf + 1 root, retry skips already-committed blobs)", got)
+	}
+	if err := env.checkSubtreeInCAS(ctx, ti); err != nil {
+		t.Errorf("checkSubtreeInCAS(%s) = %v; want nil", ti.Digest, err)
+	}
+}
+
+// TestTreeInput_NonRetriableErrorNotRetried verifies that permanent upload
+// errors (InvalidArgument, PermissionDenied) are not retried by fullUpload.
+func TestTreeInput_NonRetriableErrorNotRetried(t *testing.T) {
+	tests := []struct {
+		name     string
+		code     codes.Code
+		maxCalls int32
+	}{
+		{
+			name:     "invalid_argument",
+			code:     codes.InvalidArgument,
+			maxCalls: 1,
+		},
+		{
+			name: "permission_denied",
+			code: codes.PermissionDenied,
+			// At most 1 authRetry in processBatchUpdateBlobsReq (2 calls),
+			// and 0 outer retries in fullUpload.
+			maxCalls: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			var batchCalls atomic.Int32
+			interceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if method == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
+					batchCalls.Add(1)
+					return status.Error(tc.code, "permanent error")
+				}
+				return invoker(ctx, method, req, reply, cc, opts...)
+			})
+
+			env := newTreeInputTestEnv(t, interceptor)
+			_, err := env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+			if err == nil {
+				t.Fatalf("first treeInput() = nil; want %v error", tc.code)
+			}
+			if got := status.Code(err); got != tc.code {
+				t.Errorf("first status.Code(%v) = %v; want %v", err, got, tc.code)
+			}
+			callsAfterFirst := batchCalls.Load()
+			if callsAfterFirst > tc.maxCalls {
+				t.Errorf("BatchUpdateBlobs calls = %d; want <= %d", callsAfterFirst, tc.maxCalls)
+			}
+
+			// Permanent foreground error should stay cached in b.trees without
+			// re-uploading on subsequent treeInput calls.
+			_, err = env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+			if got := status.Code(err); got != tc.code {
+				t.Errorf("second status.Code(%v) = %v; want %v", err, got, tc.code)
+			}
+			if got := batchCalls.Load(); got != callsAfterFirst {
+				t.Errorf("BatchUpdateBlobs calls after cached error = %d; want %d", got, callsAfterFirst)
+			}
+		})
+	}
+}
+
+// TestTreeInput_BackgroundFullUploadRetryDeadlineExceeded verifies that when
+// the root digest is already in CAS (len(missings) == 0) and the background
+// fullUpload hits DeadlineExceeded, it retries and uploads the missing leaf
+// blobs without evicting the cached subtree (b/591812413).
+func TestTreeInput_BackgroundFullUploadRetryDeadlineExceeded(t *testing.T) {
+	ctx := t.Context()
+	var batchCalls atomic.Int32
+	interceptor := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if method == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
+			if batchCalls.Add(1) == 1 {
+				return status.Error(codes.DeadlineExceeded, "simulated 5m CAS timeout")
+			}
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+
+	env := newTreeInputTestEnv(t, interceptor)
+	rootDigest, rootBytes := env.buildExpectedSubtree(t)
+	if _, err := env.fake.Put(ctx, rootBytes); err != nil {
+		t.Fatalf("fake.Put(root): %v", err)
+	}
+
+	ti, err := env.b.treeInput(ctx, env.dir, ":headers", nil, nil)
+	if err != nil {
+		t.Fatalf("treeInput() = %v; want nil", err)
+	}
+	if ti.Digest != rootDigest {
+		t.Fatalf("TreeEntry.Digest = %s; want %s", ti.Digest, rootDigest)
+	}
+	v1, loaded := env.b.trees.Load(env.dir)
+	if !loaded {
+		t.Fatal("subtree missing from b.trees after treeInput")
+	}
+
+	// Wait for background fullUpload to retry and succeed.
+	env.b.subtreeUploader.wg.Wait()
+	if got := batchCalls.Load(); got < 2 {
+		t.Errorf("BatchUpdateBlobs calls = %d; want >= 2 (1 failed + 1 retry)", got)
+	}
+	if cur, loaded := env.b.trees.Load(env.dir); !loaded || cur != v1 {
+		t.Errorf("b.trees entry was evicted or replaced after successful background retry")
+	}
+	if err := env.checkSubtreeInCAS(ctx, ti); err != nil {
+		t.Errorf("checkSubtreeInCAS(%s) = %v; want nil", ti.Digest, err)
+	}
+}
+
 // TestTreeInput_PropagatesRequestMetadata verifies that FindMissingBlobs and
 // BatchUpdateBlobs RPCs issued from subtreeUploader carry the submitting
 // caller's REAPI RequestMetadata (replacing the base metadata rather than
@@ -532,7 +915,9 @@ func TestTreeInput_PropagatesRequestMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("treeInput() = %v; want nil", err)
 	}
-	env.assertSubtreeInCAS(t, ti)
+	if err := env.checkSubtreeInCAS(ctx, ti); err != nil {
+		t.Errorf("checkSubtreeInCAS(%s) = %v; want nil", ti.Digest, err)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
