@@ -42,6 +42,19 @@ import (
 // root or any child directory is missing from walkdirCache, WalkTree fetches
 // only the missing subtrees from CAS while resolving cached subtrees inline.
 func WalkTree[S any](ctx context.Context, c *Client, d digest.Digest, rootState S, visit func(state S, dd digest.Digest, dir *Dir, childStates []S) error) error {
+	return WalkTreeSkip(ctx, c, d, rootState, nil, visit)
+}
+
+// WalkTreeSkip is like WalkTree, except children whose state satisfies
+// shouldSkip are not visited, looked up via child links, or queued for
+// fetching. shouldSkip may be nil, is never called on rootState, and runs
+// before the directory-loop check. In cached walks and with WalkDirStream
+// false, skipped subtrees avoid walkdirCache lookup and CAS fetch. With
+// WalkDirStream true, skipping narrows the GetTree root for a single missing
+// child and stops the stream once non-skipped entries resolve, but GetTree
+// still streams, hashes, and caches skipped subtrees delivered while other
+// children are pending (re-marshaling them on a walkdirCache miss).
+func WalkTreeSkip[S any](ctx context.Context, c *Client, d digest.Digest, rootState S, shouldSkip func(S) bool, visit func(state S, dd digest.Digest, dir *Dir, childStates []S) error) error {
 	if c == nil {
 		return fmt.Errorf("reapi is not configured")
 	}
@@ -87,6 +100,9 @@ func WalkTree[S any](ctx context.Context, c *Client, d digest.Digest, rootState 
 			childAnc := append(anc, dd)
 			var missing []walkSeed[S]
 			for i := range ndirs {
+				if shouldSkip != nil && shouldSkip(stateStack[base+i]) {
+					continue
+				}
 				_, sd := dir.Directory(i)
 				if slices.Contains(childAnc, sd) {
 					clear(stateStack[base:])
@@ -124,7 +140,7 @@ func WalkTree[S any](ctx context.Context, c *Client, d digest.Digest, rootState 
 				})
 			}
 			if len(missing) > 0 {
-				if err := walkTreeStream(ctx, c, dd, missing, &stats, visit); err != nil {
+				if err := walkTreeStream(ctx, c, dd, missing, &stats, shouldSkip, visit); err != nil {
 					clear(stateStack[base:])
 					stateStack = stateStack[:base]
 					return err
@@ -137,7 +153,7 @@ func WalkTree[S any](ctx context.Context, c *Client, d digest.Digest, rootState 
 		err = walkCached(d, rootDir, rootState, ancBuf[:0])
 	} else {
 		seeds := []walkSeed[S]{{digest: d, item: walkWaitItem[S]{state: rootState}}}
-		err = walkTreeStream(ctx, c, d, seeds, &stats, visit)
+		err = walkTreeStream(ctx, c, d, seeds, &stats, shouldSkip, visit)
 	}
 	if log.V(1) {
 		clog.Infof(ctx, "walkdir %s %s", d, stats.String())
@@ -181,6 +197,7 @@ func walkTreeStream[S any](
 	streamRoot digest.Digest,
 	seeds []walkSeed[S],
 	stats *walkDirStats,
+	shouldSkip func(S) bool,
 	visit func(state S, dd digest.Digest, dir *Dir, childStates []S) error,
 ) error {
 	waitingOne := make(map[digest.Digest]walkWaitItem[S], len(seeds))
@@ -231,6 +248,9 @@ func walkTreeStream[S any](
 		}
 		childAnc := append(anc, dd)
 		for i := range ndirs {
+			if shouldSkip != nil && shouldSkip(stateStack[base+i]) {
+				continue
+			}
 			_, sd := dir.Directory(i)
 			if slices.Contains(childAnc, sd) {
 				clear(stateStack[base:])

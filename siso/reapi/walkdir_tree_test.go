@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -891,5 +892,110 @@ func TestWalkTreeSkipsGetTreeWhenSeedWarmedBeforeStream(t *testing.T) {
 	}
 	if gotCalls := cas.calls.Load(); gotCalls != callsAfterWarm {
 		t.Errorf("GetTree calls after concurrent warm = %d; want %d (0 extra calls)", gotCalls, callsAfterWarm)
+	}
+}
+
+func TestWalkTreeSkip(t *testing.T) {
+	ctx := t.Context()
+	// subSkipped and subLeaf are omitted from CAS so skipped children are proved
+	// neither fetched nor visited.
+	subSkipped := &rpb.Directory{Files: fileNodes("skipped.h")}
+	subLeaf := &rpb.Directory{Files: fileNodes("leaf.h")}
+	subKeep := &rpb.Directory{Files: fileNodes("keep.cc"), Directories: []*rpb.DirectoryNode{dirNode(t, "leaf", subLeaf)}}
+	root := &rpb.Directory{Directories: []*rpb.DirectoryNode{dirNode(t, "keep", subKeep), dirNode(t, "skip", subSkipped)}}
+	rootD := dirDigest(t, root)
+
+	type st struct {
+		path string
+		skip bool
+	}
+	newClient := func(t *testing.T, stream bool, trees map[digest.Digest][]*rpb.GetTreeResponse, dirs ...*rpb.Directory) (*reapi.Client, func() int32) {
+		t.Helper()
+		if stream {
+			cas := &treeCAS{trees: trees}
+			return newTreeClient(t, cas), cas.calls.Load
+		}
+		var spy casSpy
+		fake := &reapitest.Fake{}
+		cl := reapitest.NewWithOption(ctx, t, fake, reapi.Option{WalkDirStream: false}, spy.dialOptions()...)
+		for _, d := range dirs {
+			b, err := proto.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fake.CAS.Put(digest.SHA256, b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return cl, spy.reads.Load
+	}
+	walk := func(t *testing.T, cl *reapi.Client, d digest.Digest, skipName func(string) bool, want []string) {
+		t.Helper()
+		var visited []string
+		err := reapi.WalkTreeSkip(ctx, cl, d, st{}, func(s st) bool { return s.skip }, func(s st, _ digest.Digest, dir *reapi.Dir, cs []st) error {
+			visited = append(visited, s.path)
+			for i := range dir.NumDirectories() {
+				cn, _ := dir.Directory(i)
+				if skipName(cn) {
+					cs[i] = st{skip: true}
+				} else if s.path == "" {
+					cs[i] = st{path: cn}
+				} else {
+					cs[i] = st{path: s.path + "/" + cn}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WalkTreeSkip = %v; want nil", err)
+		}
+		if diff := cmp.Diff(want, visited); diff != "" {
+			t.Errorf("visited diff -want +got:\n%s", diff)
+		}
+	}
+	skipLeaf := func(n string) bool { return n == "skip" || n == "leaf" }
+
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cold_warm_and_skip_all_stream_%t", stream), func(t *testing.T) {
+			cl, _ := newClient(t, stream, map[digest.Digest][]*rpb.GetTreeResponse{
+				rootD: {{Directories: []*rpb.Directory{root, subKeep}}},
+			}, root, subKeep)
+			walk(t, cl, rootD, skipLeaf, []string{"", "keep"}) // cold (walkTreeStream)
+			walk(t, cl, rootD, skipLeaf, []string{"", "keep"}) // warm (walkCached)
+			walk(t, cl, rootD, func(string) bool { return true }, []string{""})
+		})
+
+		// Prime only root so walkCached hands off uncached subKeep to walkTreeStream,
+		// confirming shouldSkip still skips subKeep/leaf (omitted from CAS).
+		t.Run(fmt.Sprintf("cached_root_uncached_child_stream_%t", stream), func(t *testing.T) {
+			cl, reads := newClient(t, stream, map[digest.Digest][]*rpb.GetTreeResponse{
+				rootD:                 {{Directories: []*rpb.Directory{root}}, {Directories: []*rpb.Directory{subKeep}}},
+				dirDigest(t, subKeep): {{Directories: []*rpb.Directory{subKeep}}},
+			}, root, subKeep)
+			errStop := errors.New("stop")
+			if err := reapi.WalkTree(ctx, cl, rootD, "", func(string, digest.Digest, *reapi.Dir, []string) error { return errStop }); !errors.Is(err, errStop) {
+				t.Fatalf("prime WalkTree = %v; want %v", err, errStop)
+			}
+			before := reads()
+			walk(t, cl, rootD, skipLeaf, []string{"", "keep"})
+			if got := reads() - before; got != 1 {
+				t.Errorf("reads after cached root = %d; want 1", got)
+			}
+		})
+
+		// Deliver shared and subSkipped before keepParent so shared arrives while
+		// only the skipped path is known; the non-skipped sibling must still be visited.
+		t.Run(fmt.Sprintf("shared_digest_stream_%t", stream), func(t *testing.T) {
+			shared := &rpb.Directory{Files: fileNodes("shared.h")}
+			keepParent := &rpb.Directory{Directories: []*rpb.DirectoryNode{dirNode(t, "dup", shared)}}
+			sroot := &rpb.Directory{Directories: []*rpb.DirectoryNode{
+				dirNode(t, "keep", keepParent), dirNode(t, "skip", shared), dirNode(t, "skip_extra", subSkipped),
+			}}
+			sd := dirDigest(t, sroot)
+			cl, _ := newClient(t, stream, map[digest.Digest][]*rpb.GetTreeResponse{
+				sd: {{Directories: []*rpb.Directory{sroot, subSkipped, shared, keepParent}}},
+			}, sroot, keepParent, shared)
+			walk(t, cl, sd, func(n string) bool { return n == "skip" || n == "skip_extra" }, []string{"", "keep", "keep/dup"})
+		})
 	}
 }
