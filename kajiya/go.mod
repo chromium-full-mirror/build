@@ -8,7 +8,7 @@ require (
 	github.com/hanwen/go-fuse/v2 v2.11.0
 	github.com/hashicorp/go-immutable-radix/v2 v2.1.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.21.0
 	go.chromium.org/build/hashigo v0.0.0-20260805080330-7d621b551da7
 	go.chromium.org/build/remote-apis v0.0.0-20260805080330-7d621b551da7
 	golang.org/x/oauth2 v0.36.0
