@@ -799,8 +799,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 // stepRestatContent reports whether the step should use content-based restat,
 // and whether restat_content was explicitly disabled.
 // An explicit restat_content binding (in the Ninja rule/edge or the Starlark
-// step config) always wins. Otherwise, with the auto-restat-content
-// experiment, restat=true is treated as restat_content.
+// step config) always wins. Otherwise, restat=true is treated as restat_content.
 func stepRestatContent(stepDef StepDef) (enabled, disabled bool) {
 	switch stepDef.Binding("restat_content") {
 	case "true":
@@ -808,9 +807,7 @@ func stepRestatContent(stepDef StepDef) (enabled, disabled bool) {
 	case "false":
 		return false, true
 	}
-	// TODO(b/575621006): enable by default once validated on builders.
-	return stepDef.Binding("restat") != "" &&
-		experiments.Enabled("auto-restat-content", "restat=true is treated as restat_content"), false
+	return stepDef.Binding("restat") != "", false
 }
 
 // stepCutoffContent reports whether the step gets content-based early
@@ -818,8 +815,8 @@ func stepRestatContent(stepDef StepDef) (enabled, disabled bool) {
 // remote execution or the cache is identical to the output before the step
 // ran, dependents don't see it as changed. Unlike restat_content, the
 // decision is made for the whole step, see execute.Cmd.CutoffContent.
-// It applies to all steps, including restat=true steps, except generators
-// and steps that set restat_content or get it from auto-restat-content.
+// It applies to non-generator steps that don't already use restat_content,
+// unless opted out with restat_content=false.
 func stepCutoffContent(stepDef StepDef) bool {
 	if stepDef.Binding("generator") != "" {
 		return false
@@ -830,7 +827,7 @@ func stepCutoffContent(stepDef StepDef) bool {
 		return false
 	}
 	if enabled, _ := stepRestatContent(stepDef); enabled {
-		// auto-restat-content gives restat=true steps restat_content.
+		// restat=true steps use restat_content by default.
 		return false
 	}
 	return cutoffContentEnabled()

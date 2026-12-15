@@ -181,56 +181,34 @@ func TestStepSpanName(t *testing.T) {
 func TestStepRestatContent(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
-		experiment    bool
 		restat        bool
 		restatContent string
 		want          bool
 		wantDisabled  bool
 	}{
 		{
-			name:   "experiment_off_restat",
+			name:   "restat",
 			restat: true,
-			want:   false,
+			want:   true,
 		},
 		{
-			name:       "experiment_on_restat",
-			experiment: true,
-			restat:     true,
-			want:       true,
+			name: "without_restat",
+			want: false,
 		},
 		{
-			name:       "experiment_on_without_restat",
-			experiment: true,
-			want:       false,
-		},
-		{
-			name:          "experiment_on_explicit_restat_content_false",
-			experiment:    true,
+			name:          "explicit_restat_content_false",
 			restat:        true,
 			restatContent: "false",
 			want:          false,
 			wantDisabled:  true,
 		},
 		{
-			name:          "experiment_off_explicit_restat_content_false",
-			restat:        true,
-			restatContent: "false",
-			want:          false,
-			wantDisabled:  true,
-		},
-		{
-			name:          "experiment_off_explicit_restat_content_true",
+			name:          "explicit_restat_content_true",
 			restatContent: "true",
 			want:          true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.experiment {
-				SetExperimentForTest("auto-restat-content")
-			} else {
-				SetExperimentForTest("")
-			}
-			t.Cleanup(func() { SetExperimentForTest("") })
 			bindings := map[string]string{}
 			if tc.restat {
 				bindings["restat"] = "true"
@@ -267,7 +245,7 @@ func TestStepCutoffContent(t *testing.T) {
 			name:        "experiment_on_restat",
 			experiments: "cutoff-content",
 			bindings:    map[string]string{"restat": "true"},
-			want:        true,
+			want:        false,
 		},
 		{
 			name:        "experiment_on_restat_content_false",
@@ -292,17 +270,6 @@ func TestStepCutoffContent(t *testing.T) {
 			experiments: "cutoff-content",
 			bindings:    map[string]string{"generator": "1"},
 			want:        false,
-		},
-		{
-			name:        "auto_restat_content_wins_for_restat",
-			experiments: "cutoff-content,auto-restat-content",
-			bindings:    map[string]string{"restat": "true"},
-			want:        false,
-		},
-		{
-			name:        "auto_restat_content_without_restat",
-			experiments: "cutoff-content,auto-restat-content",
-			want:        true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

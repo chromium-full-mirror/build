@@ -649,7 +649,7 @@ func TestBuild_Restat_NoNinjaRestat(t *testing.T) {
 	}
 }
 
-// Test the auto-restat-content experiment: restat=1 is treated as
+// Test default restat_content behavior: restat=1 is treated as
 // restat_content for both remote and local outputs, unless
 // restat_content=false is set explicitly.
 func TestBuild_Restat_AutoRestatContent(t *testing.T) {
@@ -750,8 +750,6 @@ func TestBuild_Restat_AutoRestatContent(t *testing.T) {
 		return stats, outs
 	}
 
-	t.Cleanup(func() { build.SetExperimentForTest("") })
-
 	setupFiles(t, dir, t.Name(), nil)
 	t.Logf("-- first build")
 	stats, outs := runNinja(t)
@@ -762,42 +760,33 @@ func TestBuild_Restat_AutoRestatContent(t *testing.T) {
 		t.Errorf("remote=%d cache_hit=%d; want 4 remote steps", stats.Remote, stats.CacheHit)
 	}
 
-	t.Logf("-- experiment off: touch base/foo.in and base/baz.in, expect all steps to run")
-	touchFile(t, dir, "base/foo.in")
-	touchFile(t, dir, "base/baz.in")
-	_, outs = runNinja(t)
-	if want := []string{"bar.out", "baz.out", "foo.out", "qux.out"}; !slices.Equal(outs, want) {
-		t.Errorf("experiment off: ran %q; want %q", outs, want)
-	}
-
-	build.SetExperimentForTest("auto-restat-content")
-	t.Logf("-- experiment on: touch base/foo.in and base/baz.in, expect bar.out to be skipped")
+	t.Logf("-- touch base/foo.in and base/baz.in, expect bar.out to be skipped")
 	touchFile(t, dir, "base/foo.in")
 	touchFile(t, dir, "base/baz.in")
 	stats, outs = runNinja(t)
 	// baz.out sets restat_content = false, so qux.out still runs.
 	if want := []string{"baz.out", "foo.out", "qux.out"}; !slices.Equal(outs, want) {
-		t.Errorf("experiment on: ran %q; want %q", outs, want)
+		t.Errorf("touched: ran %q; want %q", outs, want)
 	}
 	if stats.Skipped != 2 { // all(phony) and bar.out
 		t.Errorf("Skipped=%d; want 2", stats.Skipped)
 	}
 
-	t.Logf("-- experiment on: modify base/foo.in, expect foo.out and bar.out to run")
+	t.Logf("-- modify base/foo.in, expect foo.out and bar.out to run")
 	modifyFile(t, dir, "base/foo.in", func(buf []byte) []byte {
 		return append(buf, []byte(" modified")...)
 	})
 	_, outs = runNinja(t)
 	if want := []string{"bar.out", "foo.out"}; !slices.Equal(outs, want) {
-		t.Errorf("experiment on, modified: ran %q; want %q", outs, want)
+		t.Errorf("modified: ran %q; want %q", outs, want)
 	}
 }
 
 // TestBuild_Restat_LocalRestatContent_BwoB verifies that when a previous BwoB
 // remote build left outputs absent from local disk, a subsequent local run
 // (such as a winning local racer or local fallback) that rewrites identical
-// content with a fresh mtime still skips downstream steps under
-// auto-restat-content, restores disk mtime, and keeps the next build a no-op.
+// content with a fresh mtime still skips downstream steps, restores disk
+// mtime, and keeps the next build a no-op.
 func TestBuild_Restat_LocalRestatContent_BwoB(t *testing.T) {
 	if !runInSubProcess(t) {
 		return
@@ -887,9 +876,6 @@ func TestBuild_Restat_LocalRestatContent_BwoB(t *testing.T) {
 		sort.Strings(outs)
 		return stats, outs
 	}
-
-	t.Cleanup(func() { build.SetExperimentForTest("") })
-	build.SetExperimentForTest("auto-restat-content")
 
 	setupFiles(t, dir, "TestBuild_Restat_AutoRestatContent", nil)
 	t.Logf("-- first build: remote BwoB (outputs absent from local disk)")

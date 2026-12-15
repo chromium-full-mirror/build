@@ -11,7 +11,7 @@ rule action
 build foo.out: action ../../base/foo.in | ../../tools/action.py
 build bar.out: action ../../base/bar.in foo.out | ../../tools/action.py
 
-# explicit restat_content = false wins over auto-restat-content.
+# explicit restat_content = false opts out of default restat_content.
 build baz.out: action ../../base/baz.in | ../../tools/action.py
   restat_content = false
 build qux.out: action ../../base/qux.in baz.out | ../../tools/action.py

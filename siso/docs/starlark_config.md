@@ -239,12 +239,14 @@ to register handlers and step configs.
            * `auxiliary_log_output_dirs`: additional output dirs, that siso explicitly logs digest of.
              e.g. crash reports when RBE is used.
              siso logs the digest of the directory for debugging (console or `siso_output` file), but doesn't download files in the directory.
-          * `restat`: true if step cmd reads output file and not write it
-            (when no update needed), and considers output is clean if
-             mtime is not changed (same as ninja's restat).
-          * `restat_content`: true if step cmd considers output is clean if
-             content is not changed (like ninja's restat, but not use mtime).
-             false to disable it.
+          * `restat`: true if step cmd reads output file and may not write it
+            when no update is needed (same as ninja's restat). In Siso, `restat`
+            enables `restat_content` by default unless `restat_content = False`
+            is set.
+          * `restat_content`: true if step cmd considers output clean when its
+            content digest is unchanged (enabled by default for `restat` steps).
+            Set to `False` to fall back to mtime-based `restat` (and to opt out
+            of `cutoff-content`).
           * `platform_ref`: reference to platform properties
           * `platform`: additional platform properties
           * `remote`: use remote exec or not

@@ -19,6 +19,7 @@ def init(ctx):
                     "name": "starlark_restat",
                     "action": "starlark_restat",
                     "restat": True,
+                    "restat_content": False,
                 },
             ],
         }),

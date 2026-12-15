@@ -61,21 +61,21 @@ It could not be used for step that produces the same content but
 update mtime to make it dirty.
 `restat_content = false` or `restat_content = 0` can be used to disable `restat_content`.
 
-With `SISO_EXPERIMENTS=auto-restat-content`, `restat = true` is treated as
-`restat_content = true`, unless `restat_content` is set explicitly (in the
-Ninja rule/build or the step config).
+By default, `restat = true` is treated as `restat_content = true`, unless
+`restat_content` is set explicitly (in the Ninja rule/build or the step
+config).
 This applies to both remotely and locally produced outputs (including local
 execution, local fallback, and racing results).
 
-With `SISO_EXPERIMENTS=cutoff-content`, Siso does content-based early cutoff
-for every step except generators and steps that use `restat_content`
-(set explicitly or via `auto-restat-content`), with or without `restat`.
-execution or the cache, two-phase cache hits included, have the same digest
-as before the step ran, Siso keeps their old mtime, so dependents don't rerun.
-Outputs written locally are never cut off. The decision is made for the whole
-step (the step's depfile is ignored), and it never applies if all outputs are
-empty, since an empty output is usually a stamp whose mtime is what matters.
-`restat_content = false` opts a rule's outputs out of the cutoff.
+With `SISO_EXPERIMENTS=cutoff-content`, Siso also does content-based early
+cutoff for non-generator steps that don't already use `restat_content`
+(unless opted out with `restat_content = false`). If all outputs a step got
+from remote execution or the cache, two-phase cache hits included, have the
+same digest as before the step ran, Siso keeps their old mtime, so dependents
+don't rerun. Outputs written locally are never cut off. The decision is made
+for the whole step (the step's depfile is ignored), and it never applies if
+all outputs are empty, since an empty output is usually a stamp whose mtime
+is what matters.
 
 The cutoff relies on every step declaring what it reads, as an input, through
 its depfile or through the `indirect_inputs` of its step config rule, so that

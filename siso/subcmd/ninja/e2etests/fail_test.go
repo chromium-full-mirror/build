@@ -169,8 +169,10 @@ func TestBuild_Fail_Remote(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ninja %v; want nil err", err)
 	}
-	if stats.Done != 3 || stats.NoExec != 1 || stats.Remote != 1 || stats.Skipped != 1 {
-		t.Fatalf("ninja stats done=%d NoExec=%d Remote=%d Skipped=%d; want done=3 NoExec=1 Remote=1 Skipped=1", stats.Done, stats.NoExec, stats.Remote, stats.Skipped)
+	// gen/foo.srcjar uses restat=1 and fakereSuccess returns the same
+	// digest as the first build, so foo.stamp is skipped.
+	if stats.Done != 3 || stats.NoExec != 0 || stats.Remote != 1 || stats.Skipped != 2 {
+		t.Fatalf("ninja stats done=%d NoExec=%d Remote=%d Skipped=%d; want done=3 NoExec=0 Remote=1 Skipped=2", stats.Done, stats.NoExec, stats.Remote, stats.Skipped)
 	}
 	if len(failureSummary.Bytes()) != 0 {
 		t.Errorf("ninja failure=%q; want empty", failureSummary.String())
