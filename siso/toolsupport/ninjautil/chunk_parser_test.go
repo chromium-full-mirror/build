@@ -5,7 +5,11 @@
 package ninjautil
 
 import (
+	"math"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -177,10 +181,13 @@ build out: cc in
 	}
 }
 
-// TestCompactBuildStatements_Empty verifies the (nil, nil) early return.
+// TestCompactBuildStatements_Empty verifies the (nil, nil, nil) early return.
 func TestCompactBuildStatements_Empty(t *testing.T) {
 	ch := &chunk{}
-	gotBuf, gotStmts := ch.compactBuildStatements([]byte("anything"), nil)
+	gotBuf, gotStmts, err := ch.compactBuildStatements([]byte("anything"), nil)
+	if err != nil {
+		t.Fatalf("compactBuildStatements: %v", err)
+	}
 	if gotBuf != nil {
 		t.Errorf("buf = %q; want nil", gotBuf)
 	}
@@ -206,26 +213,27 @@ func TestCompactBuildStatements_Single(t *testing.T) {
 		e:   100 + len(line),
 	}}
 	ch := &chunk{}
-	gotBuf, gotStmts := ch.compactBuildStatements(buf, in)
+	gotBuf, gotStmts, err := ch.compactBuildStatements(buf, in)
+	if err != nil {
+		t.Fatalf("compactBuildStatements: %v", err)
+	}
 
 	if string(gotBuf) != string(line) {
 		t.Errorf("buf = %q; want %q", gotBuf, line)
 	}
-	want := []statement{{
-		pos: 42,
-		t:   statementBuildVar,
-		s:   0,
-		v:   9,
-		e:   len(line),
+	want := []buildStmt{{
+		s: 0,
+		v: 9,
+		e: uint32(len(line)),
 	}}
-	if diff := cmp.Diff(want, gotStmts, cmp.AllowUnexported(statement{})); diff != "" {
+	if diff := cmp.Diff(want, gotStmts, cmp.AllowUnexported(buildStmt{})); diff != "" {
 		t.Errorf("stmts mismatch (-want +got):\n%s", diff)
 	}
 }
 
 // TestCompactBuildStatements_Multiple covers multiple statements: the
-// returned byte range spans first.s to last.e, every statement's offsets
-// are rebased relative to first.s, and pos / type are preserved.
+// returned byte range spans first.s to last.e, and every statement's offsets
+// are rebased relative to first.s.
 func TestCompactBuildStatements_Multiple(t *testing.T) {
 	prefix := make([]byte, 1000)
 	region := []byte(`  cflags = -O2
@@ -250,17 +258,20 @@ func TestCompactBuildStatements_Multiple(t *testing.T) {
 		mk(12, 43, 53, len(region)), // "  ldflags = -lm\n"
 	}
 	ch := &chunk{}
-	gotBuf, gotStmts := ch.compactBuildStatements(buf, in)
+	gotBuf, gotStmts, err := ch.compactBuildStatements(buf, in)
+	if err != nil {
+		t.Fatalf("compactBuildStatements: %v", err)
+	}
 
 	if string(gotBuf) != string(region) {
 		t.Errorf("buf = %q; want %q", gotBuf, region)
 	}
-	want := []statement{
-		{pos: 10, t: statementBuildVar, s: 0, v: 9, e: 15},
-		{pos: 11, t: statementBuildVar, s: 15, v: 26, e: 43},
-		{pos: 12, t: statementBuildVar, s: 43, v: 53, e: len(region)},
+	want := []buildStmt{
+		{s: 0, v: 9, e: 15},
+		{s: 15, v: 26, e: 43},
+		{s: 43, v: 53, e: uint32(len(region))},
 	}
-	if diff := cmp.Diff(want, gotStmts, cmp.AllowUnexported(statement{})); diff != "" {
+	if diff := cmp.Diff(want, gotStmts, cmp.AllowUnexported(buildStmt{})); diff != "" {
 		t.Errorf("stmts mismatch (-want +got):\n%s", diff)
 	}
 
@@ -289,7 +300,10 @@ func TestCompactBuildStatements_BufferIndependent(t *testing.T) {
 		e:   len(src),
 	}}
 	ch := &chunk{}
-	gotBuf, _ := ch.compactBuildStatements(src, in)
+	gotBuf, _, err := ch.compactBuildStatements(src, in)
+	if err != nil {
+		t.Fatalf("compactBuildStatements: %v", err)
+	}
 
 	// Mutate the source; the returned buf must be unchanged.
 	for i := range src {
@@ -306,11 +320,17 @@ func TestCompactBuildStatements_BufferIndependent(t *testing.T) {
 func TestCompactBuildStatements_ArenaReuse(t *testing.T) {
 	ch := &chunk{
 		freezeBytesArena: bumpArena[byte]{initialBlock: byteArenaInitialBlock, maxBlock: byteArenaMaxBlock},
-		freezeStmtsArena: bumpArena[statement]{initialBlock: statementArenaInitialBlock, maxBlock: statementArenaMaxBlock},
+		freezeStmtsArena: bumpArena[buildStmt]{initialBlock: statementArenaInitialBlock, maxBlock: statementArenaMaxBlock},
 	}
 	stmt := []statement{{t: statementBuildVar, s: 0, v: 0, e: 4}}
-	out1, _ := ch.compactBuildStatements([]byte("aaaa"), stmt)
-	out2, _ := ch.compactBuildStatements([]byte("bbbb"), stmt)
+	out1, _, err := ch.compactBuildStatements([]byte("aaaa"), stmt)
+	if err != nil {
+		t.Fatalf("compactBuildStatements(1): %v", err)
+	}
+	out2, _, err := ch.compactBuildStatements([]byte("bbbb"), stmt)
+	if err != nil {
+		t.Fatalf("compactBuildStatements(2): %v", err)
+	}
 
 	if got := len(ch.freezeBytesArena.blocks); got != 1 {
 		t.Errorf("freezeBytesArena blocks = %d; want 1 (arena should reuse)", got)
@@ -318,4 +338,100 @@ func TestCompactBuildStatements_ArenaReuse(t *testing.T) {
 	if string(out1) != "aaaa" || string(out2) != "bbbb" {
 		t.Errorf("outputs corrupted: out1=%q out2=%q", out1, out2)
 	}
+}
+
+func TestCompactBuildStatements_RangeOverflow(t *testing.T) {
+	ch := &chunk{}
+	// Negative span (end < start) wraps to > math.MaxUint32 in uint64(end-start).
+	if _, _, err := ch.compactBuildStatements(nil, []statement{{t: statementBuildVar, s: 100, v: 100, e: 50}}); err == nil {
+		t.Errorf("compactBuildStatements(end < start) = nil, want error")
+	}
+	if strconv.IntSize > 32 {
+		tooLarge := int(uint64(math.MaxUint32) + 1)
+		stmts := []statement{
+			{t: statementBuildVar, s: 10, v: 12, e: 20},
+			{t: statementBuildVar, s: 10 + tooLarge - 10, v: 10 + tooLarge - 5, e: 10 + tooLarge},
+		}
+		if _, _, err := ch.compactBuildStatements(nil, stmts); err == nil {
+			t.Errorf("compactBuildStatements(span > MaxUint32) = nil, want error")
+		}
+	}
+}
+
+func TestRebaseBuildStatements_HighStartOffset(t *testing.T) {
+	if strconv.IntSize <= 32 {
+		t.Skip("requires 64-bit int")
+	}
+	start := 5 << 30 // > math.MaxUint32
+	in := []statement{
+		{t: statementBuildVar, s: start, v: start + 10, e: start + 25},
+		{t: statementBuildVar, s: start + 25, v: start + 40, e: start + 100},
+	}
+	got := make([]buildStmt, len(in))
+	rebaseBuildStatements(got, in, start)
+	want := []buildStmt{
+		{s: 0, v: 10, e: 25},
+		{s: 25, v: 40, e: 100},
+	}
+	if diff := cmp.Diff(want, got, cmp.AllowUnexported(buildStmt{})); diff != "" {
+		t.Errorf("rebaseBuildStatements mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestParsePool_RebasedBindingsAndOverflow(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("non_zero_offset_comments_and_multiple_bindings", func(t *testing.T) {
+		dir := t.TempDir()
+		manifest := strings.Repeat("# padding comment line\n", 16) + `
+mem_limit = 4GiB
+pool p
+  # comment before depth
+  depth = 3
+  # comment between bindings
+  unused = ignored
+  resources = memory:$mem_limit,cpu:8
+`
+		if err := os.WriteFile(filepath.Join(dir, "build.ninja"), []byte(manifest), 0644); err != nil {
+			t.Fatal(err)
+		}
+		state := NewState()
+		p := NewManifestParser(state)
+		p.SetWd(dir)
+		if err := p.Load(ctx, "build.ninja"); err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		pool, ok := state.lookupPool([]byte("p"))
+		if !ok {
+			t.Fatalf("pool p not found")
+		}
+		if pool.Depth() != 3 || !pool.HasResources() {
+			t.Errorf("pool p Depth=%d HasResources=%t; want 3, true", pool.Depth(), pool.HasResources())
+		}
+		wantRes := Resources{MemoryBytes: 4 << 30, CPU: 8}
+		if diff := cmp.Diff(wantRes, pool.Resources()); diff != "" {
+			t.Errorf("pool p Resources mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("overflow", func(t *testing.T) {
+		if strconv.IntSize <= 32 {
+			t.Skip("requires 64-bit int")
+		}
+		tooLarge := int(uint64(math.MaxUint32) + 1)
+		buf := []byte("pool p\n")
+		ch := &chunk{
+			state: NewState(),
+			scope: newFileScope(),
+			buf:   buf,
+			statements: []statement{
+				{t: statementPool, s: 0, v: 5, e: 6},
+				{t: statementPoolVar, s: 7, v: 9, e: 12},
+				{t: statementPoolVar, s: 7 + tooLarge - 5, v: 7 + tooLarge - 2, e: 7 + tooLarge},
+			},
+		}
+		if _, err := ch.parsePool(ctx, 0, &Pool{}); err == nil {
+			t.Errorf("parsePool(span > MaxUint32) = nil, want error")
+		}
+	})
 }

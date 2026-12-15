@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"runtime/trace"
 	"strconv"
@@ -59,7 +60,7 @@ type chunk struct {
 	edgePathSlab slab[*Node]
 
 	freezeBytesArena bumpArena[byte]
-	freezeStmtsArena bumpArena[statement]
+	freezeStmtsArena bumpArena[buildStmt]
 
 	// env evaluates the paths of the statement that is being parsed.
 	env pathEnv
@@ -102,7 +103,7 @@ func splitIntoChunks(ctx context.Context, buf []byte) []chunk {
 			start:            start,
 			end:              next,
 			freezeBytesArena: bumpArena[byte]{initialBlock: byteArenaInitialBlock, maxBlock: byteArenaMaxBlock},
-			freezeStmtsArena: bumpArena[statement]{initialBlock: statementArenaInitialBlock, maxBlock: statementArenaMaxBlock},
+			freezeStmtsArena: bumpArena[buildStmt]{initialBlock: statementArenaInitialBlock, maxBlock: statementArenaMaxBlock},
 		})
 		start = next
 	}
@@ -541,7 +542,10 @@ func (ch *chunk) parseBuild(i int) (int, error) {
 
 	i++
 	n := ch.countStatement(i, statementBuildVar)
-	edgeBuf, edgeStmts := ch.compactBuildStatements(ch.buf, ch.statements[i:i+n])
+	edgeBuf, edgeStmts, err := ch.compactBuildStatements(ch.buf, ch.statements[i:i+n])
+	if err != nil {
+		return 0, err
+	}
 	edge.env.set(edgeBuf, edgeStmts)
 	i += n
 	edge.pos = ch.statements[i-1].pos + 1
@@ -636,24 +640,29 @@ func (ch *chunk) parseVarBinding(i int, env evalSetEnv) error {
 // compactBuildStatements copies the byte range covering stmts into the
 // chunk's byte arena and rewrites the statement offsets relative to the
 // new buffer.
-func (ch *chunk) compactBuildStatements(buf []byte, stmts []statement) ([]byte, []statement) {
+func (ch *chunk) compactBuildStatements(buf []byte, stmts []statement) ([]byte, []buildStmt, error) {
 	if len(stmts) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	start := stmts[0].s
 	end := stmts[len(stmts)-1].e
+	if uint64(end-start) > math.MaxUint32 {
+		return nil, nil, fmt.Errorf("build bindings too large: %d bytes", end-start)
+	}
 	out := freezeBytes(&ch.freezeBytesArena, buf[start:end])
 	adj := ch.freezeStmtsArena.alloc(len(stmts))
+	rebaseBuildStatements(adj, stmts, start)
+	return out, adj, nil
+}
+
+func rebaseBuildStatements(dst []buildStmt, stmts []statement, start int) {
 	for i, st := range stmts {
-		adj[i] = statement{
-			t:   st.t,
-			s:   st.s - start,
-			v:   st.v - start,
-			e:   st.e - start,
-			pos: st.pos,
+		dst[i] = buildStmt{
+			s: uint32(st.s - start),
+			v: uint32(st.v - start),
+			e: uint32(st.e - start),
 		}
 	}
-	return out, adj
 }
 
 // bumpArena holds a chain of []T blocks. The first block is initialBlock
@@ -715,14 +724,24 @@ func (ch *chunk) parsePool(ctx context.Context, i int, pool *Pool) (int, error) 
 	poolScope := &buildScope{}
 	i++
 	n := ch.countStatement(i, statementPoolVar)
-	poolScope.set(ch.buf, ch.statements[i:i+n])
+	if n > 0 {
+		pstmts := ch.statements[i : i+n]
+		start := pstmts[0].s
+		end := pstmts[n-1].e
+		if uint64(end-start) > math.MaxUint32 {
+			return 0, fmt.Errorf("line:%d pool bindings too large: %d bytes", lineno(ch.buf, st.s), end-start)
+		}
+		adj := make([]buildStmt, n)
+		rebaseBuildStatements(adj, pstmts, start)
+		poolScope.set(ch.buf[start:end], adj)
+	}
 	i += n
 
 	env := pathEnv{scope: ch.scope, pos: st.pos}
 
 	var depth int
 	var hasDepth bool
-	if v, ok := poolScope.lookupVar(ch.statements[i-1].pos+1, []byte("depth")); ok {
+	if v, ok := poolScope.lookupVar([]byte("depth")); ok {
 		v.pos = -1
 		value, err := evaluate(&env, &ch.scratchBuf, v)
 		if err != nil {
@@ -737,7 +756,7 @@ func (ch *chunk) parsePool(ctx context.Context, i int, pool *Pool) (int, error) 
 
 	var res Resources
 	var hasResources bool
-	if rv, ok := poolScope.lookupVar(ch.statements[i-1].pos+1, []byte("resources")); ok {
+	if rv, ok := poolScope.lookupVar([]byte("resources")); ok {
 		rv.pos = -1
 		rval, err := evaluate(&env, &ch.scratchBuf, rv)
 		if err != nil {

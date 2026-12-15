@@ -132,7 +132,7 @@ func (e *pathEnv) lookupVar(pos int, name []byte) (evalString, bool) {
 		return e.scope.lookupVarBefore(pos, name)
 	}
 	if e.edge != nil {
-		if v, ok := e.edge.env.lookupVar(-1, name); ok {
+		if v, ok := e.edge.env.lookupVar(name); ok {
 			v.pos = e.pos
 			return v, true
 		}
@@ -140,18 +140,21 @@ func (e *pathEnv) lookupVar(pos int, name []byte) (evalString, bool) {
 	return e.scope.lookupVarBefore(e.pos, name)
 }
 
+// buildStmt holds byte offsets of one "key = value" binding relative to
+// buildScope.buf.
+type buildStmt struct {
+	s, v, e uint32
+}
+
 // buildScope is a binding scope for a build.
 type buildScope struct {
 	buf        []byte
-	statements []statement
+	statements []buildStmt
 }
 
 // lookupVar looks up var in a build statement, if any.
-func (b *buildScope) lookupVar(pos int, name []byte) (evalString, bool) {
+func (b *buildScope) lookupVar(name []byte) (evalString, bool) {
 	for _, st := range slices.Backward(b.statements) {
-		if pos >= 0 && st.pos >= pos {
-			continue
-		}
 		key := bytes.TrimSpace(b.buf[st.s:st.v])
 		if !bytes.Equal(key, name) {
 			continue
@@ -167,7 +170,7 @@ func (b *buildScope) lookupVar(pos int, name []byte) (evalString, bool) {
 }
 
 // set sets build bindings.
-func (b *buildScope) set(buf []byte, statements []statement) {
+func (b *buildScope) set(buf []byte, statements []buildStmt) {
 	b.buf = buf
 	b.statements = statements
 }

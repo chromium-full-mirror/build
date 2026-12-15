@@ -102,7 +102,7 @@ func (e *edgeEnv) Lookup(key string) string {
 }
 
 func (e *edgeEnv) lookup(buf *bytes.Buffer, key string) ([]byte, error) {
-	val, ok := e.edge.env.lookupVar(e.edge.pos, []byte(key))
+	val, ok := e.edge.env.lookupVar([]byte(key))
 	if ok {
 		val.pos = e.edge.pos
 		s, err := evaluate(e, buf, val)
@@ -161,7 +161,7 @@ func (e *edgeEnv) lookupVar(pos int, key []byte) (evalString, bool) {
 			v: []byte(e.pathList(e.edge.ExplicitOutputs(), sep)),
 		}, true
 	}
-	ev, ok := e.edge.env.lookupVar(-1, key)
+	ev, ok := e.edge.env.lookupVar(key)
 	if ok {
 		ev.pos = e.edge.pos
 		return ev, true
@@ -246,7 +246,7 @@ func (e *Edge) UnescapedBinding(name string) string {
 }
 
 func (e *Edge) rawBinding(name []byte) ([]byte, bool) {
-	val, ok := e.env.lookupVar(e.pos, name)
+	val, ok := e.env.lookupVar(name)
 	if ok {
 		return val.v, true
 	}
