@@ -195,16 +195,38 @@ func TestPath_FromRelative_BaseDirRoot(t *testing.T) {
 			if err != nil || got != want {
 				t.Errorf("NewPath(%q).FromRelative(%q)=%q, %v; want %q, nil", baseDir, in, got, err, want)
 			}
-			// A second call returns the same interned string.
-			got2, err := p.FromRelative(in)
-			if err != nil || got2 != got || unsafe.StringData(got2) != unsafe.StringData(got) {
-				t.Errorf("NewPath(%q).FromRelative(%q) again=%q, %v; want the same %q", baseDir, in, got2, err, got)
+			// Clean relative paths at workspace root on non-Windows are
+			// returned directly without interning; all other paths hit the
+			// per-Path cache and return the same interned string.
+			in2 := strings.Clone(in)
+			got2, err := p.FromRelative(in2)
+			if err != nil || got2 != got {
+				t.Errorf("NewPath(%q).FromRelative(%q) again=%q, %v; want %q, nil", baseDir, in, got2, err, got)
+			}
+			if runtime.GOOS != "windows" && isCleanRel(in) {
+				if unsafe.StringData(got2) != unsafe.StringData(in2) {
+					t.Errorf("NewPath(%q).FromRelative(%q) copied clean relative path", baseDir, in)
+				}
+			} else if unsafe.StringData(got2) != unsafe.StringData(got) {
+				t.Errorf("NewPath(%q).FromRelative(%q) again did not return cached string", baseDir, in)
 			}
 		}
 		if runtime.GOOS != "windows" {
 			if n := p.m.Len(); n != 8 {
 				// Only the inputs that aren't clean relative paths.
 				t.Errorf("NewPath(%q): %d entries in p.m; want 8", baseDir, n)
+			}
+			fresh := NewPath(dir, baseDir)
+			in := strings.Clone("out/soong/a/b.o")
+			got, err := fresh.FromRelative(in)
+			if err != nil || got != in {
+				t.Fatalf("FromRelative(%q) = %q, %v; want %q, nil", in, got, err, in)
+			}
+			if unsafe.StringData(got) != unsafe.StringData(in) {
+				t.Errorf("FromRelative(%q) copied clean relative path", in)
+			}
+			if fresh.intern.m.Len() != 0 || fresh.m.Len() != 0 {
+				t.Errorf("FromRelative(%q) populated caches: intern=%d m=%d; want 0, 0", in, fresh.intern.m.Len(), fresh.m.Len())
 			}
 		}
 	}

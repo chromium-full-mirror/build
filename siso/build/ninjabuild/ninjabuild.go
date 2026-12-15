@@ -825,12 +825,16 @@ func (g *globals) targetPath(node *ninjautil.Node) path.Path {
 // manifest is raw, without caching it.
 func (g *globals) targetPathOf(raw string) path.Path {
 	var p path.Path
-	if !filepath.IsAbs(raw) {
-		p = path.Path(filepath.ToSlash(filepath.Join(g.path.BaseDir, raw)))
-	} else {
+	switch {
+	case filepath.IsAbs(raw):
 		p = path.Path(raw)
+	case raw != "" && runtime.GOOS != "windows" && (g.path.BaseDir == "." || g.path.BaseDir == ""):
+		// Avoid filepath.Join(".", raw), which always copies clean paths.
+		p = path.New(raw)
+	default:
+		p = path.Path(filepath.ToSlash(filepath.Join(g.path.BaseDir, raw)))
 	}
-	// filepath.Join strips a directory artifact's trailing slash; re-append it.
+	// Cleaning strips a directory artifact's trailing slash; re-append it.
 	if strings.HasSuffix(raw, "/") && !strings.HasSuffix(string(p), "/") {
 		p += "/"
 	}

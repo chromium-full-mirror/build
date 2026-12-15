@@ -86,9 +86,10 @@ func (p *Path) FromRelative(s string) (string, error) {
 		return "", nil
 	}
 	if (p.BaseDir == "." || p.BaseDir == "") && runtime.GOOS != "windows" && isCleanRel(s) {
-		// filepath.Join(p.BaseDir, s) is s. Don't keep the same
-		// string in both p.m and p.intern.
-		return p.intern.Intern(s), nil
+		// filepath.Join(p.BaseDir, s) is s. Return s directly so
+		// one-shot paths (outputs, depfiles, rspfiles) are not pinned
+		// in p.intern for the rest of the build.
+		return s, nil
 	}
 	if v, ok := p.m.Load(s); ok {
 		return v, nil
