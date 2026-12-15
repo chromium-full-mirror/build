@@ -24,6 +24,7 @@ import (
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/merkletree"
 )
 
@@ -107,24 +108,81 @@ func (b *Builder) treeInput(ctx context.Context, dir, labelSuffix string, fixFn 
 	}
 	remote := remoteInputsUnder(path.Path(dir), remoteInputs)
 	key := subtreeKey(dir, remote)
-	st := &subtree{}
-	v, _ := b.trees.LoadOrStore(key, st)
-	st = v.(*subtree)
-	err = st.init(ctx, b, dir, files, fixFn, remote)
+	v, loaded := b.trees.Load(key)
+	if !loaded {
+		st := &subtree{readyToUse: make(chan struct{})}
+		v, loaded = b.trees.LoadOrStore(key, st)
+	}
+	st := v.(*subtree)
+	if !loaded {
+		b.subtreeUploader.run(ctx, b, key, st, dir, files, fixFn, remote)
+	}
+	select {
+	case <-ctx.Done():
+		return merkletree.TreeEntry{}, context.Cause(ctx)
+	case <-st.readyToUse:
+		err = st.err
+	}
 	if err != nil {
-		// If our context is still alive but init failed, the
-		// subtree was poisoned by external factors (e.g. a
-		// transient error). Evict it so the next caller gets a
-		// fresh sync.Once.
-		if ctx.Err() == nil {
-			b.trees.CompareAndDelete(key, st)
-		}
+		clog.Warningf(ctx, "broken tree %s %s: %v", dir, st.d, err)
 		return merkletree.TreeEntry{}, err
 	}
 	return merkletree.TreeEntry{
 		Name:   path.Path(dir),
 		Digest: st.d,
 	}, nil
+}
+
+type subtreeUploader struct {
+	// mu guards ctx, cancel, stopped, and serializes wg.Go against stop's wg.Wait.
+	mu      sync.Mutex
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stopped bool
+	wg      sync.WaitGroup
+}
+
+func (s *subtreeUploader) start(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.ctx, s.cancel = context.WithCancel(ctx)
+	s.stopped = false
+}
+
+func (s *subtreeUploader) run(callerCtx context.Context, b *Builder, key string, st *subtree, dir string, files []string, fixFn func(context.Context, []string) []string, remote map[path.Path]path.Path) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped || s.ctx == nil {
+		var err error
+		if s.ctx != nil {
+			err = context.Cause(s.ctx)
+		}
+		if err == nil {
+			err = context.Canceled
+		}
+		st.err = err
+		b.trees.CompareAndDelete(key, st)
+		close(st.readyToUse)
+		return
+	}
+	ctx := reapi.PropagateMetadata(s.ctx, callerCtx)
+	s.wg.Go(func() {
+		st.init(ctx, b, key, dir, files, fixFn, remote)
+	})
+}
+
+func (s *subtreeUploader) stop() {
+	s.mu.Lock()
+	s.stopped = true
+	cancel := s.cancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.wg.Wait()
 }
 
 // remoteInputsUnder returns the remote inputs under dir, keyed by their
@@ -158,107 +216,132 @@ func subtreeKey(dir string, remote map[path.Path]path.Path) string {
 }
 
 type subtree struct {
-	once sync.Once
-	d    digest.Digest
+	readyToUse chan struct{}
+	d          digest.Digest
 
-	mu  sync.Mutex
+	// err is set before readyToUse.
 	err error
 }
 
-func (st *subtree) init(ctx context.Context, b *Builder, dir string, files []string, fixFn func(context.Context, []string) []string, remote map[path.Path]path.Path) error {
-	st.once.Do(func() {
-		files = b.expandInputs(ctx, files)
-		if fixFn != nil {
-			files = fixFn(ctx, files)
+func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string, files []string, fixFn func(context.Context, []string) []string, remote map[path.Path]path.Path) {
+	ready := sync.OnceFunc(func() { close(st.readyToUse) })
+	defer ready()
+	var evict bool
+	defer func() {
+		if st.err != nil || ctx.Err() != nil || evict {
+			// Evict st so subsequent callers get a fresh *subtree.
+			b.trees.CompareAndDelete(key, st)
+			clog.Warningf(ctx, "evict subtree key=%s %q", key, dir)
 		}
-		dirPath := path.Path(dir)
-		var inputs []string
-		for _, f := range files {
-			fp := path.Path(f)
-			if !fp.HasPrefix(dirPath) {
-				continue
-			}
-			inputs = append(inputs, string(fp.TrimPrefix(dirPath)))
+	}()
+	if ctx.Err() != nil {
+		st.err = context.Cause(ctx)
+		return
+	}
+
+	files = b.expandInputs(ctx, files)
+	if fixFn != nil {
+		files = fixFn(ctx, files)
+	}
+	dirPath := path.Path(dir)
+	var inputs []string
+	for _, f := range files {
+		fp := path.Path(f)
+		if !fp.HasPrefix(dirPath) {
+			continue
 		}
-		sort.Strings(inputs)
-		rootDir := dir
-		if !filepath.IsAbs(rootDir) {
-			rootDir = filepath.Join(b.path.WorkspaceRoot, dir)
-		}
-		clog.Infof(ctx, "tree init root dir: %q (%q %q)", rootDir, b.path.WorkspaceRoot, dir)
-		ents, err := b.hashFS.Entries(ctx, rootDir, path.Paths(inputs))
-		if err == nil && len(remote) > 0 {
-			err = execute.SubstituteRemoteInputs(ctx, b.hashFS, b.path.WorkspaceRoot, dirPath, ents, remote)
-		}
+		inputs = append(inputs, string(fp.TrimPrefix(dirPath)))
+	}
+	sort.Strings(inputs)
+	rootDir := dir
+	if !filepath.IsAbs(rootDir) {
+		rootDir = filepath.Join(b.path.WorkspaceRoot, dir)
+	}
+	clog.Infof(ctx, "tree init root dir: %q (%q %q)", rootDir, b.path.WorkspaceRoot, dir)
+	ents, err := b.hashFS.Entries(ctx, rootDir, path.Paths(inputs))
+	if err == nil && len(remote) > 0 {
+		err = execute.SubstituteRemoteInputs(ctx, b.hashFS, b.path.WorkspaceRoot, dirPath, ents, remote)
+	}
+	if err != nil {
+		clog.Warningf(ctx, "failed to get subtree entries %s: %v", dir, err)
+		st.err = err
+		return
+	}
+	if ctx.Err() != nil {
+		st.err = context.Cause(ctx)
+		return
+	}
+	// keep digest in tree in st.ds
+	ds := blob.NewStore()
+	mt := merkletree.NewPooled(b.hashFS.DigestFunction(), ds)
+	mtRelease := sync.OnceFunc(mt.Release)
+	defer mtRelease()
+	for _, ent := range ents {
+		err := mt.Set(ent)
 		if err != nil {
-			clog.Warningf(ctx, "failed to get subtree entries %s: %v", dir, err)
+			clog.Warningf(ctx, "failed to set %v: %v", ent, err)
 			st.err = err
 			return
 		}
-		// keep digest in tree in st.ds
-		ds := blob.NewStore()
-		mt := merkletree.NewPooled(b.hashFS.DigestFunction(), ds)
-		defer mt.Release()
-		for _, ent := range ents {
-			err := mt.Set(ent)
-			if err != nil {
-				clog.Warningf(ctx, "failed to set %v: %v", ent, err)
-				st.err = err
-				return
-			}
+	}
+	st.d, err = mt.Build(ctx)
+	if err != nil {
+		clog.Warningf(ctx, "failed to build subtree %s: %v", dir, err)
+		st.err = err
+		return
+	}
+	mtRelease()
+	// now subtree's digest is ready to use, but
+	// file's digests in subtree may not exist in CAS,
+	// check subtree's root digest exist in CAS first.
+	// If so, we can assume subtree data exist in CAS.
+	// Otherwise, we need to upload subtree data to CAS.
+	rootDS := blob.NewStore()
+	data, ok := ds.Get(st.d)
+	if !ok {
+		clog.Warningf(ctx, "no tree root digest in store? %s", st.d)
+		st.err = fmt.Errorf("no tree root digest in store")
+		return
+	}
+	rootDS.Set(data)
+	ds.Delete(st.d)
+	missings, err := b.reapiclient.Missing(ctx, []digest.Digest{st.d})
+	fullUpload := func(ctx context.Context) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
-		st.d, err = mt.Build(ctx)
+		started := time.Now()
+		// upload non-root digest first
+		n, err := b.reapiclient.UploadAll(ctx, ds)
 		if err != nil {
-			clog.Warningf(ctx, "failed to build subtree %s: %v", dir, err)
-			st.err = err
-			return
+			clog.Warningf(ctx, "failed to upload subtree data %s: %v", dir, err)
+			return err
 		}
-		// now subtree's digest is ready to use, but
-		// file's digests in subtree may not exist in CAS,
-		// check subtree's root digest exist in CAS first.
-		// If so, we can assume subtree data exist in CAS.
-		// Otherwise, we need to upload subtree data to CAS.
-		rootDS := blob.NewStore()
-		data, ok := ds.Get(st.d)
-		if !ok {
-			clog.Warningf(ctx, "no tree root digest in store? %s", st.d)
-			st.err = fmt.Errorf("no tree root digst in store")
-			return
+		// upload root digest last.
+		m, err := b.reapiclient.UploadAll(ctx, rootDS)
+		if err != nil {
+			clog.Warningf(ctx, "failed to upload subtree root %s: %v", dir, err)
+			return err
 		}
-		rootDS.Set(data)
-		ds.Delete(st.d)
-		missings, err := b.reapiclient.Missing(ctx, []digest.Digest{st.d})
-		fullUpload := func(ctx context.Context) {
-			started := time.Now()
-			// upload non-root digest first
-			n, err := b.reapiclient.UploadAll(ctx, ds)
-			if err != nil {
-				clog.Warningf(ctx, "failed to upload subtree data %s: %v", dir, err)
-				st.mu.Lock()
-				defer st.mu.Unlock()
-				st.err = err
-				return
+		clog.Infof(ctx, "upload subtree data %s %d+%d in %s", dir, n, m, time.Since(started))
+		return nil
+	}
+	if err == nil && len(missings) == 0 {
+		clog.Infof(ctx, "subtree data is ready %s %s", dir, st.d)
+		ready()
+		// make sure all data are uploaded in background.
+		if err := fullUpload(ctx); err != nil {
+			if ctx.Err() == nil {
+				clog.Warningf(ctx, "subtree is canceled %s %s: %v", dir, st.d, err)
+			} else {
+				clog.Warningf(ctx, "subtree is broken %s %s: %v", dir, st.d, err)
 			}
-			// upload root digest last.
-			m, err := b.reapiclient.UploadAll(ctx, rootDS)
-			clog.Infof(ctx, "upload subtree data %s %d+%d in %s: %v", dir, n, m, time.Since(started), err)
-			st.mu.Lock()
-			defer st.mu.Unlock()
-			st.err = err
-		}
-		if err == nil && len(missings) == 0 {
-			clog.Infof(ctx, "subtree data is ready %s %s", dir, st.d)
-			go func() {
-				// make sure all data are uploaded in background.
-				ctx := context.WithoutCancel(ctx)
-				fullUpload(ctx)
-			}()
+			evict = true
 			return
 		}
-		clog.Infof(ctx, "need to upload subtree data %s (missings=%d): %v", dir, len(missings), err)
-		fullUpload(ctx)
-	})
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.err
+		clog.Infof(ctx, "subtree data confirmed %s %s", dir, st.d)
+		return
+	}
+	clog.Infof(ctx, "need to upload subtree data %s (missings=%d): %v", dir, len(missings), err)
+	st.err = fullUpload(ctx)
 }

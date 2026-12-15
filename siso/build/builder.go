@@ -261,6 +261,7 @@ type Builder struct {
 	reCacheEnableRead  bool
 	reCacheEnableWrite bool
 	reapiclient        *reapi.Client
+	subtreeUploader    subtreeUploader
 
 	reStatMu                  sync.Mutex
 	reSchedStat, reWorkerStat semaphore.Stat
@@ -915,6 +916,9 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 	b.progress.report("build start: Ready %d Pending %d", pstat.nready, pstat.npendings)
 	b.progress.start(ctx, b)
 	defer b.progress.stop()
+
+	b.subtreeUploader.start(ctx)
+	defer b.subtreeUploader.stop()
 
 	if b.clobber {
 		fmt.Fprintf(b.explainWriter, "--clobber is specified\n")
