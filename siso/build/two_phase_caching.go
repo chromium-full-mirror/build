@@ -362,7 +362,9 @@ type matchPathNode struct {
 
 type matchDirState struct {
 	cur     hashfs.DirCursor
+	idxNode *execute.DirIndexNode
 	pathIdx int32
+	skip    bool
 }
 
 const maxPooledMatchPathNodes = 1 << 12
@@ -484,13 +486,117 @@ func matchOutputs(cmd *execute.Cmd, cmdFiles, cmdDirs []string) (*matchedOutputs
 	return m, nil
 }
 
+type skippedSubtree struct {
+	path   string
+	digest digest.Digest
+	count  int
+}
+
+// matchInputRootWalk checks inputRootDigest against HashFS. When collectInputs
+// is false (log.V(2) passes true) and DirTreeIndex is active, it skips non-root
+// subtrees matching an indexed (path, digest). If a walk skips any subtree and
+// DirTreeState breaks mid-walk, it re-walks once without skipping. When
+// ShouldVerify selects the root, it verifies only the skipped subtrees against
+// live HashFS (avoiding false mismatches from concurrent mutations to
+// unskipped outputs) and re-walks the full root if any skipped subtree
+// disagrees.
 func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRootDigest digest.Digest, collectInputs bool) ([]path.Path, int, error) {
 	ctx, span := trace.NewSpan(ctx, "twophasecaching-match-input-root")
 	defer span.Close(nil)
 
+	var dirIdx *execute.DirTreeIndex
+	if !collectInputs && !disableDirTree && rt.b.dirTrees != nil && !rt.b.dirTrees.Broken() {
+		dirIdx = rt.b.dirTrees.DirIndex()
+	}
+	verify := dirIdx != nil && dirIdx.ShouldVerify(inputRootDigest)
+	inputs, n, skips, skippedInputs, skipped, localErr, err := rt.matchInputRootWalkOnce(ctx, inputRootDigest, "", hashfs.DirCursor{}, collectInputs, dirIdx, verify)
+	if dirIdx == nil {
+		return inputs, n, err
+	}
+	if skips > 0 && (err == nil || localErr) {
+		if rt.b.dirTrees.Broken() {
+			skips, skippedInputs = 0, 0
+			inputs, n, _, _, _, _, err = rt.matchInputRootWalkOnce(ctx, inputRootDigest, "", hashfs.DirCursor{}, collectInputs, nil, false)
+		} else if verify {
+			mismatch, casErr := rt.verifySkippedSubtrees(ctx, inputRootDigest, dirIdx, skipped)
+			if casErr != nil {
+				inputs, n, err = nil, 0, casErr
+			} else if mismatch {
+				inputs, n, _, _, _, _, err = rt.matchInputRootWalkOnce(ctx, inputRootDigest, "", hashfs.DirCursor{}, collectInputs, nil, false)
+			}
+		}
+	}
+	dirIdx.RecordWalk(skips, skippedInputs)
+	return inputs, n, err
+}
+
+func (rt reapiTwoPhaseCaching) verifySkippedSubtrees(ctx context.Context, inputRootDigest digest.Digest, dirIdx *execute.DirTreeIndex, skipped []skippedSubtree) (mismatch bool, casErr error) {
+	totalWant := 0
+	for _, st := range skipped {
+		wn, localErr, werr := rt.verifyOneSkippedSubtree(ctx, st)
+		if werr != nil && !localErr {
+			return false, werr
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if werr != nil || wn != st.count {
+			dirIdx.RecordVerify(ctx, inputRootDigest, st.count, nil, wn, werr)
+			return true, nil
+		}
+		totalWant += st.count
+	}
+	dirIdx.RecordVerify(ctx, inputRootDigest, totalWant, nil, totalWant, nil)
+	return false, nil
+}
+
+func (rt reapiTwoPhaseCaching) verifyOneSkippedSubtree(ctx context.Context, st skippedSubtree) (int, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
 	root := rt.b.path.WorkspaceRoot
-	rootFull := string(path.JoinRoot(root, ""))
-	rootCur, _ := rt.b.hashFS.LookupDirCursor(ctx, rootFull)
+	fulldir := string(path.JoinRoot(root, path.Path(st.path)))
+	cur, ok := rt.b.hashFS.LookupDirCursor(ctx, fulldir)
+	if !ok {
+		p := path.Path(st.path)
+		ents, err := rt.b.hashFS.Entries(ctx, root, []path.Path{p})
+		if err != nil {
+			return 0, true, fmt.Errorf("entries: %w", err)
+		}
+		if len(ents) != 1 || ents[0].Name != p {
+			return 0, true, fmt.Errorf("missing skipped dir %q locally", st.path)
+		}
+		ent := ents[0]
+		if !ent.Data.IsZero() {
+			return 0, true, fmt.Errorf("mismatch skipped dir %q: local digest:%s want:dir", st.path, ent.Data.Digest())
+		}
+		if ent.Target != "" {
+			fsys := rt.b.hashFS.FileSystem(ctx, root)
+			fi, err := fsys.StatIfExists(string(ent.Name))
+			if err != nil {
+				return 0, true, fmt.Errorf("mismatch skipped dir %q: bad symlink %q: %v", st.path, ent.Target, err)
+			}
+			if !fi.IsDir() {
+				return 0, true, fmt.Errorf("mismatch skipped dir %q: local symlink:%q want:dir", st.path, ent.Target)
+			}
+		} else {
+			cur, _ = rt.b.hashFS.LookupDirCursor(ctx, fulldir)
+		}
+	}
+	_, wn, _, _, _, localErr, werr := rt.matchInputRootWalkOnce(ctx, st.digest, st.path, cur, false, nil, false)
+	return wn, localErr, werr
+}
+
+func (rt reapiTwoPhaseCaching) matchInputRootWalkOnce(ctx context.Context, rootDigest digest.Digest, startPath string, startCur hashfs.DirCursor, collectInputs bool, dirIdx *execute.DirTreeIndex, collectSkipped bool) ([]path.Path, int, int64, int64, []skippedSubtree, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, 0, 0, nil, false, err
+	}
+
+	root := rt.b.path.WorkspaceRoot
+	if startPath == "" {
+		rootFull := string(path.JoinRoot(root, ""))
+		startCur, _ = rt.b.hashFS.LookupDirCursor(ctx, rootFull)
+	}
 	symlinksOK := symlinkRootOK(root)
 
 	nodesPtr := matchPathNodesPool.Get().(*[]matchPathNode)
@@ -503,20 +609,33 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 		}
 	}()
 
+	startIdx := int32(-1)
+	if startPath != "" {
+		for seg := range strings.SplitSeq(startPath, "/") {
+			idx := int32(len(nodes))
+			nodes = append(nodes, matchPathNode{parent: startIdx, name: seg})
+			startIdx = idx
+		}
+	}
+
 	var loose, emptyDirs []path.Path
 	var nInputs int
+	var skips, skippedInputs int64
+	var skipped []skippedSubtree
+	var localErr bool
 	// slow holds the indices of the nodes of a directory that the
-	// cursor didn't match. WalkTree calls the callback for one
+	// cursor didn't match. WalkTreeSkip calls the callback for one
 	// directory at a time.
 	var slow []int
 
 	// wholeDir checks all the nodes of dir, the directory at
 	// nodes[pathIdx], which has no DirCursor, with HashFS.Entries.
-	wholeDir := func(pathIdx int32, dir *reapi.Dir, childStates []matchDirState) error {
+	wholeDir := func(pathIdx int32, dir *reapi.Dir, childStates []matchDirState, curIdxNode *execute.DirIndexNode) error {
 		ndirs := dir.NumDirectories()
 		dname := buildDirPath(nodes, pathIdx)
 		matched, err := rt.matchDirEntries(ctx, dname, dir, nil, collectInputs, &loose)
 		if err != nil {
+			localErr = true
 			return err
 		}
 		if !collectInputs {
@@ -527,14 +646,25 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 			fulldir := string(path.JoinRoot(root, path.Path(dname)))
 			cur, _ := rt.b.hashFS.LookupDirCursor(ctx, fulldir)
 			for i := range ndirs {
-				name, h, _ := dir.DirectoryWithHash(i)
+				name, h, sd := dir.DirectoryWithHash(i)
+				childIdx := curIdxNode.Child(name)
+				if count, ok := childIdx.Match(sd); ok {
+					nInputs += count
+					skips++
+					skippedInputs += int64(count)
+					if collectSkipped {
+						skipped = append(skipped, skippedSubtree{path: joinCleanRel(dname, name), digest: sd, count: count})
+					}
+					childStates[i] = matchDirState{skip: true}
+					continue
+				}
 				var childCur hashfs.DirCursor
 				if cur.Valid() {
 					childCur, _ = cur.ChildDir(name, h)
 				}
 				idx := int32(len(nodes))
 				nodes = append(nodes, matchPathNode{parent: pathIdx, name: name})
-				childStates[i] = matchDirState{cur: childCur, pathIdx: idx}
+				childStates[i] = matchDirState{cur: childCur, idxNode: childIdx, pathIdx: idx}
 			}
 		}
 		if log.V(2) {
@@ -543,12 +673,18 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 		return nil
 	}
 
-	err := reapi.WalkTree(ctx, rt.b.reapiclient, inputRootDigest, matchDirState{cur: rootCur, pathIdx: -1}, func(state matchDirState, _ digest.Digest, dir *reapi.Dir, childStates []matchDirState) error {
+	rootState := matchDirState{cur: startCur, pathIdx: startIdx}
+	var shouldSkip func(matchDirState) bool
+	if dirIdx != nil {
+		rootState.idxNode = dirIdx.Root()
+		shouldSkip = func(s matchDirState) bool { return s.skip }
+	}
+	err := reapi.WalkTreeSkip(ctx, rt.b.reapiclient, rootDigest, rootState, shouldSkip, func(state matchDirState, _ digest.Digest, dir *reapi.Dir, childStates []matchDirState) error {
 		if log.V(2) {
 			clog.Infof(ctx, "walkdir dir %q: %v", buildDirPath(nodes, state.pathIdx), dir)
 		}
 		if dir.IsEmpty() {
-			// An empty directory is an input by itself. WalkTree visits
+			// An empty directory is an input by itself. WalkTreeSkip visits
 			// a directory only after its parent's callback succeeded,
 			// and that callback verified that it exists locally as a
 			// directory. The root has no parent and is not an input.
@@ -562,7 +698,7 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 			return nil
 		}
 		if !state.cur.Valid() {
-			return wholeDir(state.pathIdx, dir, childStates)
+			return wholeDir(state.pathIdx, dir, childStates, state.idxNode)
 		}
 
 		// Check each node with the cursor, and the nodes that it
@@ -577,13 +713,17 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 		// sees the full directory.
 		nfiles, ndirs, nsymlinks := dir.NumFiles(), dir.NumDirectories(), dir.NumSymlinks()
 		savedNodes := len(nodes)
+		savedSkipped := len(skipped)
+		dname := ""
+		haveDname := false
 		slow = slow[:0]
 		var prevFile string
 		for i := range nfiles {
 			name, h, dg, isExec := dir.FileWithHash(i)
 			if i > 0 && name <= prevFile {
 				nodes = nodes[:savedNodes]
-				return wholeDir(state.pathIdx, dir, childStates)
+				skipped = skipped[:savedSkipped]
+				return wholeDir(state.pathIdx, dir, childStates, state.idxNode)
 			}
 			prevFile = name
 			if !state.cur.MatchFile(name, h, dg, isExec) {
@@ -591,21 +731,41 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 			}
 		}
 		nslowFiles := len(slow)
+		var pendingSkips, pendingSkippedInputs int
 		var prevDir string
 		for i := range ndirs {
-			name, h, _ := dir.DirectoryWithHash(i)
+			name, h, sd := dir.DirectoryWithHash(i)
 			if i > 0 && name <= prevDir {
 				nodes = nodes[:savedNodes]
-				return wholeDir(state.pathIdx, dir, childStates)
+				skipped = skipped[:savedSkipped]
+				return wholeDir(state.pathIdx, dir, childStates, state.idxNode)
 			}
 			prevDir = name
+			childIdx := state.idxNode.Child(name)
+			if count, ok := childIdx.Match(sd); ok {
+				if nsymlinks > 0 || nslowFiles > 0 {
+					if _, ok := state.cur.ChildDir(name, h); !ok {
+						slow = append(slow, nfiles+i)
+					}
+				}
+				if collectSkipped {
+					if !haveDname {
+						dname, haveDname = buildDirPath(nodes, state.pathIdx), true
+					}
+					skipped = append(skipped, skippedSubtree{path: joinCleanRel(dname, name), digest: sd, count: count})
+				}
+				pendingSkips++
+				pendingSkippedInputs += count
+				childStates[i] = matchDirState{skip: true}
+				continue
+			}
 			childCur, ok := state.cur.ChildDir(name, h)
 			if !ok {
 				slow = append(slow, nfiles+i)
 			}
 			idx := int32(len(nodes))
 			nodes = append(nodes, matchPathNode{parent: state.pathIdx, name: name})
-			childStates[i] = matchDirState{cur: childCur, pathIdx: idx}
+			childStates[i] = matchDirState{cur: childCur, idxNode: childIdx, pathIdx: idx}
 		}
 		nslowDirs := len(slow) - nslowFiles
 		if nsymlinks > 0 {
@@ -618,7 +778,8 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 				name, h, target := dir.SymlinkWithHash(i)
 				if i > 0 && name <= prevSymlink {
 					nodes = nodes[:savedNodes]
-					return wholeDir(state.pathIdx, dir, childStates)
+					skipped = skipped[:savedSkipped]
+					return wholeDir(state.pathIdx, dir, childStates, state.idxNode)
 				}
 				prevSymlink = name
 				if depth < 0 || !symlinkStaysBelow(depth, target) || !state.cur.MatchSymlink(name, h, target) {
@@ -626,16 +787,21 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 				}
 			}
 		}
-		dname := ""
-		haveDname := false
 		if len(slow) > 0 {
-			dname, haveDname = buildDirPath(nodes, state.pathIdx), true
+			if !haveDname {
+				dname, haveDname = buildDirPath(nodes, state.pathIdx), true
+			}
 			if _, err := rt.matchDirEntries(ctx, dname, dir, slow, false, nil); err != nil {
+				skipped = skipped[:savedSkipped]
+				localErr = true
 				return err
 			}
 			// HashFS.Entries may have recorded a subdirectory just now.
 			for _, j := range slow[nslowFiles : nslowFiles+nslowDirs] {
 				i := j - nfiles
+				if childStates[i].skip {
+					continue
+				}
 				name, h, _ := dir.DirectoryWithHash(i)
 				childStates[i].cur, _ = state.cur.ChildDir(name, h)
 			}
@@ -657,7 +823,9 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 				}
 			}
 		} else {
-			nInputs += nfiles + nsymlinks
+			nInputs += nfiles + nsymlinks + pendingSkippedInputs
+			skips += int64(pendingSkips)
+			skippedInputs += int64(pendingSkippedInputs)
 		}
 		if log.V(2) {
 			if !haveDname {
@@ -668,14 +836,14 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalk(ctx context.Context, inputRoot
 		return nil
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, skips, skippedInputs, skipped, localErr, err
 	}
 	if !collectInputs {
-		return nil, nInputs, nil
+		return nil, nInputs, skips, skippedInputs, skipped, false, nil
 	}
 	slices.Sort(emptyDirs)
 	inputs := append(loose, slices.Compact(emptyDirs)...)
-	return inputs, len(inputs), nil
+	return inputs, len(inputs), 0, 0, nil, false, nil
 }
 
 // cleanDepth returns the number of directories from the root to the

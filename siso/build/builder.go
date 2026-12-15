@@ -601,21 +601,45 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 	}
 	if b.reapiclient != nil && !dirTreeDisabled(ctx) {
 		// for the two-phase cache lookup keys and the action digests.
-		b.dirTrees = execute.NewDirTreeState(b.buildOutDir(ctx))
+		var p2Enable, p2Verify bool
+		switch v := os.Getenv("SISO_DIRTREE_PHASE2"); v {
+		case "", "0":
+		case "1":
+			p2Enable = true
+		case "verify":
+			p2Enable, p2Verify = true, true
+		default:
+			return nil, fmt.Errorf("invalid SISO_DIRTREE_PHASE2=%q (want 0, 1, or verify)", v)
+		}
+		outDir, externalOut := b.buildOutDir()
+		b.dirTrees = execute.NewDirTreeState(outDir)
+		if p2Enable && b.twoPhaseCaching != nil && b.cache != nil && b.reCacheEnableRead {
+			if outDir == "" && !externalOut {
+				clog.Infof(ctx, "dirtree-phase2: disabled because build output dir is not separate from workspace root")
+			} else if err := b.dirTrees.EnableDirIndex(b.hashFS.DigestFunction(), p2Verify); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return b, nil
 }
 
-// buildOutDir returns the build output dir relative to the workspace
-// root, or "" if unknown.
-func (b *Builder) buildOutDir(ctx context.Context) sisopath.Path {
+// buildOutDir returns the build output dir relative to the workspace root,
+// or "" when it equals or contains the workspace root, or lies outside the
+// workspace (external=true).
+func (b *Builder) buildOutDir() (dir sisopath.Path, external bool) {
 	// builddir is relative to the build dir: "out" for Soong (run from the
 	// source root), "." or "" for GN (run in out/Default).
-	od := sisopath.Path(b.path.MaybeFromRelative(ctx, cmp.Or(b.graph.Binding("builddir"), ".")))
-	if od == "." || !filepath.IsLocal(string(od)) {
-		return ""
+	abs := b.path.AbsFromRelative(cmp.Or(b.graph.Binding("builddir"), "."))
+	rel, err := filepath.Rel(b.path.WorkspaceRoot, abs)
+	if err == nil && filepath.IsLocal(rel) {
+		if rel == "." {
+			return "", false
+		}
+		return sisopath.New(rel), false
 	}
-	return od
+	inv, err := filepath.Rel(abs, b.path.WorkspaceRoot)
+	return "", err != nil || !filepath.IsLocal(inv)
 }
 
 // Close cleans up the builder.
