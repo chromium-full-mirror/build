@@ -6,7 +6,9 @@ package makeutil
 
 import (
 	"bytes"
+	"fmt"
 	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -160,4 +162,91 @@ func TestParseDeps_Error(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseDeps_PoolReuseAndEscapedDuplicates(t *testing.T) {
+	ctx := t.Context()
+
+	// Duplicate escaped and unescaped tokens across multiple target lines.
+	in1 := []byte("out1.o: dir/a\\ b.h dir/c.h dir/a\\ b.h\nout2.o: dir/c.h dir/d\\ e.h dir/d\\ e.h\n")
+	got1, err := ParseDeps(ctx, in1)
+	if err != nil {
+		t.Fatalf("ParseDeps(in1) err=%v", err)
+	}
+	// Mutating the caller's input buffer after ParseDeps must not corrupt returned strings.
+	for i := range in1 {
+		in1[i] = 'X'
+	}
+	want1 := []string{"dir/a b.h", "dir/c.h", "dir/d e.h"}
+	if diff := cmp.Diff(want1, got1); diff != "" {
+		t.Errorf("ParseDeps(in1) -want +got:\n%s", diff)
+	}
+
+	// Empty dependency list must return a nil slice.
+	gotEmpty, err := ParseDeps(ctx, []byte("out.o: \n"))
+	if err != nil {
+		t.Fatalf("ParseDeps(empty) err=%v", err)
+	}
+	if gotEmpty != nil {
+		t.Errorf("ParseDeps(empty) = %#v; want nil", gotEmpty)
+	}
+
+	// Sequential call reusing depsSeenPool must not drop entries seen in call 1.
+	got2, err := ParseDeps(ctx, []byte("out3.o: dir/a\\ b.h dir/c.h\n"))
+	if err != nil {
+		t.Fatalf("ParseDeps(in2) err=%v", err)
+	}
+	want2 := []string{"dir/a b.h", "dir/c.h"}
+	if diff := cmp.Diff(want2, got2); diff != "" {
+		t.Errorf("ParseDeps(in2) -want +got:\n%s", diff)
+	}
+
+	// Oversized depfile (> maxPooledSeen) must drop the large seen map without breaking follow-ups.
+	var big bytes.Buffer
+	big.WriteString("big.o:")
+	const nBig = maxPooledSeen + 64
+	for i := range nBig {
+		fmt.Fprintf(&big, " include/h%05d.h", i)
+	}
+	big.WriteByte('\n')
+	gotBig, err := ParseDeps(ctx, big.Bytes())
+	if err != nil {
+		t.Fatalf("ParseDeps(big) err=%v", err)
+	}
+	if len(gotBig) != nBig {
+		t.Fatalf("len(ParseDeps(big)) = %d, want %d", len(gotBig), nBig)
+	}
+	got3, err := ParseDeps(ctx, []byte("out4.o: include/h00000.h include/h00001.h\n"))
+	if err != nil {
+		t.Fatalf("ParseDeps(in3) err=%v", err)
+	}
+	if diff := cmp.Diff([]string{"include/h00000.h", "include/h00001.h"}, got3); diff != "" {
+		t.Errorf("ParseDeps(in3) -want +got:\n%s", diff)
+	}
+}
+
+func TestParseDeps_Concurrent(t *testing.T) {
+	ctx := t.Context()
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Go(func() {
+			for iter := range 32 {
+				in := fmt.Appendf(nil, "out_%d_%d.o: inc/a_%d.h inc/b\\ %d.h inc/a_%d.h\n", g, iter, g, iter, g)
+				got, err := ParseDeps(ctx, in)
+				if err != nil {
+					t.Errorf("g=%d iter=%d: ParseDeps err=%v", g, iter, err)
+					return
+				}
+				want := []string{
+					fmt.Sprintf("inc/a_%d.h", g),
+					fmt.Sprintf("inc/b %d.h", iter),
+				}
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Errorf("g=%d iter=%d: ParseDeps mismatch (-want +got):\n%s", g, iter, diff)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

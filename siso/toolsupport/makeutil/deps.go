@@ -11,11 +11,20 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"sync"
 
 	log "github.com/golang/glog"
 
 	"go.chromium.org/build/siso/o11y/clog"
 )
+
+const maxPooledSeen = 4096
+
+var depsSeenPool = sync.Pool{
+	New: func() any {
+		return make(map[string]struct{}, 64)
+	},
+}
 
 // IgnoreMissingOut controls whether to report missing out in depfile as
 // error (false) or not (true).
@@ -45,8 +54,13 @@ func ParseDeps(ctx context.Context, b []byte) ([]string, error) {
 	// '\'+newline is space
 	// '\'+space is escaped space (not separator)
 	s := b
-	var token string
-	seen := make(map[string]bool)
+	seen := depsSeenPool.Get().(map[string]struct{})
+	defer func() {
+		if len(seen) <= maxPooledSeen {
+			clear(seen)
+			depsSeenPool.Put(seen)
+		}
+	}()
 	var inputs []string
 depLines:
 	for len(s) > 0 {
@@ -65,26 +79,52 @@ depLines:
 		}
 		// collect inputs
 		for s = s[i+1:]; len(s) > 0; {
-			token, s = nextToken(s)
-			switch token {
-			case "":
-				continue
-			case ":":
-				return nil, fmt.Errorf("multiple colon in dep line. depfile should be `<target>: <dependencyList>`")
-			case "\n":
-				continue depLines
+			raw, tok, rest := nextTokenRaw(s)
+			s = rest
+			if tok == "" {
+				if len(raw) == 0 {
+					continue
+				}
+				if len(raw) == 1 {
+					switch raw[0] {
+					case ':':
+						return nil, fmt.Errorf("multiple colon in dep line. depfile should be `<target>: <dependencyList>`")
+					case '\n':
+						continue depLines
+					}
+				}
+				// Zero-alloc lookup before copying raw into an independently-backed string.
+				if _, ok := seen[string(raw)]; ok {
+					continue
+				}
+				tok = string(raw)
+			} else {
+				if tok == ":" {
+					return nil, fmt.Errorf("multiple colon in dep line. depfile should be `<target>: <dependencyList>`")
+				}
+				if _, ok := seen[tok]; ok {
+					continue
+				}
 			}
-			if seen[token] {
-				continue
+			seen[tok] = struct{}{}
+			if inputs == nil {
+				inputs = make([]string, 0, min(max(len(b)/64, 8), 4096))
 			}
-			seen[token] = true
-			inputs = append(inputs, token)
+			inputs = append(inputs, tok)
 		}
 	}
 	return inputs, nil
 }
 
 func nextToken(s []byte) (string, []byte) {
+	raw, tok, rest := nextTokenRaw(s)
+	if tok != "" {
+		return tok, rest
+	}
+	return string(raw), rest
+}
+
+func nextTokenRaw(s []byte) (raw []byte, escaped string, rest []byte) {
 	// skip spaces
 	var i int
 skipSpaces:
@@ -102,7 +142,7 @@ skipSpaces:
 		}
 		switch s[i] {
 		case '\n':
-			return "\n", s[i+1:]
+			return s[i : i+1], "", s[i+1:]
 		case ' ', '\t', '\r':
 			continue
 		default:
@@ -111,26 +151,27 @@ skipSpaces:
 	}
 	s = s[i:]
 	// Fast path: most depfile tokens are unescaped paths. Scan to the first
-	// delimiter or escape and return the input sub-slice in one allocation.
+	// delimiter or escape and return the input sub-slice without allocating.
 	for j := range s {
 		switch s[j] {
 		case '\\':
 			// escape sequence; fall through to Builder slow path.
-			return nextTokenSlow(s, j)
+			tok, rem := nextTokenSlow(s, j)
+			return nil, tok, rem
 		case ' ', '\t', '\n', '\r':
-			return string(s[:j]), s[j:]
+			return s[:j], "", s[j:]
 		case ':':
 			switch j {
 			case 0:
-				return ":", s[1:]
+				return s[:1], "", s[1:]
 			case 1:
 				// <drive>: ? keep scanning.
 			default:
-				return string(s[:j]), s[j:]
+				return s[:j], "", s[j:]
 			}
 		}
 	}
-	return string(s), nil
+	return s, "", nil
 }
 
 // nextTokenSlow handles tokens with backslash escapes. nextToken calls
