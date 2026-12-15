@@ -21,6 +21,9 @@ import (
 type ExponentialBackoff struct {
 	MaxRetries int
 
+	// RetriableError overrides the default gRPC retriable error check.
+	RetriableError func(err error) bool
+
 	started time.Time
 	retries int
 	delay   time.Duration
@@ -32,6 +35,9 @@ type ExponentialBackoff struct {
 }
 
 func (b *ExponentialBackoff) retriableError(err error) bool {
+	if b.RetriableError != nil {
+		return b.RetriableError(err)
+	}
 	st, ok := status.FromError(err)
 	if !ok {
 		st = status.FromContextError(err)
@@ -112,14 +118,14 @@ func (b *ExponentialBackoff) Next(ctx context.Context, err error) (time.Duration
 	return b.delay, err
 }
 
-// Do calls function `f` and retries with exponential backoff for errors that are known to be retriable.
-func Do(ctx context.Context, f func() error) error {
-	return DoWithMaxRetries(ctx, 0, f)
-}
-
-// DoWithMaxRetries calls function `f` and retries with exponential backoff up to maxRetries.
-func DoWithMaxRetries(ctx context.Context, maxRetries int, f func() error) error {
-	backoff := ExponentialBackoff{MaxRetries: maxRetries}
+// Do calls function `f` and retries with exponential backoff for retriable errors.
+// Do does not mutate b, so a configured ExponentialBackoff may be reused across
+// sequential or concurrent Do calls.
+func (b ExponentialBackoff) Do(ctx context.Context, f func() error) error {
+	backoff := ExponentialBackoff{
+		MaxRetries:     b.MaxRetries,
+		RetriableError: b.RetriableError,
+	}
 	for {
 		err := f()
 		delay, err := backoff.Next(ctx, err)
@@ -133,4 +139,15 @@ func DoWithMaxRetries(ctx context.Context, maxRetries int, f func() error) error
 			return context.Cause(ctx)
 		}
 	}
+}
+
+// Do calls function `f` and retries with exponential backoff for errors that are known to be retriable.
+func Do(ctx context.Context, f func() error) error {
+	return DoWithMaxRetries(ctx, 0, f)
+}
+
+// DoWithMaxRetries calls function `f` and retries with exponential backoff up to maxRetries.
+func DoWithMaxRetries(ctx context.Context, maxRetries int, f func() error) error {
+	backoff := ExponentialBackoff{MaxRetries: maxRetries}
+	return backoff.Do(ctx, f)
 }

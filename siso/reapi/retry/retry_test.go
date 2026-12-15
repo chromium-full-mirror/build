@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -99,4 +100,100 @@ func TestDo_ResourceExhausted(t *testing.T) {
 	if called != 2 {
 		t.Errorf("called=%d; want 2", called)
 	}
+}
+
+func TestExponentialBackoff_Do_CustomRetriableError(t *testing.T) {
+	ctx := t.Context()
+	called := 0
+	backoff := retry.ExponentialBackoff{
+		MaxRetries: 3,
+		RetriableError: func(err error) bool {
+			return status.Code(err) == codes.DeadlineExceeded
+		},
+	}
+	err := backoff.Do(ctx, func() error {
+		called++
+		if called == 1 {
+			return status.Error(codes.DeadlineExceeded, "timeout")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Errorf("backoff.Do=%v; want nil", err)
+	}
+	if called != 2 {
+		t.Errorf("called=%d; want 2", called)
+	}
+}
+
+func TestExponentialBackoff_Do_CustomRetriableError_NonMatching(t *testing.T) {
+	ctx := t.Context()
+	called := 0
+	backoff := retry.ExponentialBackoff{
+		MaxRetries: 3,
+		RetriableError: func(err error) bool {
+			return status.Code(err) == codes.DeadlineExceeded
+		},
+	}
+	err := backoff.Do(ctx, func() error {
+		called++
+		return status.Error(codes.Unavailable, "unavailable")
+	})
+	if code := status.Code(err); code != codes.Unavailable {
+		t.Errorf("backoff.Do=%v; want %v", err, codes.Unavailable)
+	}
+	if called != 1 {
+		t.Errorf("called=%d; want 1", called)
+	}
+}
+
+func TestExponentialBackoff_Do_MaxRetries(t *testing.T) {
+	ctx := t.Context()
+	called := 0
+	backoff := retry.ExponentialBackoff{
+		MaxRetries: 2,
+		RetriableError: func(err error) bool {
+			return status.Code(err) == codes.DeadlineExceeded
+		},
+	}
+	err := backoff.Do(ctx, func() error {
+		called++
+		return status.Error(codes.DeadlineExceeded, "timeout")
+	})
+	if code := status.Code(err); code != codes.DeadlineExceeded {
+		t.Errorf("backoff.Do=%v; want %v", err, codes.DeadlineExceeded)
+	}
+	if called != 3 {
+		t.Errorf("called=%d; want 3 (1 initial + 2 retries)", called)
+	}
+}
+
+func TestExponentialBackoff_Do_Reuse(t *testing.T) {
+	ctx := t.Context()
+	backoff := retry.ExponentialBackoff{
+		MaxRetries: 1,
+		RetriableError: func(err error) bool {
+			return status.Code(err) == codes.DeadlineExceeded
+		},
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			called := 0
+			err := backoff.Do(ctx, func() error {
+				called++
+				if called == 1 {
+					return status.Error(codes.DeadlineExceeded, "timeout")
+				}
+				return nil
+			})
+			if err != nil {
+				t.Errorf("backoff.Do=%v; want nil", err)
+			}
+			if called != 2 {
+				t.Errorf("called=%d; want 2", called)
+			}
+		})
+	}
+	wg.Wait()
 }
