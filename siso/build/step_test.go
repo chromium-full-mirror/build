@@ -21,19 +21,21 @@ import (
 )
 
 type fakeStepDef struct {
-	actionName           string
-	command              string
-	triggerInputs        []path.Path
-	outputs              []path.Path
-	localOutputs         []path.Path
-	pure                 bool
-	platform             map[string]string
-	sandbox              map[string]string
-	depfile              path.Path
-	bindings             map[string]string
-	expandedInputs       func(context.Context) []path.Path
-	unreachableGenerated func(path.Path) bool
-	handle               func(context.Context, *execute.Cmd) error
+	actionName             string
+	command                string
+	triggerInputs          []path.Path
+	outputs                []path.Path
+	localOutputs           []path.Path
+	pure                   bool
+	platform               map[string]string
+	sandbox                map[string]string
+	depfile                path.Path
+	bindings               map[string]string
+	expandedInputs         func(context.Context) []path.Path
+	expandedCaseSensitives func(context.Context, []path.Path) []path.Path
+	checkMissingDeps       func(context.Context, []path.Path) (bool, error)
+	unreachableGenerated   func(path.Path) bool
+	handle                 func(context.Context, *execute.Cmd) error
 }
 
 func (f fakeStepDef) String() string { return fmt.Sprintf("%#v", f) }
@@ -75,7 +77,13 @@ func (fakeStepDef) DepsBaseInputs(ctx context.Context, inputs []path.Path, inclu
 }
 
 func (fakeStepDef) ToolInputs(context.Context) []path.Path { return nil }
-func (fakeStepDef) ExpandedCaseSensitives(ctx context.Context, in []path.Path) []path.Path {
+func (f fakeStepDef) HasCaseSensitives() bool {
+	return f.expandedCaseSensitives != nil
+}
+func (f fakeStepDef) ExpandedCaseSensitives(ctx context.Context, in []path.Path) []path.Path {
+	if f.expandedCaseSensitives != nil {
+		return f.expandedCaseSensitives(ctx, in)
+	}
 	return in
 }
 func (f fakeStepDef) ExpandedInputs(ctx context.Context) []path.Path {
@@ -90,7 +98,10 @@ func (fakeStepDef) NewestIndirectInput(context.Context, *sync.Map, func(path.Pat
 
 func (fakeStepDef) RemoteInputs() map[path.Path]path.Path { return nil }
 
-func (fakeStepDef) CheckMissingDeps(context.Context, []path.Path) (bool, error) {
+func (f fakeStepDef) CheckMissingDeps(ctx context.Context, in []path.Path) (bool, error) {
+	if f.checkMissingDeps != nil {
+		return f.checkMissingDeps(ctx, in)
+	}
 	return false, nil
 }
 

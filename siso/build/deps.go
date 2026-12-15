@@ -14,12 +14,14 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	log "github.com/golang/glog"
 
 	"go.chromium.org/build/hashigo/digest"
 
+	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
@@ -273,21 +275,35 @@ func unverifiedDeps(deps []path.Path, verified []bool, expanded []path.Path) []p
 	return unverified
 }
 
+func depsHasCheckedPrefix(checked, deps []string) bool {
+	if len(deps) < len(checked) {
+		return false
+	}
+	if len(checked) == 0 || &deps[0] == &checked[0] {
+		return true
+	}
+	return slices.Equal(deps[:len(checked)], checked)
+}
+
 // canonicalDeps returns the workspace relative paths of deps, which are
 // relative to the out dir, and which of them checkDeps has verified to
 // exist. checkDeps has already converted and stat'ed most deps, so this
-// takes those paths from step.depsVerified instead of converting them
-// again, and depsFixCmd doesn't check them again.
+// takes those paths from step.depsVerified when materialized, and
+// depsFixCmd doesn't check verified deps again.
 func canonicalDeps(ctx context.Context, b *Builder, step *Step, deps []string) ([]path.Path, []bool) {
-	checked, checkedPaths := step.depsChecked, step.depsVerified
+	checked, checkedPaths, allVerified := step.depsChecked, step.depsVerified, step.depsAllVerified
 	paths := make([]path.Path, len(deps))
 	var verified []bool
 	for i, dep := range deps {
-		if i < len(checkedPaths) && checkedPaths[i] != "" && checked[i] == dep {
+		if i < len(checked) && checked[i] == dep && (allVerified || (i < len(checkedPaths) && checkedPaths[i] != "")) {
 			if verified == nil {
 				verified = make([]bool, len(deps))
 			}
-			paths[i] = checkedPaths[i]
+			if allVerified {
+				paths[i] = b.path.FromRelativePath(ctx, dep)
+			} else {
+				paths[i] = checkedPaths[i]
+			}
 			verified[i] = true
 			continue
 		}
@@ -416,8 +432,222 @@ func (b *Builder) enforceDepfileOnlyPromotes(ctx context.Context, stepDef StepDe
 	return enforceDepfileOnlyPromotes(sandbox, sandboxOption)
 }
 
+const maxPooledDepDirCursors = 1024
+
+// depDirCursorPool pools per-call directory cursor maps for checkDeps.
+// Callers must not retain a map after returning it; putDepDirCursors clears
+// entries so depfile strings and hashfs directories are not pinned.
+var depDirCursorPool = sync.Pool{
+	New: func() any { return make(map[string]hashfs.DirCursor, 32) },
+}
+
+func putDepDirCursors(m map[string]hashfs.DirCursor) {
+	if m == nil || len(m) > maxPooledDepDirCursors {
+		return
+	}
+	clear(m)
+	depDirCursorPool.Put(m)
+}
+
+// isCleanBase reports whether s is a single clean relative path element
+// (neither empty, ".", nor "..", and on Windows free of '\' and ':').
+func isCleanBase(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return !strings.ContainsAny(s, `\:`)
+	}
+	return true
+}
+
+// isCleanNoDotRel reports whether s is a clean, non-empty, forward-slash
+// relative path containing no "." or ".." segments. On Windows it also
+// rejects '\' and ':' so backslash and drive-qualified paths take the slow
+// path.
+func isCleanNoDotRel(s string) bool {
+	if len(s) == 0 || s[0] == '/' || s[len(s)-1] == '/' {
+		return false
+	}
+	segStart := 0
+	for i := range len(s) {
+		c := s[i]
+		if c == '/' {
+			if i == segStart {
+				return false
+			}
+			segStart = i + 1
+			continue
+		}
+		if c == '.' && i == segStart {
+			if i+1 == len(s) || s[i+1] == '/' {
+				return false
+			}
+			if s[i+1] == '.' && (i+2 == len(s) || s[i+2] == '/') {
+				return false
+			}
+		}
+		if runtime.GOOS == "windows" && (c == '\\' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+func baseDirUpPrefix(baseDir string) (string, bool) {
+	if baseDir == "" || baseDir == "." {
+		return "", true
+	}
+	if !isCleanNoDotRel(baseDir) {
+		return "", false
+	}
+	return strings.Repeat("../", strings.Count(baseDir, "/")+1), true
+}
+
+func lookupDirCached(root hashfs.DirCursor, cache map[string]hashfs.DirCursor, dir string) (hashfs.DirCursor, bool) {
+	if cur, ok := cache[dir]; ok {
+		return cur, cur.Valid()
+	}
+	parent := root
+	elem := dir
+	if before, after, ok := strings.CutLast(dir, "/"); ok {
+		parent, ok = lookupDirCached(root, cache, before)
+		if !ok {
+			cache[dir] = hashfs.DirCursor{}
+			return hashfs.DirCursor{}, false
+		}
+		elem = after
+	}
+	cur, ok := parent.ChildDirByName(elem)
+	if !ok {
+		cache[dir] = hashfs.DirCursor{}
+		return hashfs.DirCursor{}, false
+	}
+	cache[dir] = cur
+	return cur, true
+}
+
+// depCursorCache resolves clean relative dep paths against live HashFS
+// directory cursors for a single checkDeps call.
+type depCursorCache struct {
+	upPrefix     string
+	rootCur      hashfs.DirCursor
+	baseCur      hashfs.DirCursor
+	rootDirs     map[string]hashfs.DirCursor
+	baseDirs     map[string]hashfs.DirCursor
+	lastDir      string
+	lastFromRoot bool
+	lastCur      hashfs.DirCursor
+}
+
+func newDepCursorCache(ctx context.Context, b *Builder) (depCursorCache, bool) {
+	upPrefix, ok := baseDirUpPrefix(b.path.BaseDir)
+	if !ok {
+		return depCursorCache{}, false
+	}
+	rootCur, ok := b.hashFS.LookupDirCursor(ctx, hashfs.MakeFullpath(b.path.WorkspaceRoot, ""))
+	if !ok {
+		return depCursorCache{}, false
+	}
+	dc := depCursorCache{
+		upPrefix: upPrefix,
+		rootCur:  rootCur,
+	}
+	if upPrefix == "" {
+		dc.baseCur = rootCur
+		return dc, true
+	}
+	cur := rootCur
+	for elem := range strings.SplitSeq(b.path.BaseDir, "/") {
+		cur, ok = cur.ChildDirByName(elem)
+		if !ok {
+			return dc, true
+		}
+	}
+	dc.baseCur = cur
+	return dc, true
+}
+
+func (dc *depCursorCache) release() {
+	putDepDirCursors(dc.rootDirs)
+	putDepDirCursors(dc.baseDirs)
+	dc.rootDirs = nil
+	dc.baseDirs = nil
+}
+
+func (dc *depCursorCache) lookupDir(dir string, fromRoot bool) (hashfs.DirCursor, bool) {
+	if dc.lastDir != "" && fromRoot == dc.lastFromRoot && dir == dc.lastDir {
+		return dc.lastCur, dc.lastCur.Valid()
+	}
+	root := dc.rootCur
+	dirs := &dc.rootDirs
+	if !fromRoot {
+		if !dc.baseCur.Valid() {
+			return hashfs.DirCursor{}, false
+		}
+		root = dc.baseCur
+		dirs = &dc.baseDirs
+	}
+	if dir == "" {
+		return root, true
+	}
+	// Only clean relative dirs are stored in *dirs, so a cache hit also
+	// proves isCleanNoDotRel(dir). Zero DirCursor values cache misses
+	// (e.g. symlinked or unpopulated directories).
+	if *dirs != nil {
+		if cur, ok := (*dirs)[dir]; ok {
+			dc.lastDir = dir
+			dc.lastFromRoot = fromRoot
+			dc.lastCur = cur
+			return cur, cur.Valid()
+		}
+	}
+	if !isCleanNoDotRel(dir) {
+		return hashfs.DirCursor{}, false
+	}
+	if *dirs == nil {
+		*dirs = depDirCursorPool.Get().(map[string]hashfs.DirCursor)
+	}
+	cur, ok := lookupDirCached(root, *dirs, dir)
+	dc.lastDir = dir
+	dc.lastFromRoot = fromRoot
+	dc.lastCur = cur
+	return cur, ok
+}
+
+// hasReadyFile reports whether dep is a clean relative path resolving to a
+// recorded regular file with a known digest, without crossing symlinks, and
+// whose basename does not match any step output.
+func (dc *depCursorCache) hasReadyFile(dep string, requireSource bool, outBase0 string, outBases []string) (rel string, fromRoot, ok bool) {
+	if dc.upPrefix != "" && strings.HasPrefix(dep, dc.upPrefix) {
+		rel = dep[len(dc.upPrefix):]
+		fromRoot = true
+	} else {
+		rel = dep
+		fromRoot = dc.upPrefix == ""
+	}
+	dir, base, hasSlash := strings.CutLast(rel, "/")
+	if !hasSlash {
+		dir, base = "", rel
+	} else if dir == "" {
+		return "", false, false
+	}
+	if !isCleanBase(base) || base == outBase0 || (len(outBases) > 0 && slices.Contains(outBases, base)) {
+		return "", false, false
+	}
+	dirCur, ok := dc.lookupDir(dir, fromRoot)
+	if !ok || !dirCur.HasReadyFile(base, requireSource) {
+		return "", false, false
+	}
+	return rel, fromRoot, true
+}
+
 func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error {
 	// TODO: implement check that deps output (target in depfile "<target>: <dependencyList>") matches build graph's output.
+
+	step.depsChecked = nil
+	step.depsVerified = nil
+	step.depsAllVerified = false
 
 	if len(step.cmd.Outputs) == 0 {
 		return fmt.Errorf("check deps: no cmd outputs")
@@ -436,14 +666,53 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 	var inputsToCheckMissingDeps []path.Path
 	var unsandboxed []string
 
-	// Record which deps exist for updateDeps (see canonicalDeps).
-	verified := make([]path.Path, len(deps))
-	step.depsChecked = deps
-	step.depsVerified = verified
+	var dc depCursorCache
+	var canFast bool
+	var outBase0 string
+	var outBases []string
+	var outBasesBuf [4]string
+	if !step.enforceDepfileOnlyPromotes && len(deps) > 0 {
+		dc, canFast = newDepCursorCache(ctx, b)
+		if canFast {
+			defer dc.release()
+			outBase0 = string(step.cmd.Outputs[0].Base())
+			if len(step.cmd.Outputs) > 1 {
+				outBases = outBasesBuf[:0]
+				for _, out := range step.cmd.Outputs[1:] {
+					outBases = append(outBases, string(out.Base()))
+				}
+			}
+		}
+	}
+
+	// Lazily materialize verified paths only when a dep cannot be verified
+	// directly, so the common all-verified case avoids allocating the slice.
+	var verified []path.Path
+	markUnverified := func(upto int) {
+		if verified != nil {
+			return
+		}
+		verified = make([]path.Path, len(deps))
+		for j := range upto {
+			verified[j] = b.path.FromRelativePath(ctx, deps[j])
+		}
+	}
 
 	platform := step.cmd.Platform
 	relocatableReq := platform["InputRootAbsolutePath"] == ""
 	for i, dep := range deps {
+		if canFast {
+			if rel, fromRoot, ok := dc.hasReadyFile(dep, missingDepsCheckEnabled, outBase0, outBases); ok {
+				if verified != nil {
+					if fromRoot {
+						verified[i] = path.FromClean(rel)
+					} else {
+						verified[i] = b.path.FromRelativePath(ctx, dep)
+					}
+				}
+				continue
+			}
+		}
 		relDep := dep
 		// remote relocatableReq should not have absolute path dep.
 		if filepath.IsAbs(dep) {
@@ -456,10 +725,12 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 			rel, err := filepath.Rel(b.path.WorkspaceRoot, dep)
 			if err != nil {
 				// unable to make relative, consider as non-local b/542224263
+				markUnverified(i)
 				continue
 			}
 			if !filepath.IsLocal(rel) {
 				// dependency on system file? ignore
+				markUnverified(i)
 				continue
 			}
 			relDep, err = filepath.Rel(b.path.BaseDir, rel)
@@ -493,9 +764,14 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 			return DepsError{Err: fmt.Errorf("deps input %q is output", dep)}
 		}
 		// checkDepsExist would find it with Entries without
-		// computing a digest or resolving a symlink.
-		if fi.IsDir() || (fi.Mode().IsRegular() && fi.HasDigest()) {
-			verified[i] = input
+		// computing a digest or resolving a symlink. Keep empty inputs
+		// (e.g. blank /showIncludes lines) unverified.
+		if input != "" && (fi.IsDir() || (fi.Mode().IsRegular() && fi.HasDigest())) {
+			if verified != nil {
+				verified[i] = input
+			}
+		} else {
+			markUnverified(i)
 		}
 		if len(fi.CmdHash()) == 0 {
 			// source, not generated file
@@ -515,12 +791,17 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 		slices.Sort(unsandboxed)
 		return DepsError{UnsandboxedInputs: unsandboxed}
 	}
-	if !missingDepsCheckEnabled {
-		return nil
+	if missingDepsCheckEnabled {
+		err := checkMissingDeps(ctx, b, step, inputsToCheckMissingDeps)
+		if err != nil {
+			return DepsError{Err: err}
+		}
 	}
-	err := checkMissingDeps(ctx, b, step, inputsToCheckMissingDeps)
-	if err != nil {
-		return DepsError{Err: err}
+	step.depsChecked = deps
+	if verified == nil {
+		step.depsAllVerified = true
+	} else {
+		step.depsVerified = verified
 	}
 	return nil
 }

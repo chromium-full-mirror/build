@@ -6,10 +6,12 @@ package build
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,40 +36,7 @@ type depsTestSetup struct {
 
 func newDepsTestSetup(t testing.TB, depfile string) *depsTestSetup {
 	t.Helper()
-	ctx := t.Context()
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	hfs, err := hashfs.New(ctx, hashfs.Option{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { hfs.Close(context.WithoutCancel(ctx)) })
-	now := time.Now()
-	err = hfs.WriteFile(ctx, dir, "out/siso/foo.o", []byte("obj"), false, now, []byte("cmdhash"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = hfs.WriteFile(ctx, dir, "out/siso/foo.o.d", []byte(depfile), false, now, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b := &Builder{
-		path:   NewPath(dir, "out/siso"),
-		hashFS: hfs,
-	}
-	step := &Step{
-		def:         fakeStepDef{},
-		outputPaths: []string{"foo.o"},
-		cmd: &execute.Cmd{
-			WorkspaceRoot: dir,
-			Outputs:       []path.Path{"out/siso/foo.o"},
-			Deps:          "gcc",
-			Depfile:       "out/siso/foo.o.d",
-		},
-	}
-	return &depsTestSetup{dir: dir, hfs: hfs, b: b, step: step}
+	return newDepsTestSetupWithBase(t, "out/siso", depfile)
 }
 
 // writeFile writes a file in hashfs, so its digest is known.
@@ -135,8 +104,8 @@ func TestUpdateDeps_verifiedDeps(t *testing.T) {
 	if diff := cmp.Diff([]int{2}, checkDepsExistInputs(tc)); diff != "" {
 		t.Errorf("check-deps-exist deps-inputs: diff -want +got:\n%s", diff)
 	}
-	if s.step.depsChecked != nil || s.step.depsVerified != nil {
-		t.Errorf("depsChecked=%q depsVerified=%q; want nil", s.step.depsChecked, s.step.depsVerified)
+	if s.step.depsChecked != nil || s.step.depsVerified != nil || s.step.depsAllVerified {
+		t.Errorf("depsChecked=%q depsVerified=%q depsAllVerified=%t; want cleared", s.step.depsChecked, s.step.depsVerified, s.step.depsAllVerified)
 	}
 }
 
@@ -162,6 +131,9 @@ func TestUpdateDeps_allVerified(t *testing.T) {
 	}
 	if got := checkDepsExistInputs(tc); len(got) != 0 {
 		t.Errorf("check-deps-exist deps-inputs=%v; want no check", got)
+	}
+	if s.step.depsChecked != nil || s.step.depsVerified != nil || s.step.depsAllVerified {
+		t.Errorf("depsChecked=%q depsVerified=%q depsAllVerified=%t; want cleared", s.step.depsChecked, s.step.depsVerified, s.step.depsAllVerified)
 	}
 }
 
@@ -249,6 +221,24 @@ func TestCanonicalDeps(t *testing.T) {
 	if diff := cmp.Diff([]bool{true, false, false}, verified); diff != "" {
 		t.Errorf("canonicalDeps(other) verified: diff -want +got:\n%s", diff)
 	}
+
+	// Cursor hits after an unverified dep must still record the exact
+	// workspace path, and empty deps stay unverified.
+	afterUnverified := []string{outside, "../../src/a.h", "gen/gen.h", ""}
+	if err := checkDeps(ctx, s.b, s.step, afterUnverified); err != nil {
+		t.Fatalf("checkDeps(afterUnverified): %v", err)
+	}
+	got, verified = canonicalDeps(ctx, s.b, s.step, afterUnverified)
+	want = make([]path.Path, len(afterUnverified))
+	for i, dep := range afterUnverified {
+		want[i] = s.b.path.FromRelativePath(ctx, dep)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("canonicalDeps(afterUnverified): diff -want +got:\n%s", diff)
+	}
+	if diff := cmp.Diff([]bool{false, true, true, false}, verified); diff != "" {
+		t.Errorf("canonicalDeps(afterUnverified) verified: diff -want +got:\n%s", diff)
+	}
 }
 
 func TestUnverifiedDeps(t *testing.T) {
@@ -292,28 +282,622 @@ func TestUnverifiedDeps(t *testing.T) {
 	}
 }
 
-// BenchmarkUpdateDeps measures updateDeps of a cache hit with a depfile
-// of 500 headers whose digests are known.
-func BenchmarkUpdateDeps(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("foo.o: ../../src/foo.cc")
-	var files []string
-	files = append(files, "src/foo.cc")
-	for i := range 500 {
-		f := fmt.Sprintf("third_party/lib%d/include/lib%d/header%d.h", i%20, i%20, i)
-		files = append(files, f)
-		fmt.Fprintf(&sb, " \\\n  ../../%s", f)
+func newDepsTestSetupWithBase(t testing.TB, baseDir, depfile string) *depsTestSetup {
+	t.Helper()
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	sb.WriteString("\n")
-	s := newDepsTestSetup(b, sb.String())
-	for _, f := range files {
-		s.writeFile(b, f)
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	ctx := b.Context()
-	for b.Loop() {
+	t.Cleanup(func() { hfs.Close(context.WithoutCancel(ctx)) })
+	outObj := "foo.o"
+	outDep := "foo.o.d"
+	if baseDir != "" && baseDir != "." {
+		outObj = baseDir + "/foo.o"
+		outDep = baseDir + "/foo.o.d"
+	}
+	now := time.Now()
+	if err := hfs.WriteFile(ctx, dir, path.New(outObj), []byte("obj"), false, now, []byte("cmdhash"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.WriteFile(ctx, dir, path.New(outDep), []byte(depfile), false, now, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	b := &Builder{
+		path:   NewPath(dir, baseDir),
+		hashFS: hfs,
+	}
+	step := &Step{
+		def:         fakeStepDef{},
+		outputPaths: []string{"foo.o"},
+		cmd: &execute.Cmd{
+			WorkspaceRoot: dir,
+			Outputs:       []path.Path{path.New(outObj)},
+			Deps:          "gcc",
+			Depfile:       path.New(outDep),
+		},
+	}
+	return &depsTestSetup{dir: dir, hfs: hfs, b: b, step: step}
+}
+
+func TestUpdateDeps_fastPathParity(t *testing.T) {
+	t.Run("base_dir_dot", func(t *testing.T) {
+		s := newDepsTestSetupWithBase(t, ".", "foo.o: src/a.h out/gen.h\n")
+		s.writeFile(t, "src/a.h")
+		if err := s.hfs.WriteFile(t.Context(), s.dir, "out/gen.h", []byte("gen"), false, time.Now(), []byte("genhash"), nil); err != nil {
+			t.Fatal(err)
+		}
+		tc := trace.New(t.Context(), "01234567-89ab-cdef-0123-456789abcdef")
+		ctx := trace.NewContext(t.Context(), tc)
+		if err := s.b.updateDeps(ctx, s.step); err != nil {
+			t.Fatalf("updateDeps: %v", err)
+		}
+		if !s.step.cmd.Pure {
+			t.Errorf("Pure=false; want true")
+		}
+		if got := checkDepsExistInputs(tc); len(got) != 0 {
+			t.Errorf("check-deps-exist deps-inputs=%v; want no check", got)
+		}
+	})
+
+	t.Run("missing_dep", func(t *testing.T) {
+		s := newDepsTestSetup(t, "foo.o: ../../src/a.h ../../src/missing.h\n")
+		s.writeFile(t, "src/a.h")
+		err := s.b.updateDeps(t.Context(), s.step)
+		if _, ok := errors.AsType[DepsError](err); !ok {
+			t.Errorf("updateDeps=%v; want DepsError", err)
+		}
+	})
+
+	t.Run("same_subdir_root_and_base", func(t *testing.T) {
+		s := newDepsTestSetup(t, "")
+		ctx := t.Context()
+		s.writeFile(t, "shared/a.h")
+		s.writeFile(t, "out/siso/shared/b.h")
+		if err := checkDeps(ctx, s.b, s.step, []string{"../../shared/a.h", "shared/a.h"}); err == nil {
+			t.Error("checkDeps(missing base shared/a.h) = nil; want DepsError")
+		} else if _, ok := errors.AsType[DepsError](err); !ok {
+			t.Errorf("checkDeps(missing base shared/a.h) = %v; want DepsError", err)
+		}
+		if err := checkDeps(ctx, s.b, s.step, []string{"shared/b.h", "../../shared/b.h"}); err == nil {
+			t.Error("checkDeps(missing root shared/b.h) = nil; want DepsError")
+		} else if _, ok := errors.AsType[DepsError](err); !ok {
+			t.Errorf("checkDeps(missing root shared/b.h) = %v; want DepsError", err)
+		}
+		if err := checkDeps(ctx, s.b, s.step, []string{"../../shared/a.h", "shared/b.h"}); err != nil {
+			t.Errorf("checkDeps(both present) = %v; want nil", err)
+		}
+	})
+
+	t.Run("output_in_deps", func(t *testing.T) {
+		s := newDepsTestSetup(t, "")
+		ctx := t.Context()
+		s.writeFile(t, "src/a.h")
+		s.writeFile(t, "src/foo.o")
+		s.writeFile(t, "out/siso/xfoo.o")
+		if err := s.hfs.WriteFile(ctx, s.dir, "out/siso/bar.o", []byte("bar"), false, time.Now(), []byte("cmdhash"), nil); err != nil {
+			t.Fatal(err)
+		}
+		s.step.cmd.Outputs = []path.Path{"out/siso/foo.o", "out/siso/bar.o"}
+		for _, dep := range []string{
+			"foo.o",
+			"bar.o",
+			"./foo.o",
+			"obj/../foo.o",
+			"../siso/foo.o",
+			"../../out/siso/foo.o",
+			"foo.o/",
+			"foo.o/.",
+			"foo.o/x/..",
+			filepath.Join(s.dir, "out/siso/foo.o"),
+		} {
+			err := checkDeps(ctx, s.b, s.step, []string{"../../src/a.h", dep})
+			if _, ok := errors.AsType[DepsError](err); !ok {
+				t.Errorf("checkDeps(%q) = %v; want DepsError", dep, err)
+			}
+		}
+		if err := checkDeps(ctx, s.b, s.step, []string{"../../src/a.h", "xfoo.o", "../../src/foo.o"}); err != nil {
+			t.Errorf("checkDeps(non-outputs) = %v; want nil", err)
+		}
+	})
+
+	t.Run("escaping_relative_missing", func(t *testing.T) {
+		s := newDepsTestSetup(t, "foo.o: ../../src/a.h ../../../nonexistent_escape_dep.h\n")
+		s.writeFile(t, "src/a.h")
+		err := s.b.updateDeps(t.Context(), s.step)
+		if _, ok := errors.AsType[DepsError](err); !ok {
+			t.Errorf("updateDeps = %v; want DepsError", err)
+		}
+	})
+
+	t.Run("missing_deps_checks_generated_only", func(t *testing.T) {
+		s := newDepsTestSetup(t, "foo.o: ../../src/a.h gen/gen.h build.ninja\n")
+		ctx := t.Context()
+		s.writeFile(t, "src/a.h")
+		now := time.Now()
+		if err := s.hfs.WriteFile(ctx, s.dir, "out/siso/gen/gen.h", []byte("g"), false, now, []byte("genhash"), nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.hfs.WriteFile(ctx, s.dir, "out/siso/build.ninja", []byte("n"), false, now, []byte("gnhash"), nil); err != nil {
+			t.Fatal(err)
+		}
+		var gotInputs []path.Path
+		s.b.missingDeps = MissingDepsFatal
+		s.step.def = fakeStepDef{
+			checkMissingDeps: func(_ context.Context, in []path.Path) (bool, error) {
+				gotInputs = slices.Clone(in)
+				return false, errors.New("missing dep")
+			},
+		}
 		err := s.b.updateDeps(ctx, s.step)
-		if err != nil {
-			b.Fatal(err)
+		if _, ok := errors.AsType[DepsError](err); !ok {
+			t.Fatalf("updateDeps = %v; want DepsError", err)
+		}
+		if diff := cmp.Diff([]path.Path{"out/siso/gen/gen.h"}, gotInputs); diff != "" {
+			t.Errorf("CheckMissingDeps inputs diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("case_sensitives_not_skipped", func(t *testing.T) {
+		s := newDepsTestSetup(t, "foo.o: ../../src/a.h\n")
+		s.writeFile(t, "src/a.h")
+		s.step.def = fakeStepDef{
+			expandedCaseSensitives: func(_ context.Context, in []path.Path) []path.Path {
+				return append(slices.Clone(in), "src/missing_variant.h")
+			},
+		}
+		if err := s.b.updateDeps(t.Context(), s.step); err != nil {
+			t.Fatalf("updateDeps: %v", err)
+		}
+		if s.step.cmd.Pure {
+			t.Errorf("Pure=true; want false")
+		}
+	})
+
+	t.Run("negative_dir_cursor_cache_symlink_out", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require elevated privilege on Windows")
+		}
+		s := newDepsTestSetupWithBase(t, ".", "foo.o: out/gen/a.h out/gen/b.h out/gen/sub/c.h\n")
+		writeDiskFile(t, filepath.Join(s.dir, "real_out/gen/a.h"), 0644)
+		writeDiskFile(t, filepath.Join(s.dir, "real_out/gen/b.h"), 0644)
+		writeDiskFile(t, filepath.Join(s.dir, "real_out/gen/sub/c.h"), 0644)
+		if err := os.Symlink("real_out", filepath.Join(s.dir, "out")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.b.updateDeps(t.Context(), s.step); err != nil {
+			t.Fatalf("updateDeps: %v", err)
+		}
+		if !s.step.cmd.Pure {
+			t.Errorf("Pure=false; want true")
+		}
+		dc, ok := newDepCursorCache(t.Context(), s.b)
+		if !ok {
+			t.Fatal("newDepCursorCache = false; want true")
+		}
+		defer dc.release()
+		if _, ok := dc.lookupDir("out/gen/sub", true); ok {
+			t.Fatal("lookupDir(out/gen/sub) = true; want false across symlink")
+		}
+		for _, d := range []string{"out", "out/gen", "out/gen/sub"} {
+			cur, cached := dc.rootDirs[d]
+			if !cached || cur.Valid() {
+				t.Errorf("rootDirs[%q] = (%v, cached=%t); want zero cached cursor", d, cur.Valid(), cached)
+			}
+		}
+		if dc.lastDir != "out/gen/sub" || dc.lastCur.Valid() {
+			t.Errorf("lastDir=%q lastCur.Valid()=%t; want %q, false", dc.lastDir, dc.lastCur.Valid(), "out/gen/sub")
+		}
+		if _, ok := dc.lookupDir("out/gen/sub", true); ok {
+			t.Fatal("cached lookupDir(out/gen/sub) = true; want false")
+		}
+	})
+
+	t.Run("msvc_appended_source_checked", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			src      string
+			create   bool
+			wantPure bool
+		}{
+			{name: "missing_source", src: "../../src/missing.cc", wantPure: false},
+			{name: "present_source", src: "../../src/foo.cc", create: true, wantPure: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := newDepsTestSetup(t, "")
+				s.writeFile(t, "src/a.h")
+				if tc.create {
+					s.writeFile(t, "src/foo.cc")
+				}
+				s.step.cmd.Deps = "msvc"
+				s.step.cmd.Depfile = ""
+				s.step.cmd.Args = []string{"cl.exe", "/c", tc.src}
+				if _, err := s.step.cmd.StdoutWriter().Write([]byte("Note: including file: ../../src/a.h\r\n")); err != nil {
+					t.Fatal(err)
+				}
+				tr := trace.New(t.Context(), "01234567-89ab-cdef-0123-456789abcdef")
+				ctx := trace.NewContext(t.Context(), tr)
+				if err := s.b.updateDeps(ctx, s.step); err != nil {
+					t.Fatalf("updateDeps: %v", err)
+				}
+				if s.step.cmd.Pure != tc.wantPure {
+					t.Errorf("Pure=%t; want %t", s.step.cmd.Pure, tc.wantPure)
+				}
+				if diff := cmp.Diff([]int{1}, checkDepsExistInputs(tr)); diff != "" {
+					t.Errorf("check-deps-exist deps-inputs diff (-want +got):\n%s", diff)
+				}
+			})
+		}
+	})
+
+	t.Run("outside_missing_abs_dep_impure", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "nonexistent", "sys.h")
+		s := newDepsTestSetup(t, fmt.Sprintf("foo.o: ../../src/a.h %s\n", missing))
+		s.writeFile(t, "src/a.h")
+		if err := s.b.updateDeps(t.Context(), s.step); err != nil {
+			t.Fatalf("updateDeps: %v", err)
+		}
+		if s.step.cmd.Pure {
+			t.Errorf("Pure=true; want false")
+		}
+	})
+
+	t.Run("symlink_followed_by_ready_file", func(t *testing.T) {
+		s := newDepsTestSetup(t, "foo.o: ../../src/a.h ../../src/link.h ../../src/b.h gen/gen.h\n")
+		ctx := t.Context()
+		s.writeFile(t, "src/a.h")
+		s.writeFile(t, "src/b.h")
+		s.writeFile(t, "out/siso/gen/gen.h")
+		if err := s.hfs.Symlink(ctx, s.dir, "a.h", "src/link.h", time.Now(), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		tr := trace.New(ctx, "01234567-89ab-cdef-0123-456789abcdef")
+		ctx = trace.NewContext(ctx, tr)
+		if err := s.b.updateDeps(ctx, s.step); err != nil {
+			t.Fatalf("updateDeps: %v", err)
+		}
+		if !s.step.cmd.Pure {
+			t.Errorf("Pure=false; want true")
+		}
+		if diff := cmp.Diff([]int{1}, checkDepsExistInputs(tr)); diff != "" {
+			t.Errorf("check-deps-exist deps-inputs diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("error_clears_verified_state", func(t *testing.T) {
+		s := newDepsTestSetup(t, "")
+		ctx := t.Context()
+		s.writeFile(t, "src/a.h")
+		if err := checkDeps(ctx, s.b, s.step, []string{"../../src/a.h"}); err != nil {
+			t.Fatalf("checkDeps(ok): %v", err)
+		}
+		if !s.step.depsAllVerified {
+			t.Fatal("depsAllVerified=false; want true")
+		}
+		if err := checkDeps(ctx, s.b, s.step, []string{"../../src/missing.h"}); err == nil {
+			t.Fatal("checkDeps(missing) = nil; want error")
+		}
+		if s.step.depsChecked != nil || s.step.depsVerified != nil || s.step.depsAllVerified {
+			t.Errorf("depsChecked=%q depsVerified=%q depsAllVerified=%t; want cleared", s.step.depsChecked, s.step.depsVerified, s.step.depsAllVerified)
+		}
+	})
+
+	t.Run("depfile_without_deps", func(t *testing.T) {
+		s := newDepsTestSetup(t, "foo.o: ../../src/a.h gen/gen.h\n")
+		s.writeFile(t, "src/a.h")
+		s.writeFile(t, "out/siso/gen/gen.h")
+		s.step.cmd.Deps = ""
+		if err := s.b.updateDeps(t.Context(), s.step); err != nil {
+			t.Fatalf("updateDeps: %v", err)
+		}
+		if !s.step.cmd.Pure {
+			t.Errorf("Pure=false; want true")
+		}
+		if s.step.depsChecked != nil || s.step.depsVerified != nil || s.step.depsAllVerified {
+			t.Errorf("depsChecked=%q depsVerified=%q depsAllVerified=%t; want cleared", s.step.depsChecked, s.step.depsVerified, s.step.depsAllVerified)
+		}
+	})
+}
+
+func TestIsCleanNoDotRel(t *testing.T) {
+	type testCase struct {
+		in   string
+		want bool
+	}
+	tests := []testCase{
+		{in: ""},
+		{in: "/"},
+		{in: "/a"},
+		{in: "a/"},
+		{in: "."},
+		{in: ".."},
+		{in: "a//b"},
+		{in: "a/./b"},
+		{in: "a/../b"},
+		{in: "a/."},
+		{in: "a/.."},
+		{in: "../a"},
+		{in: "...", want: true},
+		{in: ".hidden", want: true},
+		{in: "..hidden", want: true},
+		{in: "a.h", want: true},
+		{in: "a/b/c.h", want: true},
+	}
+	if runtime.GOOS == "windows" {
+		tests = append(tests,
+			testCase{in: `a\b`},
+			testCase{in: "C:a"},
+			testCase{in: "C:/a"},
+		)
+	}
+	for _, tc := range tests {
+		if got := isCleanNoDotRel(tc.in); got != tc.want {
+			t.Errorf("isCleanNoDotRel(%q) = %t; want %t", tc.in, got, tc.want)
 		}
 	}
+}
+
+func TestDepCursorCache_rejectsUnclean(t *testing.T) {
+	s := newDepsTestSetupWithBase(t, ".", "")
+	s.writeFile(t, "a.h")
+	s.writeFile(t, "a/b.h")
+	dc, ok := newDepCursorCache(t.Context(), s.b)
+	if !ok {
+		t.Fatal("newDepCursorCache = false; want true")
+	}
+	defer dc.release()
+	// Warm the cache with clean entries first.
+	for _, dep := range []string{"a.h", "a/b.h"} {
+		if _, _, ok := dc.hasReadyFile(dep, false, "foo.o", nil); !ok {
+			t.Errorf("hasReadyFile(%q) = false; want true", dep)
+		}
+	}
+	unclean := []string{
+		"", ".", "..", "/", "/a.h", "//a.h", "./a.h", "../a.h",
+		"a/", "a/.", "a/..", "a//b.h", "a/./b.h", "a/../a/b.h",
+	}
+	if runtime.GOOS == "windows" {
+		unclean = append(unclean, `a\b.h`, "C:a.h", "C:/a.h")
+	}
+	for _, dep := range unclean {
+		if _, _, ok := dc.hasReadyFile(dep, false, "foo.o", nil); ok {
+			t.Errorf("hasReadyFile(%q) = true; want false", dep)
+		}
+	}
+}
+
+func makeBenchDepfile(baseDir string, files []string) string {
+	up := ""
+	if baseDir != "" && baseDir != "." {
+		up = strings.Repeat("../", strings.Count(baseDir, "/")+1)
+	}
+	var sb strings.Builder
+	sb.WriteString("foo.o:")
+	for i, f := range files {
+		if i == 0 {
+			fmt.Fprintf(&sb, " %s%s", up, f)
+			continue
+		}
+		fmt.Fprintf(&sb, " \\\n  %s%s", up, f)
+	}
+	sb.WriteString("\n")
+	return sb.String()
+}
+
+func makeRoundRobinHeaders(numHeaders, numDirs int) []string {
+	files := make([]string, 0, numHeaders+1)
+	files = append(files, "src/foo.cc")
+	for i := range numHeaders {
+		d := i % numDirs
+		files = append(files, fmt.Sprintf("third_party/lib%d/include/lib%d/header%d.h", d, d, i))
+	}
+	return files
+}
+
+// BenchmarkUpdateDeps measures updateDeps across Android and Chromium depfile
+// layouts, concurrent shared-header lookups, and local-run variants.
+func BenchmarkUpdateDeps(b *testing.B) {
+	b.Run("android_realistic_373hdr_28dirs", func(b *testing.B) {
+		files := make([]string, 0, 374)
+		files = append(files, "src/foo.cc")
+		for i := range 373 {
+			d := (i / 2) % 28
+			files = append(files, fmt.Sprintf("bionic/libc/include/sub%d/header%d.h", d, i))
+		}
+		s := newDepsTestSetupWithBase(b, ".", makeBenchDepfile(".", files))
+		for _, f := range files {
+			s.writeFile(b, f)
+		}
+		ctx := b.Context()
+		for b.Loop() {
+			if err := s.b.updateDeps(ctx, s.step); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	for _, bc := range []struct {
+		name    string
+		baseDir string
+		numDirs int
+	}{
+		{name: "android_dot_20dirs", baseDir: ".", numDirs: 20},
+		{name: "chrome_out_20dirs", baseDir: "out/siso", numDirs: 20},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			files := makeRoundRobinHeaders(500, bc.numDirs)
+			s := newDepsTestSetupWithBase(b, bc.baseDir, makeBenchDepfile(bc.baseDir, files))
+			for _, f := range files {
+				s.writeFile(b, f)
+			}
+			ctx := b.Context()
+			for b.Loop() {
+				if err := s.b.updateDeps(ctx, s.step); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+
+	b.Run("parallel8_android_dot_100dirs", func(b *testing.B) {
+		files := makeRoundRobinHeaders(500, 100)
+		s := newDepsTestSetupWithBase(b, ".", makeBenchDepfile(".", files))
+		for _, f := range files {
+			s.writeFile(b, f)
+		}
+		ctx := b.Context()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			st := &Step{
+				def:         fakeStepDef{},
+				outputPaths: []string{"foo.o"},
+				cmd: &execute.Cmd{
+					WorkspaceRoot: s.dir,
+					Outputs:       []path.Path{"foo.o"},
+					Deps:          "gcc",
+					Depfile:       "foo.o.d",
+				},
+			}
+			for pb.Next() {
+				if err := s.b.updateDeps(ctx, st); err != nil {
+					b.Error(err)
+				}
+			}
+		})
+	})
+
+	b.Run("local_missing_deps", func(b *testing.B) {
+		files := makeRoundRobinHeaders(490, 20)
+		var sb strings.Builder
+		sb.WriteString(strings.TrimSuffix(makeBenchDepfile("out/siso", files), "\n"))
+		var genFiles []string
+		for i := range 10 {
+			rel := fmt.Sprintf("gen/header%d.h", i)
+			genFiles = append(genFiles, "out/siso/"+rel)
+			fmt.Fprintf(&sb, " \\\n  %s", rel)
+		}
+		sb.WriteString("\n")
+		s := newDepsTestSetupWithBase(b, "out/siso", sb.String())
+		for _, f := range files {
+			s.writeFile(b, f)
+		}
+		now := time.Now()
+		ctx := b.Context()
+		for _, f := range genFiles {
+			if err := s.hfs.WriteFile(ctx, s.dir, path.New(f), []byte(f), false, now, []byte("genhash"), nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+		s.b.missingDeps = MissingDepsWarn
+		for b.Loop() {
+			if err := s.b.updateDeps(ctx, s.step); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("local_cold_disk", func(b *testing.B) {
+		files := makeRoundRobinHeaders(500, 20)
+		s := newDepsTestSetupWithBase(b, "out/siso", makeBenchDepfile("out/siso", files))
+		filePaths := make([]path.Path, len(files))
+		for i, f := range files {
+			writeDiskFile(b, filepath.Join(s.dir, filepath.FromSlash(f)), 0644)
+			filePaths[i] = path.New(f)
+		}
+		ctx := b.Context()
+		for b.Loop() {
+			b.StopTimer()
+			s.hfs.Forget(ctx, s.dir, filePaths)
+			b.StartTimer()
+			if err := s.b.updateDeps(ctx, s.step); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("local_enforce_promotes", func(b *testing.B) {
+		files := makeRoundRobinHeaders(500, 20)
+		s := newDepsTestSetupWithBase(b, "out/siso", makeBenchDepfile("out/siso", files))
+		filePaths := make([]path.Path, len(files))
+		for i, f := range files {
+			s.writeFile(b, f)
+			filePaths[i] = path.New(f)
+		}
+		s.step.def = fakeStepDef{
+			expandedInputs: func(context.Context) []path.Path {
+				return filePaths
+			},
+		}
+		s.step.enforceDepfileOnlyPromotes = true
+		ctx := b.Context()
+		for b.Loop() {
+			if err := s.b.updateDeps(ctx, s.step); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("symlink_dir_500", func(b *testing.B) {
+		if runtime.GOOS == "windows" {
+			b.Skip("symlinks require elevated privilege on Windows")
+		}
+		var sb strings.Builder
+		sb.WriteString("foo.o:")
+		for i := range 500 {
+			fmt.Fprintf(&sb, " \\\n  out/d%02d/h%03d.h", i%20, i)
+		}
+		sb.WriteString("\n")
+		s := newDepsTestSetupWithBase(b, ".", sb.String())
+		for i := range 500 {
+			writeDiskFile(b, filepath.Join(s.dir, fmt.Sprintf("real_out/d%02d/h%03d.h", i%20, i)), 0644)
+		}
+		if err := os.Symlink("real_out", filepath.Join(s.dir, "out")); err != nil {
+			b.Fatal(err)
+		}
+		ctx := b.Context()
+		// Warm HashFS + Path cache once before measuring.
+		if err := s.b.updateDeps(ctx, s.step); err != nil {
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		for b.Loop() {
+			if err := s.b.updateDeps(ctx, s.step); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("symlink_first_out_500", func(b *testing.B) {
+		if runtime.GOOS == "windows" {
+			b.Skip("symlinks require elevated privilege on Windows")
+		}
+		var sb strings.Builder
+		sb.WriteString("foo.o: \\\n  first.h")
+		for i := range 500 {
+			fmt.Fprintf(&sb, " \\\n  gen/d%02d/h%03d.h", i%20, i)
+		}
+		sb.WriteString("\n")
+		s := newDepsTestSetupWithBase(b, "out/siso", sb.String())
+		writeDiskFile(b, filepath.Join(s.dir, "out/siso/real_first.h"), 0644)
+		if err := os.Symlink("real_first.h", filepath.Join(s.dir, "out/siso/first.h")); err != nil {
+			b.Fatal(err)
+		}
+		for i := range 500 {
+			s.writeFile(b, fmt.Sprintf("out/siso/gen/d%02d/h%03d.h", i%20, i))
+		}
+		ctx := b.Context()
+		if err := s.b.updateDeps(ctx, s.step); err != nil {
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		for b.Loop() {
+			if err := s.b.updateDeps(ctx, s.step); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

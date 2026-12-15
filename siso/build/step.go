@@ -90,6 +90,10 @@ type StepDef interface {
 	// ToolInputs is added to deps inputs.
 	ToolInputs(context.Context) []sisopath.Path
 
+	// HasCaseSensitives reports whether ExpandedCaseSensitives may expand
+	// inputs for this step.
+	HasCaseSensitives() bool
+
 	// ExpandedCaseSensitives returns expanded filenames if platform is case-sensitive.
 	ExpandedCaseSensitives(context.Context, []sisopath.Path) []sisopath.Path
 
@@ -237,9 +241,12 @@ type Step struct {
 
 	// depsVerified[i] is the workspace relative path of depsChecked[i] if
 	// checkDeps found it as a directory or as a regular file with a known
-	// digest, and "" otherwise. updateDeps uses and clears both.
-	depsChecked  []string
-	depsVerified []sisopath.Path
+	// digest, and "" otherwise. When every entry in depsChecked was
+	// verified, depsAllVerified is true and depsVerified stays nil.
+	// updateDeps uses and clears all three.
+	depsChecked     []string
+	depsVerified    []sisopath.Path
+	depsAllVerified bool
 
 	// matchedInputs records the input count from a two-phase cache hit when
 	// Check did not materialize step.cmd.Inputs.

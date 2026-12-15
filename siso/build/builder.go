@@ -1609,7 +1609,11 @@ func (b *Builder) updateDeps(ctx context.Context, step *Step) error {
 	defer span.Close(nil)
 	// checkDeps, called by depsAfterRun, records what it found for
 	// canonicalDeps.
-	defer func() { step.depsChecked, step.depsVerified = nil, nil }()
+	defer func() {
+		step.depsChecked = nil
+		step.depsVerified = nil
+		step.depsAllVerified = false
+	}()
 	if len(step.cmd.Outputs) == 0 || len(step.outputPaths) == 0 {
 		// A directory-only edge cannot carry a depfile or deps.
 		if step.cmd.Deps != "" || step.cmd.Depfile != "" {
@@ -1641,6 +1645,18 @@ func (b *Builder) updateDeps(ctx context.Context, step *Step) error {
 	clog.Infof(ctx, "update deps=%s: %s %s %d updated:%t pure:%t/%t->true", step.cmd.Deps, outputInNinja, base64.StdEncoding.EncodeToString(step.cmd.CmdHash), len(deps), updated, step.cmd.Pure, step.cmd.Pure)
 	span.SetAttr("deps", len(deps))
 	span.SetAttr("updated", updated)
+	if step.depsAllVerified && !step.def.HasCaseSensitives() && depsHasCheckedPrefix(step.depsChecked, deps) {
+		if len(deps) == len(step.depsChecked) {
+			step.cmd.Pure = true
+			return nil
+		}
+		extra := make([]sisopath.Path, len(deps)-len(step.depsChecked))
+		for i, dep := range deps[len(step.depsChecked):] {
+			extra[i] = b.path.FromRelativePath(ctx, dep)
+		}
+		depsFixCmd(ctx, b, step, extra, nil)
+		return nil
+	}
 	canonicalizedDeps, verified := canonicalDeps(ctx, b, step, deps)
 	depsFixCmd(ctx, b, step, canonicalizedDeps, verified)
 	return nil

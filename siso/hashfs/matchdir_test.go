@@ -854,7 +854,7 @@ func TestUpdate_ConcurrentLocalSwapAndReplace(t *testing.T) {
 	errs := make(chan error, 8)
 	done := make(chan struct{})
 
-	// Lock-free DirCursor readers exercising ChildDir and MatchFile.
+	// Lock-free DirCursor readers exercising ChildDir, ChildDirByName, MatchFile, and HasReadyFile.
 	for range 2 {
 		wg.Go(func() {
 			for {
@@ -864,8 +864,10 @@ func TestUpdate_ConcurrentLocalSwapAndReplace(t *testing.T) {
 				default:
 				}
 				_, _ = rootCur.ChildDir("d", dHash)
+				_, _ = rootCur.ChildDirByName("d")
 				_ = rootCur.MatchFile("f", fHash, fileDg, false)
 				_ = rootCur.MatchFile("f", fHash, fileDg, true)
+				_ = rootCur.HasReadyFile("f", true)
 			}
 		})
 	}
@@ -1088,8 +1090,14 @@ func TestDirCursor_DetachedDirectory(t *testing.T) {
 	if !aCur.MatchFile("f", path.HashName("f"), f.Digest, f.IsExecutable) {
 		t.Fatal("MatchFile(f) before eviction = false; want true")
 	}
+	if !aCur.HasReadyFile("f", true) {
+		t.Fatal("HasReadyFile(f, true) before eviction = false; want true")
+	}
 	if _, ok := aCur.ChildDir("d", path.HashName("d")); !ok {
 		t.Fatal("ChildDir(d) before eviction = false; want true")
+	}
+	if _, ok := aCur.ChildDirByName("d"); !ok {
+		t.Fatal("ChildDirByName(d) before eviction = false; want true")
 	}
 
 	hfs.ForgetOutputs(ctx, root, []path.Path{"a"})
@@ -1097,10 +1105,84 @@ func TestDirCursor_DetachedDirectory(t *testing.T) {
 	if aCur.MatchFile("f", path.HashName("f"), f.Digest, f.IsExecutable) {
 		t.Error("MatchFile(f) on detached cursor = true; want false")
 	}
+	if aCur.HasReadyFile("f", false) {
+		t.Error("HasReadyFile(f, false) on detached cursor = true; want false")
+	}
 	if _, ok := aCur.ChildDir("d", path.HashName("d")); ok {
 		t.Error("ChildDir(d) on detached cursor = true; want false")
 	}
+	if _, ok := aCur.ChildDirByName("d"); ok {
+		t.Error("ChildDirByName(d) on detached cursor = true; want false")
+	}
 	if _, ok := hfs.LookupDirCursor(ctx, aFull); ok {
 		t.Error("LookupDirCursor after ForgetOutputs = true; want false")
+	}
+}
+
+func TestDirCursor_HasReadyFile(t *testing.T) {
+	ctx := t.Context()
+	var zero hashfs.DirCursor
+	if zero.HasReadyFile("f", false) {
+		t.Error("zero DirCursor.HasReadyFile = true; want false")
+	}
+	if _, ok := zero.ChildDirByName("a"); ok {
+		t.Error("zero DirCursor.ChildDirByName = true; want false")
+	}
+
+	hfs, root := newMatchDirFS(t)
+	loadMatchDirTree(t, hfs, root)
+	if err := hfs.WriteFile(ctx, root, "a/gen", []byte("gen"), false, time.Now(), []byte("cmdhash"), nil); err != nil {
+		t.Fatal(err)
+	}
+	// Populate a/pending via ReadDir so hashfs records the entry without
+	// computing its digest.
+	if err := os.WriteFile(filepath.Join(root, "a/pending"), []byte("p"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hfs.ReadDir(ctx, root, "a"); err != nil {
+		t.Fatal(err)
+	}
+
+	rootCur, ok := hfs.LookupDirCursor(ctx, hashfs.MakeFullpath(root, ""))
+	if !ok {
+		t.Fatal("LookupDirCursor(root) = false; want true")
+	}
+	aCur, ok := rootCur.ChildDirByName("a")
+	if !ok {
+		t.Fatal("ChildDirByName(a) = false; want true")
+	}
+	if _, ok := rootCur.ChildDirByName("l"); ok {
+		t.Error("ChildDirByName(symlink l) = true; want false")
+	}
+	if _, ok := aCur.ChildDirByName("f"); ok {
+		t.Error("ChildDirByName(file f) = true; want false")
+	}
+	if _, ok := aCur.ChildDirByName("missing"); ok {
+		t.Error("ChildDirByName(missing) = true; want false")
+	}
+	if _, ok := aCur.ChildDirByName("d"); !ok {
+		t.Error("ChildDirByName(d) = false; want true")
+	}
+
+	for _, tc := range []struct {
+		name       string
+		wantAny    bool
+		wantSource bool
+	}{
+		{name: "f", wantAny: true, wantSource: true},
+		{name: "g", wantAny: true, wantSource: true},
+		{name: "gen", wantAny: true, wantSource: false},
+		{name: "d"},
+		{name: "s"},
+		{name: "missing"},
+		{name: "unloaded"},
+		{name: "pending"},
+	} {
+		if got := aCur.HasReadyFile(tc.name, false); got != tc.wantAny {
+			t.Errorf("HasReadyFile(%q, false) = %t; want %t", tc.name, got, tc.wantAny)
+		}
+		if got := aCur.HasReadyFile(tc.name, true); got != tc.wantSource {
+			t.Errorf("HasReadyFile(%q, true) = %t; want %t", tc.name, got, tc.wantSource)
+		}
 	}
 }

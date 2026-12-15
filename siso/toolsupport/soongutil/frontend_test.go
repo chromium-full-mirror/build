@@ -58,6 +58,7 @@ func (fakeStepDef) DepsBaseInputs(ctx context.Context, inputs []path.Path, inclu
 	return inputs
 }
 func (fakeStepDef) ToolInputs(context.Context) []path.Path                                 { return nil }
+func (fakeStepDef) HasCaseSensitives() bool                                                { return false }
 func (fakeStepDef) ExpandedCaseSensitives(ctx context.Context, in []path.Path) []path.Path { return in }
 func (fakeStepDef) ExpandedInputs(ctx context.Context) []path.Path                         { return nil }
 func (fakeStepDef) RemoteInputs() map[path.Path]path.Path                                  { return nil }

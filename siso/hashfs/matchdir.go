@@ -16,12 +16,12 @@ import (
 // in HashFS. It caches no match state; every lookup reads live HashFS
 // directory tables and lock-free published entry metadata.
 //
-// MatchFile and ChildDir only answer "known to match"; returning false covers
-// unloaded, missing, symlink, pending-digest, errored, and mismatched entries,
-// so callers must fall back to HashFS.Entries. A DirCursor pins the *directory
-// it was resolved to: file-level updates under that directory are seen live,
-// while replacing or force-deleting the directory itself is observed on the
-// next lookup from an ancestor.
+// MatchFile, HasReadyFile, and ChildDir only answer "known to match";
+// returning false covers unloaded, missing, symlink, pending-digest, errored,
+// and mismatched entries, so callers must fall back to HashFS.Entries or
+// HashFS.Stat. A DirCursor pins the *directory it was resolved to: file-level
+// updates under that directory are seen live, while replacing or force-deleting
+// the directory itself is observed on the next lookup from an ancestor.
 type DirCursor struct {
 	d *directory
 }
@@ -98,4 +98,28 @@ func (c DirCursor) ChildDir(name string, h uint32) (DirCursor, bool) {
 		return DirCursor{}, false
 	}
 	return DirCursor{d: ce.directory}, true
+}
+
+// ChildDirByName is like ChildDir, computing the hash of name.
+func (c DirCursor) ChildDirByName(name string) (DirCursor, bool) {
+	return c.ChildDir(name, path.HashName(name))
+}
+
+// HasReadyFile reports whether direct child name is already recorded as a
+// non-symlink regular file with a known digest and no error. When
+// requireSource is true, it also requires the entry to have no cmdhash
+// (a source file, not a generated file). Lock-free and allocation-free.
+func (c DirCursor) HasReadyFile(name string, requireSource bool) bool {
+	if c.d == nil || c.d.isDetached() {
+		return false
+	}
+	ce, ok := c.d.child(name)
+	if !ok || c.d.isDetached() {
+		return false
+	}
+	st := ce.metaState.Load()
+	if st != metaReadyFile && st != metaReadyFileExec {
+		return false
+	}
+	return !requireSource || len(ce.cmdhash) == 0
 }

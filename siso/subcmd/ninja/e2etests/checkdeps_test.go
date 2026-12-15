@@ -9,12 +9,18 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
+	"go.chromium.org/build/siso/reapi/reapitest"
 )
 
 func TestBuild_MissingDepsFatalNoFallback(t *testing.T) {
@@ -163,5 +169,101 @@ func TestBuild_MissingDepsMode(t *testing.T) {
 				t.Errorf("output does not contain %q in mode %s:\n%s", tc.wantOutput, tc.name, out)
 			}
 		})
+	}
+}
+
+func TestBuild_CheckDeps_CachedMissingDepRejected(t *testing.T) {
+	if !runInSubProcess(t) {
+		return
+	}
+	ctx := t.Context()
+	dir := tempDir(t)
+	setupFiles(t, dir, "TestBuild_TwoPhaseCaching_RestatContent", nil)
+	// Remove restat / restat_content so this represents a normal compile step.
+	modifyFile(t, filepath.Join(dir, "out/siso"), "build.ninja", func(b []byte) []byte {
+		return bytes.ReplaceAll(b, []byte("   restat = 1\n"), nil)
+	})
+	modifyFile(t, filepath.Join(dir, "build/config/siso"), "main.star", func(b []byte) []byte {
+		return bytes.ReplaceAll(b, []byte(`"restat_content": True,`), nil)
+	})
+
+	content := []byte("output of foo.o\n")
+	depContent := []byte("foo.o: ../../base/foo.cc ../../base/foo.h ../../base/bogus_missing.h\n")
+	execCalls := 0
+	fakere := &reapitest.Fake{
+		ExecuteFunc: func(fakere *reapitest.Fake, action *rpb.Action) (*rpb.ActionResult, error) {
+			execCalls++
+			dg, err := fakere.Put(ctx, content)
+			if err != nil {
+				return nil, err
+			}
+			depDg, err := fakere.Put(ctx, depContent)
+			if err != nil {
+				return nil, err
+			}
+			return &rpb.ActionResult{
+				ExitCode: 0,
+				OutputFiles: []*rpb.OutputFile{
+					{Path: "foo.o", Digest: dg},
+					{Path: "foo.o.d", Digest: depDg},
+				},
+			}, nil
+		},
+	}
+	var ds build.DataSource
+	defer func() { _ = ds.Close(ctx) }()
+	ds.Client = reapitest.New(ctx, t, fakere)
+	ds.Cache = ds.Client.CacheStore()
+
+	runNinja := func() (build.Stats, error) {
+		hashfsOpts := hashfs.Option{
+			StateFile:   ".siso_fs_state",
+			OutputLocal: func(context.Context, string) bool { return true },
+			DataSource:  ds,
+		}
+		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
+		defer cleanup()
+		bcache, err := build.NewCache(ctx, build.CacheOptions{
+			Store:      ds.Cache,
+			EnableRead: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt.Cache = bcache
+		opt.RECacheEnableRead = true
+		opt.REAPIClient = ds.Client
+		opt.REExecEnable = true
+		opt.Limits.StartLocal = 0
+		opt.Limits.FastLocal = 0
+		return ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
+	}
+
+	// Build 1: remote execution exits 0 and caches the result before Siso
+	// runs checkDeps, which must fail with DepsError.
+	if _, err := runNinja(); err == nil {
+		t.Fatal("build 1: got nil, want DepsError")
+	} else if _, ok := errors.AsType[build.DepsError](err); !ok {
+		t.Fatalf("build 1: got %T: %v, want build.DepsError", err, err)
+	}
+	if execCalls != 1 {
+		t.Fatalf("build 1: execCalls=%d; want 1", execCalls)
+	}
+
+	// Build 2: hits the cached ActionResult in execRemoteCache. It must
+	// still reject the missing dep rather than recording it into .siso_deps
+	// and triggering a persistent rebuild loop.
+	st2, err2 := runNinja()
+	if _, ok := errors.AsType[build.DepsError](err2); !ok {
+		t.Fatalf("build 2: got %T: %v (stats=%+v), want build.DepsError", err2, err2, st2)
+	}
+	if !strings.Contains(err2.Error(), "bogus_missing.h") {
+		t.Errorf("build 2: err=%v; want mention of bogus_missing.h", err2)
+	}
+	if execCalls != 1 {
+		t.Errorf("build 2: execCalls=%d; want 1 (served from action cache)", execCalls)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out/siso/bar.out")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("build 2: stat(bar.out) = %v; want %v", err, fs.ErrNotExist)
 	}
 }

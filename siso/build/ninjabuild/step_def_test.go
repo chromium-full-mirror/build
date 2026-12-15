@@ -1283,3 +1283,70 @@ build out_nontrivial: nontrivial in.txt
 		t.Errorf("nontrivial CmdHash collided between [\"-e\", \"-u\"] and [\"-e-u\"]")
 	}
 }
+
+func TestStepDefHasCaseSensitives(t *testing.T) {
+	ctx := t.Context()
+	csMap := map[string][]path.Path{
+		"src/foo.h": {"src/Foo.h", "src/foo.h"},
+	}
+	for _, tc := range []struct {
+		name     string
+		stepDef  *StepDef
+		wantHas  bool
+		wantExps []path.Path
+	}{
+		{
+			name:    "nil_globals",
+			stepDef: &StepDef{},
+			wantHas: false,
+		},
+		{
+			name: "empty_case_sensitives",
+			stepDef: &StepDef{
+				globals: &globals{
+					stepConfig: &StepConfig{},
+				},
+			},
+			wantHas:  false,
+			wantExps: []path.Path{"src/foo.h"},
+		},
+		{
+			name: "linux_with_case_sensitives",
+			stepDef: &StepDef{
+				globals: &globals{
+					stepConfig:     &StepConfig{},
+					caseSensitives: csMap,
+				},
+			},
+			wantHas:  true,
+			wantExps: []path.Path{"src/foo.h", "src/Foo.h"},
+		},
+		{
+			name: "windows_with_case_sensitives",
+			stepDef: &StepDef{
+				globals: &globals{
+					stepConfig:     &StepConfig{},
+					caseSensitives: csMap,
+				},
+				rule: StepRule{
+					Platform: map[string]string{"OSFamily": "Windows"},
+				},
+			},
+			wantHas:  false,
+			wantExps: []path.Path{"src/foo.h"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.stepDef.HasCaseSensitives(); got != tc.wantHas {
+				t.Errorf("HasCaseSensitives() = %t; want %t", got, tc.wantHas)
+			}
+			if tc.stepDef.globals == nil {
+				return
+			}
+			got := tc.stepDef.ExpandedCaseSensitives(ctx, []path.Path{"src/foo.h"})
+			if diff := cmp.Diff(tc.wantExps, got); diff != "" {
+				t.Errorf("ExpandedCaseSensitives() diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

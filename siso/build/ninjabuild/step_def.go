@@ -1145,6 +1145,12 @@ func excludeMatchers(excludes []string) []func(in string) bool {
 	return ms
 }
 
+// HasCaseSensitives reports whether ExpandedCaseSensitives may expand inputs
+// with case-sensitive variants.
+func (s *StepDef) HasCaseSensitives() bool {
+	return s.globals != nil && len(s.globals.caseSensitives) > 0 && s.Platform()["OSFamily"] != "Windows"
+}
+
 // ExpandedCaseSensitives returns expanded filenames if platform is case-sensitive.
 func (s *StepDef) ExpandedCaseSensitives(ctx context.Context, inputs []path.Path) []path.Path {
 	if s.Platform()["OSFamily"] == "Windows" {

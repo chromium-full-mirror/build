@@ -1327,3 +1327,137 @@ func TestBuild_TwoPhaseCaching_TapOutputsAndDeletes(t *testing.T) {
 		}
 	}()
 }
+
+func TestBuild_TwoPhaseCaching_ImpureCacheHitNotPromoted(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("two phase caching is available on linux only")
+	}
+	if !runInSubProcess(t) {
+		return
+	}
+	ctx := t.Context()
+	dir := tempDir(t)
+	t.Setenv("TMPDIR", tempDir(t))
+	t.Setenv("TMP", tempDir(t))
+	build.SetExperimentForTest("two-phase-caching")
+	t.Cleanup(func() { build.SetExperimentForTest("") })
+
+	setupFiles(t, dir, "TestBuild_TwoPhaseCaching_RestatContent", nil)
+	modifyFile(t, filepath.Join(dir, "build/config/siso"), "main.star", func(b []byte) []byte {
+		return bytes.ReplaceAll(b, []byte(`"remote": True,`), []byte(`"remote": True, "input_root_absolute_path": True,`))
+	})
+
+	// An outside-workspace absolute dep that does not exist locally is
+	// ignored by checkDeps, so depsFixCmd must mark the step impure and
+	// prevent promoting the cached action into the two-phase cache.
+	missingSysHeader := filepath.Join(t.TempDir(), "nonexistent", "sys.h")
+	content := []byte("output of foo.o\n")
+	depContent := fmt.Appendf(nil, "foo.o: ../../base/foo.cc ../../base/foo.h %s\n", missingSysHeader)
+	fakere := &reapitest.Fake{
+		ExecuteFunc: func(fakere *reapitest.Fake, action *rpb.Action) (*rpb.ActionResult, error) {
+			dg, err := fakere.Put(ctx, content)
+			if err != nil {
+				return nil, err
+			}
+			depDg, err := fakere.Put(ctx, depContent)
+			if err != nil {
+				return nil, err
+			}
+			return &rpb.ActionResult{
+				ExitCode: 0,
+				OutputFiles: []*rpb.OutputFile{
+					{Path: "foo.o", Digest: dg},
+					{Path: "foo.o.d", Digest: depDg},
+				},
+			}, nil
+		},
+	}
+	localCache, err := reapi.NewLocalCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ds build.DataSource
+	defer func() { _ = ds.Close(ctx) }()
+	ds.Client = reapitest.NewWithOption(ctx, t, fakere, reapi.Option{
+		LocalCache:                    localCache,
+		DisableTwoPhaseCachingMethods: true,
+	})
+	if err := ds.Client.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ds.Cache = ds.Client.CacheStore()
+
+	runNinja := func(cacheWrite bool) (build.Stats, []byte, error) {
+		hashfsOpts := hashfs.Option{
+			StateFile:   ".siso_fs_state",
+			OutputLocal: func(context.Context, string) bool { return true },
+			DataSource:  ds,
+		}
+		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
+		defer cleanup()
+		bcache, err := build.NewCache(ctx, build.CacheOptions{
+			Store:      ds.Cache,
+			EnableRead: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mb syncBuffer
+		opt.Cache = bcache
+		opt.RECacheEnableRead = true
+		opt.RECacheEnableWrite = cacheWrite
+		opt.REAPIClient = ds.Client
+		opt.REExecEnable = true
+		opt.MetricsJSONWriter = &mb
+		opt.Limits.StartLocal = 0
+		opt.Limits.FastLocal = 0
+		opt.Clobber = true
+		st, err := ninjabuild.Run(ctx, graph, opt, []string{"foo.o"}, ninjabuild.RunNinjaOpts{})
+		return st, mb.buf.Bytes(), err
+	}
+
+	// Build 1: populate the remote action cache via remote execution.
+	st1, _, err := runNinja(false)
+	if err != nil {
+		t.Fatalf("build 1: %v", err)
+	}
+	if st1.Remote != 1 || st1.Pure != 0 {
+		t.Fatalf("build 1: remote=%d pure=%d; want remote=1 pure=0", st1.Remote, st1.Pure)
+	}
+
+	// Build 2: misses two-phase cache, hits remote action cache with cache
+	// writes enabled; step must stay impure and not be added to 2PC.
+	st2, _, err := runNinja(true)
+	if err != nil {
+		t.Fatalf("build 2: %v", err)
+	}
+	if st2.CacheHit != 1 || st2.Pure != 0 {
+		t.Errorf("build 2: cacheHit=%d pure=%d; want cacheHit=1 pure=0", st2.CacheHit, st2.Pure)
+	}
+
+	// Build 3: verify build 2 did not promote the action into 2PC.
+	st3, metrics3, err := runNinja(false)
+	if err != nil {
+		t.Fatalf("build 3: %v", err)
+	}
+	if st3.Pure != 0 {
+		t.Errorf("build 3: pure=%d; want 0", st3.Pure)
+	}
+	dec := json.NewDecoder(bytes.NewReader(metrics3))
+	foundFoo := false
+	for dec.More() {
+		var m build.StepMetric
+		if err := dec.Decode(&m); err != nil {
+			t.Fatalf("decode metric: %v", err)
+		}
+		if filepath.Base(m.Output()) == "foo.o" {
+			foundFoo = true
+			if m.TwoPhaseCacheHit {
+				t.Errorf("build 3: foo.o TwoPhaseCacheHit=true; want false")
+			}
+		}
+	}
+	if !foundFoo {
+		t.Errorf("build 3: foo.o not found in metrics")
+	}
+}
