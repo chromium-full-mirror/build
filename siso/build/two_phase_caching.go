@@ -236,16 +236,16 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 			continue
 		}
 		step.cmd = ocmd.Clone()
-		actionMsg, err := blob.FromProtoMessage(rt.b.hashFS.DigestFunction(), action)
+		actionDigest, err := blob.DigestProtoMessage(rt.b.hashFS.DigestFunction(), action)
 		if log.V(1) {
-			clog.Infof(ctx, "match action %s => %s: %v", action, actionMsg, err)
+			clog.Infof(ctx, "match action %s => %s: %v", action, actionDigest, err)
 		}
 		if err != nil {
 			clog.Warningf(ctx, "failed to marshal matched action: %v", err)
 			step.cmd = ocmd
 			continue
 		}
-		step.cmd.SetActionDigest(actionMsg.Digest())
+		step.cmd.SetActionDigest(actionDigest)
 		if collectInputs {
 			step.cmd.Inputs = inputs
 			step.matchedInputs = 0

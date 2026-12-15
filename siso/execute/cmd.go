@@ -586,13 +586,19 @@ func (c *Cmd) actionDigestWithInputRoot(ctx context.Context, inputRootDigest dig
 	if c.REAPIVersion.UseActionForPlatformProperties() {
 		actionMsg.Platform = c.remoteExecutionPlatform()
 	}
+	if ds == nil {
+		ad, err := blob.DigestProtoMessage(c.HashFS.DigestFunction(), actionMsg)
+		if err != nil {
+			return digest.Digest{}, commandDigest, fmt.Errorf("failed to build action for %s: %w", c, err)
+		}
+		c.actionDigest = ad
+		return c.actionDigest, commandDigest, nil
+	}
 	action, err := blob.FromProtoMessage(c.HashFS.DigestFunction(), actionMsg)
 	if err != nil {
 		return digest.Digest{}, commandDigest, fmt.Errorf("failed to build action for %s: %w", c, err)
 	}
-	if ds != nil {
-		ds.Set(action)
-	}
+	ds.Set(action)
 	c.actionDigest = action.Digest()
 	return c.actionDigest, commandDigest, nil
 }
@@ -966,13 +972,14 @@ func (c *Cmd) CommandDigest(ctx context.Context, ds *blob.Store) (digest.Digest,
 	if err != nil {
 		return digest.Digest{}, err
 	}
+	if ds == nil {
+		return blob.DigestProtoMessage(c.HashFS.DigestFunction(), command)
+	}
 	data, err := blob.FromProtoMessage(c.HashFS.DigestFunction(), command)
 	if err != nil {
 		return digest.Digest{}, err
 	}
-	if ds != nil {
-		ds.Set(data)
-	}
+	ds.Set(data)
 	return data.Digest(), nil
 }
 

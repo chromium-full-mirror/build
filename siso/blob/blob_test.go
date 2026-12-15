@@ -12,7 +12,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"go.chromium.org/build/hashigo/digest"
 
@@ -193,4 +197,94 @@ func TestFromLocalFile_FileDigester(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDigestProtoMessage(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  proto.Message
+	}{
+		{"large", wrapperspb.Bytes(bytes.Repeat([]byte("L"), 16*1024))},
+		{"small", wrapperspb.String("command payload for digest test")},
+		{"empty", wrapperspb.Bytes(nil)},
+		{"oversize", wrapperspb.Bytes(bytes.Repeat([]byte("O"), maxPooledProtoBuf+1024))},
+		{"small_after_oversize", wrapperspb.String("after oversize")},
+	}
+	for _, tc := range cases {
+		want, err := FromProtoMessage(digest.SHA256, tc.msg)
+		if err != nil {
+			t.Fatalf("%s: FromProtoMessage: %v", tc.name, err)
+		}
+		got, err := DigestProtoMessage(digest.SHA256, tc.msg)
+		if err != nil {
+			t.Fatalf("%s: DigestProtoMessage: %v", tc.name, err)
+		}
+		if got != want.Digest() {
+			t.Errorf("%s: DigestProtoMessage = %v, want %v", tc.name, got, want.Digest())
+		}
+	}
+
+	// Marshal error (invalid UTF-8 in proto3 string) must return error and not poison the pool.
+	if _, err := DigestProtoMessage(digest.SHA256, wrapperspb.String("\xff")); err == nil {
+		t.Errorf("DigestProtoMessage(invalid utf8) = nil, want error")
+	}
+	followUp := wrapperspb.String("after error")
+	wantFollowUp, err := FromProtoMessage(digest.SHA256, followUp)
+	if err != nil {
+		t.Fatalf("FromProtoMessage(followUp): %v", err)
+	}
+	gotFollowUp, err := DigestProtoMessage(digest.SHA256, followUp)
+	if err != nil {
+		t.Fatalf("DigestProtoMessage(followUp): %v", err)
+	}
+	if gotFollowUp != wantFollowUp.Digest() {
+		t.Errorf("DigestProtoMessage(followUp) = %v, want %v", gotFollowUp, wantFollowUp.Digest())
+	}
+
+	// Concurrent callers sharing protoMarshalPool.
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Go(func() {
+			for iter := range 64 {
+				msg := wrapperspb.String(fmt.Sprintf("goroutine-%d-iter-%d", g, iter))
+				want, err := FromProtoMessage(digest.SHA256, msg)
+				if err != nil {
+					t.Errorf("g=%d iter=%d: FromProtoMessage: %v", g, iter, err)
+					return
+				}
+				got, err := DigestProtoMessage(digest.SHA256, msg)
+				if err != nil {
+					t.Errorf("g=%d iter=%d: DigestProtoMessage: %v", g, iter, err)
+					return
+				}
+				if got != want.Digest() {
+					t.Errorf("g=%d iter=%d: DigestProtoMessage = %v, want %v", g, iter, got, want.Digest())
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkDigestProtoMessage(b *testing.B) {
+	msg := wrapperspb.Bytes(bytes.Repeat([]byte("a"), 8192))
+	b.Run("FromProtoMessage", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			data, err := FromProtoMessage(digest.SHA256, msg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			_ = data.Digest()
+		}
+	})
+	b.Run("DigestProtoMessage", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := DigestProtoMessage(digest.SHA256, msg); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

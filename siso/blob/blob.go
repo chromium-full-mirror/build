@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 
 	"google.golang.org/protobuf/proto"
 
@@ -106,6 +107,35 @@ func DataToBytes(ctx context.Context, d Data) ([]byte, error) {
 		return nil, err
 	}
 	return buf, nil
+}
+
+const maxPooledProtoBuf = 1 << 20
+
+var protoMarshalPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 4096)
+		return &b
+	},
+}
+
+// DigestProtoMessage computes the digest of proto message m without
+// retaining the marshaled bytes.
+func DigestProtoMessage(fn digest.Function, m proto.Message) (digest.Digest, error) {
+	bp := protoMarshalPool.Get().(*[]byte)
+	b, err := proto.MarshalOptions{}.MarshalAppend((*bp)[:0], m)
+	if err != nil {
+		if cap(b) <= maxPooledProtoBuf {
+			*bp = b[:0]
+			protoMarshalPool.Put(bp)
+		}
+		return digest.Digest{}, err
+	}
+	d := fn.FromBytes(b)
+	if cap(b) <= maxPooledProtoBuf {
+		*bp = b[:0]
+		protoMarshalPool.Put(bp)
+	}
+	return d, nil
 }
 
 // FromProtoMessage creates Data from proto message.
