@@ -7,6 +7,7 @@ package build
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"time"
 
@@ -84,6 +85,9 @@ func (c *Cache) GetActionResult(ctx context.Context, cmd *execute.Cmd) error {
 	result, err := c.store.GetActionResult(rctx, d)
 	getSpan.Close(nil)
 	if err != nil {
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("action cache lookup failed: %w", err)
+		}
 		return err
 	}
 	if log.V(1) {
@@ -94,16 +98,19 @@ func (c *Cache) GetActionResult(ctx context.Context, cmd *execute.Cmd) error {
 	cmd.SetActionResult(result, true)
 	err = c.setActionResultStdout(ctx, cmd, result)
 	if err != nil {
+		cmd.SetActionResult(nil, false)
 		clog.Warningf(ctx, "cache-get (elapsed %s): failed to set stdout to action result: %v", time.Since(now), err)
 		return err
 	}
 	err = c.setActionResultStderr(ctx, cmd, result)
 	if err != nil {
+		cmd.SetActionResult(nil, false)
 		clog.Warningf(ctx, "cache-get (elapsed %s): failed to set stderr to action result: %v", time.Since(now), err)
 		return err
 	}
 	err = cmd.RecordOutputs(ctx, c.store, now)
 	if err != nil {
+		cmd.SetActionResult(nil, false)
 		clog.Warningf(ctx, "cache-get (elapsed %s): failed to record outputs from cache: %v", time.Since(now), err)
 		return err
 	}

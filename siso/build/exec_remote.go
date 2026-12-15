@@ -230,6 +230,7 @@ func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error
 		}
 		if experiments.Enabled("simulate-remote-cache-misses", "simulate cache miss") {
 			clog.Infof(ctx, "simulate cache miss in execRemoteCache")
+			step.cmd.SetActionResult(nil, false)
 			return status.Errorf(codes.NotFound, "simulate cache miss")
 		}
 		result, _ := step.cmd.ActionResult()
@@ -239,7 +240,8 @@ func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error
 		if result != nil && !validateRemoteActionResult(result) {
 			clog.Errorf(ctx, "no outputs in action result. ignore cache lookup. b/350360391")
 			step.cmd.SkipCacheLookup = true
-			return errors.New("no output in action result")
+			step.cmd.SetActionResult(nil, false)
+			return status.Error(codes.NotFound, "no output in action result")
 		}
 		b.progressStepCacheHit(step)
 		step.metrics.Cached = true
@@ -273,7 +275,12 @@ func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error
 	// even if cache hit, deps should be updated with gcc depsfile,
 	// or with msvc showIncludes outputs.
 	if err = b.updateDeps(ctx, step); err != nil {
+		step.cmd.SetActionResult(nil, false)
 		return err
 	}
-	return b.outputs(ctx, step)
+	if err = b.outputs(ctx, step); err != nil {
+		step.cmd.SetActionResult(nil, false)
+		return err
+	}
+	return nil
 }

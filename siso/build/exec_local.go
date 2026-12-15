@@ -37,7 +37,7 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 	}
 	ctx, span := trace.NewSpan(ctx, "exec-local")
 	defer span.Close(nil)
-	if b.allowTwoPhaseCaching(step) {
+	if !step.metrics.Fallback && b.allowTwoPhaseCaching(step) {
 		// TODO: no two phase caching when rewrapper is used?
 		ok, err := b.twoPhaseCachingLookup(ctx, step)
 		if ok {
@@ -239,32 +239,34 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		// step.cmd.Pure may have been set true in updateDeps,
 		// but set it in tapCanonicalizeCmd.
 		if step.metrics.TwoPhaseCachingKey != "" {
-			if experiments.Enabled("expand-phony-trigger-inputs", "") {
-				// ensureExpanded populated step.cmd.Inputs with ExpandedInputs
-				// (including order-only and any over-specified trigger inputs)
-				// to materialize local inputs before execution. Clear it before
-				// tapCanonicalizeCmd (which appends tapData.Reads to cmd.Inputs)
-				// so the Phase 2 Action key records only inputs actually read
-				// during execution.
-				step.cmd.Inputs = nil
-			}
-			err := b.tapCanonicalizeCmd(ctx, step.cmd)
-			if err != nil {
-				if !errors.Is(err, errNoTapData) {
-					clog.Errorf(ctx, "two phase caching: canonicalize cmd %v", err)
-				} else if b.reCacheEnableWrite {
-					clog.Warningf(ctx, "two phase caching: canonicalize cmd %v", err)
+			if step.cmd.Tap {
+				if experiments.Enabled("expand-phony-trigger-inputs", "") {
+					// ensureExpanded populated step.cmd.Inputs with ExpandedInputs
+					// (including order-only and any over-specified trigger inputs)
+					// to materialize local inputs before execution. Clear it before
+					// tapCanonicalizeCmd (which appends tapData.Reads to cmd.Inputs)
+					// so the Phase 2 Action key records only inputs actually read
+					// during execution.
+					step.cmd.Inputs = nil
 				}
-			} else if b.allowCacheWrite(step) {
-				err := b.cacheWrite(ctx, step)
-				if errors.Is(err, errNoCacheWrite) {
-					clog.Infof(ctx, "two phase cache: write ignored %q: %v", step.metrics.TwoPhaseCachingKey, err)
-				} else if err != nil {
-					clog.Warningf(ctx, "two phase cache: write failed %q: %v", step.metrics.TwoPhaseCachingKey, err)
-				} else {
-					err := b.twoPhaseCaching.Add(ctx, step.metrics.TwoPhaseCachingKey, step)
-					if err != nil {
-						clog.Warningf(ctx, "two phase caching: add %v", err)
+				err := b.tapCanonicalizeCmd(ctx, step.cmd)
+				if err != nil {
+					if !errors.Is(err, errNoTapData) {
+						clog.Errorf(ctx, "two phase caching: canonicalize cmd %v", err)
+					} else if b.reCacheEnableWrite {
+						clog.Warningf(ctx, "two phase caching: canonicalize cmd %v", err)
+					}
+				} else if b.allowCacheWrite(step) {
+					err := b.cacheWrite(ctx, step)
+					if errors.Is(err, errNoCacheWrite) {
+						clog.Infof(ctx, "two phase cache: write ignored %q: %v", step.metrics.TwoPhaseCachingKey, err)
+					} else if err != nil {
+						clog.Warningf(ctx, "two phase cache: write failed %q: %v", step.metrics.TwoPhaseCachingKey, err)
+					} else {
+						err := b.twoPhaseCaching.Add(ctx, step.metrics.TwoPhaseCachingKey, step)
+						if err != nil {
+							clog.Warningf(ctx, "two phase caching: add %v", err)
+						}
 					}
 				}
 			}

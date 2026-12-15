@@ -536,6 +536,72 @@ func TestClientGetActionResult_DeadlineRetries(t *testing.T) {
 			wantAttempts: 1,
 			wantCode:     codes.NotFound,
 		},
+		{
+			name:         "unauthenticated_then_ok",
+			firstTimeout: 30 * time.Second,
+			reply: func(_ context.Context, n int) error {
+				if n == 1 {
+					return status.Error(codes.Unauthenticated, "token expired")
+				}
+				return nil
+			},
+			wantAttempts: 2,
+			wantCode:     codes.OK,
+			wantBackoff:  []int{1},
+		},
+		{
+			name:         "unauthenticated_persists",
+			firstTimeout: 30 * time.Second,
+			reply: func(_ context.Context, _ int) error {
+				return status.Error(codes.Unauthenticated, "token expired")
+			},
+			wantAttempts: 2,
+			wantCode:     codes.Unauthenticated,
+			wantBackoff:  []int{1},
+		},
+		{
+			name:         "watchdog_disabled_unauthenticated_then_ok",
+			firstTimeout: 0,
+			reply: func(_ context.Context, n int) error {
+				if n == 1 {
+					return status.Error(codes.Unauthenticated, "token expired")
+				}
+				return nil
+			},
+			wantAttempts: 2,
+			wantCode:     codes.OK,
+			wantBackoff:  []int{1},
+		},
+		{
+			name:         "watchdog_disabled_unauthenticated_persists",
+			firstTimeout: 0,
+			reply: func(_ context.Context, _ int) error {
+				return status.Error(codes.Unauthenticated, "token expired")
+			},
+			wantAttempts: 2,
+			wantCode:     codes.Unauthenticated,
+			wantBackoff:  []int{1},
+		},
+		{
+			name:         "watchdog_then_unauthenticated_then_ok",
+			firstTimeout: 50 * time.Millisecond,
+			watchdogTest: true,
+			reply: func(ctx context.Context, n int) error {
+				if isTestAttempt0(ctx) {
+					<-ctx.Done()
+					return status.FromContextError(ctx.Err()).Err()
+				}
+				if n == 2 {
+					return status.Error(codes.Unauthenticated, "token expired")
+				}
+				return nil
+			},
+			wantAttempts:      3,
+			wantCode:          codes.OK,
+			wantCancellations: map[string]int64{"pre_first_byte": 1},
+			wantRetryDuration: map[string]uint64{"err": 1},
+			wantBackoff:       []int{1},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			GetActionResultTimeout = tc.firstTimeout
@@ -820,6 +886,56 @@ func TestClientGetActionResult_DeadlineRetries(t *testing.T) {
 		}
 		wantMetrics := cacheCheckMetrics{Cancellations: map[string]int64{"deadline": 1}}
 		if diff := cmp.Diff(wantMetrics, diffCacheCheckMetrics(before, after)); diff != "" {
+			t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("parent_canceled_during_auth_backoff", func(t *testing.T) {
+		GetActionResultTimeout = 30 * time.Second
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		inBackoff := make(chan struct{})
+		var gotBackoff []int
+		getActionResultRetryBackoff = func(attempt int) time.Duration {
+			gotBackoff = append(gotBackoff, attempt)
+			close(inBackoff)
+			return 10 * time.Second
+		}
+		cache := &flakyActionCache{
+			reply: func(_ context.Context, _ int) error {
+				return status.Error(codes.Unauthenticated, "token expired")
+			},
+		}
+		cli := newTestClient(t, cache)
+
+		go func() {
+			select {
+			case <-inBackoff:
+				cancel()
+			case <-t.Context().Done():
+			}
+		}()
+
+		before := collectCacheCheckMetrics(t, reader)
+		res, err := cli.GetActionResult(ctx, d)
+		after := collectCacheCheckMetrics(t, reader)
+		if got := status.Code(err); got != codes.Canceled {
+			t.Errorf("GetActionResult code = %v, want %v (err: %v)", got, codes.Canceled, err)
+		}
+		if res != nil {
+			t.Errorf("GetActionResult result = %v, want nil", res)
+		}
+		if got := cli.m.Stats().Ops; got != 1 {
+			t.Errorf("iometrics Ops = %d, want 1", got)
+		}
+		if got := cache.count(); got != 1 {
+			t.Errorf("server attempts = %d, want 1", got)
+		}
+		if want := []int{1}; !slices.Equal(gotBackoff, want) {
+			t.Errorf("backoff called for attempts %v, want %v", gotBackoff, want)
+		}
+		if diff := cmp.Diff(cacheCheckMetrics{}, diffCacheCheckMetrics(before, after)); diff != "" {
 			t.Errorf("cache-check metrics mismatch (-want +got):\n%s", diff)
 		}
 	})

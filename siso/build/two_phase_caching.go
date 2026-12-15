@@ -7,6 +7,7 @@ package build
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"os"
@@ -47,6 +48,21 @@ type twoPhaseCaching interface {
 	Add(ctx context.Context, lookupKey string, step *Step) error
 }
 
+// twoPhaseCacheExecError wraps a non-NotFound error returned by
+// execRemoteCache during a two-phase cache lookup so runRemote can
+// distinguish cache lookup or post-hit failures from normal 2PC misses.
+type twoPhaseCacheExecError struct {
+	err error
+}
+
+func (e twoPhaseCacheExecError) Error() string {
+	return e.err.Error()
+}
+
+func (e twoPhaseCacheExecError) Unwrap() error {
+	return e.err
+}
+
 // twoPhaseCachingLookup looks up step in the two phase cache. ok
 // reports whether the caller should return err instead of running
 // step: on a hit (err == nil), when the two phase cache is unsupported,
@@ -72,6 +88,10 @@ func (b *Builder) twoPhaseCachingLookup(ctx context.Context, step *Step) (ok boo
 	}
 	if ctx.Err() != nil {
 		return true, context.Cause(ctx)
+	}
+	if _, ok := errors.AsType[twoPhaseCacheExecError](err); ok {
+		clog.Warningf(ctx, "two phase cache: %v", err)
+		return false, err
 	}
 	switch status.Code(err) {
 	case codes.PermissionDenied, codes.Unimplemented:
@@ -249,11 +269,15 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 		step.cmd.Pure = true
 		err = rt.b.execRemoteCache(ctx, step)
 		if err != nil {
-			// cache miss
-			clog.Warningf(ctx, "cache miss: %v", err)
 			step.cmd = ocmd
 			step.matchedInputs = 0
 			step.hasMatchedInputs = false
+			if status.Code(err) != codes.NotFound {
+				step.metrics.TwoPhaseCachingActions = nactions
+				return twoPhaseCacheExecError{err: err}
+			}
+			// cache miss
+			clog.Warningf(ctx, "cache miss: %v", err)
 			continue
 		}
 		// cache hit

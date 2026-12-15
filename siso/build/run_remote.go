@@ -137,6 +137,7 @@ func (b *Builder) fallbackLocal(ctx context.Context, step *Step, err error) erro
 func (b *Builder) setupFallback(ctx context.Context, step *Step, err error) {
 	b.progressStepFallback(step)
 	step.metrics.IsRemote = false
+	step.metrics.Cached = false
 	step.metrics.Fallback = true
 	res := cmdOutput(ctx, cmdOutputResultFALLBACK, step.cmd, b.reapiclient.Instance(), step.def.Binding("command"), step.def.RuleName(), err)
 	b.logOutput(res, false)
@@ -166,6 +167,13 @@ func (b *Builder) allowFastLocal(step *Step) bool {
 	return true
 }
 
+// cacheLookupFailed reports whether err from execRemoteCache is a failed
+// lookup rather than a cache miss. Remote-cache-only builds treat both as
+// a miss.
+func (b *Builder) cacheLookupFailed(err error) bool {
+	return b.reExecEnable && status.Code(err) != codes.NotFound
+}
+
 // runRemote runs step with using remote apis.
 //
 //  1. for initial steps of startLocal, run locally.
@@ -183,7 +191,7 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 
 	preprocErr := errNeedPreproc
 	needCheckCache := true
-	cacheCheck := b.cache != nil && b.reCacheEnableRead
+	cacheCheck := b.cache != nil && b.reCacheEnableRead && !step.cmd.SkipCacheLookup
 	strictRemote := step.def.Binding("strict_remote") == "true"
 	startLocal := !strictRemote && b.startLocalCounter.Add(-1) >= 0
 	if startLocal {
@@ -201,13 +209,22 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 				if ok {
 					return err
 				}
+				if ce, ok := errors.AsType[twoPhaseCacheExecError](err); ok && b.cacheLookupFailed(ce.err) {
+					return b.fallbackLocal(ctx, step, ce.err)
+				}
 			}
 			clog.Infof(ctx, "check cache before fast local")
 			preprocErr = preprocCmd(ctx, b, step)
-			if len(step.cmd.Platform) > 0 && preprocErr == nil {
+			if step.cmd.Pure && len(step.cmd.Platform) > 0 && preprocErr == nil {
 				err := b.execRemoteCache(ctx, step)
 				if err == nil {
 					return nil
+				}
+				if ctx.Err() != nil {
+					return context.Cause(ctx)
+				}
+				if b.cacheLookupFailed(err) {
+					return b.fallbackLocal(ctx, step, err)
 				}
 				needCheckCache = false
 				clog.Infof(ctx, "cmd cache miss: %v", err)
@@ -233,6 +250,9 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 			ok, err := b.twoPhaseCachingLookup(ctx, step)
 			if ok {
 				return err
+			}
+			if ce, ok := errors.AsType[twoPhaseCacheExecError](err); ok && b.cacheLookupFailed(ce.err) {
+				return b.fallbackLocal(ctx, step, ce.err)
 			}
 		}
 		preprocErr = preprocCmd(ctx, b, step)
@@ -264,6 +284,12 @@ func (b *Builder) runRemoteStep(ctx context.Context, step *Step, cacheCheck bool
 		err := b.execRemoteCache(ctx, step)
 		if err == nil {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if b.cacheLookupFailed(err) {
+			return err
 		}
 		clog.Infof(ctx, "cmd cache miss: %v", err)
 	}
