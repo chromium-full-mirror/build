@@ -400,6 +400,20 @@ build ../../../outside_dir/: r ../../src/in.txt
 	if _, ok := g.globals.dirOutputIndex["../outside_dir"]; ok {
 		t.Errorf("non-local dir output should be omitted from dirOutputIndex")
 	}
+
+	t.Run("workspace_root_fails_closed", func(t *testing.T) {
+		rootDir := t.TempDir()
+		rootManifest := `rule r
+  command = x
+build ../../: r ../../src/in.txt
+`
+		rg, _, _, _ := setupDirTreeTestGraph(t, rootDir, rootManifest, nil)
+		for _, p := range []path.Path{"prebuilts/clang/a.h", "out/Default/x", "a"} {
+			if !rg.globals.overlapsDirOutput(p) {
+				t.Errorf("overlapsDirOutput(%q) = false; want true when a dir output targets workspace root", p)
+			}
+		}
+	})
 }
 
 // TestExpandedDirTrees_EmptyPhonyAfterCachedWrapper checks that action mode

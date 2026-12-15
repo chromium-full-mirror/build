@@ -90,7 +90,7 @@ type DirNode struct {
 	digestFn   digest.Function
 	digestOnce sync.Once
 	leafCount  int32
-	digestDone atomic.Bool // release-acquire flag for non-computing reads in sameCachedDigest
+	digestDone atomic.Bool // release-acquire flag for non-computing reads in Digest and sameCachedDigest
 	flags      dirFlags
 }
 
@@ -170,6 +170,12 @@ var dirWireBufPool = sync.Pool{
 func (n *DirNode) Digest(fn digest.Function) (digest.Digest, error) {
 	if n.hasSymlinkDir() {
 		return digest.Digest{}, ErrSymlinkDir
+	}
+	if n.IsEmpty() {
+		return fn.Empty(), nil
+	}
+	if n.flags&dirFlagEphemeral == 0 && n.digestDone.Load() && n.digestFn == fn {
+		return n.digest, nil
 	}
 	bp := dirWireBufPool.Get().(*[]byte)
 	defer func() {
@@ -266,7 +272,7 @@ func appendStr(b []byte, num protowire.Number, s string) []byte {
 }
 
 func sizeDigest(d digest.Digest) int {
-	n := 1 + protowire.SizeBytes(len(d.Hash))
+	n := sizeStr(d.Hash)
 	if d.SizeBytes != 0 {
 		n += 1 + protowire.SizeVarint(uint64(d.SizeBytes))
 	}
@@ -284,7 +290,7 @@ func appendDigestField(b []byte, num protowire.Number, d digest.Digest) []byte {
 	if d.IsZero() {
 		return b
 	}
-	b = protowire.AppendString(protowire.AppendTag(appendMsgHdr(b, num, sizeDigest(d)), 1, protowire.BytesType), d.Hash)
+	b = appendStr(appendMsgHdr(b, num, sizeDigest(d)), 1, d.Hash)
 	if d.SizeBytes != 0 {
 		b = protowire.AppendVarint(protowire.AppendTag(b, 2, protowire.VarintType), uint64(d.SizeBytes))
 	}
@@ -500,7 +506,7 @@ func newDirNode(dirname string, files []dirFile, symlinks []dirSymlink, dirs []d
 	if _, ok := sortedOverlap(symlinks, dirs); ok {
 		flags |= dirFlagHasSymlinkDir
 	}
-	if len(files) == 0 && len(symlinks) == 0 && len(dirs) == 0 && flags&dirFlagEphemeral == 0 {
+	if len(files) == 0 && len(symlinks) == 0 && len(dirs) == 0 {
 		if flags&dirFlagExplicitDir != 0 {
 			return emptyExplicitDirNode, nil
 		}
@@ -775,13 +781,15 @@ func collectSymlinkDirCollisions(n *DirNode, dirParts []string, out *[]symlinkDi
 		linkPath := pathJoin(dirStr, s.name)
 		if child.isExplicitDir() || child.HasSymlink() || s.target == "" ||
 			strings.HasPrefix(s.target, "/") || strings.Contains(s.target, `\`) ||
-			filepath.VolumeName(s.target) != "" || filepath.IsAbs(s.target) ||
-			strings.Contains(linkPath, `\`) || filepath.VolumeName(linkPath) != "" {
+			strings.IndexByte(s.target, 0) >= 0 || strings.IndexByte(linkPath, 0) >= 0 ||
+			filepath.VolumeName(s.target) != "" || hasWindowsDrivePrefix(s.target) || filepath.IsAbs(s.target) ||
+			hasNonLeadingDotDot(s.target) ||
+			strings.Contains(linkPath, `\`) || filepath.VolumeName(linkPath) != "" || hasWindowsDrivePrefix(linkPath) {
 			return ErrDirTreeFallback
 		}
 		targetDir := stdpath.Clean(pathJoin(dirStr, s.target))
 		if targetDir == "." || targetDir == "" || strings.HasPrefix(targetDir, "..") || strings.HasPrefix(targetDir, "/") ||
-			filepath.VolumeName(targetDir) != "" ||
+			filepath.VolumeName(targetDir) != "" || hasWindowsDrivePrefix(targetDir) ||
 			path.Path(targetDir).HasPrefix(path.Path(linkPath)) || path.Path(linkPath).HasPrefix(path.Path(targetDir)) {
 			return ErrDirTreeFallback
 		}
@@ -799,6 +807,27 @@ func collectSymlinkDirCollisions(n *DirNode, dirParts []string, out *[]symlinkDi
 		}
 	}
 	return nil
+}
+
+func hasWindowsDrivePrefix(p string) bool {
+	return len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
+}
+
+func hasNonLeadingDotDot(target string) bool {
+	seenNonDotDot := false
+	for seg := range strings.SplitSeq(target, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if seenNonDotDot {
+				return true
+			}
+			continue
+		}
+		seenNonDotDot = true
+	}
+	return false
 }
 
 func detachDir(n *DirNode, parts []string, ephemeral dirFlags) *DirNode {

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
-	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -56,12 +55,14 @@ func TestAppendDirectoryProtoMatchesMarshal(t *testing.T) {
 	dEmpty := digest.SHA256.FromBytes(nil)
 	dSmall := digest.SHA256.FromBytes([]byte("hello"))
 	dLarge := digest.Digest{Hash: dSmall.Hash, SizeBytes: 1 << 40}
+	dSizeOnly := digest.Digest{SizeBytes: 42}
 	dDir := digest.SHA256.FromBytes([]byte("dir-bytes"))
 
 	files := []dirFile{
 		{name: "a.txt", digest: dEmpty, isExecutable: false},
 		{name: "b.sh", digest: dSmall, isExecutable: true},
 		{name: "c.bin", digest: dLarge, isExecutable: false},
+		{name: "d.sizeonly", digest: dSizeOnly, isExecutable: false},
 		{name: "z.zero", digest: digest.Digest{}, isExecutable: false},
 	}
 	dirs := []dirDigestChild{
@@ -80,6 +81,7 @@ func TestAppendDirectoryProtoMatchesMarshal(t *testing.T) {
 			{Name: "a.txt", Digest: dEmpty.Proto(), IsExecutable: false},
 			{Name: "b.sh", Digest: dSmall.Proto(), IsExecutable: true},
 			{Name: "c.bin", Digest: dLarge.Proto(), IsExecutable: false},
+			{Name: "d.sizeonly", Digest: dSizeOnly.Proto(), IsExecutable: false},
 			{Name: "z.zero", Digest: nil, IsExecutable: false},
 		},
 		Directories: []*rpb.DirectoryNode{
@@ -97,6 +99,24 @@ func TestAppendDirectoryProtoMatchesMarshal(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("wire bytes differ:\ngot:  %x\nwant: %x", got, want)
+	}
+}
+
+func TestEphemeralEmptyNodesReuseSingletons(t *testing.T) {
+	empty, err := BuildEphemeralDirNode(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty != emptyDirNode {
+		t.Errorf("BuildEphemeralDirNode(nil) = %p; want emptyDirNode (%p)", empty, emptyDirNode)
+	}
+	wd, err := BuildEphemeralDirNode([]Entry{{Name: "out/work"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := wd.dirs[0].node.dirs[0].node
+	if leaf != emptyExplicitDirNode {
+		t.Errorf("empty ephemeral leaf = %p; want emptyExplicitDirNode (%p)", leaf, emptyExplicitDirNode)
 	}
 }
 
@@ -443,31 +463,44 @@ func TestDirNodeResolveSymlinkDirsFallbacks(t *testing.T) {
 			wantFallback: true,
 		},
 		{
-			// Drive-relative on Windows, plain relative dir name on POSIX.
 			name: "target_drive_relative",
 			entries: []Entry{
 				{Name: "a/link", Target: "C:x"},
 				{Name: "a/link/f.h", Data: testBlobData("f")},
 			},
-			wantFallback: runtime.GOOS == "windows",
+			wantFallback: true,
 		},
 		{
-			// Drive-relative link path on Windows, plain relative dir on POSIX.
 			name: "link_path_drive_relative",
 			entries: []Entry{
 				{Name: "C:a/link", Target: "../c"},
 				{Name: "C:a/link/f.h", Data: testBlobData("f")},
 			},
-			wantFallback: runtime.GOOS == "windows",
+			wantFallback: true,
 		},
 		{
-			// Cleaned target starts with drive letter on Windows.
 			name: "cleaned_target_drive_relative",
 			entries: []Entry{
 				{Name: "a/link", Target: "../C:other"},
 				{Name: "a/link/f.h", Data: testBlobData("f")},
 			},
-			wantFallback: runtime.GOOS == "windows",
+			wantFallback: true,
+		},
+		{
+			name: "target_has_nul_byte",
+			entries: []Entry{
+				{Name: "a/link", Target: "b\x00c"},
+				{Name: "a/link/f.h", Data: testBlobData("f")},
+			},
+			wantFallback: true,
+		},
+		{
+			name: "target_non_leading_dotdot",
+			entries: []Entry{
+				{Name: "a/link", Target: "sub/../other"},
+				{Name: "a/link/f.h", Data: testBlobData("f")},
+			},
+			wantFallback: true,
 		},
 		{
 			name: "explicit_dir_collision",

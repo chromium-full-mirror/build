@@ -213,8 +213,13 @@ func (g *globals) dirOutputIdx() map[path.Path]dirOutputKind {
 		dirNodes := g.nstate.DirOutputs()
 		idx := make(map[path.Path]dirOutputKind, len(dirNodes)*2)
 		for _, dn := range dirNodes {
-			p := strings.TrimSuffix(string(g.targetPathOf(dn.Path())), "/")
-			if p == "" || p == "." || !filepath.IsLocal(p) {
+			raw := string(g.targetPathOf(dn.Path()))
+			if raw == "." || raw == "./" {
+				idx["."] |= dirOutputExact
+				continue
+			}
+			p := strings.TrimSuffix(raw, "/")
+			if p == "" || !filepath.IsLocal(p) {
 				continue
 			}
 			idx[path.Path(p)] |= dirOutputExact
@@ -239,6 +244,9 @@ func (g *globals) overlapsDirOutput(p path.Path) bool {
 	idx := g.dirOutputIdx()
 	if len(idx) == 0 {
 		return false
+	}
+	if idx["."]&dirOutputExact != 0 {
+		return true
 	}
 	s := string(p)
 	for i := 0; ; {
