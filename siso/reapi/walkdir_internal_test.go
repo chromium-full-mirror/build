@@ -85,3 +85,97 @@ func TestWalkTreeLoop(t *testing.T) {
 		t.Fatal("WalkTree on cyclic directory = nil; want loop error")
 	}
 }
+
+func TestRawTreeResponseReuse(t *testing.T) {
+	dir1 := &rpb.Directory{Files: []*rpb.FileNode{{Name: "a"}}}
+	dir2 := &rpb.Directory{Files: []*rpb.FileNode{{Name: "b"}}}
+	page1 := marshal(t, &rpb.GetTreeResponse{
+		Directories:   []*rpb.Directory{dir1, dir2},
+		NextPageToken: "tok1",
+	})
+	page2 := marshal(t, &rpb.GetTreeResponse{
+		Directories: []*rpb.Directory{dir1},
+	})
+
+	var resp rawTreeResponse
+	if err := resp.parse(page1); err != nil {
+		t.Fatalf("parse(page1)=%v", err)
+	}
+	if len(resp.dirs) != 2 || resp.nextPageToken != "tok1" {
+		t.Fatalf("after page1: dirs=%d token=%q", len(resp.dirs), resp.nextPageToken)
+	}
+	prevCap := cap(resp.dirs)
+	resp.free()
+	if len(resp.dirs) != 0 || cap(resp.dirs) != prevCap || resp.nextPageToken != "" {
+		t.Fatalf("after free: len=%d cap=%d (want %d) token=%q", len(resp.dirs), cap(resp.dirs), prevCap, resp.nextPageToken)
+	}
+	if err := resp.parse(page2); err != nil {
+		t.Fatalf("parse(page2)=%v", err)
+	}
+	if len(resp.dirs) != 1 || resp.nextPageToken != "" {
+		t.Fatalf("after page2: dirs=%d token=%q; want 1 and empty", len(resp.dirs), resp.nextPageToken)
+	}
+	// Oversized dirs backing array is dropped on free.
+	resp.dirs = make([][]byte, 1, maxRetainedRawTreeDirs+1)
+	resp.free()
+	if resp.dirs != nil {
+		t.Errorf("after free of oversized dirs: cap=%d; want nil", cap(resp.dirs))
+	}
+}
+
+func TestWalkTreeStream_LoopAndDiamond(t *testing.T) {
+	ctx := t.Context()
+	c := &Client{}
+	c.walkdirCache.Init(-1, walkdirEntryBytes)
+
+	dA := digest.SHA256.FromBytes([]byte("A"))
+	dB := digest.SHA256.FromBytes([]byte("B"))
+	c.walkdirCache.LoadOrStore(dA, NewDir(&rpb.Directory{
+		Directories: []*rpb.DirectoryNode{{Name: "b", Digest: dB.Proto()}},
+	}))
+	c.walkdirCache.LoadOrStore(dB, NewDir(&rpb.Directory{
+		Directories: []*rpb.DirectoryNode{{Name: "a", Digest: dA.Proto()}},
+	}))
+	var stats walkDirStats
+	seeds := []walkSeed[string]{{digest: dA, item: walkWaitItem[string]{state: "root"}}}
+	if err := walkTreeStream(ctx, c, dA, seeds, &stats, nil, func(string, digest.Digest, *Dir, []string) error {
+		return nil
+	}); err == nil {
+		t.Fatal("walkTreeStream on cyclic directory = nil; want loop error")
+	}
+
+	// Diamond DAG with a child under dShared so handleOne pushes dShared onto
+	// ancStack under dLeft and must pop it before walking dRight.
+	dLeaf := digest.SHA256.FromBytes([]byte("leaf"))
+	dShared := digest.SHA256.FromBytes([]byte("shared"))
+	dLeft := digest.SHA256.FromBytes([]byte("left"))
+	dRight := digest.SHA256.FromBytes([]byte("right"))
+	dRoot := digest.SHA256.FromBytes([]byte("root"))
+	c.walkdirCache.LoadOrStore(dLeaf, NewDir(&rpb.Directory{}))
+	c.walkdirCache.LoadOrStore(dShared, NewDir(&rpb.Directory{
+		Directories: []*rpb.DirectoryNode{{Name: "leaf", Digest: dLeaf.Proto()}},
+	}))
+	c.walkdirCache.LoadOrStore(dLeft, NewDir(&rpb.Directory{
+		Directories: []*rpb.DirectoryNode{{Name: "s", Digest: dShared.Proto()}},
+	}))
+	c.walkdirCache.LoadOrStore(dRight, NewDir(&rpb.Directory{
+		Directories: []*rpb.DirectoryNode{{Name: "s", Digest: dShared.Proto()}},
+	}))
+	c.walkdirCache.LoadOrStore(dRoot, NewDir(&rpb.Directory{
+		Directories: []*rpb.DirectoryNode{
+			{Name: "l", Digest: dLeft.Proto()},
+			{Name: "r", Digest: dRight.Proto()},
+		},
+	}))
+	visits := 0
+	seeds = []walkSeed[string]{{digest: dRoot, item: walkWaitItem[string]{state: ""}}}
+	if err := walkTreeStream(ctx, c, dRoot, seeds, &stats, nil, func(string, digest.Digest, *Dir, []string) error {
+		visits++
+		return nil
+	}); err != nil {
+		t.Fatalf("walkTreeStream on diamond = %v; want nil", err)
+	}
+	if visits != 7 {
+		t.Errorf("visits = %d; want 7", visits)
+	}
+}

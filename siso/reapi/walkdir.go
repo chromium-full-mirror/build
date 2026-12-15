@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -90,15 +91,32 @@ type rawTreeResponse struct {
 	nextPageToken string
 }
 
-// free returns buf to grpc's pool.
+const maxRetainedRawTreeDirs = 4096
+
+var rawTreeRespPool = sync.Pool{
+	New: func() any {
+		return &rawTreeResponse{}
+	},
+}
+
+// free returns buf to grpc's pool and resets r for reuse, keeping the
+// dirs backing array up to maxRetainedRawTreeDirs.
 // It is safe to call on nil and more than once.
 func (r *rawTreeResponse) free() {
-	if r == nil || r.buf == nil {
+	if r == nil {
 		return
 	}
-	r.buf.Free()
-	r.buf = nil
-	r.dirs = nil
+	if r.buf != nil {
+		r.buf.Free()
+		r.buf = nil
+	}
+	clear(r.dirs)
+	if cap(r.dirs) > maxRetainedRawTreeDirs {
+		r.dirs = nil
+	} else {
+		r.dirs = r.dirs[:0]
+	}
+	r.nextPageToken = ""
 }
 
 // rawMessage receives a message's wire bytes through rawTreeCodec.
@@ -137,28 +155,32 @@ func (rawTreeCodec) Name() string {
 	return ""
 }
 
-// recvRawTree receives the next GetTreeResponse without decoding its
-// directories. The stream must use rawTreeCodec. The caller must free
-// the response.
-func recvRawTree(stream grpc.ClientStream) (*rawTreeResponse, error) {
+// recvRawTree receives the next GetTreeResponse into resp without decoding
+// its directories. The stream must use rawTreeCodec. The caller must free
+// resp when done.
+func recvRawTree(stream grpc.ClientStream, resp *rawTreeResponse) error {
+	resp.free()
 	var m rawMessage
 	if err := stream.RecvMsg(&m); err != nil {
-		return nil, err
+		return err
 	}
-	resp := &rawTreeResponse{buf: m.buf}
+	resp.buf = m.buf
 	if err := resp.parse(m.buf.ReadOnlyData()); err != nil {
 		resp.free()
 		// Internal, as grpc reports a message it cannot decode, so
 		// that WalkTree retries.
-		return nil, status.Error(codes.Internal, err.Error())
+		return status.Error(codes.Internal, err.Error())
 	}
-	return resp, nil
+	return nil
 }
 
 // parse sets r.dirs to the wire bytes of each directory in b, an
 // encoded GetTreeResponse, and r.nextPageToken to its next_page_token.
 // r.dirs alias b.
 func (r *rawTreeResponse) parse(b []byte) error {
+	clear(r.dirs)
+	r.dirs = r.dirs[:0]
+	r.nextPageToken = ""
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {

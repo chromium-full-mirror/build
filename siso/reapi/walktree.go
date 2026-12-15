@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 	"time"
 
 	log "github.com/golang/glog"
@@ -187,6 +188,14 @@ type visitError struct {
 
 func (e visitError) Error() string { return e.err.Error() }
 
+const maxPooledWalkKnown = 4096
+
+var walkKnownPool = sync.Pool{
+	New: func() any {
+		return make(map[digest.Digest]cachedDir)
+	},
+}
+
 // walkTreeStream fetches the uncached subtrees listed in seeds via GetTree
 // rooted at streamRoot (narrowed to the sole digest when only one distinct
 // digest is seeded) when WalkDirStream is set, or via BatchReadBlobs, visiting
@@ -215,12 +224,20 @@ func walkTreeStream[S any](
 	for _, seed := range seeds {
 		addWaiting(seed.digest, seed.item)
 	}
-	known := make(map[digest.Digest]cachedDir)
+	known := walkKnownPool.Get().(map[digest.Digest]cachedDir)
+	defer func() {
+		if len(known) <= maxPooledWalkKnown {
+			clear(known)
+			walkKnownPool.Put(known)
+		}
+	}()
 	var stackBuf [64]S
 	stateStack := stackBuf[:0]
+	var ancBuf [64]digest.Digest
+	ancStack := ancBuf[:0]
 
-	var handleOne func(dd digest.Digest, dir *Dir, state S, anc []digest.Digest) error
-	handleOne = func(dd digest.Digest, dir *Dir, state S, anc []digest.Digest) error {
+	var handleOne func(dd digest.Digest, dir *Dir, state S) error
+	handleOne = func(dd digest.Digest, dir *Dir, state S) error {
 		ndirs := dir.NumDirectories()
 		base := len(stateStack)
 		var childStates []S
@@ -246,13 +263,16 @@ func walkTreeStream[S any](
 		if ndirs == 0 {
 			return nil
 		}
-		childAnc := append(anc, dd)
+		ancBase := len(ancStack)
+		ancStack = append(ancStack, dd)
 		for i := range ndirs {
 			if shouldSkip != nil && shouldSkip(stateStack[base+i]) {
 				continue
 			}
 			_, sd := dir.Directory(i)
-			if slices.Contains(childAnc, sd) {
+			if slices.Contains(ancStack, sd) {
+				clear(ancStack[ancBase:])
+				ancStack = ancStack[:ancBase]
 				clear(stateStack[base:])
 				stateStack = stateStack[:base]
 				return fmt.Errorf("directory loop %s", sd)
@@ -276,7 +296,9 @@ func walkTreeStream[S any](
 			}
 			if childDir != nil {
 				dir.storeChildDir(i, childHandle)
-				if err := handleOne(sd, childDir, stateStack[base+i], childAnc); err != nil {
+				if err := handleOne(sd, childDir, stateStack[base+i]); err != nil {
+					clear(ancStack[ancBase:])
+					ancStack = ancStack[:ancBase]
 					clear(stateStack[base:])
 					stateStack = stateStack[:base]
 					return err
@@ -285,11 +307,13 @@ func walkTreeStream[S any](
 			}
 			addWaiting(sd, walkWaitItem[S]{
 				state:    stateStack[base+i],
-				anc:      slices.Clone(childAnc),
+				anc:      slices.Clone(ancStack),
 				parent:   dir,
 				childIdx: i,
 			})
 		}
+		clear(ancStack[ancBase:])
+		ancStack = ancStack[:ancBase]
 		clear(stateStack[base:])
 		stateStack = stateStack[:base]
 		return nil
@@ -311,14 +335,18 @@ func walkTreeStream[S any](
 		if first.parent != nil {
 			first.parent.storeChildDir(first.childIdx, cd.handle)
 		}
-		if err := handleOne(dd, cd.dir, first.state, first.anc); err != nil {
+		clear(ancStack)
+		ancStack = append(ancStack[:0], first.anc...)
+		if err := handleOne(dd, cd.dir, first.state); err != nil {
 			return err
 		}
 		for _, item := range extra {
 			if item.parent != nil {
 				item.parent.storeChildDir(item.childIdx, cd.handle)
 			}
-			if err := handleOne(dd, cd.dir, item.state, item.anc); err != nil {
+			clear(ancStack)
+			ancStack = append(ancStack[:0], item.anc...)
+			if err := handleOne(dd, cd.dir, item.state); err != nil {
 				return err
 			}
 		}
@@ -411,22 +439,21 @@ func walkTreeGetTree[S any](
 	if err != nil {
 		return err
 	}
-	var resp *rawTreeResponse
-	defer func() { resp.free() }()
+	resp := rawTreeRespPool.Get().(*rawTreeResponse)
+	defer func() {
+		resp.free()
+		rawTreeRespPool.Put(resp)
+	}()
 	for len(waitingOne) > 0 {
 		var started time.Time
 		if log.V(1) {
 			started = time.Now()
 		}
-		resp, err = recvRawTree(stream)
+		err = recvRawTree(stream, resp)
 		if log.V(1) {
 			stats.apiDur += time.Since(started)
 			stats.nrecvs++
-			var n int
-			if resp != nil {
-				n = len(resp.dirs)
-			}
-			clog.Infof(ctx, "recv %d %v", n, err)
+			clog.Infof(ctx, "recv %d %v", len(resp.dirs), err)
 		}
 		if errors.Is(err, io.EOF) {
 			break
