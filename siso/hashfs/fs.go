@@ -3016,7 +3016,9 @@ func (hfs *HashFS) Update(ctx context.Context, workspaceRoot string, entries []U
 
 	committed := make([]string, 0, len(entries))
 	for i, ent := range entries {
-		clog.Infof(ctx, "update %v", ent)
+		if log.V(1) {
+			clog.Infof(ctx, "update %v", ent)
+		}
 		fname := path.JoinRoot(workspaceRoot, ent.Name)
 		e, resolvedFname, restoreMtime, published, err := hfs.resolveUpdateEntry(ctx, workspaceRoot, fname, ent, fromLocal[i])
 		if e == nil {
