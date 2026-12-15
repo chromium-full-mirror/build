@@ -7,7 +7,7 @@ package build
 import (
 	"context"
 	"crypto/sha256"
-	"io"
+	"encoding/binary"
 	"maps"
 	"slices"
 
@@ -70,8 +70,6 @@ func edgeHashOutput(outputs []path.Path) path.Path {
 	return path.New(DirTargetPath(string(outputs[0])))
 }
 
-const unitSeparator = "\x1f"
-
 func calculateEnvHash(env []string, substitutions map[string]string, trimPrefixes []string, omits map[string]bool) []byte {
 	if len(env) == 0 {
 		return nil
@@ -82,33 +80,55 @@ func calculateEnvHash(env []string, substitutions map[string]string, trimPrefixe
 	if len(envMap) == 0 {
 		return nil
 	}
+
+	var nStack [4]byte
+	n := nStack[:]
+
 	h := sha256.New()
+
+	binary.LittleEndian.PutUint32(n, uint32(len(envMap)))
+	h.Write(n)
 	for _, k := range slices.Sorted(maps.Keys(envMap)) {
-		io.WriteString(h, k)
-		io.WriteString(h, "=")
-		io.WriteString(h, envMap[k])
-		io.WriteString(h, unitSeparator)
+		v := envMap[k]
+
+		binary.LittleEndian.PutUint32(n, uint32(len(k)))
+		h.Write(n)
+		h.Write([]byte(k))
+
+		binary.LittleEndian.PutUint32(n, uint32(len(v)))
+		h.Write(n)
+		h.Write([]byte(v))
 	}
 	return h.Sum(nil)
 }
 
 func calculateEdgeHash(inputs, outputs []path.Path, extra []string) []byte {
+	var nStack [4]byte
+	n := nStack[:]
+
 	h := sha256.New()
+	binary.LittleEndian.PutUint32(n, uint32(len(inputs)))
+	h.Write(n)
 	for _, fname := range inputs {
-		io.WriteString(h, string(fname))
-		io.WriteString(h, unitSeparator)
+		binary.LittleEndian.PutUint32(n, uint32(len(fname)))
+		h.Write(n)
+		h.Write([]byte(fname))
 	}
-	io.WriteString(h, unitSeparator)
+
+	binary.LittleEndian.PutUint32(n, uint32(len(outputs)))
+	h.Write(n)
 	for _, fname := range outputs {
-		io.WriteString(h, string(fname))
-		io.WriteString(h, unitSeparator)
+		binary.LittleEndian.PutUint32(n, uint32(len(fname)))
+		h.Write(n)
+		h.Write([]byte(fname))
 	}
-	if len(extra) > 0 {
-		io.WriteString(h, unitSeparator)
-		for _, name := range extra {
-			io.WriteString(h, name)
-			io.WriteString(h, unitSeparator)
-		}
+
+	binary.LittleEndian.PutUint32(n, uint32(len(extra)))
+	h.Write(n)
+	for _, name := range extra {
+		binary.LittleEndian.PutUint32(n, uint32(len(name)))
+		h.Write(n)
+		h.Write([]byte(name))
 	}
 	return h.Sum(nil)
 }

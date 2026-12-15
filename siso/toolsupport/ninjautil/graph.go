@@ -197,8 +197,6 @@ var cmdhashBuf = sync.Pool{
 	},
 }
 
-const unitSeparator = "\x1f"
-
 // CmdHash returns command hash of the edge.
 func (e *Edge) CmdHash(shellArgs []string) []byte {
 	buf := cmdhashBuf.Get().(*bytes.Buffer)
@@ -207,27 +205,31 @@ func (e *Edge) CmdHash(shellArgs []string) []byte {
 		cmdhashBuf.Put(buf)
 	}()
 
+	// We write the length of arrays (including strings) before
+	// their contents to ensure that ["a", "b"] and ["ab"] are
+	// distinct.
+	var nStack [4]byte
+	n := nStack[:]
+
 	h := sha256.New()
 	env := edgeEnv{edge: e, shellEscape: true}
-	cmdline, err := env.lookup(buf, "command")
-	if err == nil {
-		h.Write(cmdline)
-	}
-	buf.Reset()
-	rspfileContent, err := env.lookup(buf, "rspfile_content")
-	if err == nil && len(rspfileContent) > 0 {
-		h.Write([]byte(unitSeparator))
-		h.Write(rspfileContent)
-	}
+	cmdline, _ := env.lookup(buf, "command")
+	binary.LittleEndian.PutUint32(n, uint32(len(cmdline)))
+	h.Write(n)
+	h.Write(cmdline)
 
-	if len(shellArgs) > 0 {
-		h.Write([]byte(unitSeparator + "shell_args"))
-		var n [4]byte
-		for _, arg := range shellArgs {
-			binary.LittleEndian.PutUint32(n[:], uint32(len(arg)))
-			h.Write(n[:])
-			h.Write([]byte(arg))
-		}
+	buf.Reset()
+	rspfileContent, _ := env.lookup(buf, "rspfile_content")
+	binary.LittleEndian.PutUint32(n, uint32(len(rspfileContent)))
+	h.Write(n)
+	h.Write(rspfileContent)
+
+	binary.LittleEndian.PutUint32(n, uint32(len(shellArgs)))
+	h.Write(n)
+	for _, arg := range shellArgs {
+		binary.LittleEndian.PutUint32(n, uint32(len(arg)))
+		h.Write(n)
+		h.Write([]byte(arg))
 	}
 
 	return h.Sum(nil)
