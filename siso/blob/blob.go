@@ -200,3 +200,9 @@ type LocalFileSource interface {
 	Source
 	IsLocal()
 }
+
+// Persister is an optional interface a Source may implement to be notified
+// when its content has been confirmed persisted in remote CAS.
+type Persister interface {
+	Persist(context.Context)
+}

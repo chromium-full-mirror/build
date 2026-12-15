@@ -644,6 +644,9 @@ func (hfs *HashFS) postStoreEntry(ctx context.Context, origFname, resolvedFname 
 	for _, f := range hfs.notifies {
 		f(ctx, &FileInfo{fname: origFname, e: e})
 	}
+	if e.isMemOnly() {
+		return
+	}
 	hfs.journalEntry(ctx, string(resolvedFname), e)
 }
 
@@ -1154,6 +1157,44 @@ func (hfs *HashFS) ReadFile(ctx context.Context, root string, fname path.Path) (
 	return buf, err
 }
 
+type inMemorySource struct {
+	blob.Data
+	hfs    *HashFS
+	fname  path.Path
+	lready chan bool
+	buf    []byte
+}
+
+// ReadAll implements blob's allBytesReader optimization so DataToBytes avoids
+// Open/ReadFull overhead when batch-uploading in-memory blobs.
+func (s inMemorySource) ReadAll(context.Context) ([]byte, error) {
+	return slices.Clone(s.buf), nil
+}
+
+// Persist marks the live entry as persisted in remote CAS (no longer local-only
+// or memory-only) by swapping in an updated clone so published entry metadata
+// stays immutable, and journals the persisted entry.
+func (s inMemorySource) Persist(ctx context.Context) {
+	for {
+		cur, resolved, parentDir, ok := s.hfs.directory.lookup(ctx, s.fname)
+		if !ok || parentDir == nil || cur.lready != s.lready || !cur.local {
+			return
+		}
+		ne := cur.clone()
+		ne.local = false
+		ne.src = s.Data
+		ne.publishMetaState()
+		swapped, evicted := parentDir.trySwapChild(entryBaseName(resolved), cur, ne)
+		if evicted {
+			return
+		}
+		if swapped {
+			s.hfs.journalEntry(ctx, string(resolved), ne)
+			return
+		}
+	}
+}
+
 // WriteFile writes a contents in root/fname with mtime and cmdhash, edgehash.
 func (hfs *HashFS) WriteFile(ctx context.Context, root string, fname path.Path, b []byte, isExecutable bool, mtime time.Time, cmdhash, edgehash []byte) error {
 	return hfs.writeFile(ctx, root, fname, b, isExecutable, mtime, cmdhash, edgehash, false)
@@ -1185,6 +1226,7 @@ func (hfs *HashFS) writeFile(ctx context.Context, root string, fname path.Path, 
 	if isExecutable {
 		mode |= 0111
 	}
+	local := len(b) > 0
 	e := &entry{
 		lready:      lready,
 		size:        data.Digest().SizeBytes,
@@ -1197,7 +1239,17 @@ func (hfs *HashFS) writeFile(ctx context.Context, root string, fname path.Path, 
 		cmdhash:     cmdhash,
 		edgehash:    edgehash,
 		updatedTime: time.Now(),
+		local:       local,
 		isChanged:   true,
+	}
+	if local && len(cmdhash) > 0 {
+		e.src = inMemorySource{
+			Data:   data,
+			hfs:    hfs,
+			fname:  fullname,
+			lready: lready,
+			buf:    b,
+		}
 	}
 	e.publishMetaState()
 	err := hfs.commitEntry(ctx, fullname, e)
@@ -1277,6 +1329,11 @@ func (hfs *HashFS) Copy(ctx context.Context, root string, src, dst path.Path, mt
 	if ctx.Err() != nil {
 		return fmt.Errorf("copy %s: %w", srcfname, context.Cause(ctx))
 	}
+	local := len(e.buf) > 0 && e.local
+	srcData := e.src
+	if ims, ok := srcData.(inMemorySource); ok {
+		srcData = ims.Data
+	}
 	lready := make(chan bool, 1)
 	lready <- true
 	newEnt := &entry{
@@ -1288,11 +1345,25 @@ func (hfs *HashFS) Copy(ctx context.Context, root string, src, dst path.Path, mt
 		edgehash: edgehash,
 		target:   e.target,
 		// use the same data source as src if any.
-		src:         e.src,
+		src:         srcData,
 		d:           e.digest(),
 		buf:         e.buf,
 		updatedTime: time.Now(),
 		isChanged:   true,
+		local:       local,
+	}
+	if local && len(cmdhash) > 0 {
+		baseData, ok := srcData.(blob.Data)
+		if !ok {
+			baseData = blob.NewData(srcData, newEnt.d)
+		}
+		newEnt.src = inMemorySource{
+			Data:   baseData,
+			hfs:    hfs,
+			fname:  dstfname,
+			lready: lready,
+			buf:    e.buf,
+		}
 	}
 	newEnt.publishMetaState()
 	err = hfs.commitEntry(ctx, dstfname, newEnt)
@@ -3498,10 +3569,16 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 		}
 		eg.Go(func() (err error) {
 			defer func() { done(err) }()
+			wasMemOnly := len(e.buf) > 0 && e.local
 			var onFlushed func()
 			if e.getErr() == nil {
 				onFlushed = func() {
 					hfs.clearAbsentAncestorsPair(fname, resolved)
+					if wasMemOnly {
+						if cur, curResolved, _, ok := hfs.directory.lookup(ctx, resolved); ok && cur.lready == e.lready {
+							hfs.journalEntry(ctx, string(curResolved), cur)
+						}
+					}
 				}
 			}
 			err = e.flush(ctx, string(fname), hfs.OS, max(fetch.Timeout(e.digest()), hfs.opt.MinFlushTimeout), onFlushed)

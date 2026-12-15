@@ -5,6 +5,7 @@
 package blob
 
 import (
+	"context"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -66,5 +67,51 @@ func TestStore(t *testing.T) {
 	ignoreOrder := cmpopts.SortSlices(func(x, y digest.Digest) bool { return x.String() < y.String() })
 	if diff := cmp.Diff(listWant, listGot, ignoreOrder); diff != "" {
 		t.Errorf("ds.List(): diff -want +got:\n%s", diff)
+	}
+}
+
+type fakePersisterSource struct {
+	Data
+	calls int
+}
+
+func (f *fakePersisterSource) Persist(context.Context) {
+	f.calls++
+}
+
+func TestStore_PersistMultipleSameDigest(t *testing.T) {
+	ds := NewStore()
+	base := FromBytes(digest.SHA256, "shared", []byte("same content"))
+	dg := base.Digest()
+
+	p1 := &fakePersisterSource{Data: base}
+	p2 := &fakePersisterSource{Data: base}
+	ds.Set(NewData(p1, dg))
+	ds.Set(NewData(p2, dg))
+	// Overwrite with a non-persister source of the same digest; both
+	// previously registered persisters must still be notified.
+	ds.Set(base)
+
+	ds.Persist(t.Context(), dg)
+	if p1.calls != 1 {
+		t.Errorf("p1.calls = %d; want 1", p1.calls)
+	}
+	if p2.calls != 1 {
+		t.Errorf("p2.calls = %d; want 1", p2.calls)
+	}
+}
+
+func TestStore_PersistDeleteClearsPersisters(t *testing.T) {
+	ds := NewStore()
+	base := FromBytes(digest.SHA256, "del", []byte("deleted content"))
+	dg := base.Digest()
+
+	p := &fakePersisterSource{Data: base}
+	ds.Set(NewData(p, dg))
+	ds.Delete(dg)
+
+	ds.Persist(t.Context(), dg)
+	if p.calls != 0 {
+		t.Errorf("p.calls = %d after Delete; want 0", p.calls)
 	}
 }

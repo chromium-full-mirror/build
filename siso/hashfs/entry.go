@@ -382,6 +382,12 @@ func (e *entry) markReferenced() bool {
 	return e.unreferenced.Swap(false)
 }
 
+// isMemOnly reports whether the file's content exists in memory only
+// (not yet flushed to local disk and not yet confirmed persisted in CAS).
+func (e *entry) isMemOnly() bool {
+	return len(e.buf) > 0 && e.local && !e.isLocalReady()
+}
+
 func (e *entry) getMtime() time.Time {
 	e.mu.RLock()
 	defer e.mu.RUnlock()

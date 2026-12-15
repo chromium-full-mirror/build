@@ -549,13 +549,12 @@ func shouldKeep(ctx context.Context, origFname path.Path, ee, e *entry, opts sto
 	return e, false
 }
 
-func sameEntryIdentity(prev, cur *entry) bool {
+func sameEntryIdentityBase(prev, cur *entry) bool {
 	prevErr, curErr := prev.getErr(), cur.getErr()
 	return prev.lready != nil &&
 		prev.lready == cur.lready &&
 		prev.target == cur.target &&
 		prev.size == cur.size &&
-		prev.local == cur.local &&
 		(prev.src == nil) == (cur.src == nil) &&
 		bytes.Equal(prev.cmdhash, cur.cmdhash) &&
 		bytes.Equal(prev.edgehash, cur.edgehash) &&
@@ -563,11 +562,24 @@ func sameEntryIdentity(prev, cur *entry) bool {
 		((prevErr == nil && curErr == nil) || (errors.Is(prevErr, fs.ErrNotExist) && errors.Is(curErr, fs.ErrNotExist)))
 }
 
+func sameEntryIdentity(prev, cur *entry) bool {
+	return prev.local == cur.local && sameEntryIdentityBase(prev, cur)
+}
+
 func isExecUpgrade(prev, cur *entry) bool {
 	return prev.mode.IsRegular() &&
 		prev.mode&0111 == 0 &&
 		cur.mode == prev.mode|0111 &&
 		sameEntryIdentity(prev, cur)
+}
+
+func isPersistUpgrade(prev, cur *entry) bool {
+	return prev.mode.IsRegular() &&
+		(cur.mode == prev.mode || (prev.mode&0111 == 0 && cur.mode == prev.mode|0111)) &&
+		len(prev.buf) > 0 &&
+		prev.local &&
+		!cur.local &&
+		sameEntryIdentityBase(prev, cur)
 }
 
 func isUnchangedClone(prev, cur *entry) bool {
@@ -712,7 +724,7 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, o
 					// ee was concurrently removed while we were replacing it; retry.
 					continue
 				}
-				if isUnchangedClone(ee, cur) || (result.getDir() != nil && canRetryDirRace(cur, e)) || cur.diskProbe || isExecUpgrade(ee, cur) {
+				if isUnchangedClone(ee, cur) || (result.getDir() != nil && canRetryDirRace(cur, e)) || cur.diskProbe || isExecUpgrade(ee, cur) || isPersistUpgrade(ee, cur) {
 					continue
 				}
 				return nil, "", storeRaceError{

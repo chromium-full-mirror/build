@@ -101,12 +101,12 @@ func newUploadOp(c *Client, d digest.Digest) *uploadOp {
 }
 
 // done completes the uploadOp if not already completed, updating knownDigests
-// before closing ch so any waiting callers observe the updated knownDigests
-// state upon waking up.
+// and notifying any Persister sources on success before closing ch so any
+// waiting callers observe the updated state upon waking up.
 // Each uploadOp is owned by a single uploadNewBlobs call (completed when the
 // blob finishes or in defer for any remaining blobs), so done is never called
 // concurrently.
-func (u *uploadOp) done(err error) {
+func (u *uploadOp) done(ctx context.Context, ds *blob.Store, err error) {
 	select {
 	case <-u.ch:
 		return
@@ -115,6 +115,7 @@ func (u *uploadOp) done(err error) {
 	u.err = err
 	if err == nil {
 		u.c.knownDigests.CompareAndSwap(u.d, u, true)
+		ds.Persist(ctx, u.d)
 	} else {
 		u.c.knownDigests.CompareAndDelete(u.d, u)
 	}
@@ -656,6 +657,7 @@ func (c *Client) uploadAll(ctx context.Context, ds *blob.Store, detach bool) (nu
 			switch v := uop.(type) {
 			case bool:
 				// Case 1: This blob is already present in the CAS, we're done.
+				ds.Persist(ctx, d)
 				skippedBlobs++
 			case *uploadOp:
 				if !detach {
@@ -702,6 +704,7 @@ func (c *Client) uploadAll(ctx context.Context, ds *blob.Store, detach bool) (nu
 			if err := uop.wait(ctx); err != nil {
 				return numUploaded, fmt.Errorf("wait for digest=%s: %w", d, err)
 			}
+			ds.Persist(ctx, d)
 		}
 		durWaitPending = time.Since(t)
 	}
@@ -722,7 +725,7 @@ func (c *Client) uploadNewBlobs(ctx context.Context, ds *blob.Store, newBlobs ma
 	var durFindMissing, durUpload time.Duration
 	defer func() {
 		for _, uop := range newBlobs {
-			uop.done(cmp.Or(err, errUploadNotFinished))
+			uop.done(ctx, ds, cmp.Or(err, errUploadNotFinished))
 		}
 		clog.Infof(ctx, "upload new blobs: new=%d -> {uploaded=%d, missing=%d, found=%d}, timing: {find_missing=%s, upload=%s}: %v",
 			len(newBlobs), numUploaded, len(missingBlobs), len(foundBlobs),
@@ -755,7 +758,7 @@ func (c *Client) uploadNewBlobs(ctx context.Context, ds *blob.Store, newBlobs ma
 		delete(foundBlobs, d)
 	}
 	for _, uop := range foundBlobs {
-		uop.done(nil)
+		uop.done(ctx, ds, nil)
 	}
 	span.SetAttr("missing", len(missingBlobs))
 	span.SetAttr("founds", len(foundBlobs))
@@ -999,12 +1002,12 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 				Err:    err,
 			})
 			c.m.WriteDone(int(res.Digest.SizeBytes), err)
-			uploads[blob].done(err)
+			uploads[blob].done(ctx, ds, err)
 			continue
 		}
 		clog.Infof(ctx, "uploaded in batch: %s", data)
 		c.m.WriteDone(int(res.Digest.SizeBytes), nil)
-		uploads[blob].done(nil)
+		uploads[blob].done(ctx, ds, nil)
 	}
 	clog.Infof(ctx, "upload by batch %d->%d blobs (noresp:%d) (missing:%d)", len(batchReq.Requests), len(batchResp.Responses), len(checkBlobs), missingBlobs.Size())
 	if len(checkBlobs) == 0 {
@@ -1017,7 +1020,7 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 	if err != nil {
 		clog.Warningf(ctx, "recheck missing %s: %v", checks, err)
 		for _, d := range checks {
-			uploads[d].done(err)
+			uploads[d].done(ctx, ds, err)
 			missingBlobs.append(missingBlob{
 				Digest: d,
 				Err:    err,
@@ -1027,7 +1030,7 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 	}
 	for _, d := range missings {
 		clog.Warningf(ctx, "recheck missing %s: not uploaded", d)
-		uploads[d].done(errUploadNoResponse)
+		uploads[d].done(ctx, ds, errUploadNoResponse)
 		missingBlobs.append(missingBlob{
 			Digest: d,
 			Err:    errUploadNoResponse,
@@ -1039,7 +1042,7 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 	// exists in CAS.
 	for d := range checkBlobs {
 		clog.Warningf(ctx, "recheck missing %s: exists", d)
-		uploads[d].done(nil)
+		uploads[d].done(ctx, ds, nil)
 	}
 	return nil
 }
@@ -1298,7 +1301,7 @@ func (c *Client) streamOneBlob(ctx context.Context, d digest.Digest, uploads map
 		return nil
 	})
 	c.m.WriteDone(int(d.SizeBytes), err)
-	uploads[d].done(err)
+	uploads[d].done(ctx, ds, err)
 	if err != nil {
 		clog.Warningf(ctx, "Failed to stream %s in %s: %v", data, time.Since(started), err)
 		addMissing(missingBlob{Digest: d, Err: err})

@@ -1912,6 +1912,10 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 				}
 				continue
 			}
+			if e.isMemOnly() {
+				clog.Infof(ctx, "ignore %s: memOnly", name)
+				continue
+			}
 			if runtime.GOOS == "windows" {
 				name = strings.TrimPrefix(name, "/")
 				if len(name) == 2 && name[1] == ':' {

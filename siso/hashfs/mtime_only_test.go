@@ -419,6 +419,9 @@ func TestState_MtimeOnly_Journal(t *testing.T) {
 			if err := crashed.WriteFile(t.Context(), f.dir, "tool.py", out, false, time.Now(), cmdhash, nil); err != nil {
 				t.Fatal(err)
 			}
+			if err := crashed.Flush(t.Context(), f.dir, []path.Path{"tool.py"}); err != nil {
+				t.Fatal(err)
+			}
 
 			hfs := f.load(t, Option{})
 			got := StateMap(digest.SHA256, hfs.State(t.Context()))[f.src]

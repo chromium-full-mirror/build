@@ -5,12 +5,15 @@
 package blob
 
 import (
+	"context"
+
 	"go.chromium.org/build/hashigo/digest"
 )
 
 // Store works as an in-memory content addressable storage.
 type Store struct {
-	m map[digest.Digest]Data
+	m          map[digest.Digest]Data
+	persisters map[digest.Digest][]Persister
 }
 
 // NewStore creates Store.
@@ -22,7 +25,14 @@ func NewStore() *Store {
 
 // Set sets data to the store.
 func (s *Store) Set(d Data) {
-	s.m[d.Digest()] = d
+	dg := d.Digest()
+	s.m[dg] = d
+	if p, ok := d.source.(Persister); ok {
+		if s.persisters == nil {
+			s.persisters = make(map[digest.Digest][]Persister)
+		}
+		s.persisters[dg] = append(s.persisters[dg], p)
+	}
 }
 
 // Get gets data from store by the digest.
@@ -43,6 +53,18 @@ func (s *Store) GetSource(dg digest.Digest) (Source, bool) {
 // Delete deletes digest from the store.
 func (s *Store) Delete(dg digest.Digest) {
 	delete(s.m, dg)
+	delete(s.persisters, dg)
+}
+
+// Persist notifies all Persister sources registered for dg that the blob
+// has been confirmed persisted in remote CAS.
+func (s *Store) Persist(ctx context.Context, dg digest.Digest) {
+	if s == nil {
+		return
+	}
+	for _, p := range s.persisters[dg] {
+		p.Persist(ctx)
+	}
 }
 
 // Size returns the number of digests in the store.

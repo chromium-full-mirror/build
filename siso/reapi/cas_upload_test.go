@@ -487,3 +487,150 @@ func TestUploadAll_FindMissingDeadlineExceeded(t *testing.T) {
 		t.Errorf("FindMissingBlobs calls after second UploadAll=%d; want 1", got)
 	}
 }
+
+type recordingPersister struct {
+	blob.Data
+	calls atomic.Int32
+}
+
+func (p *recordingPersister) Persist(context.Context) {
+	p.calls.Add(1)
+}
+
+func TestUploadAll_PersistOnBatchAndStreamUpload(t *testing.T) {
+	ctx := t.Context()
+	cl := reapitest.New(ctx, t, &reapitest.Fake{})
+
+	small := &recordingPersister{Data: blob.FromBytes(digest.SHA256, "small", []byte("small blob"))}
+	large := &recordingPersister{Data: blob.FromBytes(digest.SHA256, "large", make([]byte, 4*1024*1024))}
+	ds := blob.NewStore()
+	ds.Set(blob.NewData(small, small.Digest()))
+	ds.Set(blob.NewData(large, large.Digest()))
+
+	n, err := cl.UploadAll(ctx, ds)
+	if err != nil || n != 2 {
+		t.Fatalf("UploadAll()=%d,%v; want 2,nil", n, err)
+	}
+	if got := small.calls.Load(); got != 1 {
+		t.Errorf("small Persist calls=%d; want 1", got)
+	}
+	if got := large.calls.Load(); got != 1 {
+		t.Errorf("large Persist calls=%d; want 1", got)
+	}
+}
+
+func TestUploadAll_PersistOnFindMissingBlobsHit(t *testing.T) {
+	ctx := t.Context()
+	fake := &reapitest.Fake{}
+	cl := reapitest.New(ctx, t, fake)
+
+	content := []byte("already in remote cas")
+	if _, err := fake.Put(ctx, content); err != nil {
+		t.Fatalf("fake.Put: %v", err)
+	}
+
+	p := &recordingPersister{Data: blob.FromBytes(digest.SHA256, "existing", content)}
+	ds := blob.NewStore()
+	ds.Set(blob.NewData(p, p.Digest()))
+
+	n, err := cl.UploadAll(ctx, ds)
+	if err != nil || n != 0 {
+		t.Fatalf("UploadAll()=%d,%v; want 0,nil", n, err)
+	}
+	if got := p.calls.Load(); got != 1 {
+		t.Errorf("Persist calls=%d; want 1", got)
+	}
+}
+
+func TestUploadAll_PersistOnSkippedBlob(t *testing.T) {
+	ctx := t.Context()
+	cl := reapitest.New(ctx, t, &reapitest.Fake{})
+
+	content := []byte("known digest blob")
+	ds1 := blob.NewStore()
+	ds1.Set(blob.FromBytes(digest.SHA256, "first", content))
+	if _, err := cl.UploadAll(ctx, ds1); err != nil {
+		t.Fatalf("first UploadAll: %v", err)
+	}
+
+	p := &recordingPersister{Data: blob.FromBytes(digest.SHA256, "second", content)}
+	ds2 := blob.NewStore()
+	ds2.Set(blob.NewData(p, p.Digest()))
+	n, err := cl.UploadAll(ctx, ds2)
+	if err != nil || n != 0 {
+		t.Fatalf("second UploadAll()=%d,%v; want 0,nil", n, err)
+	}
+	if got := p.calls.Load(); got != 1 {
+		t.Errorf("Persist calls=%d; want 1", got)
+	}
+}
+
+func TestUploadAll_PersistOnPendingBlob(t *testing.T) {
+	ctx := t.Context()
+	gate := reapitest.NewRPCGate(rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName)
+	t.Cleanup(gate.Release)
+	cl := reapitest.NewWithOption(ctx, t, &reapitest.Fake{}, reapi.Option{}, gate.DialOption())
+
+	content := []byte("shared pending blob")
+	p1 := &recordingPersister{Data: blob.FromBytes(digest.SHA256, "req1", content)}
+	ds1 := blob.NewStore()
+	ds1.Set(blob.NewData(p1, p1.Digest()))
+
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := cl.UploadAll(ctx, ds1)
+		errCh1 <- err
+	}()
+	gate.WaitEntered(ctx, t)
+
+	p2 := &recordingPersister{Data: blob.FromBytes(digest.SHA256, "req2", content)}
+	ds2 := blob.NewStore()
+	ds2.Set(blob.NewData(p2, p2.Digest()))
+	errCh2 := make(chan error, 1)
+	go func() {
+		_, err := cl.UploadAll(ctx, ds2)
+		errCh2 <- err
+	}()
+
+	gate.Release()
+	if err := <-errCh1; err != nil {
+		t.Fatalf("req1 UploadAll: %v", err)
+	}
+	if err := <-errCh2; err != nil {
+		t.Fatalf("req2 UploadAll: %v", err)
+	}
+	if got := p1.calls.Load(); got != 1 {
+		t.Errorf("p1 Persist calls=%d; want 1", got)
+	}
+	if got := p2.calls.Load(); got != 1 {
+		t.Errorf("p2 Persist calls=%d; want 1", got)
+	}
+}
+
+func TestUploadAll_PersistNotCalledOnFailure(t *testing.T) {
+	ctx := t.Context()
+	gate := reapitest.NewRPCGate(rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName)
+	t.Cleanup(gate.Release)
+	cl := reapitest.NewWithOption(ctx, t, &reapitest.Fake{}, reapi.Option{}, gate.DialOption())
+
+	p := &recordingPersister{Data: blob.FromBytes(digest.SHA256, "fail", []byte("canceled upload"))}
+	ds := blob.NewStore()
+	ds.Set(blob.NewData(p, p.Digest()))
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := cl.UploadAll(ctx, ds)
+		errCh <- err
+	}()
+	gate.WaitEntered(ctx, t)
+
+	closed := make(chan error, 1)
+	go func() { closed <- cl.Close() }()
+	if err := <-errCh; !errors.Is(err, reapi.ErrClientClosed) {
+		t.Fatalf("UploadAll=%v; want %v", err, reapi.ErrClientClosed)
+	}
+	<-closed
+	if got := p.calls.Load(); got != 0 {
+		t.Errorf("Persist calls=%d on failed upload; want 0", got)
+	}
+}

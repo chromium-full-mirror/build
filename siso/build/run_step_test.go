@@ -6,6 +6,8 @@ package build
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -188,5 +190,100 @@ func TestRunStep_HoldsCommand(t *testing.T) {
 	}
 	if def.holds != 1 || def.releases != 1 || def.held {
 		t.Errorf("holds=%d releases=%d held=%t; want 1, 1, false", def.holds, def.releases, def.held)
+	}
+}
+
+func TestRunStep_HandlerFlushCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	fakere := &reapitest.Fake{}
+	env := newRacingTestEnv(t, fakere)
+
+	b := env.newBuilder(t, nil)
+	b.plan = &plan{closed: true}
+	b.stats = newStats(1)
+
+	outRel := path.Path("out/siso/obj/base/libbase.a")
+	stampRel := path.Path("out/siso/obj/base/libbase.stamp")
+	stepDef := fakeStepDef{
+		actionName: "alink",
+		command:    "ar rcsT obj/base/libbase.a",
+		outputs:    []path.Path{outRel, stampRel},
+		handle: func(ctx context.Context, cmd *execute.Cmd) error {
+			if err := cmd.HashFS.WriteFile(ctx, cmd.WorkspaceRoot, outRel, []byte("!<thin>\nfoo.o\n"), false, time.Now(), cmd.CmdHash, cmd.EdgeHash); err != nil {
+				return err
+			}
+			if err := cmd.HashFS.WriteFile(ctx, cmd.WorkspaceRoot, stampRel, nil, false, time.Now(), cmd.CmdHash, cmd.EdgeHash); err != nil {
+				return err
+			}
+			cmd.SetActionResult(&rpb.ActionResult{ExitCode: 0}, false)
+			// Cancel context right after handler exits, before runStep flushes outputs.
+			cancel()
+			return nil
+		},
+	}
+
+	step := &Step{
+		state: &stepState{},
+		def:   stepDef,
+	}
+	err := b.runStep(ctx, step)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("runStep(ctx, step)=%v; want %v", err, context.Canceled)
+	}
+
+	checkCtx := t.Context()
+	for _, rel := range []path.Path{outRel, stampRel} {
+		if fi, err := env.hashFS.Stat(checkCtx, env.dir, rel); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Stat(%q) = %v, %v; want ErrNotExist", rel, fi, err)
+		}
+		full := filepath.ToSlash(filepath.Join(env.dir, string(rel)))
+		if ent, ok := hashfs.StateMap(digest.SHA256, env.hashFS.State(checkCtx))[full]; ok {
+			t.Errorf("State() contains canceled handler output %q = %v; want omitted", full, ent)
+		}
+	}
+}
+
+func TestHashFSWriteFilePersistedByReapiUploadAll(t *testing.T) {
+	ctx := t.Context()
+	fakere := &reapitest.Fake{}
+	env := newRacingTestEnv(t, fakere)
+
+	uploadedRel := path.Path("out/siso/obj/base/uploaded.a")
+	foundRel := path.Path("out/siso/obj/base/found.a")
+	foundContent := []byte("!<thin>\nalready_in_cas.o\n")
+	if _, err := fakere.Put(ctx, foundContent); err != nil {
+		t.Fatalf("fakere.Put: %v", err)
+	}
+
+	cmdhash := []byte("ar-cmdhash")
+	if err := env.hashFS.WriteFile(ctx, env.dir, uploadedRel, []byte("!<thin>\nnew_blob.o\n"), false, time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile(uploaded): %v", err)
+	}
+	if err := env.hashFS.WriteFile(ctx, env.dir, foundRel, foundContent, false, time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile(found): %v", err)
+	}
+
+	ents, err := env.hashFS.Entries(ctx, env.dir, []path.Path{uploadedRel, foundRel})
+	if err != nil {
+		t.Fatalf("Entries: %v", err)
+	}
+	ds := blob.NewStore()
+	for _, ent := range ents {
+		ds.Set(ent.Data)
+	}
+	n, err := env.reclient.UploadAll(ctx, ds)
+	if err != nil || n != 1 {
+		t.Fatalf("UploadAll()=%d,%v; want 1,nil", n, err)
+	}
+
+	m := hashfs.StateMap(digest.SHA256, env.hashFS.State(ctx))
+	for _, rel := range []path.Path{uploadedRel, foundRel} {
+		full := filepath.ToSlash(filepath.Join(env.dir, string(rel)))
+		ent := m[full]
+		if ent == nil || ent.Local {
+			t.Errorf("State()[%q] = %v; want non-nil with Local=false", full, ent)
+		}
 	}
 }

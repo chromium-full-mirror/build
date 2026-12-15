@@ -2011,3 +2011,134 @@ func TestResolveUpdateEntry_ConcurrentEvictionNoLivelock(t *testing.T) {
 		}
 	}
 }
+
+func TestInMemorySourcePersist_ImmutableEntryAndClone(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newInternalTestHashFS(t)
+	rel := path.Path("out/libbase.a")
+	full := makeFullpath(dir, rel)
+	content := []byte("!<thin>\nobj/base/foo.o\n")
+	cmdhash := []byte("ar-cmdhash")
+	t1 := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	t2 := t1.Add(3 * time.Second)
+
+	mustNoErrInternal(t, hfs.WriteFile(ctx, dir, rel, content, false, t1, cmdhash, nil))
+	orig, _, _, ok := hfs.directory.lookup(ctx, full)
+	if !ok || orig == nil {
+		t.Fatalf("lookup(%q) failed", full)
+	}
+	if !orig.local || !orig.isMemOnly() {
+		t.Fatalf("orig local=%t isMemOnly=%t; want true, true", orig.local, orig.isMemOnly())
+	}
+	ims, ok := orig.src.(inMemorySource)
+	if !ok {
+		t.Fatalf("orig.src = %T; want inMemorySource", orig.src)
+	}
+
+	// Re-write identical content with newer mtime so shouldKeep clones and swaps.
+	mustNoErrInternal(t, hfs.WriteFile(ctx, dir, rel, content, false, t2, cmdhash, nil))
+	cloned, _, _, ok := hfs.directory.lookup(ctx, full)
+	if !ok || cloned == nil || cloned == orig {
+		t.Fatalf("after unchanged WriteFile: cloned=%p orig=%p; want distinct entry", cloned, orig)
+	}
+	if cloned.lready != orig.lready || !cloned.local || !cloned.isMemOnly() {
+		t.Fatalf("cloned lreadySame=%t local=%t isMemOnly=%t; want true, true, true", cloned.lready == orig.lready, cloned.local, cloned.isMemOnly())
+	}
+
+	// Persist using the pre-clone inMemorySource must swap in a new entry
+	// without mutating orig or cloned in place.
+	ims.Persist(ctx)
+
+	cur, _, _, ok := hfs.directory.lookup(ctx, full)
+	if !ok || cur == nil || cur == orig || cur == cloned {
+		t.Fatalf("after Persist: cur=%p orig=%p cloned=%p; want distinct entry", cur, orig, cloned)
+	}
+	if !orig.local || !cloned.local {
+		t.Errorf("pre-persist entries mutated in place: orig.local=%t cloned.local=%t; want true, true", orig.local, cloned.local)
+	}
+	if cur.local || cur.isMemOnly() {
+		t.Errorf("cur local=%t isMemOnly=%t; want false, false", cur.local, cur.isMemOnly())
+	}
+	if _, stillWrapped := cur.src.(inMemorySource); stillWrapped {
+		t.Errorf("cur.src = %T; want unwrapped blob.Data", cur.src)
+	}
+	if !cur.getMtime().Equal(t2) {
+		t.Errorf("cur.mtime = %v; want %v", cur.getMtime(), t2)
+	}
+}
+
+func TestIsPersistUpgrade(t *testing.T) {
+	makeBase := func() *entry {
+		e := &entry{
+			mode:    0o644,
+			size:    4,
+			buf:     []byte("data"),
+			src:     blob.FromBytes(digest.SHA256, "a", []byte("data")),
+			cmdhash: []byte("cmd"),
+			local:   true,
+		}
+		e.initLocalReady(false)
+		return e
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(prev *entry) *entry
+		want   bool
+	}{
+		{
+			name: "persist_only",
+			mutate: func(prev *entry) *entry {
+				cur := prev.clone()
+				cur.local = false
+				return cur
+			},
+			want: true,
+		},
+		{
+			name: "exec_and_persist",
+			mutate: func(prev *entry) *entry {
+				cur := prev.clone()
+				cur.mode |= 0o111
+				cur.local = false
+				return cur
+			},
+			want: true,
+		},
+		{
+			name: "still_local",
+			mutate: func(prev *entry) *entry {
+				return prev.clone()
+			},
+			want: false,
+		},
+		{
+			name: "different_lready",
+			mutate: func(prev *entry) *entry {
+				cur := prev.clone()
+				cur.local = false
+				cur.initLocalReady(false)
+				return cur
+			},
+			want: false,
+		},
+		{
+			name: "different_cmdhash",
+			mutate: func(prev *entry) *entry {
+				cur := prev.clone()
+				cur.local = false
+				cur.cmdhash = []byte("other")
+				return cur
+			},
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := makeBase()
+			cur := tc.mutate(prev)
+			if got := isPersistUpgrade(prev, cur); got != tc.want {
+				t.Errorf("isPersistUpgrade(%s) = %t; want %t", tc.name, got, tc.want)
+			}
+		})
+	}
+}

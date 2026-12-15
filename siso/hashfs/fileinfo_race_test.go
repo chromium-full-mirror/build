@@ -21,6 +21,7 @@ import (
 
 	"go.chromium.org/build/hashigo/digest"
 
+	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
 )
@@ -516,4 +517,83 @@ func TestConcurrentIdenticalNonDirUpdatesNoStoreRace(t *testing.T) {
 		}
 		mustNoErr(t, eg.Wait())
 	})
+}
+
+func TestInMemorySourcePersistRace(t *testing.T) {
+	ctx := t.Context()
+	dir, hfs := newTestHashFS(t, hashfs.Option{
+		StateFile:     filepath.Join(t.TempDir(), ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	})
+	rel := path.New("gen/libbase.a")
+	copyRel := path.New("gen/libbase_copy.a")
+	full := path.Path(hashfs.MakeFullpath(dir, string(rel)))
+	content := []byte("!<thin>\nobj/base/foo.o\n")
+	cmdhash := []byte("ar-cmdhash")
+	baseTime := time.Now().Add(-time.Minute).Truncate(time.Second)
+
+	n := 200
+	if testing.Short() {
+		n = 40
+	}
+	for i := range n {
+		// Re-seed a fresh memOnly entry each iteration so Persist, shouldKeep,
+		// SetExecutables, Flush, Copy, and State race on the transition.
+		hfs.ForgetOutputs(ctx, dir, []path.Path{rel, copyRel})
+		mustNoErr(t, hfs.WriteFile(ctx, dir, rel, content, false, baseTime.Add(time.Duration(i)*time.Millisecond), cmdhash, nil))
+		ents, err := hfs.Entries(ctx, dir, []path.Path{rel})
+		mustNoErr(t, err)
+		if len(ents) != 1 {
+			t.Fatalf("iter %d: Entries() = %d; want 1", i, len(ents))
+		}
+		ds := blob.NewStore()
+		ds.Set(ents[0].Data)
+		dg := ents[0].Data.Digest()
+
+		var eg errgroup.Group
+		start := make(chan struct{})
+		eg.Go(func() error {
+			<-start
+			ds.Persist(ctx, dg)
+			return nil
+		})
+		eg.Go(func() error {
+			<-start
+			// Unchanged WriteFile triggers shouldKeep clone+swap and tests
+			// storeEntry CAS retry against concurrent Persist.
+			return hfs.WriteFile(ctx, dir, rel, content, false, baseTime.Add(time.Duration(i+1)*time.Millisecond), cmdhash, nil)
+		})
+		eg.Go(func() error {
+			<-start
+			hfs.SetExecutables(ctx, map[path.Path]bool{full: true})
+			return nil
+		})
+		eg.Go(func() error {
+			<-start
+			_ = hfs.State(ctx)
+			if fi, err := hfs.Stat(ctx, dir, rel); err == nil {
+				_ = fi.Mode()
+				_ = fi.ModTime()
+				_ = fi.IsChanged()
+				_ = fi.Sys()
+			}
+			return nil
+		})
+		eg.Go(func() error {
+			<-start
+			_ = hfs.Copy(ctx, dir, rel, copyRel, baseTime.Add(time.Duration(i)*time.Millisecond), cmdhash, nil)
+			return nil
+		})
+		if i%2 == 0 {
+			eg.Go(func() error {
+				<-start
+				return hfs.Flush(ctx, dir, []path.Path{rel})
+			})
+		}
+		close(start)
+		if err := eg.Wait(); err != nil {
+			t.Fatalf("iter %d: %v", i, err)
+		}
+	}
 }

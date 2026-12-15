@@ -2446,6 +2446,717 @@ func TestState_ReadDirSiblingsNotRecorded(t *testing.T) {
 	}
 }
 
+func evalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func openStateHashFS(t *testing.T, opts hashfs.Option) *hashfs.HashFS {
+	t.Helper()
+	ctx := t.Context()
+	hfs, err := hashfs.New(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hfs.Close(context.WithoutCancel(ctx)) })
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady=%v; want nil", err)
+	}
+	return hfs
+}
+
+func TestState_WriteFileUnflushedOmitted(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+	}
+	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
+	content := []byte("!<thin>\nobj/base/foo.o\n")
+	cmdhash := []byte("ar-cmdhash")
+
+	// WriteFile with non-empty content without Flush, then simulate crash
+	// (reopen before Close so journal reconciliation runs).
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "libbase.a", content, false, time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	if ent, ok := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[outName]; ok {
+		t.Errorf("State() contains unflushed WriteFile entry %v; want omitted", ent)
+	}
+
+	hfs2 := openStateHashFS(t, opts)
+	if ent, ok := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[outName]; ok {
+		t.Errorf("journal-recovered State() contains unflushed entry %v; want omitted", ent)
+	}
+}
+
+func TestState_WriteFileUnflushedOmittedOnSave(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+	}
+	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
+
+	hfs, err := hashfs.New(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady=%v; want nil", err)
+	}
+	if err := hfs.WriteFile(ctx, dir, "libbase.a", []byte("!<thin>\nobj/base/foo.o\n"), false, time.Now(), []byte("ar-cmdhash"), nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	if err := hfs.Close(ctx); err != nil {
+		t.Fatalf("Close=%v; want nil", err)
+	}
+	st, err := hashfs.Load(ctx, opts)
+	if err != nil {
+		t.Fatalf("Load=%v; want nil", err)
+	}
+	if ent, ok := hashfs.StateMap(digest.SHA256, st)[outName]; ok {
+		t.Errorf("saved State contains unflushed WriteFile entry %v; want omitted", ent)
+	}
+}
+
+func TestState_WriteFileFlushedLocalAndJournaled(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+	}
+	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
+	content := []byte("!<thin>\nobj/base/foo.o\n")
+	wantDigest := blob.FromBytes(digest.SHA256, outName, content).Digest()
+	cmdhash := []byte("ar-cmdhash")
+
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "libbase.a", content, false, time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	if err := hfs1.Flush(ctx, dir, []path.Path{"libbase.a"}); err != nil {
+		t.Fatalf("Flush=%v; want nil", err)
+	}
+
+	ent := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[outName]
+	if ent == nil {
+		t.Fatalf("State() missing flushed entry %q", outName)
+	}
+	if !ent.Local {
+		t.Errorf("State()[%q].Local = false; want true", outName)
+	}
+	if got := (digest.Digest{Hash: ent.GetDigest().GetHash(), SizeBytes: ent.GetDigest().GetSizeBytes()}); got != wantDigest {
+		t.Errorf("State()[%q].Digest = %v; want %v", outName, got, wantDigest)
+	}
+
+	// Crash before Close: journal must recover the flushed entry with Local=true.
+	hfs2 := openStateHashFS(t, opts)
+	if ent2 := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[outName]; ent2 == nil || !ent2.Local {
+		t.Errorf("journal-recovered State()[%q] = %v; want non-nil with Local=true", outName, ent2)
+	}
+}
+
+func TestState_WriteFileFlushedMissingLocalInvalidated(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	stateFile := filepath.Join(dir, ".siso_fs_state")
+	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
+
+	hfs1, err := hashfs.New(ctx, hashfs.Option{
+		StateFile:     stateFile,
+		CompressLevel: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hfs1.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady=%v; want nil", err)
+	}
+	if err := hfs1.WriteFile(ctx, dir, "libbase.a", []byte("!<thin>\nobj/base/foo.o\n"), false, time.Now(), []byte("ar-cmdhash"), nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	if err := hfs1.Flush(ctx, dir, []path.Path{"libbase.a"}); err != nil {
+		t.Fatalf("Flush=%v; want nil", err)
+	}
+	if err := hfs1.Close(ctx); err != nil {
+		t.Fatalf("Close=%v; want nil", err)
+	}
+
+	// If the local file is later deleted from disk, OutputLocal=false must
+	// still drop it rather than assuming it is in RBE-CAS.
+	if err := os.Remove(filepath.Join(dir, "libbase.a")); err != nil {
+		t.Fatal(err)
+	}
+	hfs2 := openStateHashFS(t, hashfs.Option{
+		StateFile:   stateFile,
+		OutputLocal: func(context.Context, string) bool { return false },
+	})
+	if ent, ok := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[outName]; ok {
+		t.Errorf("State() kept missing Local=true entry %v; want invalidated", ent)
+	}
+}
+
+func TestState_CopyOfFlushedWriteFileUnflushedOmitted(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+	}
+	dstName := filepath.ToSlash(filepath.Join(dir, "b"))
+	cmdhash := []byte("cmdhash")
+
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "a", []byte("payload"), false, time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	if err := hfs1.Flush(ctx, dir, []path.Path{"a"}); err != nil {
+		t.Fatalf("Flush(a)=%v; want nil", err)
+	}
+	if err := hfs1.Copy(ctx, dir, "a", "b", time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("Copy=%v; want nil", err)
+	}
+	if ent, ok := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[dstName]; ok {
+		t.Errorf("State() contains unflushed Copy dst %v; want omitted", ent)
+	}
+
+	// Crash before flushing b: journal must not contain b.
+	hfs2 := openStateHashFS(t, opts)
+	if ent, ok := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[dstName]; ok {
+		t.Errorf("journal-recovered State() contains unflushed Copy dst %v; want omitted", ent)
+	}
+}
+
+func TestState_CopyOfFlushedWriteFileFlushedLocal(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+	}
+	dstName := filepath.ToSlash(filepath.Join(dir, "b"))
+	cmdhash := []byte("cmdhash")
+
+	hfs := openStateHashFS(t, opts)
+	if err := hfs.WriteFile(ctx, dir, "a", []byte("payload"), false, time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	if err := hfs.Flush(ctx, dir, []path.Path{"a"}); err != nil {
+		t.Fatalf("Flush(a)=%v; want nil", err)
+	}
+	if err := hfs.Copy(ctx, dir, "a", "b", time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("Copy=%v; want nil", err)
+	}
+	if err := hfs.Flush(ctx, dir, []path.Path{"b"}); err != nil {
+		t.Fatalf("Flush(b)=%v; want nil", err)
+	}
+	if ent := hashfs.StateMap(digest.SHA256, hfs.State(ctx))[dstName]; ent == nil || !ent.Local {
+		t.Errorf("State()[%q] = %v; want non-nil with Local=true", dstName, ent)
+	}
+}
+
+func TestState_LocalAfterLocalInvalidated(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	}
+	fname := filepath.Join(dir, "libbase.a")
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.WriteFile(fname, []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(fname, past, past); err != nil {
+		t.Fatal(err)
+	}
+	newDigest := blob.FromBytes(digest.SHA256, fname, []byte("new-content")).Digest()
+	st := &pb.State{
+		Entries: []*pb.Entry{
+			{
+				Id: &pb.FileID{
+					ModTime: past.Add(5 * time.Second).UnixNano(),
+				},
+				Name: filepath.ToSlash(fname),
+				Digest: &pb.Digest{
+					Hash:      newDigest.Hash,
+					SizeBytes: newDigest.SizeBytes,
+				},
+				CmdHash:     []byte("cmdhash"),
+				UpdatedTime: past.Add(5 * time.Second).UnixNano(),
+				Local:       true,
+				Kind:        pb.Entry_KIND_FILE,
+			},
+		},
+	}
+	if err := hashfs.Save(ctx, st, opts); err != nil {
+		t.Fatalf("Save=%v; want nil", err)
+	}
+	hfs := openStateHashFS(t, opts)
+	if hfs.IsClean([]string{}) {
+		t.Errorf("IsClean=true; want false")
+	}
+	if ent, ok := hashfs.StateMap(digest.SHA256, hfs.State(ctx))[filepath.ToSlash(fname)]; ok {
+		t.Errorf("State() kept stale Local=true entry %v; want invalidated", ent)
+	}
+	if _, err := os.Stat(fname); err != nil {
+		t.Errorf("disk file was removed: %v; want preserved", err)
+	}
+}
+
+func TestState_WriteFileFlushThroughSymlinkDirJournal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink requires privilege on windows")
+	}
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	if err := os.MkdirAll(filepath.Join(dir, "realdir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("realdir", filepath.Join(dir, "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+	}
+	resolvedName := filepath.ToSlash(filepath.Join(dir, "realdir/out.a"))
+	linkName := filepath.ToSlash(filepath.Join(dir, "linkdir/out.a"))
+
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "linkdir/out.a", []byte("!<thin>\n"), false, time.Now(), []byte("ar-cmdhash"), nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	if err := hfs1.Flush(ctx, dir, []path.Path{"linkdir/out.a"}); err != nil {
+		t.Fatalf("Flush=%v; want nil", err)
+	}
+
+	// Crash before Close: journal must record the resolved path.
+	hfs2 := openStateHashFS(t, opts)
+	m := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))
+	if ent := m[resolvedName]; ent == nil || !ent.Local {
+		t.Errorf("State()[%q] = %v; want non-nil with Local=true", resolvedName, ent)
+	}
+	if ent, ok := m[linkName]; ok {
+		t.Errorf("State() contains unresolved symlink path %q = %v; want omitted", linkName, ent)
+	}
+}
+
+func persistHashFSEntries(t *testing.T, ctx context.Context, hfs *hashfs.HashFS, dir string, files ...path.Path) {
+	t.Helper()
+	ents, err := hfs.Entries(ctx, dir, files)
+	if err != nil {
+		t.Fatalf("Entries(%v)=%v; want nil", files, err)
+	}
+	if len(ents) != len(files) {
+		t.Fatalf("len(Entries(%v))=%d; want %d", files, len(ents), len(files))
+	}
+	ds := blob.NewStore()
+	for _, ent := range ents {
+		ds.Set(ent.Data)
+	}
+	for _, dg := range ds.List() {
+		ds.Persist(ctx, dg)
+	}
+}
+
+func TestState_WriteFilePersistedToCAS(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	}
+	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
+	content := []byte("!<thin>\nobj/base/foo.o\n")
+	wantDigest := blob.FromBytes(digest.SHA256, outName, content).Digest()
+
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "libbase.a", content, false, time.Now(), []byte("ar-cmdhash"), nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	if ent, ok := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[outName]; ok {
+		t.Fatalf("State() contains unpersisted WriteFile entry %v; want omitted", ent)
+	}
+
+	// Simulate RBE-CAS upload confirming the blob is persisted (without disk flush).
+	persistHashFSEntries(t, ctx, hfs1, dir, "libbase.a")
+
+	ent := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[outName]
+	if ent == nil || ent.Local {
+		t.Fatalf("State()[%q] = %v; want non-nil with Local=false", outName, ent)
+	}
+	if got := (digest.Digest{Hash: ent.GetDigest().GetHash(), SizeBytes: ent.GetDigest().GetSizeBytes()}); got != wantDigest {
+		t.Errorf("State()[%q].Digest = %v; want %v", outName, got, wantDigest)
+	}
+
+	// Crash before Close: journal must recover the entry with Local=false
+	// even though it does not exist on disk (output_local_strategy=minimum).
+	hfs2 := openStateHashFS(t, opts)
+	if ent2 := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[outName]; ent2 == nil || ent2.Local {
+		t.Errorf("journal-recovered State()[%q] = %v; want non-nil with Local=false", outName, ent2)
+	}
+}
+
+func TestState_CopyOfCASPersistedWriteFileImmediate(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	}
+	copyName := filepath.ToSlash(filepath.Join(dir, "libbase_copy.a"))
+	cmdhash := []byte("ar-cmdhash")
+
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "libbase.a", []byte("!<thin>\nobj/base/foo.o\n"), false, time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	persistHashFSEntries(t, ctx, hfs1, dir, "libbase.a")
+
+	// Copying a CAS-persisted WriteFile does not require a disk flush.
+	if err := hfs1.Copy(ctx, dir, "libbase.a", "libbase_copy.a", time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("Copy=%v; want nil", err)
+	}
+	if ent := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[copyName]; ent == nil || ent.Local {
+		t.Errorf("State()[%q] = %v; want non-nil with Local=false", copyName, ent)
+	}
+
+	hfs2 := openStateHashFS(t, opts)
+	if ent2 := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[copyName]; ent2 == nil || ent2.Local {
+		t.Errorf("journal-recovered State()[%q] = %v; want non-nil with Local=false", copyName, ent2)
+	}
+}
+
+func TestState_WriteFileCopyPersistIsolated(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	}
+	aName := filepath.ToSlash(filepath.Join(dir, "a"))
+	bName := filepath.ToSlash(filepath.Join(dir, "b"))
+	cmdhash := []byte("cmdhash")
+
+	hfs := openStateHashFS(t, opts)
+	if err := hfs.WriteFile(ctx, dir, "a", []byte("shared payload"), false, time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile(a)=%v; want nil", err)
+	}
+	if err := hfs.Copy(ctx, dir, "a", "b", time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("Copy(a,b)=%v; want nil", err)
+	}
+
+	// Persisting only b must persist b (not a).
+	persistHashFSEntries(t, ctx, hfs, dir, "b")
+	m := hashfs.StateMap(digest.SHA256, hfs.State(ctx))
+	if ent := m[bName]; ent == nil || ent.Local {
+		t.Errorf("State()[%q] = %v; want non-nil with Local=false", bName, ent)
+	}
+	if ent, ok := m[aName]; ok {
+		t.Errorf("State()[%q] = %v; want omitted before a is persisted", aName, ent)
+	}
+}
+
+func TestState_WriteFileSharedDigestPersistedTogether(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	}
+	aName := filepath.ToSlash(filepath.Join(dir, "a"))
+	cName := filepath.ToSlash(filepath.Join(dir, "c"))
+	cmdhash := []byte("cmdhash")
+
+	hfs := openStateHashFS(t, opts)
+	if err := hfs.WriteFile(ctx, dir, "a", []byte("shared payload"), false, time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile(a)=%v; want nil", err)
+	}
+	if err := hfs.Copy(ctx, dir, "a", "c", time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("Copy(a,c)=%v; want nil", err)
+	}
+
+	// Persisting a and c together in one blob.Store (same digest) must persist both.
+	persistHashFSEntries(t, ctx, hfs, dir, "a", "c")
+	m := hashfs.StateMap(digest.SHA256, hfs.State(ctx))
+	for _, name := range []string{aName, cName} {
+		if ent := m[name]; ent == nil || ent.Local {
+			t.Errorf("State()[%q] = %v; want non-nil with Local=false", name, ent)
+		}
+	}
+}
+
+func TestState_WriteFilePersistedThroughSymlinkDirJournal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink requires privilege on windows")
+	}
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	if err := os.MkdirAll(filepath.Join(dir, "realdir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("realdir", filepath.Join(dir, "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	}
+	resolvedName := filepath.ToSlash(filepath.Join(dir, "realdir/out.a"))
+	linkName := filepath.ToSlash(filepath.Join(dir, "linkdir/out.a"))
+
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "linkdir/out.a", []byte("!<thin>\n"), false, time.Now(), []byte("ar-cmdhash"), nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	persistHashFSEntries(t, ctx, hfs1, dir, "linkdir/out.a")
+
+	// Crash before Close: journal must record the resolved path with Local=false.
+	hfs2 := openStateHashFS(t, opts)
+	m := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))
+	if ent := m[resolvedName]; ent == nil || ent.Local {
+		t.Errorf("State()[%q] = %v; want non-nil with Local=false", resolvedName, ent)
+	}
+	if ent, ok := m[linkName]; ok {
+		t.Errorf("State() contains unresolved symlink path %q = %v; want omitted", linkName, ent)
+	}
+}
+
+func TestState_WriteFileNoCmdHashNotPersistedByCAS(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	}
+	rspName := filepath.ToSlash(filepath.Join(dir, "step.rsp"))
+
+	hfs := openStateHashFS(t, opts)
+	if err := hfs.WriteFile(ctx, dir, "step.rsp", []byte("-DFLAG"), false, time.Now(), nil, nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	persistHashFSEntries(t, ctx, hfs, dir, "step.rsp")
+	if ent, ok := hashfs.StateMap(digest.SHA256, hfs.State(ctx))[rspName]; ok {
+		t.Errorf("State() contains no-cmdhash RSP entry %v; want omitted", ent)
+	}
+}
+
+func TestState_WriteFilePersistedAfterFlushClearsLocal(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	}
+	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
+
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "libbase.a", []byte("!<thin>\nobj/base/foo.o\n"), false, time.Now(), []byte("ar-cmdhash"), nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	if err := hfs1.Flush(ctx, dir, []path.Path{"libbase.a"}); err != nil {
+		t.Fatalf("Flush=%v; want nil", err)
+	}
+	if ent := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[outName]; ent == nil || !ent.Local {
+		t.Fatalf("State()[%q] after Flush = %v; want non-nil with Local=true", outName, ent)
+	}
+	persistHashFSEntries(t, ctx, hfs1, dir, "libbase.a")
+	if ent := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[outName]; ent == nil || ent.Local {
+		t.Errorf("State()[%q] after CAS Persist = %v; want non-nil with Local=false", outName, ent)
+	}
+
+	// Crash recovery after removing the local disk file: journal must have
+	// updated Local=false so OutputLocal=false keeps the CAS-persisted entry.
+	if err := os.Remove(filepath.Join(dir, "libbase.a")); err != nil {
+		t.Fatal(err)
+	}
+	hfs2 := openStateHashFS(t, opts)
+	if ent := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[outName]; ent == nil || ent.Local {
+		t.Errorf("journal-recovered State()[%q] after Flush+Persist = %v; want non-nil with Local=false", outName, ent)
+	}
+}
+
+func TestState_WriteFilePersistedAfterShouldKeepClone(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	}
+	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
+	content := []byte("!<thin>\nobj/base/foo.o\n")
+	cmdhash := []byte("ar-cmdhash")
+	t1 := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	t2 := t1.Add(5 * time.Second)
+
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "libbase.a", content, false, t1, cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile(t1)=%v; want nil", err)
+	}
+
+	// Capture the pre-clone inMemorySource (as an in-flight UploadAll does).
+	ents, err := hfs1.Entries(ctx, dir, []path.Path{"libbase.a"})
+	if err != nil || len(ents) != 1 {
+		t.Fatalf("Entries()=%d,%v; want 1,nil", len(ents), err)
+	}
+	ds := blob.NewStore()
+	ds.Set(ents[0].Data)
+
+	// Re-write identical content with newer mtime so shouldKeep clones and swaps the entry.
+	if err := hfs1.WriteFile(ctx, dir, "libbase.a", content, false, t2, cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile(t2)=%v; want nil", err)
+	}
+	if ent, ok := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[outName]; ok {
+		t.Fatalf("State() contains unpersisted cloned entry %v; want omitted", ent)
+	}
+
+	// Completing the pre-clone Persist must clear Local on the cloned live entry
+	// while preserving t2, and journal it.
+	for _, dg := range ds.List() {
+		ds.Persist(ctx, dg)
+	}
+	ent := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[outName]
+	if ent == nil || ent.Local {
+		t.Fatalf("State()[%q] = %v; want non-nil with Local=false", outName, ent)
+	}
+	if got := ent.GetId().GetModTime(); got != t2.UnixNano() {
+		t.Errorf("State()[%q].ModTime = %d; want %d", outName, got, t2.UnixNano())
+	}
+
+	// Crash before Close: journal must recover the cloned entry with Local=false and t2.
+	hfs2 := openStateHashFS(t, opts)
+	ent2 := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[outName]
+	if ent2 == nil || ent2.Local {
+		t.Fatalf("journal-recovered State()[%q] = %v; want non-nil with Local=false", outName, ent2)
+	}
+	if got := ent2.GetId().GetModTime(); got != t2.UnixNano() {
+		t.Errorf("journal-recovered State()[%q].ModTime = %d; want %d", outName, got, t2.UnixNano())
+	}
+}
+
+func TestState_WriteFilePersistedAfterSetExecutablesClone(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	}
+	outName := filepath.ToSlash(filepath.Join(dir, "tool.sh"))
+
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "tool.sh", []byte("#!/bin/sh\necho hi\n"), false, time.Now(), []byte("gen-tool"), nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+
+	ents, err := hfs1.Entries(ctx, dir, []path.Path{"tool.sh"})
+	if err != nil || len(ents) != 1 {
+		t.Fatalf("Entries()=%d,%v; want 1,nil", len(ents), err)
+	}
+	ds := blob.NewStore()
+	ds.Set(ents[0].Data)
+
+	// SetExecutables clones and swaps the entry to add 0111.
+	hfs1.SetExecutables(ctx, map[path.Path]bool{path.Path(hashfs.MakeFullpath(dir, "tool.sh")): true})
+
+	for _, dg := range ds.List() {
+		ds.Persist(ctx, dg)
+	}
+	if ent := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[outName]; ent == nil || ent.Local || !ent.IsExecutable {
+		t.Fatalf("State()[%q] = %v; want non-nil with Local=false, IsExecutable=true", outName, ent)
+	}
+
+	hfs2 := openStateHashFS(t, opts)
+	if ent2 := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[outName]; ent2 == nil || ent2.Local || !ent2.IsExecutable {
+		t.Fatalf("journal-recovered State()[%q] = %v; want non-nil with Local=false, IsExecutable=true", outName, ent2)
+	}
+}
+
+func TestState_WriteFileStalePersistIgnoredAfterOverwrite(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+		OutputLocal:   func(context.Context, string) bool { return false },
+	}
+	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
+	cmdhash := []byte("ar-cmdhash")
+
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "libbase.a", []byte("old content"), false, time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile(old)=%v; want nil", err)
+	}
+	ents, err := hfs1.Entries(ctx, dir, []path.Path{"libbase.a"})
+	if err != nil || len(ents) != 1 {
+		t.Fatalf("Entries()=%d,%v; want 1,nil", len(ents), err)
+	}
+	staleDS := blob.NewStore()
+	staleDS.Set(ents[0].Data)
+
+	// Overwrite with different content (new entry, still unpersisted).
+	if err := hfs1.WriteFile(ctx, dir, "libbase.a", []byte("new content"), false, time.Now(), cmdhash, nil); err != nil {
+		t.Fatalf("WriteFile(new)=%v; want nil", err)
+	}
+	for _, dg := range staleDS.List() {
+		staleDS.Persist(ctx, dg)
+	}
+	if ent, ok := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[outName]; ok {
+		t.Errorf("State() contains overwritten entry %v after stale Persist; want omitted", ent)
+	}
+
+	hfs2 := openStateHashFS(t, opts)
+	if ent, ok := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[outName]; ok {
+		t.Errorf("journal-recovered State() contains overwritten entry %v after stale Persist; want omitted", ent)
+	}
+}
+
+func TestState_WriteFileFlushedAfterCloneJournaled(t *testing.T) {
+	ctx := t.Context()
+	dir := evalTempDir(t)
+	opts := hashfs.Option{
+		StateFile:     filepath.Join(dir, ".siso_fs_state"),
+		CompressLevel: 1,
+	}
+	outName := filepath.ToSlash(filepath.Join(dir, "tool.sh"))
+
+	hfs1 := openStateHashFS(t, opts)
+	if err := hfs1.WriteFile(ctx, dir, "tool.sh", []byte("#!/bin/sh\necho hi\n"), false, time.Now(), []byte("gen-tool"), nil); err != nil {
+		t.Fatalf("WriteFile=%v; want nil", err)
+	}
+	hfs1.SetExecutables(ctx, map[path.Path]bool{path.Path(hashfs.MakeFullpath(dir, "tool.sh")): true})
+	if err := hfs1.Flush(ctx, dir, []path.Path{"tool.sh"}); err != nil {
+		t.Fatalf("Flush=%v; want nil", err)
+	}
+	if ent := hashfs.StateMap(digest.SHA256, hfs1.State(ctx))[outName]; ent == nil || !ent.Local || !ent.IsExecutable {
+		t.Fatalf("State()[%q] = %v; want non-nil with Local=true, IsExecutable=true", outName, ent)
+	}
+
+	hfs2 := openStateHashFS(t, opts)
+	if ent2 := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[outName]; ent2 == nil || !ent2.Local || !ent2.IsExecutable {
+		t.Fatalf("journal-recovered State()[%q] = %v; want non-nil with Local=true, IsExecutable=true", outName, ent2)
+	}
+}
+
 // createLargeBenchmarkState builds a protobuf state that approximates real
 // Chromium build state data in terms of field population rates, path
 // structure, and entry variety. The goal is to produce compression ratios

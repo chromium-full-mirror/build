@@ -65,9 +65,9 @@ func (r *uploadRequest) wait(ctx context.Context) (int, error) {
 }
 
 // fail completes the request and all of its ops with err.
-func (r *uploadRequest) fail(err error) {
+func (r *uploadRequest) fail(ctx context.Context, err error) {
 	for _, uop := range r.ops {
-		uop.done(err)
+		uop.done(ctx, nil, err)
 	}
 	r.done <- uploadResp{err: err}
 }
@@ -130,7 +130,7 @@ func (u *uploader) submit(ctx context.Context, ds *blob.Store, newBlobs map[dige
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.closed {
-		req.fail(context.Cause(u.ctx))
+		req.fail(u.ctx, context.Cause(u.ctx))
 		return req
 	}
 	u.wg.Go(func() {
@@ -140,7 +140,7 @@ func (u *uploader) submit(ctx context.Context, ds *blob.Store, newBlobs map[dige
 		})
 		if err != nil {
 			// Closed while waiting for the semaphore.
-			req.fail(err)
+			req.fail(u.ctx, err)
 		}
 	})
 	return req

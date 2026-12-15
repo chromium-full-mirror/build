@@ -187,6 +187,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 	step.setPhase(stepHandler)
 	exited, err := b.handleStep(ctx, step)
 	if err != nil {
+		b.hashFS.ForgetOutputs(ctx, step.cmd.WorkspaceRoot, step.cmd.AllOutputs())
 		if !experiments.Enabled("keep-going-handle-error", "handle %s failed: %v", step, err) {
 			res := cmdOutput(ctx, cmdOutputResultFAILED, step.cmd, b.reapiclient.Instance(), step.def.Binding("command"), step.def.RuleName(), err)
 			step.cmd.SetOutputResult(b.logOutput(res, step.cmd.Console))
@@ -206,6 +207,11 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 			}
 			b.plan.completeStep(ctx, step)
 			return nil
+		}
+		b.hashFS.ForgetOutputs(ctx, step.cmd.WorkspaceRoot, step.cmd.AllOutputs())
+		if errors.Is(err, context.Canceled) {
+			clog.Warningf(ctx, "handle step canceled: %v", err)
+			return err
 		}
 		clog.Warningf(ctx, "handle step failure: %v", err)
 	}

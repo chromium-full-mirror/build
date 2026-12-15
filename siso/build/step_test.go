@@ -33,6 +33,7 @@ type fakeStepDef struct {
 	bindings             map[string]string
 	expandedInputs       func(context.Context) []path.Path
 	unreachableGenerated func(path.Path) bool
+	handle               func(context.Context, *execute.Cmd) error
 }
 
 func (f fakeStepDef) String() string { return fmt.Sprintf("%#v", f) }
@@ -100,7 +101,12 @@ func (f fakeStepDef) UnreachableGeneratedFunc(context.Context) func(path.Path) b
 	return func(path.Path) bool { return false }
 }
 
-func (fakeStepDef) Handle(context.Context, *execute.Cmd) error { return nil }
+func (f fakeStepDef) Handle(ctx context.Context, cmd *execute.Cmd) error {
+	if f.handle != nil {
+		return f.handle(ctx, cmd)
+	}
+	return nil
+}
 
 func (f fakeStepDef) Outputs(context.Context) []path.Path {
 	return f.outputs
