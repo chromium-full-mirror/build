@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -377,5 +378,61 @@ func TestFrontendEdgeCanceledMetrics(t *testing.T) {
 				t.Errorf("ef.GetCanceled()=false; want=true")
 			}
 		})
+	}
+}
+
+func TestFrontendMultiMessageReuse(t *testing.T) {
+	var buf bytes.Buffer
+	fe := soongutil.NewFrontend(t.Context(), &buf)
+
+	largeTags := strings.Repeat("a", 16*1024)
+	smallTags := "small"
+	oversizedTags := strings.Repeat("b", (1<<20)+4096)
+	tailTags := "after-reset"
+
+	fe.PlanHasTotalSteps(42)
+	for i, tags := range []string{largeTags, smallTags, oversizedTags, tailTags} {
+		step := build.NewStepForTest(i+1, fakeStepDef{tags: tags})
+		fe.BuildActionFinished(step)
+	}
+	fe.Close()
+
+	data := buf.Bytes()
+	var msgs []*pb.Status
+	for len(data) > 0 {
+		size, n := protowire.ConsumeVarint(data)
+		if n < 0 {
+			t.Fatalf("bad varint at message %d", len(msgs))
+		}
+		data = data[n:]
+		if uint64(len(data)) < size {
+			t.Fatalf("message %d truncated: want %d bytes, have %d", len(msgs), size, len(data))
+		}
+		msg := &pb.Status{}
+		if err := proto.Unmarshal(data[:size], msg); err != nil {
+			t.Fatalf("unmarshal message %d: %v", len(msgs), err)
+		}
+		msgs = append(msgs, msg)
+		data = data[size:]
+	}
+
+	if len(msgs) != 5 {
+		t.Fatalf("got %d messages, want 5", len(msgs))
+	}
+	if got := msgs[0].GetTotalEdges().GetTotalEdges(); got != 42 {
+		t.Errorf("msg[0].TotalEdges = %d, want 42", got)
+	}
+	wantTags := []string{largeTags, smallTags, oversizedTags, tailTags}
+	for i, want := range wantTags {
+		ef := msgs[i+1].GetEdgeFinished()
+		if ef == nil {
+			t.Fatalf("msg[%d] edge_finished not set", i+1)
+		}
+		if got := ef.GetId(); got != uint32(i+1) {
+			t.Errorf("msg[%d].Id = %d, want %d", i+1, got, i+1)
+		}
+		if got := ef.GetTags(); got != want {
+			t.Errorf("msg[%d].Tags len=%d, want len=%d", i+1, len(got), len(want))
+		}
 	}
 }

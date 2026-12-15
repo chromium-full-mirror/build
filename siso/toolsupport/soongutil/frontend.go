@@ -58,23 +58,30 @@ func NewFrontend(ctx context.Context, w io.Writer) *Frontend {
 
 func (f *Frontend) run(ctx context.Context) {
 	defer close(f.done)
+	const maxRetainedBuf = 1 << 20
+	mo := proto.MarshalOptions{UseCachedSize: true}
 	var buf []byte
 	for m := range f.ch {
 		// Send the proto as a length-delimited message.
 		// size as Varint without tag.
-		b, err := proto.Marshal(m)
+		n := proto.Size(m)
+		buf = protowire.AppendVarint(buf[:0], uint64(n))
+		var err error
+		buf, err = mo.MarshalAppend(buf, m)
 		if err != nil {
 			clog.Warningf(ctx, "failed to marshal: %v", err)
+			if cap(buf) > maxRetainedBuf {
+				buf = nil
+			}
 			continue
 		}
-		n := uint64(len(b))
-		buf = buf[:0]
-		buf = protowire.AppendVarint(buf, n)
-		buf = append(buf, b...)
 		_, err = f.w.Write(buf)
 		if err != nil {
 			clog.Warningf(ctx, "failed to send status: %v", err)
 			return
+		}
+		if cap(buf) > maxRetainedBuf {
+			buf = nil
 		}
 	}
 }
