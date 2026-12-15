@@ -46,11 +46,11 @@ func (b *Builder) execRemoteExecute(ctx context.Context, step *Step) error {
 	clog.Infof(ctx, "exec remote execute %s", step.cmd.Desc)
 	phase := stepRemoteRun
 	var reExecDur time.Duration
-	var maxRetries int
+	var backoff retry.ExponentialBackoff
 	if b.reapiclient != nil {
-		maxRetries = b.reapiclient.MaxRetries()
+		backoff.MaxRetries = b.reapiclient.MaxRetries()
 	}
-	return retry.DoWithMaxRetries(ctx, maxRetries, func() error {
+	return backoff.Do(ctx, func() error {
 		step.setPhase(phase.wait())
 		// When and how long the attempt took.
 		// Stays zero if sema is never entered (e.g. due to cancel)

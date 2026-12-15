@@ -143,11 +143,6 @@ func (b ExponentialBackoff) Do(ctx context.Context, f func() error) error {
 
 // Do calls function `f` and retries with exponential backoff for errors that are known to be retriable.
 func Do(ctx context.Context, f func() error) error {
-	return DoWithMaxRetries(ctx, 0, f)
-}
-
-// DoWithMaxRetries calls function `f` and retries with exponential backoff up to maxRetries.
-func DoWithMaxRetries(ctx context.Context, maxRetries int, f func() error) error {
-	backoff := ExponentialBackoff{MaxRetries: maxRetries}
+	var backoff ExponentialBackoff
 	return backoff.Do(ctx, f)
 }
