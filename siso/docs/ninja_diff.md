@@ -162,6 +162,16 @@ the Android fork of Ninja parses and ignores it.
       generator to emit normalized paths. See
       [crbug.com/578639457](https://crbug.com/578639457).
 
+Siso normalizes command-line target arguments before looking them up in the
+manifest. For example, a manifest output spelled `obj//foo.o` is stored with that
+spelling, but `siso ninja obj//foo.o` looks up `obj/foo.o` and reports an unknown
+target if that node does not exist.
+
+Manifest inputs and outputs must use the same normalized spelling for each path.
+For example, an input `gen/./a.h` is a different graph node from an output
+`gen/a.h`, so Siso treats `gen/./a.h` as a source file and the consumer does not
+depend on the rule that produces `gen/a.h`.
+
 ## zstd-compressed Ninja files
 
   * **Ninja:** Reads Ninja files as plain text.
