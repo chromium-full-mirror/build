@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.chromium.org/build/siso/build"
+	"go.chromium.org/build/siso/runtimex"
 	pb "go.chromium.org/build/siso/toolsupport/reclientutil/proto"
 )
 
@@ -50,7 +51,7 @@ func RBEBuildMetrics(buildID string, version string, dur time.Duration, stats bu
 		ToolVersion:   fmt.Sprintf("siso-%s", version),
 		InvocationIds: []string{buildID},
 		MachineInfo: &pb.MachineInfo{
-			NumCpu:   int64(runtime.GOMAXPROCS(0)),
+			NumCpu:   int64(runtimex.NumCPU()),
 			OsFamily: runtime.GOOS,
 			Arch:     runtime.GOARCH,
 		},

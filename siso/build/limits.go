@@ -17,6 +17,7 @@ import (
 	"go.chromium.org/build/siso/build/metadata/host"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi"
+	"go.chromium.org/build/siso/runtimex"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
 	"go.chromium.org/build/siso/ui"
 )
@@ -78,12 +79,12 @@ var (
 //	SISO_LIMITS=step=1024,local=8,remote=80
 func DefaultLimits(ctx context.Context) Limits {
 	limitOnce.Do(func() {
-		numCPU := runtime.GOMAXPROCS(0)
+		numCPU := runtimex.NumCPU()
 		stepLimit := limitForStep(numCPU)
 		defaultLimits = Limits{
 			Step:          stepLimit,
 			Preproc:       stepLimit,
-			ScanDeps:      scanDepsLimitFactor * numCPU,
+			ScanDeps:      scanDepsLimitFactor * runtime.GOMAXPROCS(0),
 			Local:         numCPU,
 			LocalMemBytes: limitForLocalMem(ctx),
 			FastLocal:     limitForFastLocal(numCPU),

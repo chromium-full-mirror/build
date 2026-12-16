@@ -8,9 +8,7 @@ package runtimex
 
 import (
 	"math/bits"
-	"os"
 	"runtime"
-	"strconv"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -29,13 +27,10 @@ var (
 	procGetProcessGroupAffinity = kernel32.NewProc("GetProcessGroupAffinity")
 )
 
-func init() {
-	if v, err := strconv.Atoi(os.Getenv("GOMAXPROCS")); err == nil && v > 0 {
-		return
-	}
-	if n := int(getCPUCount()); n > runtime.NumCPU() {
-		runtime.GOMAXPROCS(n)
-	}
+// availableCPUs returns the number of CPUs available to the process across all
+// processor groups, ignoring the GOMAXPROCS environment variable.
+func availableCPUs(bool) int {
+	return int(getCPUCount())
 }
 
 // getCPUCount mirrors runtime.getCPUCount from https://go.dev/cl/857241.

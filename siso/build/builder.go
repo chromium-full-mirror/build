@@ -53,6 +53,7 @@ import (
 	sisopath "go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/merkletree"
+	"go.chromium.org/build/siso/runtimex"
 	"go.chromium.org/build/siso/scandeps"
 	"go.chromium.org/build/siso/sync/semaphore"
 	"go.chromium.org/build/siso/toolsupport/gccutil"
@@ -405,7 +406,7 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		logger.Infof("disable built-in remote exec")
 	}
 	experiments.ShowOnce()
-	numCPU := runtime.GOMAXPROCS(0)
+	numCPU := runtimex.NumCPU()
 	if (opts.Limits == Limits{}) {
 		opts.Limits = DefaultLimits(ctx)
 	}
@@ -434,7 +435,7 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 	} else {
 		maxThreads = 10000
 	}
-	logger.Infof("numcpu=%d threads:%d - limits=%#v", numCPU, maxThreads, opts.Limits)
+	logger.Infof("numcpu=%d gomaxprocs=%d threads:%d - limits=%#v", numCPU, runtime.GOMAXPROCS(0), maxThreads, opts.Limits)
 	logger.Infof("correlated_invocations_id: %s", opts.JobID)
 	logger.Infof("tool_invocation_id: %s", opts.ID)
 

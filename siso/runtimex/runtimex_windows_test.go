@@ -127,7 +127,7 @@ func TestGOMAXPROCSAffinity(t *testing.T) {
 		// The child can only run on the CPUs in newmask. On a system with
 		// more than one processor group, setting the mask also confines it
 		// to a single group.
-		if want := bits.OnesCount64(uint64(newmask)); childOutput != strconv.Itoa(want) {
+		if want := min(bits.OnesCount64(uint64(newmask)), maxProcs); childOutput != strconv.Itoa(want) {
 			t.Fatalf("child GOMAXPROCS = %q, want %d (affinity mask 0x%x)", childOutput, want, newmask)
 		}
 	}()
@@ -259,6 +259,7 @@ func TestGOMAXPROCSProcessorGroups(t *testing.T) {
 			affinity = append(affinity, groupAffinity{Mask: mask, Group: g})
 			want += cpus
 		}
+		want = min(want, maxProcs)
 		if got := runInJob(t, affinity); got != strconv.Itoa(want) {
 			t.Errorf("child GOMAXPROCS = %q, want %d (affinity %+v)", got, want, affinity)
 		}
