@@ -7,9 +7,12 @@ package semaphore_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"go.chromium.org/build/siso/sync/semaphore"
 )
@@ -319,4 +322,172 @@ func TestPrioritized_MultiCapacityPrioritization(t *testing.T) {
 			t.Errorf("NumRequests() = %d; want %d", sema.NumRequests(), capacity+len(priorities))
 		}
 	})
+}
+
+func TestPrioritized_ReleaseCancelInterleaving(t *testing.T) {
+	const (
+		capacity = 4
+		workers  = 64
+		iters    = 200
+	)
+	sema := semaphore.NewPrioritized(t.Name(), capacity)
+	var active atomic.Int32
+	var acquired atomic.Int64
+	var canceled atomic.Int64
+	var wg sync.WaitGroup
+	var cancelWG sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			for i := range iters {
+				ctx := t.Context()
+				var cancel context.CancelFunc
+				if (w+i)%3 == 0 {
+					ctx, cancel = context.WithCancel(ctx)
+					if (w+i)%6 == 0 {
+						c := cancel
+						cancelWG.Go(func() {
+							runtime.Gosched()
+							c()
+						})
+					} else {
+						cancel()
+					}
+				}
+				_, done, err := sema.WaitAcquire(ctx, (w*31+i)%17)
+				if err == nil {
+					acquired.Add(1)
+					if cur := active.Add(1); cur > capacity {
+						t.Errorf("active slots = %d > capacity %d", cur, capacity)
+					}
+					runtime.Gosched()
+					active.Add(-1)
+					done(nil)
+				} else if errors.Is(err, context.Canceled) {
+					canceled.Add(1)
+				} else {
+					t.Errorf("unexpected WaitAcquire error: %v", err)
+				}
+				if cancel != nil {
+					cancel()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	cancelWG.Wait()
+
+	if got := sema.NumServs(); got != 0 {
+		t.Errorf("NumServs() = %d; want 0", got)
+	}
+	if got := sema.NumWaits(); got != 0 {
+		t.Errorf("NumWaits() = %d; want 0", got)
+	}
+	if got, want := sema.NumRequests(), int(acquired.Load()); got != want {
+		t.Errorf("NumRequests() = %d; want %d", got, want)
+	}
+	st := sema.Stat()
+	if wantN := int(acquired.Load() + canceled.Load()); st.N != wantN {
+		t.Errorf("Stat().N = %d; want %d", st.N, wantN)
+	}
+	if wantErr := int(canceled.Load()); st.NErr != wantErr {
+		t.Errorf("Stat().NErr = %d; want %d", st.NErr, wantErr)
+	}
+
+	// Verify all slots remain acquirable after interleaving.
+	dones := make([]func(error), 0, capacity)
+	for range capacity {
+		_, done, err := sema.WaitAcquire(t.Context(), 1)
+		if err != nil {
+			t.Fatalf("post-stress WaitAcquire failed: %v", err)
+		}
+		dones = append(dones, done)
+	}
+	if got := sema.NumServs(); got != capacity {
+		t.Errorf("post-stress NumServs() = %d; want %d", got, capacity)
+	}
+	for _, done := range dones {
+		done(nil)
+	}
+	if got := sema.NumServs(); got != 0 {
+		t.Errorf("final NumServs() = %d; want 0", got)
+	}
+}
+
+func TestPrioritized_Stat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var nilSema *semaphore.Prioritized
+		if got := nilSema.Stat(); got != (semaphore.Stat{}) {
+			t.Errorf("nil.Stat() = %+v; want zero", got)
+		}
+
+		ctx := t.Context()
+		s := semaphore.NewPrioritized("stat", 1)
+
+		// 1. Fast acquire + clean release.
+		_, done1, err := s.WaitAcquire(ctx, 1)
+		if err != nil {
+			t.Fatalf("first WaitAcquire failed: %v", err)
+		}
+		done1(nil)
+
+		st := s.Stat()
+		if st.Name != s.Name() {
+			t.Errorf("Stat().Name = %q; want %q", st.Name, s.Name())
+		}
+		if st.N != 1 || st.NErr != 0 || sumBuckets(st.WaitBuckets) != 1 || sumBuckets(st.ServBuckets) != 1 {
+			t.Errorf("after fast acquire: Stat() = %+v; want N=1 NErr=0 wait=1 serv=1", st)
+		}
+
+		// 2. Second fast acquire held while another waiter cancels.
+		_, done2, err := s.WaitAcquire(ctx, 1)
+		if err != nil {
+			t.Fatalf("second WaitAcquire failed: %v", err)
+		}
+		cancelCtx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_, _, err := s.WaitAcquire(cancelCtx, 5)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("canceled WaitAcquire err = %v; want context.Canceled", err)
+			}
+		})
+		synctest.Wait()
+		cancel()
+		wg.Wait()
+
+		st = s.Stat()
+		if st.N != 3 || st.NErr != 1 || sumBuckets(st.WaitBuckets) != 3 || sumBuckets(st.ServBuckets) != 1 {
+			t.Errorf("after cancel: Stat() = %+v; want N=3 NErr=1 wait=3 serv=1", st)
+		}
+
+		// 3. Slow queued acquire + error completions on both holders.
+		wg.Go(func() {
+			_, done3, err := s.WaitAcquire(ctx, 10)
+			if err != nil {
+				t.Errorf("slow WaitAcquire failed: %v", err)
+				return
+			}
+			done3(errors.New("err2"))
+		})
+		synctest.Wait()
+		time.Sleep(20 * time.Millisecond)
+		done2(errors.New("err1"))
+		wg.Wait()
+
+		st = s.Stat()
+		if st.N != 4 || st.NErr != 2 || sumBuckets(st.WaitBuckets) != 4 || sumBuckets(st.ServBuckets) != 3 {
+			t.Errorf("after slow acquire + errs: Stat() = %+v; want N=4 NErr=2 wait=4 serv=3", st)
+		}
+		if st.WaitBuckets[1] != 1 {
+			t.Errorf("WaitBuckets[1] = %d; want 1 for 20ms wait", st.WaitBuckets[1])
+		}
+	})
+}
+
+func sumBuckets(b [7]int) int {
+	var total int
+	for _, n := range b {
+		total += n
+	}
+	return total
 }

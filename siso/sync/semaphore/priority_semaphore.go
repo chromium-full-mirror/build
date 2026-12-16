@@ -120,8 +120,8 @@ func (s *Prioritized) WaitAcquire(ctx context.Context, weight int) (context.Cont
 		tid := s.freeTIDs[len(s.freeTIDs)-1]
 		s.freeTIDs = s.freeTIDs[:len(s.freeTIDs)-1]
 		s.used++
-		s.waitStat.update(time.Since(now), false)
 		s.mu.Unlock()
+		s.waitStat.update(time.Since(now), false)
 		s.reqs.Add(1)
 		ctx, servSpan := trace.NewSpan(ctx, s.servSpanName)
 		servSpan.SetTid(tid)
@@ -130,9 +130,11 @@ func (s *Prioritized) WaitAcquire(ctx context.Context, weight int) (context.Cont
 	}
 
 	// Otherwise, wait in the priority queue.
+	// Buffer ready by 1 so privateRelease never blocks waiting for this
+	// goroutine to reach select.
 	req := &request{
 		weight: weight,
-		ready:  make(chan int),
+		ready:  make(chan int, 1),
 	}
 	heap.Push(&s.pq, req)
 	s.mu.Unlock()
@@ -170,8 +172,8 @@ func (s *Prioritized) WaitAcquire(ctx context.Context, weight int) (context.Cont
 		if req.index != -1 {
 			heap.Remove(&s.pq, req.index)
 		}
-		s.waitStat.update(time.Since(now), true)
 		s.mu.Unlock()
+		s.waitStat.update(time.Since(now), true)
 		return ctx, func(error) {}, oerr
 	}
 }
@@ -193,12 +195,11 @@ func (s *Prioritized) onServeCompleteFunc(servSpan *trace.Span, tid int, t time.
 // privateRelease releases a semaphore slot.
 func (s *Prioritized) privateRelease(tid int) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	for s.pq.Len() > 0 {
 		req := heap.Pop(&s.pq).(*request)
 		if req.state.CompareAndSwap(stateWaiting, stateAcquired) {
-			// Successfully acquired, signal the waiter.
+			s.mu.Unlock()
+			// Successfully acquired, signal the waiter after releasing s.mu.
 			req.ready <- tid
 			return
 		}
@@ -207,6 +208,7 @@ func (s *Prioritized) privateRelease(tid int) {
 	// No other requests were waiting. Decrement `used` counter.
 	s.freeTIDs = append(s.freeTIDs, tid)
 	s.used--
+	s.mu.Unlock()
 }
 
 // Name returns name of the semaphore.
