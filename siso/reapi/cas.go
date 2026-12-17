@@ -261,7 +261,15 @@ func (c *Client) openByteStreamDecoder(ctx context.Context, d digest.Digest) (io
 		if err != nil {
 			return nil, err
 		}
-		return c.newDecoderForCompressor(ctx, r, d, comp)
+		rd, err := c.newDecoderForCompressor(ctx, r, d, comp)
+		if err != nil {
+			_ = r.Close()
+			return nil, err
+		}
+		if rd != r {
+			return &multiReadCloser{r: rd, first: rd, second: r}, nil
+		}
+		return rd, nil
 	}
 
 	// Open stream #1 on its own cancelable context with a wait tracker so
@@ -274,6 +282,10 @@ func (c *Client) openByteStreamDecoder(ctx context.Context, d digest.Digest) (io
 		cancelStream()
 		return nil, err
 	}
+	closeStream := func() {
+		_ = r.Close()
+		cancelStream()
+	}
 	// Stream #2 (reopen) runs only after a decoder slot is already held,
 	// so it never waits on the semaphore and needs no wait tracker.
 	reopen := func(parent context.Context) (io.Reader, context.CancelFunc, error) {
@@ -283,9 +295,12 @@ func (c *Client) openByteStreamDecoder(ctx context.Context, d digest.Digest) (io
 			cancel2()
 			return nil, nil, err
 		}
-		return r2, cancel2, nil
+		return r2, func() {
+			_ = r2.Close()
+			cancel2()
+		}, nil
 	}
-	return c.newZstdDecoder(ctx, r, d, cancelStream, wt, reopen)
+	return c.newZstdDecoder(ctx, r, d, closeStream, wt, reopen)
 }
 
 func (c *Client) newDecoder(ctx context.Context, r io.Reader, d digest.Digest) (io.ReadCloser, error) {
@@ -296,6 +311,9 @@ func (c *Client) newDecoder(ctx context.Context, r io.Reader, d digest.Digest) (
 func (c *Client) newDecoderForCompressor(ctx context.Context, r io.Reader, d digest.Digest, compressor rpb.Compressor_Value) (io.ReadCloser, error) {
 	switch compressor {
 	case rpb.Compressor_IDENTITY:
+		if rc, ok := r.(io.ReadCloser); ok {
+			return rc, nil
+		}
 		return io.NopCloser(r), nil
 	case rpb.Compressor_ZSTD:
 		return c.newZstdDecoder(ctx, r, d, nil, nil, nil)
@@ -731,27 +749,26 @@ func (c *Client) bytestreamioOpen(ctx context.Context, d digest.Digest, fname st
 			clog.Warningf(ctx, "failed to write digest %s to local cache: %v", d, err)
 		} else if w != nil {
 			tr := io.TeeReader(rd, w)
-			return &teeCloser{r: tr, rc: rd, wc: w}, nil
+			return &multiReadCloser{r: tr, first: rd, second: w}, nil
 		}
 	}
 	return rd, nil
 }
 
-type teeCloser struct {
-	r  io.Reader
-	rc io.Closer
-	wc io.Closer
+type multiReadCloser struct {
+	r      io.Reader
+	first  io.Closer
+	second io.Closer
 }
 
-func (r *teeCloser) Read(p []byte) (n int, err error) {
+func (r *multiReadCloser) Read(p []byte) (n int, err error) {
 	return r.r.Read(p)
 }
 
-func (r *teeCloser) Close() error {
-	err := r.rc.Close()
-	werr := r.wc.Close()
-	if err == nil {
-		err = werr
+func (r *multiReadCloser) Close() error {
+	err := r.first.Close()
+	if err2 := r.second.Close(); err == nil {
+		err = err2
 	}
 	return err
 }

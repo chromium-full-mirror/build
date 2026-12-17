@@ -7,6 +7,7 @@ package bytestreamio
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,11 @@ import (
 
 	pb "google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/encoding"
+	grpcproto "google.golang.org/grpc/encoding/proto"
+	"google.golang.org/grpc/mem"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/siso/o11y/clog"
 )
@@ -38,7 +44,7 @@ func Exists(ctx context.Context, c pb.ByteStreamClient, resourceName string) err
 func Open(ctx context.Context, c pb.ByteStreamClient, resourceName string) (*Reader, error) {
 	rd, err := c.Read(ctx, &pb.ReadRequest{
 		ResourceName: resourceName,
-	}, grpc.StaticMethod())
+	}, grpc.StaticMethod(), grpc.ForceCodecV2(readCodec{}))
 	if err != nil {
 		return nil, err
 	}
@@ -47,10 +53,10 @@ func Open(ctx context.Context, c pb.ByteStreamClient, resourceName string) (*Rea
 	}, nil
 }
 
-// Reader is a reader on bytestream and implements io.Reader.
+// Reader is a reader on bytestream and implements io.ReadCloser.
 type Reader struct {
-	rd  pb.ByteStream_ReadClient
-	buf []byte
+	rd   pb.ByteStream_ReadClient
+	resp readResponse
 	// size of data already read from the bytestream.
 	size int64
 }
@@ -61,22 +67,78 @@ func (r *Reader) Read(buf []byte) (int, error) {
 	if r.rd == nil {
 		return 0, errors.New("failed to read: bad Reader")
 	}
-	if len(r.buf) > 0 {
-		n := copy(buf, r.buf)
-		r.buf = r.buf[n:]
-		r.size += int64(n)
-		return n, nil
+	if r.resp.data.Remaining() == 0 {
+		if err := r.rd.RecvMsg(&r.resp); err != nil {
+			return 0, err
+		}
 	}
-	resp, err := r.rd.Recv()
-	if err != nil {
-		return 0, err
-	}
-	// resp.Data may be empty.
-	r.buf = resp.Data
-	n := copy(buf, r.buf)
-	r.buf = r.buf[n:]
+	// The data of a response may be empty, and then Read reads nothing.
+	n, _ := r.resp.data.Read(buf)
 	r.size += int64(n)
 	return n, nil
+}
+
+// Close releases any unread gRPC receive buffers held by the reader.
+func (r *Reader) Close() error {
+	return r.resp.data.Close()
+}
+
+// readResponse is a ReadResponse whose data stays in the buffers that
+// gRPC received it in, until Read copies it out.
+type readResponse struct {
+	data mem.Reader
+}
+
+// dataKey is the key that a ReadResponse's data field starts with.
+var dataKey = protowire.EncodeTag(
+	(&pb.ReadResponse{}).ProtoReflect().Descriptor().Fields().ByName("data").Number(),
+	protowire.BytesType)
+
+// unmarshal takes a reference to the data in msg, a ReadResponse in
+// wire format.
+func (r *readResponse) unmarshal(msg mem.BufferSlice) error {
+	r.data.Reset(msg)
+	if r.data.Remaining() == 0 {
+		return nil
+	}
+	key, err := binary.ReadUvarint(&r.data)
+	if err == nil && key == dataKey {
+		var n uint64
+		n, err = binary.ReadUvarint(&r.data)
+		if err == nil && n == uint64(r.data.Remaining()) {
+			return nil
+		}
+	}
+	// Not just a data field: unmarshal it as proto does.
+	var resp pb.ReadResponse
+	if err := proto.Unmarshal(msg.Materialize(), &resp); err != nil {
+		r.data.Close()
+		return err
+	}
+	r.data.Reset(mem.BufferSlice{mem.SliceBuffer(resp.Data)})
+	return nil
+}
+
+// readCodec marshals requests as the proto codec does, and unmarshals
+// a readResponse without copying its data.
+type readCodec struct{}
+
+func (readCodec) Marshal(v any) (mem.BufferSlice, error) {
+	return encoding.GetCodecV2(grpcproto.Name).Marshal(v)
+}
+
+func (readCodec) Unmarshal(msg mem.BufferSlice, v any) error {
+	r, ok := v.(*readResponse)
+	if !ok {
+		return fmt.Errorf("bytestreamio: can't unmarshal into %T", v)
+	}
+	return r.unmarshal(msg)
+}
+
+// Name returns no name so requests keep the content type
+// "application/grpc"; RBE rejects "application/grpc+proto".
+func (readCodec) Name() string {
+	return ""
 }
 
 // Size reports read size by Read.

@@ -11,13 +11,25 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"path"
+	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	pb "google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/experimental"
+	"google.golang.org/grpc/mem"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 type stubByteStreamReadClient struct {
@@ -58,6 +70,19 @@ type stubReadClient struct {
 	pb.ByteStream_ReadClient
 	c      *stubByteStreamReadClient
 	offset int
+}
+
+// RecvMsg hands the next response to m in wire format, as gRPC does.
+func (r *stubReadClient) RecvMsg(m any) error {
+	resp, err := r.Recv()
+	if err != nil {
+		return err
+	}
+	b, err := proto.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	return readCodec{}.Unmarshal(mem.BufferSlice{mem.SliceBuffer(b)}, m)
 }
 
 func (r *stubReadClient) Recv() (*pb.ReadResponse, error) {
@@ -429,5 +454,212 @@ func TestWriterAlreadyExistsCompressedOffset(t *testing.T) {
 	var serr BadCommittedSizeError
 	if err := w.Close(); !errors.As(err, &serr) {
 		t.Errorf("Close()=%v; want BadCommittedSizeError", err)
+	}
+}
+
+// countingPool counts returned buffers and poisons them to catch reads after Free.
+type countingPool struct {
+	puts atomic.Int32
+}
+
+func (p *countingPool) Get(n int) *[]byte {
+	b := make([]byte, n)
+	return &b
+}
+
+func (p *countingPool) Put(b *[]byte) {
+	for i := range *b {
+		(*b)[i] = 0xff
+	}
+	p.puts.Add(1)
+}
+
+// splitMsg returns msg in buffers of size bytes from pool, as gRPC
+// receives a message in frames, and how many of them go back to pool
+// when freed: mem doesn't pool buffers of at most 1 KiB.
+func splitMsg(msg []byte, size int, pool mem.BufferPool) (mem.BufferSlice, int) {
+	var bufs mem.BufferSlice
+	pooled := 0
+	for len(msg) > 0 {
+		n := min(size, len(msg))
+		b := pool.Get(n)
+		copy(*b, msg[:n])
+		bufs = append(bufs, mem.NewBuffer(b, pool))
+		if !mem.IsBelowBufferPoolingThreshold(n) {
+			pooled++
+		}
+		msg = msg[n:]
+	}
+	return bufs, pooled
+}
+
+func TestReadResponseUnmarshal(t *testing.T) {
+	t.Parallel()
+	payload := make([]byte, 300_000)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	marshal := func(data []byte) []byte {
+		b, err := proto.Marshal(&pb.ReadResponse{Data: data})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	const pooledSize = 20 << 10
+	unknownField := protowire.AppendVarint(protowire.AppendTag(nil, 99, protowire.VarintType), 7)
+	for _, tc := range []struct {
+		name    string
+		msg     []byte
+		want    []byte
+		wantErr bool
+	}{
+		{name: "empty", msg: nil, want: nil},
+		{name: "one_byte", msg: marshal(payload[:1]), want: payload[:1]},
+		{name: "1-byte_length", msg: marshal(payload[:127]), want: payload[:127]},
+		{name: "2-byte_length", msg: marshal(payload[:128]), want: payload[:128]},
+		{name: "large", msg: marshal(payload), want: payload},
+		{name: "unknown_field_first", msg: append(unknownField, marshal(payload[:pooledSize])...), want: payload[:pooledSize]},
+		{name: "unknown_field_last", msg: append(marshal(payload[:pooledSize]), unknownField...), want: payload[:pooledSize]},
+		{name: "data_twice", msg: append(marshal(payload[:10]), marshal(payload[10:pooledSize])...), want: payload[10:pooledSize]},
+		{name: "truncated", msg: marshal(payload[:pooledSize])[:pooledSize-1], wantErr: true},
+	} {
+		for _, size := range []int{1, 3, 16 << 10, 1 << 20} {
+			pool := &countingPool{}
+			msg, pooled := splitMsg(tc.msg, size, pool)
+			var resp readResponse
+			err := readCodec{}.Unmarshal(msg, &resp)
+			// gRPC frees its references when Unmarshal returns.
+			msg.Free()
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("%s in %d-byte buffers: Unmarshal succeeded; want an error", tc.name, size)
+				}
+				if n := int(pool.puts.Load()); n != pooled {
+					t.Errorf("%s in %d-byte buffers: %d of %d buffers given back after error", tc.name, size, n, pooled)
+				}
+				continue
+			}
+			if err != nil {
+				t.Errorf("%s in %d-byte buffers: Unmarshal: %v", tc.name, size, err)
+				continue
+			}
+			got, err := io.ReadAll(&resp.data)
+			if err != nil || !bytes.Equal(got, tc.want) {
+				t.Errorf("%s in %d-byte buffers: data = %d bytes, %v; want %d bytes", tc.name, size, len(got), err, len(tc.want))
+			}
+			if n := int(pool.puts.Load()); n != pooled {
+				t.Errorf("%s in %d-byte buffers: %d of %d buffers given back after reading the data", tc.name, size, n, pooled)
+			}
+		}
+	}
+}
+
+// byteStreamServer sends the data of the resource it is asked for in
+// the chunks given, and rejects requests without content-type
+// "application/grpc" as RBE does.
+type byteStreamServer struct {
+	pb.UnimplementedByteStreamServer
+	resourceName string
+	chunks       [][]byte
+}
+
+func (s *byteStreamServer) Read(req *pb.ReadRequest, stream pb.ByteStream_ReadServer) error {
+	md, _ := metadata.FromIncomingContext(stream.Context())
+	if ct := md.Get("content-type"); !slices.Equal(ct, []string{"application/grpc"}) {
+		return status.Errorf(codes.Unimplemented, "unexpected content-type %q", ct)
+	}
+	if req.ResourceName != s.resourceName {
+		return status.Errorf(codes.NotFound, "resource %q; want %q", req.ResourceName, s.resourceName)
+	}
+	for _, chunk := range s.chunks {
+		if err := stream.Send(&pb.ReadResponse{Data: chunk}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dialByteStream serves srv over an in-memory connection and returns a
+// client of it.
+func dialByteStream(t *testing.T, srv pb.ByteStreamServer, opts ...grpc.DialOption) pb.ByteStreamClient {
+	t.Helper()
+	lis := bufconn.Listen(1 << 20)
+	s := grpc.NewServer()
+	pb.RegisterByteStreamServer(s, srv)
+	go s.Serve(lis)
+	t.Cleanup(s.Stop)
+	dialOpts := append([]grpc.DialOption{
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}, opts...)
+	conn, err := grpc.NewClient("passthrough:///bufnet", dialOpts...)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return pb.NewByteStreamClient(conn)
+}
+
+func TestReaderClose(t *testing.T) {
+	t.Parallel()
+	raw, err := proto.Marshal(&pb.ReadResponse{Data: make([]byte, 20<<10)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := &countingPool{}
+	msg, pooled := splitMsg(raw, 16<<10, pool)
+	var r Reader
+	if err := (readCodec{}).Unmarshal(msg, &r.resp); err != nil {
+		t.Fatal(err)
+	}
+	msg.Free()
+	if n := int(pool.puts.Load()); n != 0 {
+		t.Fatalf("%d buffers given back before Close; want 0", n)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if n := int(pool.puts.Load()); n != pooled {
+		t.Errorf("%d of %d buffers given back after Close", n, pooled)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestReaderOverGRPC(t *testing.T) {
+	t.Parallel()
+	data := make([]byte, 5<<20)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	srv := &byteStreamServer{
+		resourceName: "instance/blobs/hash/5242880",
+		// An empty chunk, chunks of a few frames and one of many.
+		chunks: [][]byte{data[:100], {}, data[100 : 64<<10], data[64<<10 : 3<<20], data[3<<20:]},
+	}
+	pool := &countingPool{}
+	c := dialByteStream(t, srv, experimental.WithBufferPool(pool))
+
+	r, err := Open(t.Context(), c, srv.resourceName)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer r.Close()
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Errorf("read %d bytes that don't match the %d bytes sent", len(got), len(data))
+	}
+	if r.Size() != int64(len(data)) {
+		t.Errorf("Size() = %d; want %d", r.Size(), len(data))
+	}
+	if pool.puts.Load() == 0 {
+		t.Error("buffer pool received 0 puts; expected gRPC receive buffers to be pooled and returned")
 	}
 }

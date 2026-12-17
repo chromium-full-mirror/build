@@ -125,9 +125,6 @@ func (s *failingReadStream) RecvMsg(m any) error {
 	if err := s.ClientStream.RecvMsg(m); err != nil {
 		return err
 	}
-	if resp, ok := m.(*bpb.ReadResponse); ok && len(resp.Data) > 1 {
-		resp.Data = resp.Data[:len(resp.Data)/2]
-	}
 	s.seen++
 	return nil
 }
@@ -162,7 +159,8 @@ func newFlushTestStore(ctx context.Context, t *testing.T, opt reapi.Option, inte
 func TestFlushFileRetry(t *testing.T) {
 	mtime := time.Unix(1700000000, 0)
 	smallData := []byte("hello world from CAS")
-	largeData := bytes.Repeat([]byte("compressible-cas-payload-"), 100) // > 1024 bytes for zstd
+	multiChunkData := bytes.Repeat([]byte("0123456789abcdef"), (2<<20)/16+1) // > 2 MiB so Kajiya sends two chunks
+	largeData := bytes.Repeat([]byte("compressible-cas-payload-"), 100)      // > 1024 bytes for zstd
 	unavailable := status.Error(codes.Unavailable, "The service is currently unavailable.")
 
 	for _, tc := range []struct {
@@ -179,7 +177,7 @@ func TestFlushFileRetry(t *testing.T) {
 		},
 		{
 			name:        "unavailable_mid_stream",
-			data:        smallData,
+			data:        multiChunkData,
 			allowChunks: 1,
 		},
 		{
