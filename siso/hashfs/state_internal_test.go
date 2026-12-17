@@ -244,3 +244,66 @@ func TestPrepareSortedStackAndUnsortedFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestOwnedByGeneratedDir(t *testing.T) {
+	h1 := []byte("cmd-pkg")
+	h2 := []byte("cmd-other")
+	for _, tc := range []struct {
+		name    string
+		goos    string
+		dir     string
+		query   string
+		cmdhash []byte
+		want    bool
+	}{
+		{
+			name:    "windows_mixed_drive_and_dir_case",
+			goos:    "windows",
+			dir:     "C:/Ws/Out/Pkg",
+			query:   "c:/ws/out/pkg/base.txt",
+			cmdhash: h1,
+			want:    true,
+		},
+		{
+			name:    "windows_unc_mixed_case",
+			goos:    "windows",
+			dir:     "//srv/shr/Pkg",
+			query:   "//SRV/SHR/pkg/sub/a.txt",
+			cmdhash: h1,
+			want:    true,
+		},
+		{
+			name:    "windows_foreign_cmdhash",
+			goos:    "windows",
+			dir:     "C:/Ws/Out/Pkg",
+			query:   "c:/ws/out/pkg/extra.txt",
+			cmdhash: h2,
+			want:    false,
+		},
+		{
+			name:    "linux_case_sensitive",
+			goos:    "linux",
+			dir:     "/ws/out/Pkg",
+			query:   "/ws/out/pkg/base.txt",
+			cmdhash: h1,
+			want:    false,
+		},
+		{
+			name:    "linux_exact_match",
+			goos:    "linux",
+			dir:     "/ws/out/pkg",
+			query:   "/ws/out/pkg/sub/base.txt",
+			cmdhash: h1,
+			want:    true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirCmdHash := map[string][]byte{
+				blockedDirKey(tc.dir, tc.goos): h1,
+			}
+			if got := ownedByGeneratedDir(tc.query, tc.cmdhash, dirCmdHash, tc.goos); got != tc.want {
+				t.Errorf("ownedByGeneratedDir(%q, %q, dir=%q, goos=%q) = %t; want %t", tc.query, tc.cmdhash, tc.dir, tc.goos, got, tc.want)
+			}
+		})
+	}
+}

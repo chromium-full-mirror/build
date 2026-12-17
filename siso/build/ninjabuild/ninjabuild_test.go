@@ -22,7 +22,6 @@ import (
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/buildconfig"
-	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/hashfs"
 	pb "go.chromium.org/build/siso/hashfs/proto"
 	"go.chromium.org/build/siso/path"
@@ -153,48 +152,174 @@ build all: phony gen/ generated.txt
 	}
 }
 
-// TestOutermostPaths_Cleandead exercises execute.OutermostPaths on cleandead inputs: a directory output must carry its whole subtree as one unit.
-func TestOutermostPaths_Cleandead(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		in   []path.Path
-		want []path.Path
-	}{
-		{
-			name: "directory_contents_not_judged_individually",
-			in:   []path.Path{"gen/foo", "gen/foo/a.o", "gen/foo/sub/b.o"},
-			want: []path.Path{"gen/foo"},
-		},
-		{
-			// A sibling file output sorts between the directory root and its
-			// contents ('.' 0x2E < '/' 0x2F); the skip prefix must not reset
-			// and expose gen/foo/a.o to individual judgement.
-			name: "interleaved_sibling_does_not_expose_dir_contents",
-			in:   []path.Path{"gen/foo", "gen/foo.stamp", "gen/foo/a.o", "gen/foo/sub/b.o"},
-			want: []path.Path{"gen/foo", "gen/foo.stamp"},
-		},
-		{
-			name: "independent_siblings_all_judged",
-			in:   []path.Path{"a.o", "b.o", "c.o"},
-			want: []path.Path{"a.o", "b.o", "c.o"},
-		},
-		{
-			name: "two_directory_outputs_side_by_side",
-			in:   []path.Path{"gen/a", "gen/a/x", "gen/b", "gen/b/y"},
-			want: []path.Path{"gen/a", "gen/b"},
-		},
-		{
-			name: "sibling_with_char_above_slash_sorts_after_subtree",
-			in:   []path.Path{"gen/foo", "gen/foo/a.o", "gen/foo0"},
-			want: []path.Path{"gen/foo", "gen/foo0"},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := execute.OutermostPaths(tc.in)
-			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("OutermostPaths(%v) (-want +got):\n%s", tc.in, diff)
-			}
-		})
+func TestCleanDead_NestedForeignOutput(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "build/config/siso"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "build/config/siso/main.star"), []byte(`
+load("@builtin//struct.star", "module")
+
+def init(ctx):
+  return module(
+    "config",
+    step_config = "{}",
+    filegroups = {},
+    handlers = {},
+  )
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	config, err := buildconfig.New(ctx, "@config//main.star", map[string]string{}, map[string]fs.FS{
+		"config":           os.DirFS(filepath.Join(dir, "build/config/siso")),
+		"config_overrides": os.DirFS(filepath.Join(dir, ".siso_remote")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(dir, "out/siso")
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(outDir)
+	bpath := build.NewPath(dir, "out/siso")
+	if err := os.WriteFile(filepath.Join(outDir, "build.ninja"), []byte(`
+rule touch
+  command = touch ${out}
+
+build pkg: touch
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFileEntry := func(rel, content string, cmdhash []byte) *pb.Entry {
+		t.Helper()
+		full := filepath.Join(outDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := blob.FromBytes(digest.SHA256, rel, []byte(content)).Digest()
+		return &pb.Entry{
+			Id:      &pb.FileID{ModTime: fi.ModTime().UnixNano()},
+			Name:    filepath.ToSlash(full),
+			Digest:  &pb.Digest{Hash: d.Hash, SizeBytes: d.SizeBytes},
+			CmdHash: cmdhash,
+		}
+	}
+	dirEntry := func(rel string, cmdhash []byte) *pb.Entry {
+		t.Helper()
+		full := filepath.Join(outDir, rel)
+		if err := os.MkdirAll(full, 0755); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &pb.Entry{
+			Id:      &pb.FileID{ModTime: fi.ModTime().UnixNano()},
+			Name:    filepath.ToSlash(full),
+			CmdHash: cmdhash,
+		}
+	}
+
+	hPkg := []byte("cmd-pkg")
+	hExtra := []byte("cmd-extra")
+	hDead := []byte("cmd-dead")
+	hDeadForeign := []byte("cmd-dead-foreign")
+	hSibling := []byte("cmd-sibling")
+
+	// Live dir output pkg (with owned base.txt and dead foreign extra.txt),
+	// dead dir output dead_pkg (with owned a.txt and dead foreign b.txt), plus
+	// siblings that sort around '/' ('.' < '/' < '0').
+	pkgBase := writeFileEntry("pkg/base.txt", "base", hPkg)
+	pkgExtra := writeFileEntry("pkg/extra.txt", "extra", hExtra)
+	pkgDir := dirEntry("pkg", hPkg)
+
+	deadA := writeFileEntry("dead_pkg/a.txt", "a", hDead)
+	deadB := writeFileEntry("dead_pkg/b.txt", "b", hDeadForeign)
+	deadDir := dirEntry("dead_pkg", hDead)
+	deadStamp := writeFileEntry("dead_pkg.stamp", "s", hSibling)
+	deadSib0 := writeFileEntry("dead_pkg0", "0", hSibling)
+
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hashFS.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Errorf("hashFS.Close=%v", err)
+		}
+	})
+	if err := hashFS.SetState(ctx, &pb.State{
+		Entries: []*pb.Entry{pkgDir, pkgBase, pkgExtra, deadDir, deadA, deadB, deadStamp, deadSib0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hashFS.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	depsLog, err := NewDepsLog(ctx, ".siso_deps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := depsLog.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	stepConfig, err := NewStepConfig(ctx, digest.SHA256, config, bpath, "build.ninja", ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nstate, err := Load(ctx, "build.ninja")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := NewGraph(ctx, "build.ninja", nstate, config, bpath, hashFS, stepConfig, depsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, _, err := g.CleanDead(ctx)
+	if err != nil {
+		t.Fatalf("CleanDead err=%v", err)
+	}
+	// Expect exactly 4 removals: pkg/extra.txt, dead_pkg, dead_pkg.stamp, and
+	// dead_pkg0 (dead_pkg/b.txt is covered by dead_pkg's RemoveAll and not
+	// counted or removed twice).
+	if got, want := n, 4; got != want {
+		t.Errorf("CleanDead removed %d; want %d", got, want)
+	}
+	for _, removed := range []string{"pkg/extra.txt", "dead_pkg", "dead_pkg.stamp", "dead_pkg0"} {
+		if _, err := os.Lstat(filepath.Join(outDir, removed)); !os.IsNotExist(err) {
+			t.Errorf("Lstat(%s) err=%v; want not-exist", removed, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(outDir, "pkg/base.txt")); err != nil {
+		t.Errorf("Lstat(pkg/base.txt) err=%v; want present", err)
+	}
+	stateMap := hashfs.StateMap(hashFS.DigestFunction(), hashFS.State(ctx))
+	for _, removed := range []string{"pkg/extra.txt", "dead_pkg", "dead_pkg/a.txt", "dead_pkg/b.txt", "dead_pkg.stamp", "dead_pkg0"} {
+		if _, ok := stateMap[filepath.ToSlash(filepath.Join(outDir, removed))]; ok {
+			t.Errorf("%s still present in hashFS state; want removed", removed)
+		}
+	}
+	if _, ok := stateMap[filepath.ToSlash(filepath.Join(outDir, "pkg/base.txt"))]; !ok {
+		t.Errorf("pkg/base.txt missing from hashFS state; want preserved")
 	}
 }
 

@@ -26,7 +26,6 @@ import (
 
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/buildconfig"
-	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
@@ -1032,25 +1031,37 @@ func (g *Graph) CleanDead(ctx context.Context) (int, int, error) {
 		rels = append(rels, rel)
 	}
 
-	// Judge only the outermost entries: a directory output is owned as a
-	// unit, so its contents must never be judged on their own. RemoveAll on
-	// a dead root takes its whole subtree. Sort only for deterministic deads.
+	// Sort so parents precede descendants (and deduplicate defensively).
+	// HashFS.PreviouslyGeneratedFiles already omits same-cmdhash members of a
+	// generated directory, so remaining nested entries come from different
+	// steps and are judged on their own unless a dead ancestor was already
+	// removed.
 	slices.Sort(rels)
-	for _, rel := range execute.OutermostPaths(rels) {
-		if g.isDead(string(rel)) {
-			// RemoveAll so a dead dir output goes with its contents; a plain
-			// Remove would fail on a non-empty directory.
-			err := g.globals.hashFS.RemoveAll(ctx, string(dir), rel)
-			if err != nil {
-				// Best-effort: a dead output that can't be removed (e.g. held
-				// open by another process on Windows) is left behind rather
-				// than failing the build.
-				clog.Warningf(ctx, "cleandead: leave %s: %v", rel, err)
-				continue
-			}
-			deads = append(deads, rel)
-			clog.Infof(ctx, "deadfile %s", rel)
+	rels = slices.Compact(rels)
+	var deadRoots map[path.Path]struct{}
+	for _, rel := range rels {
+		if len(deadRoots) > 0 && hasDeadAncestor(rel, deadRoots) {
+			continue
 		}
+		if !g.isDead(string(rel)) {
+			continue
+		}
+		// RemoveAll so a dead dir output goes with its contents; a plain
+		// Remove would fail on a non-empty directory.
+		err := g.globals.hashFS.RemoveAll(ctx, string(dir), rel)
+		if err != nil {
+			// Best-effort: a dead output that can't be removed (e.g. held
+			// open by another process on Windows) is left behind rather
+			// than failing the build.
+			clog.Warningf(ctx, "cleandead: leave %s: %v", rel, err)
+			continue
+		}
+		deads = append(deads, rel)
+		if deadRoots == nil {
+			deadRoots = make(map[path.Path]struct{})
+		}
+		deadRoots[rel] = struct{}{}
+		clog.Infof(ctx, "deadfile %s", rel)
 	}
 	var err error
 	if len(deads) > 0 {
@@ -1062,6 +1073,15 @@ func (g *Graph) CleanDead(ctx context.Context) (int, int, error) {
 		clog.Infof(ctx, "cleandead %d/%d %s", len(deads), len(genFiles), time.Since(started))
 	}
 	return len(deads), len(genFiles), err
+}
+
+func hasDeadAncestor(rel path.Path, deadRoots map[path.Path]struct{}) bool {
+	for d, prev := rel.Dir(), rel; d != "" && d != "." && d != "/" && d != prev; d, prev = d.Dir(), d {
+		if _, ok := deadRoots[d]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // isDead reports fname is dead generated file or not.

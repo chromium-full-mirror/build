@@ -483,8 +483,10 @@ func (hfs *HashFS) IsClean(buildTargets []string) bool {
 }
 
 // PreviouslyGeneratedFiles returns a list of generated files
-// (i.e. has cmdhash) in the previous builds.
-// It will reset internal data, so next call will return nil
+// (i.e. has cmdhash) in the previous builds, omitting members owned by a
+// generated ancestor directory (same cmdhash) so directory outputs are
+// tracked as a unit while nested outputs from other steps stay visible.
+// It will reset internal data, so next call will return nil.
 func (hfs *HashFS) PreviouslyGeneratedFiles() []path.Path {
 	p := hfs.previouslyGeneratedFiles
 	hfs.previouslyGeneratedFiles = nil

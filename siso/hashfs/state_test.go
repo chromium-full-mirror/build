@@ -3471,3 +3471,98 @@ func BenchmarkSetStateLoadBFS(b *testing.B) {
 	}
 	runtime.KeepAlive(keep)
 }
+
+func TestState_PreviouslyGeneratedFiles_OwnedDirMembers(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeDir := func(rel string) int64 {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(full, 0755); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.ModTime().UnixNano()
+	}
+	makeFile := func(rel, content string) (int64, *pb.Digest) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := blob.FromBytes(digest.SHA256, rel, []byte(content)).Digest()
+		return fi.ModTime().UnixNano(), &pb.Digest{Hash: d.Hash, SizeBytes: d.SizeBytes}
+	}
+
+	// Create files before statting dirs so dir mtimes match disk.
+	baseMtime, baseDg := makeFile("pkg/base.txt", "base")
+	deepMtime, deepDg := makeFile("pkg/sub/deep.txt", "deep")
+	extraMtime, extraDg := makeFile("pkg/extra.txt", "extra")
+	foreignMemberMtime, foreignMemberDg := makeFile("pkg/foreign_dir/x.txt", "x")
+	standaloneMtime, standaloneDg := makeFile("other.o", "obj")
+	pkgMtime := makeDir("pkg")
+	subMtime := makeDir("pkg/sub")
+	foreignDirMtime := makeDir("pkg/foreign_dir")
+
+	h1 := []byte("cmd-pkg")
+	h2 := []byte("cmd-extra")
+	h3 := []byte("cmd-foreign-dir")
+	h4 := []byte("cmd-other")
+
+	nameOf := func(rel string) string {
+		return filepath.ToSlash(filepath.Join(dir, rel))
+	}
+	st := &pb.State{
+		Entries: []*pb.Entry{
+			{Id: &pb.FileID{ModTime: pkgMtime}, Name: nameOf("pkg"), CmdHash: h1},
+			{Id: &pb.FileID{ModTime: baseMtime}, Name: nameOf("pkg/base.txt"), Digest: baseDg, CmdHash: h1},
+			{Id: &pb.FileID{ModTime: subMtime}, Name: nameOf("pkg/sub"), CmdHash: h1},
+			{Id: &pb.FileID{ModTime: deepMtime}, Name: nameOf("pkg/sub/deep.txt"), Digest: deepDg, CmdHash: h1},
+			{Id: &pb.FileID{ModTime: extraMtime}, Name: nameOf("pkg/extra.txt"), Digest: extraDg, CmdHash: h2},
+			{Id: &pb.FileID{ModTime: foreignDirMtime}, Name: nameOf("pkg/foreign_dir"), CmdHash: h3},
+			{Id: &pb.FileID{ModTime: foreignMemberMtime}, Name: nameOf("pkg/foreign_dir/x.txt"), Digest: foreignMemberDg, CmdHash: h3},
+			{Id: &pb.FileID{ModTime: standaloneMtime}, Name: nameOf("other.o"), Digest: standaloneDg, CmdHash: h4},
+		},
+	}
+
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := hfs.Close(ctx); err != nil {
+			t.Errorf("Close=%v", err)
+		}
+	}()
+	if err := hfs.SetState(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+
+	got := hfs.PreviouslyGeneratedFiles()
+	slices.Sort(got)
+	want := []path.Path{
+		path.Path(nameOf("other.o")),
+		path.Path(nameOf("pkg")),
+		path.Path(nameOf("pkg/extra.txt")),
+		path.Path(nameOf("pkg/foreign_dir")),
+	}
+	slices.Sort(want)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("PreviouslyGeneratedFiles() mismatch (-want +got):\n%s", diff)
+	}
+}

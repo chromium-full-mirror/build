@@ -986,12 +986,24 @@ func (ies *initialEntryStates) updateFromDisk(ctx context.Context) ([]path.Path,
 			}
 		}
 	}
+	var dirCmdHash map[string][]byte
+	for _, d := range ies.dirsByDepth {
+		es := &ies.alloc[d.idx]
+		if es.prevGenerated && len(es.ent.CmdHash) > 0 {
+			if dirCmdHash == nil {
+				dirCmdHash = make(map[string][]byte)
+			}
+			dirCmdHash[blockedDirKey(es.ent.Name, runtime.GOOS)] = es.ent.CmdHash
+		}
+	}
 	var previouslyGeneratedFiles []path.Path
 	var taintedFiles []string
 	for i := range ies.alloc {
 		es := &ies.alloc[i]
 		if es.prevGenerated {
-			previouslyGeneratedFiles = append(previouslyGeneratedFiles, path.Path(es.ent.Name))
+			if len(dirCmdHash) == 0 || !ownedByGeneratedDir(es.ent.Name, es.ent.CmdHash, dirCmdHash, runtime.GOOS) {
+				previouslyGeneratedFiles = append(previouslyGeneratedFiles, path.Path(es.ent.Name))
+			}
 		}
 		if es.tainted {
 			taintedFiles = append(taintedFiles, es.ent.Name)
@@ -999,7 +1011,22 @@ func (ies *initialEntryStates) updateFromDisk(ctx context.Context) ([]path.Path,
 	}
 	clog.Infof(ctx, "update from disk %s", time.Since(started))
 	return previouslyGeneratedFiles, taintedFiles, nil
+}
 
+// ownedByGeneratedDir reports whether name has a generated ancestor directory
+// carrying the same cmdhash, meaning name is a member of that directory output
+// rather than an independently owned nested output.
+func ownedByGeneratedDir(name string, cmdhash []byte, dirCmdHash map[string][]byte, goos string) bool {
+	if len(cmdhash) == 0 {
+		return false
+	}
+	name = blockedDirKey(name, goos)
+	for d, ok := parentStateDir(name, goos); ok; d, ok = parentStateDir(d, goos) {
+		if h, ok := dirCmdHash[d]; ok && bytes.Equal(h, cmdhash) {
+			return true
+		}
+	}
+	return false
 }
 
 // updateEntryFromDisk updates entry in es from *pb.Entry and local disk.
