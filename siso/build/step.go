@@ -722,7 +722,6 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		outputs = append(outputs, sisopath.New(b.path.MaybeFromRelative(ctx, "build.ninja")))
 	}
 
-	restatContent, restatContentDisabled := stepRestatContent(stepDef)
 	depfile := stepDef.Depfile(ctx)
 	cmd := &execute.Cmd{
 		ID:                      stepDef.String(),
@@ -747,10 +746,9 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		AuxiliaryLogOutputFiles: stepDef.AuxiliaryLogOutputFiles(ctx),
 		AuxiliaryLogOutputDirs:  stepDef.AuxiliaryLogOutputDirs(ctx),
 
-		Restat:                stepDef.Binding("restat") != "",
-		RestatContent:         restatContent,
-		RestatContentDisabled: restatContentDisabled,
-		CutoffContent:         stepCutoffContent(stepDef),
+		Restat:        stepDef.Binding("restat") != "",
+		RestatContent: stepRestatContent(stepDef),
+		CutoffContent: stepCutoffContent(stepDef),
 
 		Pure: stepDef.Pure(),
 
@@ -809,18 +807,17 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 	return cmd
 }
 
-// stepRestatContent reports whether the step should use content-based restat,
-// and whether restat_content was explicitly disabled.
+// stepRestatContent reports whether the step should use content-based restat.
 // An explicit restat_content binding (in the Ninja rule/edge or the Starlark
 // step config) always wins. Otherwise, restat=true is treated as restat_content.
-func stepRestatContent(stepDef StepDef) (enabled, disabled bool) {
+func stepRestatContent(stepDef StepDef) bool {
 	switch stepDef.Binding("restat_content") {
 	case "true":
-		return true, false
+		return true
 	case "false":
-		return false, true
+		return false
 	}
-	return stepDef.Binding("restat") != "", false
+	return stepDef.Binding("restat") != ""
 }
 
 // stepCutoffContent reports whether the step gets content-based early
@@ -839,7 +836,7 @@ func stepCutoffContent(stepDef StepDef) bool {
 		// and restat_content=false opts the rule's outputs out.
 		return false
 	}
-	if enabled, _ := stepRestatContent(stepDef); enabled {
+	if stepRestatContent(stepDef) {
 		// restat=true steps use restat_content by default.
 		return false
 	}

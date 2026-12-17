@@ -167,16 +167,6 @@ type Cmd struct {
 	// but update UpdateTime and IsChagned to be false.
 	RestatContent bool
 
-	// RestatContentDisabled indicates restat_content was explicitly set to
-	// false, suppressing mtime-vs-content restat mismatch warnings.
-	// RestatContent and RestatContentDisabled are never both true; the valid
-	// (RestatContent, RestatContentDisabled) pairs are (false, false) for
-	// unset, (true, false) for enabled, and (false, true) for explicitly
-	// disabled.
-	// TODO(b/575621006): remove once restat_content is the default and the
-	// local mtime-vs-content mismatch warnings are removed.
-	RestatContentDisabled bool
-
 	// CutoffContent enables step-level content-based early cutoff for
 	// outputs recorded from remote execution or the cache: if all of
 	// them are identical to the outputs before the step ran, keep their
@@ -1640,6 +1630,7 @@ func (c *Cmd) RecordOutputs(ctx context.Context, ds hashfs.DataSource, now time.
 	if err != nil {
 		return fmt.Errorf("failed to update hashfs from remote: %w", err)
 	}
+	c.logRestatOutputs(ctx, entries, now, nil)
 	return nil
 }
 
@@ -1984,13 +1975,7 @@ func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return fmt.Errorf("failed to update hashfs from local: %w", err)
 	}
-	for _, ent := range entries {
-		if !ent.IsChanged && ent.Entry != nil && !ent.Entry.Data.IsZero() {
-			if origMtime, ok := diskMtimes[ent.Name]; ok && !origMtime.Equal(ent.ModTime) {
-				clog.Infof(ctx, "restat_content: local output mtime restored %q %s %s->%s", ent.Name, ent.Entry.Data.Digest(), origMtime, ent.ModTime)
-			}
-		}
-	}
+	c.logRestatOutputs(ctx, entries, now, diskMtimes)
 	outputs := make(map[path.Path]hashfs.UpdateEntry)
 	for _, ent := range entries {
 		outputs[ent.Name] = ent
@@ -2006,39 +1991,76 @@ func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
 			return fmt.Errorf("failed to update hashfs from local dir %q: %w", ent.Name, err)
 		}
 	}
-	// Log warnings when a local restat step updates mtime without changing
-	// content, which would differ in an mtime-less / restat_content build.
-	// Skip when restat_content is enabled or explicitly disabled.
-	// TODO: remove when mtime-based build is deprecated.
-	if c.Restat && !c.RestatContent && !c.RestatContentDisabled && len(c.preOutputEntries) > 0 {
-		pre := make(map[path.Path]hashfs.UpdateEntry)
-		for _, ent := range c.preOutputEntries {
-			pre[ent.Name] = ent
-		}
-		ents := c.HashFS.RetrieveUpdateEntries(ctx, c.WorkspaceRoot, outs)
-		for _, ent := range ents {
-			if !ent.IsChanged {
+	return nil
+}
+
+// logRestatOutputs logs empty-file and local restat_content mtime events after
+// HashFS.Update. For local outputs, diskMtimes maps each output to its disk
+// mtime before restoration; for remote outputs, diskMtimes is nil and now is
+// used as the pre-restoration timestamp.
+func (c *Cmd) logRestatOutputs(ctx context.Context, entries []hashfs.UpdateEntry, now time.Time, diskMtimes map[path.Path]time.Time) {
+	if len(c.preOutputEntries) == 0 {
+		return
+	}
+	switch {
+	case c.RestatContent:
+		for _, ent := range entries {
+			if ent.IsChanged || !ent.Mode.IsRegular() || ent.Entry == nil || ent.Entry.Data.IsZero() {
 				continue
 			}
-			pent := pre[ent.Name]
-			if pent.ModTime.Equal(ent.ModTime) {
-				continue
+			origMtime := now
+			kind := "remote"
+			if diskMtimes != nil {
+				var ok bool
+				origMtime, ok = diskMtimes[ent.Name]
+				if !ok {
+					continue
+				}
+				kind = "local"
 			}
-			if pent.Entry == nil || ent.Entry == nil || pent.Entry.Data.IsZero() || ent.Entry.Data.IsZero() {
+			if origMtime.Equal(ent.ModTime) {
 				continue
 			}
 			d := ent.Entry.Data.Digest()
-			if pent.Entry.Data.Digest() != d {
+			if d.SizeBytes == 0 && (c.Depfile == "" || ent.Name != c.Depfile) {
+				clog.Warningf(ctx, "restat_content: %s empty output mtime restored %q %s->%s", kind, ent.Name, origMtime, ent.ModTime)
+			} else if diskMtimes != nil {
+				clog.Infof(ctx, "restat_content: local output mtime restored %q %s %s->%s", ent.Name, d, origMtime, ent.ModTime)
+			}
+		}
+	case c.Restat:
+		// Inspect only metadata already collected to avoid extra file hashing.
+		pre := make(map[path.Path]hashfs.UpdateEntry, len(c.preOutputEntries))
+		for _, ent := range c.preOutputEntries {
+			pre[ent.Name] = ent
+		}
+		for _, ent := range entries {
+			if !ent.IsChanged || !ent.Mode.IsRegular() {
 				continue
 			}
-			if d.SizeBytes == 0 {
-				clog.Warningf(ctx, "restat: empty file %q %s->%s", ent.Name, pent.ModTime, ent.ModTime)
+			if c.Depfile != "" && ent.Name == c.Depfile {
 				continue
 			}
-			clog.Warningf(ctx, "restat: changed but not modified %q %s %s->%s", ent.Name, d, pent.ModTime, ent.ModTime)
+			if entrySize(ent) != 0 {
+				continue
+			}
+			pent, ok := pre[ent.Name]
+			if !ok || !pent.Mode.IsRegular() || pent.ModTime.IsZero() || pent.ModTime.Equal(ent.ModTime) {
+				continue
+			}
+			if entrySize(pent) != 0 {
+				continue
+			}
+			clog.Infof(ctx, "restat: empty file %q %s->%s (restat_content=false)", ent.Name, pent.ModTime, ent.ModTime)
 		}
 	}
-	return nil
+}
+
+func entrySize(ent hashfs.UpdateEntry) int64 {
+	if ent.Entry != nil && !ent.Entry.Data.IsZero() {
+		return ent.Entry.Data.Digest().SizeBytes
+	}
+	return ent.Size
 }
 
 // ResultFromEntries updates result from entries (collected from workspace).

@@ -5,7 +5,6 @@
 package execute
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io/fs"
@@ -15,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/logging"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/protobuf/proto"
@@ -832,173 +832,6 @@ func TestComputeOutputEntries_RestatContentEmptyFile(t *testing.T) {
 	}
 }
 
-func TestRecordOutputsFromLocal_RestatMismatchWarning(t *testing.T) {
-	preTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
-	now := time.Now().Truncate(time.Second)
-
-	tests := []struct {
-		name                  string
-		content               string
-		restatContent         bool
-		restatContentDisabled bool
-		skipWrite             bool
-		isDir                 bool
-		wantChanged           bool
-		wantWarning           string
-	}{
-		{
-			name:        "empty_file_warns_when_unset",
-			content:     "",
-			wantChanged: true,
-			wantWarning: "restat: empty file",
-		},
-		{
-			name:                  "empty_file_suppressed_when_explicitly_disabled",
-			content:               "",
-			restatContentDisabled: true,
-			wantChanged:           true,
-		},
-		{
-			name:        "same_content_warns_when_unset",
-			content:     "hello world",
-			wantChanged: true,
-			wantWarning: "restat: changed but not modified",
-		},
-		{
-			name:          "same_content_unchanged_when_restat_content_enabled",
-			content:       "hello world",
-			restatContent: true,
-			wantChanged:   false,
-		},
-		{
-			name:                  "same_content_suppressed_when_explicitly_disabled",
-			content:               "hello world",
-			restatContentDisabled: true,
-			wantChanged:           true,
-		},
-		{
-			// RestatContentDisabled only suppresses mismatch warnings and must
-			// still preserve normal mtime-based restat for untouched files.
-			name:                  "untouched_file_stays_unchanged_when_explicitly_disabled",
-			content:               "hello world",
-			restatContentDisabled: true,
-			skipWrite:             true,
-			wantChanged:           false,
-		},
-		{
-			// Directory entries carry zero digest.Data and must not be reported
-			// as empty files when their mtime changes.
-			name:        "dir_output_does_not_warn_empty_file",
-			isDir:       true,
-			wantChanged: true,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			dir := t.TempDir()
-			hfs, err := hashfs.New(ctx, hashfs.Option{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer hfs.Close(ctx)
-			if err := hfs.WaitReady(ctx); err != nil {
-				t.Fatal(err)
-			}
-
-			outRel := path.Path("out/Default/foo.stamp")
-			if tc.isDir {
-				outRel = path.Path("out/Default/Foo.framework")
-			}
-			outAbs := filepath.Join(dir, filepath.FromSlash(string(outRel)))
-			preEntry := hashfs.UpdateEntry{
-				Name:        outRel,
-				ModTime:     preTime,
-				UpdatedTime: preTime,
-				CmdHash:     []byte("prev-cmd"),
-				IsLocal:     true,
-			}
-			if tc.isDir {
-				if err := os.MkdirAll(outAbs, 0755); err != nil {
-					t.Fatal(err)
-				}
-				preEntry.Entry = &merkletree.Entry{Name: outRel}
-				preEntry.Mode = fs.ModeDir | 0755
-			} else {
-				if err := os.MkdirAll(filepath.Dir(outAbs), 0755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(outAbs, []byte(tc.content), 0644); err != nil {
-					t.Fatal(err)
-				}
-				preData := blob.FromBytes(digest.SHA256, string(outRel), []byte(tc.content))
-				preEntry.Entry = &merkletree.Entry{Name: outRel, Data: preData}
-				preEntry.Mode = 0644
-			}
-			if err := os.Chtimes(outAbs, time.Time{}, preTime); err != nil {
-				t.Fatal(err)
-			}
-			if err := hfs.Update(ctx, dir, []hashfs.UpdateEntry{preEntry}); err != nil {
-				t.Fatal(err)
-			}
-
-			c := &Cmd{
-				WorkspaceRoot:         dir,
-				WorkDir:               "out/Default",
-				Outputs:               []path.Path{outRel},
-				Restat:                true,
-				RestatContent:         tc.restatContent,
-				RestatContentDisabled: tc.restatContentDisabled,
-				HashFS:                hfs,
-				CmdHash:               []byte("new-cmd"),
-				EdgeHash:              []byte("edge"),
-			}
-			c.InitOutputs()
-			c.RecordPreOutputs(ctx)
-
-			if !tc.skipWrite {
-				if tc.isDir {
-					if err := os.Chtimes(outAbs, time.Time{}, now); err != nil {
-						t.Fatal(err)
-					}
-				} else if err := os.WriteFile(outAbs, []byte(tc.content), 0644); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			var logBuf bytes.Buffer
-			recordCtx := clog.NewContext(ctx, clog.FromContext(ctx).WithWriter(&logBuf))
-			if err := c.RecordOutputsFromLocal(recordCtx, now); err != nil {
-				t.Fatalf("RecordOutputsFromLocal: %v", err)
-			}
-
-			fi, err := hfs.Stat(ctx, dir, outRel)
-			if err != nil {
-				t.Fatalf("Stat: %v", err)
-			}
-			if fi.IsChanged() != tc.wantChanged {
-				t.Errorf("IsChanged=%t; want %t", fi.IsChanged(), tc.wantChanged)
-			}
-
-			logs := logBuf.String()
-			if tc.wantWarning == "" {
-				for _, unexpected := range []string{
-					"restat: empty file",
-					"restat: changed but not modified",
-					"restat_content: local output mtime updated but content unchanged",
-				} {
-					if strings.Contains(logs, unexpected) {
-						t.Errorf("unexpected warning %q in logs:\n%s", unexpected, logs)
-					}
-				}
-			} else if !strings.Contains(logs, tc.wantWarning) {
-				t.Errorf("logs missing %q:\n%s", tc.wantWarning, logs)
-			}
-		})
-	}
-}
-
 func TestRecordOutputsFromLocal_RestatContent(t *testing.T) {
 	preTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
 	now := time.Now().Truncate(time.Second)
@@ -1094,6 +927,16 @@ func TestRecordOutputsFromLocal_RestatContent(t *testing.T) {
 			preContent:    "hello world",
 			postContent:   "hello world",
 			wantChanged:   true,
+		},
+		{
+			name:          "restat_content_false_untouched_preserves_mtime",
+			restat:        true,
+			restatContent: false,
+			preOnDisk:     true,
+			preContent:    "hello world",
+			skipWrite:     true,
+			wantChanged:   false,
+			wantMtime:     preTime,
 		},
 	}
 
@@ -1263,6 +1106,381 @@ func TestRecordOutputsFromLocal_RestatContent_DirOutput(t *testing.T) {
 	}
 	if !fi.IsChanged() {
 		t.Errorf("IsChanged=false; want true for directory output under RestatContent")
+	}
+}
+
+func contextWithSeverityLog(ctx context.Context, buf *syncBuf) context.Context {
+	l := clog.FromContext(ctx).WithWriter(buf)
+	l.Formatter = func(e logging.Entry) string {
+		return e.Severity.String() + " " + clog.Message(e)
+	}
+	return clog.NewContext(ctx, l)
+}
+
+func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
+	preTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	now := time.Now().Truncate(time.Second)
+
+	tests := []struct {
+		name          string
+		restat        bool
+		restatContent bool
+		noPre         bool
+		isDir         bool
+		isDepfile     bool
+		preContent    string
+		postContent   string
+		skipWrite     bool
+		wantLogs      []string
+		forbidLogs    []string
+	}{
+		{
+			name:          "restat_content_true_empty_rewritten_warns",
+			restat:        true,
+			restatContent: true,
+			preContent:    "",
+			postContent:   "",
+			wantLogs:      []string{`Warning restat_content: local empty output mtime restored "out/Default/foo.stamp"`},
+			forbidLogs:    []string{"restat: empty file"},
+		},
+		{
+			name:          "restat_content_true_empty_untouched_silent",
+			restat:        true,
+			restatContent: true,
+			preContent:    "",
+			skipWrite:     true,
+			forbidLogs:    []string{"Warning", "restat_content:", "restat: empty file"},
+		},
+		{
+			name:          "restat_content_true_nonempty_rewritten_info_only",
+			restat:        true,
+			restatContent: true,
+			preContent:    "hello",
+			postContent:   "hello",
+			wantLogs:      []string{`Info restat_content: local output mtime restored "out/Default/foo.stamp"`},
+			forbidLogs:    []string{"Warning", "restat: empty file"},
+		},
+		{
+			name:          "restat_content_true_empty_depfile_no_warning",
+			restat:        true,
+			restatContent: true,
+			isDepfile:     true,
+			preContent:    "",
+			postContent:   "",
+			forbidLogs:    []string{"Warning", "restat: empty file"},
+		},
+		{
+			name:          "restat_content_false_empty_rewritten_info",
+			restat:        true,
+			restatContent: false,
+			preContent:    "",
+			postContent:   "",
+			wantLogs:      []string{`Info restat: empty file "out/Default/foo.stamp"`, "(restat_content=false)"},
+			forbidLogs:    []string{"Warning", "restat_content: local"},
+		},
+		{
+			name:          "restat_content_false_empty_untouched_silent",
+			restat:        true,
+			restatContent: false,
+			preContent:    "",
+			skipWrite:     true,
+			forbidLogs:    []string{"Warning", "restat: empty file"},
+		},
+		{
+			name:          "restat_content_false_nonempty_rewritten_silent",
+			restat:        true,
+			restatContent: false,
+			preContent:    "hello",
+			postContent:   "hello",
+			forbidLogs:    []string{"Warning", "restat: empty file"},
+		},
+		{
+			name:          "restat_content_false_empty_new_file_silent",
+			restat:        true,
+			restatContent: false,
+			noPre:         true,
+			postContent:   "",
+			forbidLogs:    []string{"Warning", "restat: empty file"},
+		},
+		{
+			name:          "restat_content_false_dir_silent",
+			restat:        true,
+			restatContent: false,
+			isDir:         true,
+			forbidLogs:    []string{"Warning restat", "restat: empty file", "restat_content:"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			hfs, err := hashfs.New(ctx, hashfs.Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hfs.Close(ctx)
+			if err := hfs.WaitReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			outRel := path.Path("out/Default/foo.stamp")
+			outAbs := filepath.Join(dir, filepath.FromSlash(string(outRel)))
+			if err := os.MkdirAll(filepath.Dir(outAbs), 0755); err != nil {
+				t.Fatal(err)
+			}
+
+			if !tc.noPre {
+				if tc.isDir {
+					if err := os.MkdirAll(outAbs, 0755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chtimes(outAbs, time.Time{}, preTime); err != nil {
+						t.Fatal(err)
+					}
+					err = hfs.Update(ctx, dir, []hashfs.UpdateEntry{{
+						Name:        outRel,
+						Entry:       &merkletree.Entry{Name: outRel},
+						Mode:        fs.ModeDir | 0755,
+						ModTime:     preTime,
+						UpdatedTime: preTime,
+						CmdHash:     []byte("prev-cmd"),
+						IsLocal:     true,
+					}})
+				} else {
+					if err := os.WriteFile(outAbs, []byte(tc.preContent), 0644); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chtimes(outAbs, time.Time{}, preTime); err != nil {
+						t.Fatal(err)
+					}
+					preData := blob.FromBytes(digest.SHA256, string(outRel), []byte(tc.preContent))
+					err = hfs.Update(ctx, dir, []hashfs.UpdateEntry{{
+						Name: outRel,
+						Entry: &merkletree.Entry{
+							Name: outRel,
+							Data: preData,
+						},
+						Size:        int64(len(tc.preContent)),
+						Mode:        0644,
+						ModTime:     preTime,
+						UpdatedTime: preTime,
+						CmdHash:     []byte("prev-cmd"),
+						IsLocal:     true,
+					}})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			c := &Cmd{
+				WorkspaceRoot: dir,
+				WorkDir:       "out/Default",
+				Outputs:       []path.Path{outRel},
+				Restat:        tc.restat,
+				RestatContent: tc.restatContent,
+				HashFS:        hfs,
+				CmdHash:       []byte("new-cmd"),
+				EdgeHash:      []byte("edge"),
+			}
+			if tc.isDepfile {
+				c.Depfile = outRel
+			}
+			c.InitOutputs()
+			c.RecordPreOutputs(ctx)
+
+			if tc.isDir {
+				if err := os.Chtimes(outAbs, time.Time{}, now); err != nil {
+					t.Fatal(err)
+				}
+			} else if !tc.skipWrite {
+				if err := os.WriteFile(outAbs, []byte(tc.postContent), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(outAbs, time.Time{}, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var logBuf syncBuf
+			logCtx := contextWithSeverityLog(ctx, &logBuf)
+			if err := c.RecordOutputsFromLocal(logCtx, now); err != nil {
+				t.Fatalf("RecordOutputsFromLocal: %v", err)
+			}
+
+			logs := logBuf.String()
+			for _, want := range tc.wantLogs {
+				if !strings.Contains(logs, want) {
+					t.Errorf("logs missing %q;\ngot:\n%s", want, logs)
+				}
+			}
+			for _, forbid := range tc.forbidLogs {
+				if strings.Contains(logs, forbid) {
+					t.Errorf("logs unexpectedly contain %q;\ngot:\n%s", forbid, logs)
+				}
+			}
+		})
+	}
+}
+
+func TestRecordOutputs_EmptyRestatLogging(t *testing.T) {
+	preTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	now := time.Now().Truncate(time.Second)
+
+	tests := []struct {
+		name          string
+		restat        bool
+		restatContent bool
+		noPre         bool
+		isDepfile     bool
+		preContent    string
+		postContent   string
+		wantLogs      []string
+		forbidLogs    []string
+	}{
+		{
+			name:          "restat_content_true_empty_restored_warns",
+			restat:        true,
+			restatContent: true,
+			preContent:    "",
+			postContent:   "",
+			wantLogs:      []string{`Warning restat_content: remote empty output mtime restored "out/Default/foo.stamp"`},
+			forbidLogs:    []string{"restat: empty file"},
+		},
+		{
+			name:          "restat_content_true_empty_new_file_silent",
+			restat:        true,
+			restatContent: true,
+			noPre:         true,
+			postContent:   "",
+			forbidLogs:    []string{"Warning", "restat: empty file"},
+		},
+		{
+			name:          "restat_content_true_nonempty_restored_no_warning",
+			restat:        true,
+			restatContent: true,
+			preContent:    "hello",
+			postContent:   "hello",
+			forbidLogs:    []string{"Warning", "restat: empty file"},
+		},
+		{
+			name:          "restat_content_true_empty_depfile_no_warning",
+			restat:        true,
+			restatContent: true,
+			isDepfile:     true,
+			preContent:    "",
+			postContent:   "",
+			forbidLogs:    []string{"Warning", "restat: empty file"},
+		},
+		{
+			name:          "restat_content_false_empty_info",
+			restat:        true,
+			restatContent: false,
+			preContent:    "",
+			postContent:   "",
+			wantLogs:      []string{`Info restat: empty file "out/Default/foo.stamp"`, "(restat_content=false)"},
+			forbidLogs:    []string{"Warning", "restat_content: remote"},
+		},
+		{
+			name:          "restat_content_false_nonempty_silent",
+			restat:        true,
+			restatContent: false,
+			preContent:    "hello",
+			postContent:   "hello",
+			forbidLogs:    []string{"Warning", "restat: empty file"},
+		},
+		{
+			name:          "restat_content_false_empty_new_file_silent",
+			restat:        true,
+			restatContent: false,
+			noPre:         true,
+			postContent:   "",
+			forbidLogs:    []string{"Warning", "restat: empty file"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			hfs, err := hashfs.New(ctx, hashfs.Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hfs.Close(ctx)
+			if err := hfs.WaitReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			outRel := path.Path("out/Default/foo.stamp")
+			ds := blob.NewStore()
+			if !tc.noPre {
+				preData := blob.FromBytes(digest.SHA256, string(outRel), []byte(tc.preContent))
+				ds.Set(preData)
+				err = hfs.Update(ctx, dir, []hashfs.UpdateEntry{{
+					Name: outRel,
+					Entry: &merkletree.Entry{
+						Name: outRel,
+						Data: preData,
+					},
+					Size:        int64(len(tc.preContent)),
+					Mode:        0644,
+					ModTime:     preTime,
+					UpdatedTime: preTime,
+					CmdHash:     []byte("prev-cmd"),
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			c := &Cmd{
+				WorkspaceRoot: dir,
+				WorkDir:       "out/Default",
+				Outputs:       []path.Path{outRel},
+				Restat:        tc.restat,
+				RestatContent: tc.restatContent,
+				HashFS:        hfs,
+				CmdHash:       []byte("new-cmd"),
+				EdgeHash:      []byte("edge"),
+			}
+			if tc.isDepfile {
+				c.Outputs = nil
+				c.Depfile = outRel
+			}
+			c.InitOutputs()
+			c.RecordPreOutputs(ctx)
+
+			postData := blob.FromBytes(digest.SHA256, string(outRel), []byte(tc.postContent))
+			ds.Set(postData)
+			c.SetActionResult(&rpb.ActionResult{
+				OutputFiles: []*rpb.OutputFile{
+					{Path: "foo.stamp", Digest: postData.Digest().Proto()},
+				},
+			}, false)
+
+			var logBuf syncBuf
+			logCtx := contextWithSeverityLog(ctx, &logBuf)
+			if err := c.RecordOutputs(logCtx, storeDataSource{s: ds}, now); err != nil {
+				t.Fatalf("RecordOutputs: %v", err)
+			}
+
+			logs := logBuf.String()
+			for _, want := range tc.wantLogs {
+				if !strings.Contains(logs, want) {
+					t.Errorf("logs missing %q;\ngot:\n%s", want, logs)
+				}
+			}
+			for _, forbid := range tc.forbidLogs {
+				if strings.Contains(logs, forbid) {
+					t.Errorf("logs unexpectedly contain %q;\ngot:\n%s", forbid, logs)
+				}
+			}
+		})
 	}
 }
 
