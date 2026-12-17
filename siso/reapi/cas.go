@@ -224,7 +224,7 @@ var zstdDecoderOpts = []zstd.DOption{
 }
 
 var probeBufPool = sync.Pool{
-	New: func() any { return bytes.NewBuffer(make([]byte, 0, probeSize+1)) },
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, probeSize+1+bytes.MinRead)) },
 }
 
 func (c *Client) newDecoder(r io.Reader, d digest.Digest) (io.ReadCloser, error) {

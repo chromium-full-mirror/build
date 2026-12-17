@@ -2071,3 +2071,16 @@ func TestProcessBatchUpdateBlobsReq_LargeBatchRPCErrorWithServiceConfig(t *testi
 		t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, want)
 	}
 }
+
+// TestProbeBufFitsProbe checks that reading a full probe into a pooled
+// probe buffer doesn't grow it: every in-flight download holds one.
+func TestProbeBufFitsProbe(t *testing.T) {
+	buf := probeBufPool.New().(*bytes.Buffer)
+	before := buf.Cap()
+	if _, err := io.CopyN(buf, bytes.NewReader(make([]byte, 2*probeSize)), probeSize+1); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.Cap(); got != before {
+		t.Errorf("probe buffer capacity after a full probe = %d; want %d", got, before)
+	}
+}
