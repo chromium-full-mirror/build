@@ -40,6 +40,9 @@ import (
 type Fake struct {
 	CAS *blobstore.ContentAddressableStorage
 
+	// Addr is the listening address of the fake server, set by New/NewWithOption.
+	Addr string
+
 	// DigestFunction is the digest function the fake server advertises and
 	// uses for CAS access. The zero value means SHA-256. NewWithOption sets
 	// it from the client's reapi.Option.
@@ -92,6 +95,7 @@ func newServer(ctx context.Context, t testing.TB, fake *Fake) *testServer {
 		t.Fatal(err)
 	}
 	s.addr = lis.Addr().String()
+	fake.Addr = s.addr
 	t.Logf("fake reapi at %s", s.addr)
 
 	dir := t.TempDir()
@@ -101,10 +105,13 @@ func newServer(ctx context.Context, t testing.TB, fake *Fake) *testServer {
 	serv := grpc.NewServer(grpc.WaitForHandlers(true))
 
 	cfg := server.Config{}
+	if !fake.DigestFunction.IsZero() {
+		cfg.DigestFunctions = []digest.Function{fake.DigestFunction}
+	}
 	capabilities.Register(serv, cfg, capabilities.ServiceOptions{ActionCache: true, Execution: true})
 
 	casDir := filepath.Join(dir, "cas")
-	cas, err := blobstore.New(ctx, casDir)
+	cas, err := blobstore.NewWithOpts(ctx, casDir, blobstore.Options{DigestFunctions: cfg.DigestFunctions})
 	if err != nil {
 		t.Fatal(err)
 	}

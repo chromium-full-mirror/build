@@ -53,6 +53,7 @@ func Subcommands(authOpts func() cred.Options) []subcommands.Command {
 		opts = authOpts()
 	}
 	return []subcommands.Command{
+		&checkCommand{authOpts: opts},
 		&diffCommand{},
 		&exportCommand{},
 		&flushCommand{authOpts: opts},
