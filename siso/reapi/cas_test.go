@@ -2689,10 +2689,12 @@ func TestOpenByteStreamDecoder_GraceReopenOverGRPC(t *testing.T) {
 				close(gotCh)
 				return
 			}
-			defer rd.Close()
 			b, err := io.ReadAll(rd)
 			if err != nil {
 				t.Errorf("ReadAll: %v", err)
+			}
+			if err := rd.Close(); err != nil {
+				t.Errorf("Close: %v", err)
 			}
 			gotCh <- b
 		}()
