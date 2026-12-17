@@ -188,7 +188,7 @@ type scanResult struct {
 
 	done     bool
 	includes []string
-	defines  map[string][]string
+	defines  []macroDef
 
 	// symlinkTargets are file paths used to access the file
 	// resolving symlinks, so need these paths to get access
@@ -277,18 +277,25 @@ func (s *scanner) setMacros(macros map[string]string) {
 	}
 }
 
-func (s *scanner) updateMacros(macros map[string][]string) {
-	for k, vs := range macros {
-		seen := make(map[string]bool)
-		for _, v := range s.macros[k] {
-			seen[v] = true
-		}
-		for _, v := range vs {
-			if seen[v] {
-				continue
+// macroDef is a macro that a file defines, with its values in order.
+type macroDef struct {
+	name   string
+	values []string
+}
+
+// updateMacros adds the values of defs that the scan doesn't have yet to
+// its macros.
+func (s *scanner) updateMacros(defs []macroDef) {
+	for _, d := range defs {
+		values := s.macros[d.name]
+		n := len(values)
+		for _, v := range d.values {
+			if !slices.Contains(values, v) {
+				values = append(values, v)
 			}
-			seen[v] = true
-			s.macros[k] = append(s.macros[k], v)
+		}
+		if len(values) > n {
+			s.macros[d.name] = values
 		}
 	}
 }

@@ -328,14 +328,13 @@ func (fv *fsview) scanFile(ctx context.Context, fname path.Path) (*scanResult, e
 	for _, incname := range includes {
 		sr.includes = append(sr.includes, fv.fs.intern(incname))
 	}
-	sr.defines = make(map[string][]string, len(defines))
+	sr.defines = make([]macroDef, 0, len(defines))
 	for k, v := range defines {
-		k := fv.fs.intern(k)
 		values := make([]string, 0, len(v))
 		for _, val := range v {
 			values = append(values, fv.fs.intern(val))
 		}
-		sr.defines[k] = values
+		sr.defines = append(sr.defines, macroDef{name: fv.fs.intern(k), values: values})
 	}
 	sr.symlinkTargets = visited
 	sr.done = true

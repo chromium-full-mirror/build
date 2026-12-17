@@ -399,3 +399,24 @@ func TestExpandMacros(t *testing.T) {
 		})
 	}
 }
+
+// TestUpdateMacros checks that a scanner adds each value of a file's
+// macros once, after the values it has.
+func TestUpdateMacros(t *testing.T) {
+	s := &scanner{macros: map[string][]string{"M": {`"a.h"`}}}
+	s.updateMacros([]macroDef{
+		{name: "M", values: []string{`"a.h"`, `"b.h"`, `"b.h"`}},
+		{name: "N", values: []string{"M"}},
+	})
+	s.updateMacros([]macroDef{{name: "M", values: []string{`"b.h"`, `<c.h>`}}})
+	// No-op updates (already-present and empty values) must not add entries.
+	s.updateMacros([]macroDef{
+		{name: "M", values: []string{`"a.h"`, `<c.h>`}},
+		{name: "M", values: nil},
+		{name: "EMPTY", values: nil},
+	})
+	want := map[string][]string{"M": {`"a.h"`, `"b.h"`, `<c.h>`}, "N": {"M"}}
+	if diff := cmp.Diff(want, s.macros); diff != "" {
+		t.Errorf("macros diff -want +got:\n%s", diff)
+	}
+}
