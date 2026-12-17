@@ -200,7 +200,6 @@ func (fv *fsview) get(ctx context.Context, dir path.Path, name string) (path.Pat
 			return "", nil, fs.ErrNotExist
 		}
 	}
-	incpath = path.FromClean(fv.fs.pathIntern(string(incpath)))
 	sr, err := fv.scanFile(ctx, incpath)
 	if log.V(1) {
 		clog.Infof(ctx, "scanFile %q %v: %v", incpath, sr, err)
