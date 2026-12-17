@@ -1853,3 +1853,145 @@ func TestScannerSearchPathCursor(t *testing.T) {
 		}
 	})
 }
+
+// TestScanDeps_IncludeOfDirDropped checks that a dir included as a header
+// and never visited again is dropped from results.
+func TestScanDeps_IncludeOfDirDropped(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+	writeFiles(t, dir, map[string]string{
+		"src/a.cc": `#include "foo/x.h"
+#include "foo"
+`,
+		"src/foo/x.h": "",
+	})
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{})
+	got, err := scanDeps.Scan(ctx, dir, Request{Sources: []path.Path{"src/a.cc"}})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	want := []path.Path{"src", "src/a.cc", "src/foo/x.h"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("scandeps diff -want +got:\n%s", diff)
+	}
+}
+
+// TestScanDeps_UnvisitPreVisitedMissingSymlink checks that a file already
+// marked visited via InputDeps is dropped from results when opened as an
+// include whose symlink target is rejected by Request.Missing.
+func TestScanDeps_UnvisitPreVisitedMissingSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no symlink test on windows")
+	}
+	ctx := t.Context()
+	dir := tempDir(t)
+	writeFiles(t, dir, map[string]string{
+		"src/a.cc":     "#include \"link.h\"\n",
+		"src/target.h": "",
+	})
+	if err := os.Symlink("target.h", filepath.Join(dir, "src/link.h")); err != nil {
+		t.Fatal(err)
+	}
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{
+		InputDeps: map[string][]string{
+			"src": {"src/link.h"},
+		},
+	})
+	got, err := scanDeps.Scan(ctx, dir, Request{
+		Sources: []path.Path{"src/a.cc"},
+		Missing: func(f path.Path) bool { return f == "src/target.h" },
+	})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	want := []path.Path{"src", "src/a.cc"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("scandeps diff -want +got:\n%s", diff)
+	}
+}
+
+// TestFSViewResultsUnvisitedAndReset checks that revisiting a dir after it was
+// dropped compacts duplicates in results, and that reset clears unvisited.
+func TestFSViewResultsUnvisitedAndReset(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+	writeFiles(t, dir, map[string]string{
+		"src/a.cc": `#include "foo/x.h"
+#include "foo"
+#include "foo/y.h"
+`,
+		"src/b.cc":    "#include \"foo/x.h\"\n",
+		"src/foo/x.h": "",
+		"src/foo/y.h": "",
+	})
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	sd := New(ctx, hashFS, Options{})
+
+	scanSource := func(s *scanner, src path.Path) []path.Path {
+		s.addSource(ctx, src)
+		for s.hasInputs() {
+			names, err := s.nextInputs(ctx)
+			if err != nil {
+				t.Fatalf("nextInputs(%s): %v", src, err)
+			}
+			for _, name := range names {
+				_, _ = s.find(ctx, name)
+			}
+		}
+		return s.results()
+	}
+
+	// Run 1: visit src/foo, drop it via #include "foo", then revisit it via foo/y.h.
+	s := scannerPool.New().(*scanner)
+	s.reset(sd.fs, dir, nil, nil)
+	got := scanSource(s, "src/a.cc")
+	if !s.fsview.unvisited {
+		t.Fatalf("run 1: unvisited=false; want true")
+	}
+	fooCount := 0
+	for _, p := range s.fsview.order {
+		if p == "src/foo" {
+			fooCount++
+		}
+	}
+	if fooCount != 2 {
+		t.Fatalf("run 1: src/foo count in order=%d; want 2 (order=%q)", fooCount, s.fsview.order)
+	}
+	want := []path.Path{"src", "src/a.cc", "src/foo", "src/foo/x.h", "src/foo/y.h"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("run 1 results diff -want +got:\n%s", diff)
+	}
+
+	// Reset must clear unvisited and order before the next scan reuses s.
+	s.reset(sd.fs, dir, nil, nil)
+	if s.fsview.unvisited {
+		t.Errorf("after reset: unvisited=true; want false")
+	}
+	if len(s.fsview.order) != 0 {
+		t.Errorf("after reset: len(order)=%d; want 0", len(s.fsview.order))
+	}
+
+	// Run 2: scan without unvisiting anything on the same reset scanner.
+	got = scanSource(s, "src/b.cc")
+	if s.fsview.unvisited {
+		t.Errorf("run 2: unvisited=true; want false")
+	}
+	want = []path.Path{"src", "src/b.cc", "src/foo", "src/foo/x.h"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("run 2 results diff -want +got:\n%s", diff)
+	}
+}

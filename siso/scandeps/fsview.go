@@ -61,6 +61,13 @@ type fsview struct {
 	// missing is Request.Missing of the scan.
 	missing func(path.Path) bool
 
+	// order holds the paths in the order the scan visited them.
+	// unvisited is whether the scan marked a path that it had visited as
+	// not found; then order may hold paths that aren't visited anymore,
+	// or a path twice.
+	order     []path.Path
+	unvisited bool
+
 	// reuse allocations for pathJoin.
 	pathbuf bytes.Buffer
 }
@@ -80,6 +87,9 @@ func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[stri
 	fv.read = fv.read[:0]
 	clear(fv.visited)
 	fv.missing = nil
+	clear(fv.order)
+	fv.order = fv.order[:0]
+	fv.unvisited = false
 	fv.pathbuf.Reset()
 }
 
@@ -237,31 +247,38 @@ func (fv *fsview) get(ctx context.Context, d dirRef, name string) (path.Path, *s
 		}
 		return "", nil, fs.ErrNotExist
 	}
-	if v, ok := fv.visited[incpath]; ok {
-		if !v {
-			if log.V(1) {
-				clog.Infof(ctx, "find visited not found")
-			}
-			return "", nil, fs.ErrNotExist
+	visited, seen := fv.visited[incpath]
+	if seen && !visited {
+		if log.V(1) {
+			clog.Infof(ctx, "find visited not found")
 		}
+		return "", nil, fs.ErrNotExist
 	}
 	sr, err := fv.scanFile(ctx, incpath)
 	if log.V(1) {
 		clog.Infof(ctx, "scanFile %q %v: %v", incpath, sr, err)
 	}
 	if err != nil {
+		if visited {
+			fv.unvisited = true
+		}
 		fv.visited[incpath] = false
 		return "", nil, err
 	}
 	if fv.missing != nil {
 		for _, sl := range sr.symlinkTargets {
 			if p := path.FromClean(sl); p != incpath && fv.missing(p) {
+				if visited {
+					fv.unvisited = true
+				}
 				fv.visited[incpath] = false
 				return "", nil, fs.ErrNotExist
 			}
 		}
 	}
-	fv.markVisited(incpath)
+	if !visited {
+		fv.markPending(fv.visit(incpath, nil))
+	}
 	for _, sl := range sr.symlinkTargets {
 		fv.markVisited(path.FromClean(sl))
 	}
@@ -448,22 +465,26 @@ func (fv *fsview) setFile(fname path.Path, sr *scanResult) *scanResult {
 	return actual
 }
 
-func (fv *fsview) markVisited(visits ...path.Path) {
-	// Walk visits directly without cloning; only spill into pending
-	// when a node has inputDeps to chase. Most files have none, so
-	// most calls allocate nothing.
-	var pending []path.Path
-	for _, v := range visits {
-		if fv.visited[v] {
-			continue
-		}
-		fv.visited[v] = true
-		if deps := fv.inputDeps[string(v)]; len(deps) > 0 {
-			for _, dep := range deps {
-				pending = append(pending, path.FromClean(dep))
-			}
-		}
+func (fv *fsview) markVisited(v path.Path) {
+	if fv.visited[v] {
+		return
 	}
+	fv.markPending(fv.visit(v, nil))
+}
+
+// visit marks v, which the scan hasn't visited, as visited, and appends
+// the inputDeps of v to pending.
+func (fv *fsview) visit(v path.Path, pending []path.Path) []path.Path {
+	fv.visited[v] = true
+	fv.order = append(fv.order, v)
+	for _, dep := range fv.inputDeps[string(v)] {
+		pending = append(pending, path.FromClean(dep))
+	}
+	return pending
+}
+
+// markPending marks the paths in pending and their inputDeps as visited.
+func (fv *fsview) markPending(pending []path.Path) {
 	for len(pending) > 0 {
 		n := len(pending) - 1
 		v := pending[n]
@@ -471,30 +492,25 @@ func (fv *fsview) markVisited(visits ...path.Path) {
 		if fv.visited[v] {
 			continue
 		}
-		fv.visited[v] = true
-		if deps := fv.inputDeps[string(v)]; len(deps) > 0 {
-			for _, dep := range deps {
-				pending = append(pending, path.FromClean(dep))
-			}
-		}
+		pending = fv.visit(v, pending)
 	}
 }
 
 func (fv *fsview) results() []path.Path {
-	results := make([]path.Path, 0, len(fv.visited))
-	for k, v := range fv.visited {
-		if k == "" {
+	results := make([]path.Path, 0, len(fv.order))
+	for _, k := range fv.order {
+		if k == "" || strings.Contains(string(k), ":") {
 			continue
 		}
-		if strings.Contains(string(k), ":") {
-			continue
-		}
-		if !v {
+		if fv.unvisited && !fv.visited[k] {
 			continue
 		}
 		results = append(results, k)
 	}
 	slices.Sort(results)
+	if fv.unvisited {
+		results = slices.Compact(results)
+	}
 	return results
 }
 
