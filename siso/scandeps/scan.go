@@ -357,6 +357,7 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 		if err != nil || !filepath.IsLocal(rel) {
 			return "", fmt.Errorf("unacceptable abs include path %q: %w", name, err)
 		}
+		rel = filepath.ToSlash(rel)
 		if s.fsview.topEnts["."] == nil {
 			s.fsview.addDir(ctx, ".", includeSearchPath)
 		}
@@ -369,6 +370,7 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 		s.pushInputsWithDir(ctx, dir, sr.includes...)
 		return incpath, nil
 	}
+	name = filepath.ToSlash(name)
 	included, ok := s.included[name]
 	if !ok {
 		included = includedBitmapPool.Get().(*bitmap.Bitmap)
