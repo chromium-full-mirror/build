@@ -118,7 +118,7 @@ func TestCheckCommand(t *testing.T) {
 
 	hfs, err := hashfs.New(ctx, hashfs.Option{
 		StateFile:   statePath,
-		OutputLocal: func(context.Context, string) bool { return false },
+		OutputLocal: func(context.Context, string, bool) bool { return false },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -264,7 +264,7 @@ func TestCheckCommand(t *testing.T) {
 	// 4. Reload with HashFS and verify kept/discarded/invalidated entries and IsClean.
 	hfs2, err := hashfs.New(ctx, hashfs.Option{
 		StateFile:   statePath,
-		OutputLocal: func(context.Context, string) bool { return false },
+		OutputLocal: func(context.Context, string, bool) bool { return false },
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -56,7 +56,7 @@ func runKindFlipBuild(ctx context.Context, t *testing.T, dir string) error {
 	t.Helper()
 	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 		StateFile:   ".siso_fs_state",
-		OutputLocal: func(context.Context, string) bool { return true },
+		OutputLocal: func(context.Context, string, bool) bool { return true },
 	})
 	defer cleanup()
 	_, err := ninjabuild.Run(ctx, graph, opt, nil, ninjabuild.RunNinjaOpts{})

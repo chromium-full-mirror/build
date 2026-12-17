@@ -32,7 +32,7 @@ func TestBuild_RemovedArtifact(t *testing.T) {
 
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 
@@ -70,7 +70,7 @@ func TestBuild_RemovedArtifact(t *testing.T) {
 		t.Logf("second build")
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 
@@ -120,7 +120,7 @@ func TestBuild_RemovedArtifactOutputLocalMinimum(t *testing.T) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return false },
+			OutputLocal: func(context.Context, string, bool) bool { return false },
 		})
 		defer cleanup()
 		opt.REAPIClient = ds.Client
@@ -222,7 +222,7 @@ func TestBuild_RemovedArtifactRacing(t *testing.T) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		bcache, err := build.NewCache(ctx, build.CacheOptions{
@@ -355,7 +355,7 @@ func TestBuild_RemovedArtifactRestatContent(t *testing.T) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		opt.REAPIClient = ds.Client

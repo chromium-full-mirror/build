@@ -49,7 +49,7 @@ func TestBuild_DirInput(t *testing.T) {
 		t.Helper()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		return ninjabuild.Run(ctx, graph, opt, nil, ninjabuild.RunNinjaOpts{})
@@ -267,7 +267,7 @@ func TestBuild_EmptyDirOutput(t *testing.T) {
 		t.Helper()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		return ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -320,7 +320,7 @@ func TestBuild_DirOnlyOutputWithDepfileFails(t *testing.T) {
 
 	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 		StateFile:   ".siso_fs_state",
-		OutputLocal: func(context.Context, string) bool { return true },
+		OutputLocal: func(context.Context, string, bool) bool { return true },
 	})
 	defer cleanup()
 
@@ -347,7 +347,7 @@ func TestBuild_DirOutputLocalCleandead(t *testing.T) {
 		t.Helper()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		_, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{
@@ -411,7 +411,7 @@ func TestBuild_DirOutputLocalReloadCmdHash(t *testing.T) {
 	func() {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		if _, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{}); err != nil {

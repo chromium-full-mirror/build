@@ -186,7 +186,7 @@ func newHashfsModel(t *testing.T, ws string, seed int64, steps int) *hashfsModel
 	m.opt = hashfs.Option{
 		DataSource: m.ds,
 		// Build without bytes: no output has to be on disk.
-		OutputLocal: func(context.Context, string) bool { return false },
+		OutputLocal: func(context.Context, string, bool) bool { return false },
 	}
 	hfs, err := hashfs.New(ctx, m.opt)
 	if err != nil {

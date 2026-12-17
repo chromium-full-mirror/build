@@ -97,7 +97,7 @@ func TestBuild_Deps_Incremental(t *testing.T) {
 		ds.Cache = ds.Client.CacheStore()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		})
 		defer cleanup()
@@ -284,7 +284,7 @@ func TestBuild_Deps_Stale(t *testing.T) {
 		t.Helper()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			KeepTainted: true, // avoid recontime mtime of foo.o
 		})
 		defer cleanup()
@@ -441,7 +441,7 @@ func TestBuild_Deps_OutputOrder(t *testing.T) {
 		ds.Cache = ds.Client.CacheStore()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		})
 		defer cleanup()
@@ -589,7 +589,7 @@ func TestBuild_Deps_UnreachableGenerated(t *testing.T) {
 		ds.Cache = ds.Client.CacheStore()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		})
 		defer cleanup()

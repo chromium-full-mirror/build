@@ -101,7 +101,7 @@ func TestBuild_DirOutputRemoteShrinkPruned(t *testing.T) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return true }, // materialize
+			OutputLocal: func(context.Context, string, bool) bool { return true }, // materialize
 		})
 		defer cleanup()
 		opt.REAPIClient = ds.Client

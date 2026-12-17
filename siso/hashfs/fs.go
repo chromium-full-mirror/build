@@ -183,7 +183,7 @@ type HashFS struct {
 func New(ctx context.Context, opt Option) (*HashFS, error) {
 	defer trace.Begin(ctx, "hashfs.New").End()
 	if opt.OutputLocal == nil {
-		opt.OutputLocal = func(context.Context, string) bool { return false }
+		opt.OutputLocal = func(context.Context, string, bool) bool { return false }
 	}
 	if opt.Ignore == nil {
 		opt.Ignore = func(context.Context, string) bool { return false }
@@ -3383,9 +3383,10 @@ func (noDataSource) Source(_ context.Context, d digest.Digest, fname string) blo
 	return noSource{fname}
 }
 
-// NeedFlush returns whether the fname need to be flushed based on OutputLocal option.
-func (hfs *HashFS) NeedFlush(ctx context.Context, workspaceRoot string, fname path.Path) bool {
-	return hfs.opt.OutputLocal(ctx, string(makeFullpath(workspaceRoot, fname)))
+// NeedFlush returns whether fname needs to be flushed based on OutputLocal option.
+// isDir reports whether fname is a directory output.
+func (hfs *HashFS) NeedFlush(ctx context.Context, workspaceRoot string, fname path.Path, isDir bool) bool {
+	return hfs.opt.OutputLocal(ctx, MakeFullpath(workspaceRoot, string(fname)), isDir)
 }
 
 // expandFlushDirs expands each declared directory artifact (a path with a

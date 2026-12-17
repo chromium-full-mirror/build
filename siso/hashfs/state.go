@@ -61,7 +61,10 @@ const defaultStateFile = ".siso_fs_state"
 var defaultCompressThreads = min(32, runtime.GOMAXPROCS(0))
 
 // OutputLocalFunc returns true if given fname needs to be on local disk.
-type OutputLocalFunc func(context.Context, string) bool
+// fname is the canonical slash-cleaned path without a trailing slash; isDir
+// reports whether fname is a directory entry or directory output so strategies
+// do not infer directory-ness from path suffixes or extensions.
+type OutputLocalFunc func(ctx context.Context, fname string, isDir bool) bool
 
 // IgnoreFunc returns true if given fname should be ignored in hashfs.
 type IgnoreFunc func(context.Context, string) bool
@@ -1091,7 +1094,7 @@ func (ies *initialEntryStates) initNotExist(ctx context.Context, es *entryState)
 		return
 	}
 	// recorded as output file, but missing on disk.
-	if es.ent.Local || ies.outputLocal(ctx, es.ent.Name) {
+	if es.ent.Local || ies.isOutputLocal(ctx, es) {
 		// command output file that is needed on the disk doesn't exist on the disk.
 		// need to forget to trigger steps for the output. b/298523549
 		es.e.err = fs.ErrNotExist
@@ -1185,8 +1188,12 @@ func (ies *initialEntryStates) initStateEntry(ctx context.Context, es *entryStat
 	es.prevGenerated = len(es.e.cmdhash) > 0
 }
 
+func (ies *initialEntryStates) isOutputLocal(ctx context.Context, es *entryState) bool {
+	return ies.outputLocal(ctx, es.ent.Name, es.kind == uint8(pb.Entry_KIND_DIR))
+}
+
 func (ies *initialEntryStates) canReplaceStaleLocal(ctx context.Context, es *entryState) bool {
-	if es.et != entryAfterLocal || !es.prevGenerated || es.ent.Local || ies.outputLocal(ctx, es.ent.Name) {
+	if es.et != entryAfterLocal || !es.prevGenerated || es.ent.Local || ies.isOutputLocal(ctx, es) {
 		return false
 	}
 	es.replaceStale = true
@@ -1386,7 +1393,7 @@ func (ies *initialEntryStates) handleAfterLocal(ctx context.Context, es *entrySt
 		clog.Warningf(ctx, "old local source %s %q: state:%s disk:%s", es.ftype, es.ent.Name, es.e.mtime, fi.ModTime())
 		return nil
 	}
-	isOutputLocal := !es.replaceStale && ies.outputLocal(ctx, es.ent.Name)
+	isOutputLocal := !es.replaceStale && ies.isOutputLocal(ctx, es)
 	clog.Infof(ctx, "old local %s %q: state:%s disk:%s cmdhash:%s local:%t outputLocal:%t", es.ftype, es.ent.Name, es.e.mtime, fi.ModTime(), base64.StdEncoding.EncodeToString(es.e.cmdhash), es.ent.Local, isOutputLocal)
 	if es.ent.Local || isOutputLocal {
 		// output file that was produced locally or is needed on the disk is stale.

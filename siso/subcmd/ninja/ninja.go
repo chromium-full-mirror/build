@@ -73,7 +73,7 @@ type Command struct {
 
 	NinjaFlags
 
-	outputLocal func(context.Context, string) bool
+	outputLocal hashfs.OutputLocalFunc
 
 	sisoInfoLog string // abs or relative to logDir
 	startDir    string

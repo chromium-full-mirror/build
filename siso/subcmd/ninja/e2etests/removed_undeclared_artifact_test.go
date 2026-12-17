@@ -29,7 +29,7 @@ func TestBuild_RemovedUndeclaredArtifact(t *testing.T) {
 		t.Helper()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		return ninjabuild.Run(ctx, graph, opt, nil, ninjabuild.RunNinjaOpts{})

@@ -58,7 +58,7 @@ func TestBuild_CacheWrite(t *testing.T) {
 		setupFiles(t, dir, t.Name(), nil)
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		})
 		defer cleanup()

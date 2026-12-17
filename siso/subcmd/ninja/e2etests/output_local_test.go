@@ -48,7 +48,7 @@ func TestBuild_OutputLocal(t *testing.T) {
 		ds.Cache = ds.Client.CacheStore()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return outputLocal },
+			OutputLocal: func(context.Context, string, bool) bool { return outputLocal },
 			DataSource:  ds,
 		})
 		defer cleanup()
@@ -188,7 +188,7 @@ func TestBuild_OutputLocal_SymlinkOutDir(t *testing.T) {
 		ds.Cache = ds.Client.CacheStore()
 		opt, graph, cleanup := setupAndroidBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return outputLocal },
+			OutputLocal: func(context.Context, string, bool) bool { return outputLocal },
 			DataSource:  ds,
 		})
 		defer cleanup()

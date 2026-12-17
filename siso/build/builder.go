@@ -1436,7 +1436,7 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 			if !filepath.IsAbs(fullOut) {
 				fullOut = filepath.Join(step.cmd.WorkspaceRoot, fullOut)
 			}
-			if b.hashFS.NeedFlush(ctx, step.cmd.WorkspaceRoot, out) {
+			if b.hashFS.NeedFlush(ctx, step.cmd.WorkspaceRoot, out, false) {
 				localOutputs = append(localOutputs, out)
 				local = true
 			} else {
@@ -1526,7 +1526,7 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 		// so without a flush members whose contents changed would keep their
 		// old contents on disk.
 		alreadyLocal := localSeen[dir+"/"]
-		local := alreadyLocal || b.hashFS.NeedFlush(ctx, step.cmd.WorkspaceRoot, dir)
+		local := alreadyLocal || b.hashFS.NeedFlush(ctx, step.cmd.WorkspaceRoot, dir, true)
 		if !local {
 			fullDir := sisopath.JoinRoot(step.cmd.WorkspaceRoot, dir)
 			if _, err := b.hashFS.OS.Lstat(ctx, string(fullDir)); err == nil {

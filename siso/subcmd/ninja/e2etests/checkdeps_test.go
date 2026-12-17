@@ -218,7 +218,7 @@ func TestBuild_CheckDeps_CachedMissingDepRejected(t *testing.T) {
 	runNinja := func() (build.Stats, error) {
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		}
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)

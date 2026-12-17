@@ -86,7 +86,7 @@ func TestBuild_TwoPhaseCaching_DirOutputShrinkPruned(t *testing.T) {
 		modifyFile(t, dir, "base/names", func([]byte) []byte { return []byte(members) })
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		})
 		defer cleanup()

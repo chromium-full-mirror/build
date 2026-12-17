@@ -243,7 +243,7 @@ func (c *Command) run(ctx context.Context) error {
 	}
 	c.fsopt.StateFile = ""
 	c.fsopt.DataSource = artifactStore
-	c.fsopt.OutputLocal = func(ctx context.Context, fname string) bool {
+	c.fsopt.OutputLocal = func(context.Context, string, bool) bool {
 		return false
 	}
 	hashFS, err := hashfs.New(ctx, *c.fsopt)

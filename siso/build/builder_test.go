@@ -54,7 +54,7 @@ func TestOutputs_OutputLocal_UpdatesTargets(t *testing.T) {
 			env := newRacingTestEnv(t, &reapitest.Fake{})
 			var needFlushCalls []string
 			hfs, err := hashfs.New(ctx, hashfs.Option{
-				OutputLocal: func(_ context.Context, fname string) bool {
+				OutputLocal: func(_ context.Context, fname string, _ bool) bool {
 					needFlushCalls = append(needFlushCalls, fname)
 					return tc.outputLocalOpt
 				},
@@ -353,7 +353,7 @@ func TestOutputs_DirOutputWrongKind(t *testing.T) {
 
 			env := newRacingTestEnv(t, &reapitest.Fake{})
 			hfs, err := hashfs.New(ctx, hashfs.Option{
-				OutputLocal: func(context.Context, string) bool { return tc.outputLocal },
+				OutputLocal: func(context.Context, string, bool) bool { return tc.outputLocal },
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -424,7 +424,7 @@ func TestOutputs_DirOutputWrongKind(t *testing.T) {
 	t.Run("preserves_preexisting_dir_on_disk", func(t *testing.T) {
 		env := newRacingTestEnv(t, &reapitest.Fake{})
 		hfs, err := hashfs.New(ctx, hashfs.Option{
-			OutputLocal: func(context.Context, string) bool { return false },
+			OutputLocal: func(context.Context, string, bool) bool { return false },
 		})
 		if err != nil {
 			t.Fatal(err)

@@ -360,7 +360,7 @@ func newRacingTestEnv(t *testing.T, fakere *reapitest.Fake, dialOpts ...grpc.Dia
 	})
 	hashFS, err := hashfs.New(ctx, hashfs.Option{
 		DataSource:  ds,
-		OutputLocal: func(context.Context, string) bool { return true },
+		OutputLocal: func(context.Context, string, bool) bool { return true },
 	})
 	if err != nil {
 		t.Fatal(err)

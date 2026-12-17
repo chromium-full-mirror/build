@@ -524,7 +524,7 @@ func TestInMemorySourcePersistRace(t *testing.T) {
 	dir, hfs := newTestHashFS(t, hashfs.Option{
 		StateFile:     filepath.Join(t.TempDir(), ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	})
 	rel := path.New("gen/libbase.a")
 	copyRel := path.New("gen/libbase_copy.a")

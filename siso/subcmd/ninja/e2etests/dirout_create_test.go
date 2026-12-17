@@ -38,7 +38,7 @@ func TestBuild_DirOutputActionCreatesDir(t *testing.T) {
 
 	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 		StateFile:   ".siso_fs_state",
-		OutputLocal: func(context.Context, string) bool { return true },
+		OutputLocal: func(context.Context, string, bool) bool { return true },
 	})
 	defer cleanup()
 	if _, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{}); err != nil {

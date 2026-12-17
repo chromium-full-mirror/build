@@ -559,7 +559,7 @@ func (c *Command) setupOutputLocal(ctx context.Context) error {
 		// Subtool "cleandead" only cleans dead generated files and does not
 		// materialize build outputs, so preserve remote-only entries in
 		// .siso_fs_state regardless of -output_local_strategy.
-		c.outputLocal = func(context.Context, string) bool { return false }
+		c.outputLocal = func(context.Context, string, bool) bool { return false }
 		return nil
 	}
 	// "graph" is the one stateful strategy: the scheduler fills a set the
@@ -579,7 +579,7 @@ func (c *Command) setupOutputLocal(ctx context.Context) error {
 // (which outputs to write to local disk vs leave in the cache). The "graph"
 // strategy is stateful (the scheduler fills a set the predicate reads) and is
 // handled by the caller, not here.
-func initOutputLocal(ctx context.Context, outputLocalStrategy string) (func(context.Context, string) bool, error) {
+func initOutputLocal(ctx context.Context, outputLocalStrategy string) (hashfs.OutputLocalFunc, error) {
 	filter, ok := strings.CutPrefix(outputLocalStrategy, "pathfilter:")
 	if ok {
 		var pathFilter ninjabuild.PathFilter
@@ -588,7 +588,7 @@ func initOutputLocal(ctx context.Context, outputLocalStrategy string) (func(cont
 			return nil, fmt.Errorf("wrong pathfilter json %q: %w", filter, err)
 		}
 		f := pathFilter.Filter(ctx, "output_local_strategy")
-		return func(ctx context.Context, fname string) bool {
+		return func(ctx context.Context, fname string, _ bool) bool {
 			return f(ctx, fname, false)
 		}, nil
 	}
@@ -598,35 +598,40 @@ func initOutputLocal(ctx context.Context, outputLocalStrategy string) (func(cont
 			Patterns: strings.Split(filter, ":"),
 		}
 		f := pathFilter.Filter(ctx, "output_local_strategy")
-		return func(ctx context.Context, fname string) bool {
+		return func(ctx context.Context, fname string, _ bool) bool {
 			return f(ctx, fname, false)
 		}, nil
 	}
 	switch outputLocalStrategy {
 	case "full":
-		return func(context.Context, string) bool { return true }, nil
+		return func(context.Context, string, bool) bool { return true }, nil
 	case "greedy":
-		return func(ctx context.Context, fname string) bool {
-			// Note: d. wil be downloaded to get deps anyway,
+		return func(_ context.Context, fname string, isDir bool) bool {
+			// A directory output is decided as a unit, not by file extension.
+			if isDir {
+				return true
+			}
+			// Note: .d will be downloaded to get deps anyway,
 			// but will not be written to disk.
-			// Strip a dir output's trailing slash; the same output is probed
-			// both with and without it, and filepath.Ext is slash-sensitive.
-			switch filepath.Ext(strings.TrimSuffix(fname, "/")) {
+			switch filepath.Ext(fname) {
 			case ".o", ".obj", ".a", ".d", ".stamp", ".pcm":
 				return false
 			}
 			return true
 		}, nil
 	case "minimum":
-		return func(ctx context.Context, fname string) bool {
+		return func(_ context.Context, fname string, isDir bool) bool {
+			// A directory output is not a source file.
+			if isDir {
+				return false
+			}
 			// force to output local for inputs
 			// .h,/.hxx/.hpp/.inc/.c/.cc/.cxx/.cpp/.m/.mm for gcc deps or msvc showIncludes
 			// .json/.js/.ts for tsconfig.json, .js for grit etc.
 			// .py for protobuf py etc.
 			// .jdeps for Android javac/kotlin/ksp input-delta incremental
 			// compilation, which reads the prior build's .jdeps lookup caches.
-			// Strip a directory output's trailing slash (see "greedy").
-			switch filepath.Ext(strings.TrimSuffix(fname, "/")) {
+			switch filepath.Ext(fname) {
 			case ".h", ".hxx", ".hpp", ".inc", ".c", ".cc", ".cxx", ".cpp", ".m", ".mm", ".json", ".js", ".ts", ".py", ".jdeps":
 				return true
 			}

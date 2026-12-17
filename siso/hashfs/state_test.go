@@ -1151,7 +1151,7 @@ func TestState_HardlinkedLocalOutputsReload(t *testing.T) {
 	}
 
 	reloaded, err := hashfs.New(ctx, hashfs.Option{
-		OutputLocal: func(context.Context, string) bool { return false },
+		OutputLocal: func(context.Context, string, bool) bool { return false },
 	})
 	if err != nil {
 		t.Fatalf("New reloaded: %v", err)
@@ -1235,7 +1235,7 @@ func TestState_LocalOnlyEntryAfterLocalNotDeleted(t *testing.T) {
 	}
 
 	reloaded, err := hashfs.New(ctx, hashfs.Option{
-		OutputLocal: func(context.Context, string) bool { return false },
+		OutputLocal: func(context.Context, string, bool) bool { return false },
 	})
 	if err != nil {
 		t.Fatalf("New reloaded: %v", err)
@@ -1442,7 +1442,7 @@ func TestState_PendingRemoteSymlinkMissingOnDisk(t *testing.T) {
 				t.Fatalf("Update: %v", err)
 			}
 			reloaded := reloadStateHashFS(ctx, t, hfs.State(ctx), hashfs.Option{
-				OutputLocal: func(context.Context, string) bool { return tc.outputLocal },
+				OutputLocal: func(context.Context, string, bool) bool { return tc.outputLocal },
 			})
 			if tc.outputLocal {
 				if _, err := reloaded.Stat(ctx, dir, linkRel); !errors.Is(err, fs.ErrNotExist) {
@@ -1486,7 +1486,7 @@ func TestState_PendingRemoteSymlinkReplacesStaleOnDisk(t *testing.T) {
 				t.Fatalf("Update: %v", err)
 			}
 			reloaded := reloadStateHashFS(ctx, t, hfs.State(ctx), hashfs.Option{
-				OutputLocal: func(context.Context, string) bool { return false },
+				OutputLocal: func(context.Context, string, bool) bool { return false },
 			})
 			if _, err := os.Lstat(abs); !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("Lstat(%q) after reload = %v, want ErrNotExist", rel, err)
@@ -1514,7 +1514,7 @@ func TestState_PendingRemoteSymlinkReplacesStaleOnDisk(t *testing.T) {
 			t.Fatalf("Update: %v", err)
 		}
 		reloaded := reloadStateHashFS(ctx, t, hfs.State(ctx), hashfs.Option{
-			OutputLocal: func(context.Context, string) bool { return false },
+			OutputLocal: func(context.Context, string, bool) bool { return false },
 		})
 		if got, err := os.ReadFile(untracked); err != nil || string(got) != "keep" {
 			t.Fatalf("untracked file (%q, %v); want (\"keep\", nil)", got, err)
@@ -1617,7 +1617,7 @@ func TestState_PendingRemoteDirReplacesStaleEntry(t *testing.T) {
 			unrelated := tc.setup(t, dir, abs)
 
 			reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
-				OutputLocal: func(context.Context, string) bool { return false },
+				OutputLocal: func(context.Context, string, bool) bool { return false },
 			})
 			if _, err := os.Lstat(abs); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("Lstat(out/d) = %v, want ErrNotExist", err)
@@ -1656,7 +1656,7 @@ func TestState_PendingRemoteDirOutputLocalPreservesStaleFile(t *testing.T) {
 	writePastFile(t, abs, "keep", past)
 
 	reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
-		OutputLocal: func(context.Context, string) bool { return true },
+		OutputLocal: func(context.Context, string, bool) bool { return true },
 	})
 	lfi, err := os.Lstat(abs)
 	if err != nil || !lfi.Mode().IsRegular() {
@@ -1692,7 +1692,7 @@ func TestState_PendingRemoteDirReplacesStaleNonEmptyDir(t *testing.T) {
 		}
 
 		reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
-			OutputLocal: func(context.Context, string) bool { return false },
+			OutputLocal: func(context.Context, string, bool) bool { return false },
 		})
 		if _, err := os.Lstat(filepath.Join(dir, "out/d")); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("Lstat(out/d) = %v, want ErrNotExist", err)
@@ -1714,7 +1714,7 @@ func TestState_PendingRemoteDirReplacesStaleNonEmptyDir(t *testing.T) {
 		}
 
 		reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
-			OutputLocal: func(context.Context, string) bool { return false },
+			OutputLocal: func(context.Context, string, bool) bool { return false },
 		})
 		if _, err := os.Lstat(staleFile); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("Lstat(out/d/m00) = %v, want ErrNotExist", err)
@@ -1752,7 +1752,7 @@ func TestState_PendingRemoteDirReplacesStaleNonEmptyDir(t *testing.T) {
 			return os.RemoveAll(dirAbs)
 		})
 		reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
-			OutputLocal: func(context.Context, string) bool { return false },
+			OutputLocal: func(context.Context, string, bool) bool { return false },
 			FSMonitor:   mon,
 		})
 		if err := checkPendingRemoteTree(ctx, reloaded, dir, []path.Path{"out/d"}, []path.Path{"out/d/m00"}, cmdhash); err != nil {
@@ -1824,7 +1824,7 @@ func TestState_BlockedNonDirAncestorSkipsDescendants(t *testing.T) {
 			linkAbs := filepath.Join(dir, "out/d")
 			writePastSymlink(t, "other", linkAbs, tc.linkMtime)
 			reloaded := reloadStateHashFS(ctx, t, st, hashfs.Option{
-				OutputLocal: func(_ context.Context, name string) bool { return tc.outputLocal(dir, name) },
+				OutputLocal: func(_ context.Context, name string, _ bool) bool { return tc.outputLocal(dir, name) },
 			})
 			if target, err := os.Readlink(linkAbs); err != nil || target != "other" {
 				t.Fatalf("Readlink(out/d) = (%q, %v), want (\"other\", nil)", target, err)
@@ -1855,7 +1855,7 @@ func TestState_ReloadSafetyAndCanonicalPaths(t *testing.T) {
 	action := blob.FromBytes(digest.SHA256, "action", []byte("remote-dir-action")).Digest()
 	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
 	savedTime := past.Add(time.Second)
-	outputLocalFalse := func(context.Context, string) bool { return false }
+	outputLocalFalse := func(context.Context, string, bool) bool { return false }
 
 	t.Run("uncleaned_and_deep_dir_names", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
@@ -2266,7 +2266,7 @@ func TestState_DirOutput_BuildWithoutBytesReload(t *testing.T) {
 	}
 	opts := hashfs.Option{
 		StateFile:   filepath.Join(dir, ".siso_fs_state"),
-		OutputLocal: func(context.Context, string) bool { return false },
+		OutputLocal: func(context.Context, string, bool) bool { return false },
 	}
 	// Only the declared output root exists on disk (ensureActionOutputDirs
 	// pre-creates it); the subtree stays in CAS.
@@ -2598,7 +2598,7 @@ func TestState_WriteFileFlushedMissingLocalInvalidated(t *testing.T) {
 	}
 	hfs2 := openStateHashFS(t, hashfs.Option{
 		StateFile:   stateFile,
-		OutputLocal: func(context.Context, string) bool { return false },
+		OutputLocal: func(context.Context, string, bool) bool { return false },
 	})
 	if ent, ok := hashfs.StateMap(digest.SHA256, hfs2.State(ctx))[outName]; ok {
 		t.Errorf("State() kept missing Local=true entry %v; want invalidated", ent)
@@ -2670,7 +2670,7 @@ func TestState_LocalAfterLocalInvalidated(t *testing.T) {
 	opts := hashfs.Option{
 		StateFile:     filepath.Join(dir, ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	}
 	fname := filepath.Join(dir, "libbase.a")
 	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
@@ -2776,7 +2776,7 @@ func TestState_WriteFilePersistedToCAS(t *testing.T) {
 	opts := hashfs.Option{
 		StateFile:     filepath.Join(dir, ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	}
 	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
 	content := []byte("!<thin>\nobj/base/foo.o\n")
@@ -2815,7 +2815,7 @@ func TestState_CopyOfCASPersistedWriteFileImmediate(t *testing.T) {
 	opts := hashfs.Option{
 		StateFile:     filepath.Join(dir, ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	}
 	copyName := filepath.ToSlash(filepath.Join(dir, "libbase_copy.a"))
 	cmdhash := []byte("ar-cmdhash")
@@ -2846,7 +2846,7 @@ func TestState_WriteFileCopyPersistIsolated(t *testing.T) {
 	opts := hashfs.Option{
 		StateFile:     filepath.Join(dir, ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	}
 	aName := filepath.ToSlash(filepath.Join(dir, "a"))
 	bName := filepath.ToSlash(filepath.Join(dir, "b"))
@@ -2877,7 +2877,7 @@ func TestState_WriteFileSharedDigestPersistedTogether(t *testing.T) {
 	opts := hashfs.Option{
 		StateFile:     filepath.Join(dir, ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	}
 	aName := filepath.ToSlash(filepath.Join(dir, "a"))
 	cName := filepath.ToSlash(filepath.Join(dir, "c"))
@@ -2916,7 +2916,7 @@ func TestState_WriteFilePersistedThroughSymlinkDirJournal(t *testing.T) {
 	opts := hashfs.Option{
 		StateFile:     filepath.Join(dir, ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	}
 	resolvedName := filepath.ToSlash(filepath.Join(dir, "realdir/out.a"))
 	linkName := filepath.ToSlash(filepath.Join(dir, "linkdir/out.a"))
@@ -2944,7 +2944,7 @@ func TestState_WriteFileNoCmdHashNotPersistedByCAS(t *testing.T) {
 	opts := hashfs.Option{
 		StateFile:     filepath.Join(dir, ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	}
 	rspName := filepath.ToSlash(filepath.Join(dir, "step.rsp"))
 
@@ -2964,7 +2964,7 @@ func TestState_WriteFilePersistedAfterFlushClearsLocal(t *testing.T) {
 	opts := hashfs.Option{
 		StateFile:     filepath.Join(dir, ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	}
 	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
 
@@ -3000,7 +3000,7 @@ func TestState_WriteFilePersistedAfterShouldKeepClone(t *testing.T) {
 	opts := hashfs.Option{
 		StateFile:     filepath.Join(dir, ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	}
 	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
 	content := []byte("!<thin>\nobj/base/foo.o\n")
@@ -3059,7 +3059,7 @@ func TestState_WriteFilePersistedAfterSetExecutablesClone(t *testing.T) {
 	opts := hashfs.Option{
 		StateFile:     filepath.Join(dir, ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	}
 	outName := filepath.ToSlash(filepath.Join(dir, "tool.sh"))
 
@@ -3097,7 +3097,7 @@ func TestState_WriteFileStalePersistIgnoredAfterOverwrite(t *testing.T) {
 	opts := hashfs.Option{
 		StateFile:     filepath.Join(dir, ".siso_fs_state"),
 		CompressLevel: 1,
-		OutputLocal:   func(context.Context, string) bool { return false },
+		OutputLocal:   func(context.Context, string, bool) bool { return false },
 	}
 	outName := filepath.ToSlash(filepath.Join(dir, "libbase.a"))
 	cmdhash := []byte("ar-cmdhash")

@@ -47,9 +47,9 @@ func TestLocallyNeededSet(t *testing.T) {
 		t.Errorf("len=%d; want %d", got, want)
 	}
 
-	// OutputLocal is the predicate face; it mirrors Has.
+	// OutputLocal is the predicate face; it mirrors Has regardless of isDir.
 	ctx := t.Context()
-	if !s.OutputLocal(ctx, "needed/foo.o") || s.OutputLocal(ctx, "not-needed/baz.o") {
+	if !s.OutputLocal(ctx, "needed/foo.o", false) || !s.OutputLocal(ctx, "needed/foo.o", true) || s.OutputLocal(ctx, "not-needed/baz.o", false) || s.OutputLocal(ctx, "not-needed/baz.o", true) {
 		t.Errorf("OutputLocal should mirror Has")
 	}
 }

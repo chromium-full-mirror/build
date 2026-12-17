@@ -201,7 +201,7 @@ func TestSetupOutputLocal_CleandeadPreservesNonLocal(t *testing.T) {
 	if err := c.setupOutputLocal(ctx); err != nil {
 		t.Fatalf("setupOutputLocal: %v", err)
 	}
-	if c.outputLocal(ctx, "clang_x64/obj/third_party/libwebp/cwebp/cwebp.o") {
+	if c.outputLocal(ctx, "clang_x64/obj/third_party/libwebp/cwebp/cwebp.o", false) || c.outputLocal(ctx, "clang_x64/obj/third_party/libwebp/gendir", true) {
 		t.Errorf("c.outputLocal for cleandead returned true; want false so remote-only entries in .siso_fs_state are preserved")
 	}
 }

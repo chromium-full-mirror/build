@@ -172,7 +172,7 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 			continue
 		}
 		seen[outPath] = true
-		if !b.hashFS.NeedFlush(ctx, b.path.WorkspaceRoot, outPath) {
+		if !b.hashFS.NeedFlush(ctx, b.path.WorkspaceRoot, outPath, IsDirTarget(string(outPath))) {
 			continue
 		}
 		localOutputs = append(localOutputs, outPath)
@@ -181,7 +181,7 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 		switch stepDef.Binding("deps") {
 		case "gcc", "msvc":
 		default:
-			if b.hashFS.NeedFlush(ctx, b.path.WorkspaceRoot, depFile) {
+			if b.hashFS.NeedFlush(ctx, b.path.WorkspaceRoot, depFile, false) {
 				localOutputs = append(localOutputs, depFile)
 			}
 		}

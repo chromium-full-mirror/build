@@ -175,7 +175,7 @@ func TestBuild_TwoPhaseCaching_RestatContent(t *testing.T) {
 		t.Helper()
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		}
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
@@ -334,7 +334,7 @@ func TestBuild_TwoPhaseCaching_CutoffContent(t *testing.T) {
 		t.Helper()
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		}
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
@@ -484,7 +484,7 @@ func TestBuild_TwoPhaseCaching_PassEnv(t *testing.T) {
 		t.Helper()
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		}
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
@@ -742,7 +742,7 @@ func TestBuild_TwoPhaseCaching_EmptyDir(t *testing.T) {
 		t.Helper()
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		}
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
@@ -873,7 +873,7 @@ func TestBuild_TwoPhaseCaching_OutputOrder(t *testing.T) {
 		t.Helper()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		})
 		defer cleanup()
@@ -981,7 +981,7 @@ func TestBuild_TwoPhaseCaching_PhonyAndOrderOnly(t *testing.T) {
 		t.Helper()
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		}
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
@@ -1204,7 +1204,7 @@ func TestBuild_TwoPhaseCaching_TapOutputsAndDeletes(t *testing.T) {
 		t.Helper()
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		}
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
@@ -1390,7 +1390,7 @@ func TestBuild_TwoPhaseCaching_ImpureCacheHitNotPromoted(t *testing.T) {
 	runNinja := func(cacheWrite bool) (build.Stats, []byte, error) {
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 			DataSource:  ds,
 		}
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)

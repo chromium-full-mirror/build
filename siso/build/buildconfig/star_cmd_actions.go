@@ -307,7 +307,7 @@ func actionsCopyRecursively(ctx context.Context, cmd *execute.Cmd, src, dst stri
 	if err != nil {
 		return nil, err
 	}
-	if cmd.HashFS.NeedFlush(ctx, cmd.WorkspaceRoot, path.New(dst)) {
+	if cmd.HashFS.NeedFlush(ctx, cmd.WorkspaceRoot, path.New(dst), false) {
 		return []string{dst}, nil
 	}
 	return nil, nil

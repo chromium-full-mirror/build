@@ -65,7 +65,7 @@ func testDirInputRemote(t *testing.T, unzipRemote, mkzipRemote bool) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		opt.REAPIClient = ds.Client
@@ -235,7 +235,7 @@ func TestBuild_DirInput_Remote_MkzipContents(t *testing.T) {
 	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 		StateFile:   ".siso_fs_state",
 		DataSource:  ds,
-		OutputLocal: func(context.Context, string) bool { return true },
+		OutputLocal: func(context.Context, string, bool) bool { return true },
 	})
 	defer cleanup()
 	opt.REAPIClient = ds.Client
@@ -281,7 +281,7 @@ func TestBuild_DirOutput_RemoteProducedConsumedLocally(t *testing.T) {
 		t.Fatalf("write star config: %v", err)
 	}
 
-	outputLocalFalse := func(context.Context, string) bool { return false }
+	outputLocalFalse := func(context.Context, string, bool) bool { return false }
 	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 		StateFile:   ".siso_fs_state",
 		DataSource:  ds,
@@ -330,7 +330,7 @@ func TestBuild_DirOutput_RemoteOutputLocalFalseSkipsDisk(t *testing.T) {
 		t.Fatalf("write star config: %v", err)
 	}
 
-	outputLocalFalse := func(context.Context, string) bool { return false }
+	outputLocalFalse := func(context.Context, string, bool) bool { return false }
 	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 		StateFile:   ".siso_fs_state",
 		DataSource:  ds,
@@ -373,7 +373,7 @@ func TestBuild_DirOutput_RemoteOutputLocalFalseReload(t *testing.T) {
 	ds.Client = reapitest.NewLocalExec(ctx, t)
 	ds.Cache = ds.Client.CacheStore()
 
-	outputLocalFalse := func(context.Context, string) bool { return false }
+	outputLocalFalse := func(context.Context, string, bool) bool { return false }
 	runNinja := func(t *testing.T) build.Stats {
 		t.Helper()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
@@ -459,7 +459,7 @@ func TestBuild_DirOutput_CleandeadPreservesContents(t *testing.T) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		opt.REAPIClient = ds.Client
@@ -518,7 +518,7 @@ func TestBuild_DirOutput_CleandeadRemovesWhenTargetGone(t *testing.T) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		opt.REAPIClient = ds.Client
@@ -575,7 +575,7 @@ func TestBuild_DirOutput_CleandeadPreservesInputOnlyDir(t *testing.T) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		opt.REAPIClient = ds.Client
@@ -631,7 +631,7 @@ func runCachedRemoteBuild(ctx context.Context, t *testing.T, ds build.DataSource
 	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 		StateFile:   ".siso_fs_state",
 		DataSource:  ds,
-		OutputLocal: func(context.Context, string) bool { return true },
+		OutputLocal: func(context.Context, string, bool) bool { return true },
 	})
 	defer cleanup()
 	bcache, err := build.NewCache(ctx, build.CacheOptions{

@@ -90,7 +90,7 @@ func TestBuild_RemoteOutput_ByteStream(t *testing.T) {
 	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 		StateFile:   ".siso_fs_state",
 		DataSource:  ds,
-		OutputLocal: func(context.Context, string) bool { return true },
+		OutputLocal: func(context.Context, string, bool) bool { return true },
 	})
 	defer cleanup()
 	opt.REExecEnable = true

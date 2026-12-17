@@ -35,7 +35,7 @@ func TestBuild_Depfile_OutputLocalMinimum(t *testing.T) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return false }, // minimum
+			OutputLocal: func(context.Context, string, bool) bool { return false }, // minimum
 		})
 		defer cleanup()
 		opt.REAPIClient = ds.Client
@@ -135,7 +135,7 @@ func TestBuild_Depfile_DotDotAcrossSymlink(t *testing.T) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return false }, // minimum
+			OutputLocal: func(context.Context, string, bool) bool { return false }, // minimum
 		})
 		defer cleanup()
 		opt.REAPIClient = ds.Client

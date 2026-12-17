@@ -197,7 +197,7 @@ func NewLocallyNeededSet() *LocallyNeededSet {
 
 // OutputLocal is the hashfs OutputLocal predicate face. Bind it
 // (set.OutputLocal) so the predicate and the scheduler share this exact set.
-func (s *LocallyNeededSet) OutputLocal(_ context.Context, path string) bool {
+func (s *LocallyNeededSet) OutputLocal(_ context.Context, path string, _ bool) bool {
 	return s.Has(path)
 }
 

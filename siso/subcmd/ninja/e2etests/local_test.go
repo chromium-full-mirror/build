@@ -214,7 +214,7 @@ func TestBuild_Local_StaleDepsTargetCache(t *testing.T) {
 		t.Helper()
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		// Serialize steps so scheduling order is deterministic by critical-path

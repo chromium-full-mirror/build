@@ -719,7 +719,7 @@ func TestBuild_Restat_AutoRestatContent(t *testing.T) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return true },
+			OutputLocal: func(context.Context, string, bool) bool { return true },
 		})
 		defer cleanup()
 		opt.REAPIClient = ds.Client
@@ -845,7 +845,7 @@ func TestBuild_Restat_LocalRestatContent_BwoB(t *testing.T) {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 			StateFile:   ".siso_fs_state",
 			DataSource:  ds,
-			OutputLocal: func(context.Context, string) bool { return false },
+			OutputLocal: func(context.Context, string, bool) bool { return false },
 		})
 		defer cleanup()
 		if reExec {
@@ -1055,7 +1055,7 @@ func runRemoteBuild(ctx context.Context, t *testing.T, dir string, ds build.Data
 	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
 		StateFile:   ".siso_fs_state",
 		DataSource:  ds,
-		OutputLocal: func(context.Context, string) bool { return true },
+		OutputLocal: func(context.Context, string, bool) bool { return true },
 	})
 	defer cleanup()
 	opt.REAPIClient = ds.Client
