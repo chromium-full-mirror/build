@@ -855,6 +855,62 @@ func TestScanDeps_AbsPath(t *testing.T) {
 	}
 }
 
+// TestScanDeps_AbsPathMacroInclude verifies that a header reached via an
+// absolute include path may contain an #include MACRO line, and that doing
+// so does not break later relative includes of the same header after the
+// macro is redefined.
+func TestScanDeps_AbsPathMacroInclude(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+
+	for fname, content := range map[string]string{
+		"apps/apps.cc": `
+#define FOO_H "foo.h"
+` + fmt.Sprintf("#include \"%s\"\n", filepath.Join(dir, "config.h")) + `
+#include "config.h"
+#include "redef.h"
+#include "config.h"
+`,
+		"config.h": `
+#include FOO_H
+`,
+		"redef.h": `
+#define FOO_H "bar.h"
+`,
+		"foo.h": ``,
+		"bar.h": ``,
+	} {
+		fname := filepath.Join(dir, fname)
+		if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fname, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{})
+	req := Request{
+		Sources: []path.Path{"apps/apps.cc"},
+		Dirs:    []path.Path{"."},
+	}
+	got, err := scanDeps.Scan(ctx, dir, req)
+	if err != nil {
+		t.Fatalf("Scan()=%v; want nil err", err)
+	}
+
+	for _, want := range []path.Path{"config.h", "foo.h", "redef.h", "bar.h"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("scandeps did not resolve %q; got %q", want, got)
+		}
+	}
+}
+
 func TestScanDeps_SymlinkDir(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skipf("no symlink on windows")

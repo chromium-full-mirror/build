@@ -352,11 +352,6 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 	}()
 	form := name[0] // '"' or '<'
 	name = name[1 : len(name)-1]
-	included, ok := s.included[name]
-	if !ok {
-		included = includedBitmapPool.Get().(*bitmap.Bitmap)
-		s.included[name] = included
-	}
 	if filepath.IsAbs(name) {
 		rel, err := filepath.Rel(s.fsview.workspaceRoot, name)
 		if err != nil || !filepath.IsLocal(rel) {
@@ -369,12 +364,15 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 		if err != nil {
 			return "", err
 		}
-		dirIndex := s.pt.Index(".")
-		s.macroCheck(ctx, dirIndex, rel, incpath, sr.includes)
 		dir := incpath.Dir()
 		s.updateMacros(sr.defines)
 		s.pushInputsWithDir(ctx, dir, sr.includes...)
 		return incpath, nil
+	}
+	included, ok := s.included[name]
+	if !ok {
+		included = includedBitmapPool.Get().(*bitmap.Bitmap)
+		s.included[name] = included
 	}
 
 	ds := s.ds[:0]
