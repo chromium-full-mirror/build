@@ -887,3 +887,71 @@ func TestGraph_Shell_Windows(t *testing.T) {
 		t.Errorf("NewGraph on windows with shell_args err = %v, want %v", err, errors.ErrUnsupported)
 	}
 }
+
+func TestGraph_IsDirOutput(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name    string
+		baseDir string
+		want    map[path.Path]bool
+	}{
+		{
+			name:    "nested_out_dir",
+			baseDir: "out/siso",
+			want: map[path.Path]bool{
+				"out/siso/gen":       true,
+				"out/siso/sub/dir":   true,
+				"out/siso":           false,
+				"out/siso/sub":       false,
+				"out/siso/gen/a.txt": false,
+				"out/siso/foo.o":     false,
+				"src_dir":            false,
+			},
+		},
+		{
+			name:    "dot_base_dir",
+			baseDir: ".",
+			want: map[path.Path]bool{
+				"gen":       true,
+				"sub/dir":   true,
+				"sub":       false,
+				"gen/a.txt": false,
+				"foo.o":     false,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			outDir := filepath.Join(dir, tc.baseDir)
+			if err := os.MkdirAll(outDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(outDir)
+			if err := os.WriteFile(filepath.Join(outDir, "build.ninja"), []byte(`
+rule r
+  command = true
+
+build gen/: r
+build sub/dir/: r
+build foo.o: r src_dir/
+`), 0644); err != nil {
+				t.Fatal(err)
+			}
+			nstate, err := Load(ctx, "build.ninja")
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := &Graph{
+				globals: &globals{
+					nstate: nstate,
+					path:   build.NewPath(dir, tc.baseDir),
+				},
+			}
+			for p, want := range tc.want {
+				if got := g.IsDirOutput(p); got != want {
+					t.Errorf("IsDirOutput(%q) = %t; want %t", p, got, want)
+				}
+			}
+		})
+	}
+}

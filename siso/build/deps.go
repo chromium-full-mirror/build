@@ -742,6 +742,14 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 		// all dep (== inputs) should exist just after step ran.
 		input := path.New(b.path.MaybeFromRelative(ctx, relDep))
 
+		// A depfile entry carries no trailing slash, so a directory output
+		// recorded here would be tracked by its own mtime and miss nested
+		// changes. Reject it before sandbox promotion checks so actions with an
+		// order-only dir input get this specific error.
+		if b.graph != nil && b.graph.IsDirOutput(input) {
+			return DepsError{Err: fmt.Errorf("deps input %q is directory output %q; declare the directory as an explicit/implicit input (with a trailing slash) in the build graph, or list the individual files read inside it in the depfile", dep, input)}
+		}
+
 		// Sandboxed actions can only use depfiles to promote order-only to implicit deps
 		if step.enforceDepfileOnlyPromotes && !ninjaInputs[string(input)] {
 			unsandboxed = append(unsandboxed, dep)

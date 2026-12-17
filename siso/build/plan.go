@@ -64,6 +64,10 @@ type Graph interface {
 	// LookupTarget returns the target ID for a build-dir-relative target path.
 	LookupTarget(string) (Target, bool)
 
+	// IsDirOutput reports whether workspace-relative path p (without a trailing
+	// slash) is a declared directory output in the graph.
+	IsDirOutput(path.Path) bool
+
 	// SpellcheckTarget returns the most similar target from given target.
 	SpellcheckTarget(string) (string, error)
 

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -434,6 +435,84 @@ func TestScanReachable(t *testing.T) {
 		}
 		if !slices.Contains(got, "out/Default/gen/other/unreach.h") {
 			t.Errorf("scanned = %q; want out/Default/gen/other/unreach.h kept", got)
+		}
+	})
+}
+
+func TestCheckDeps_DirOutputRejected(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+
+	genDir := filepath.Join(dir, "out/Default/gen")
+	if err := os.MkdirAll(genDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(genDir, "a.txt"), []byte("a"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hfs.Close(ctx)
+
+	b := &Builder{
+		hashFS: hfs,
+		path:   NewPath(dir, "out/Default"),
+		graph: fakeGraph{
+			dirOutputs: map[path.Path]bool{
+				"out/Default/gen": true,
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		name    string
+		dep     string
+		promote bool
+	}{
+		{name: "bare", dep: "gen"},
+		{name: "dot_prefix", dep: "./gen"},
+		{name: "trailing_slash", dep: "gen/"},
+		{name: "parent_traversal", dep: "sub/../gen"},
+		{name: "abs_path", dep: genDir},
+		{name: "sandbox_promote", dep: "gen", promote: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step := &Step{
+				def:                        fakeStepDef{},
+				enforceDepfileOnlyPromotes: tc.promote,
+				cmd: &execute.Cmd{
+					Outputs: []path.Path{"out/Default/out.txt"},
+				},
+			}
+			err := checkDeps(ctx, b, step, []string{tc.dep})
+			if err == nil {
+				t.Fatalf("checkDeps([%q]) = nil; want DepsError", tc.dep)
+			}
+			de, ok := errors.AsType[DepsError](err)
+			if !ok {
+				t.Fatalf("checkDeps([%q]) err = %v (%T); want DepsError", tc.dep, err, err)
+			}
+			if len(de.UnsandboxedInputs) != 0 {
+				t.Errorf("UnsandboxedInputs = %v; want empty (dir output error should precede sandbox check)", de.UnsandboxedInputs)
+			}
+			if !strings.Contains(err.Error(), "is directory output") {
+				t.Errorf("checkDeps([%q]) err = %v; want it to contain %q", tc.dep, err, "is directory output")
+			}
+		})
+	}
+
+	t.Run("member_file_allowed", func(t *testing.T) {
+		step := &Step{
+			def: fakeStepDef{},
+			cmd: &execute.Cmd{
+				Outputs: []path.Path{"out/Default/out.txt"},
+			},
+		}
+		if err := checkDeps(ctx, b, step, []string{"gen/a.txt"}); err != nil {
+			t.Errorf("checkDeps([gen/a.txt]) = %v; want nil", err)
 		}
 	})
 }

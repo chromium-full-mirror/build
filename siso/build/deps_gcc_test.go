@@ -22,7 +22,8 @@ import (
 )
 
 type fakeGraph struct {
-	inputDeps map[string][]string
+	inputDeps  map[string][]string
+	dirOutputs map[path.Path]bool
 }
 
 func (g fakeGraph) NumTargets() int { return len(g.inputDeps) }
@@ -32,6 +33,8 @@ func (fakeGraph) Targets(ctx context.Context, args ...string) ([]Target, error) 
 }
 
 func (fakeGraph) LookupTarget(string) (Target, bool) { return 0, false }
+
+func (g fakeGraph) IsDirOutput(p path.Path) bool { return g.dirOutputs[p] }
 
 func (fakeGraph) SpellcheckTarget(string) (string, error) { return "", errors.New("spellcheck error") }
 

@@ -806,6 +806,12 @@ func (g *Graph) LookupTarget(target string) (build.Target, bool) {
 	return build.Target(n.ID()), true
 }
 
+// IsDirOutput reports whether workspace-relative path p (without a trailing
+// slash) is a declared directory output in the graph.
+func (g *Graph) IsDirOutput(p path.Path) bool {
+	return g.globals.dirOutputIdx()[p]&dirOutputExact != 0
+}
+
 // SpellcheckTarget finds closest target name from t.
 func (g *Graph) SpellcheckTarget(t string) (string, error) {
 	return g.globals.nstate.SpellcheckTarget(t)
