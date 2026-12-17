@@ -51,9 +51,9 @@ type fsview struct {
 	dirs  map[path.Path]bool
 	files map[path.Path]*scanResult
 
-	// top entries exist in searchPaths
-	// dir -> directory entries in the dir.
-	topEnts map[path.Path]*sync.Map
+	// ents holds the entries of the dirs read for this scan, by the
+	// dirs' index in pt; nil if unread, skipped, missing, or failed.
+	ents []*sync.Map
 
 	// result
 	visited map[path.Path]bool
@@ -76,7 +76,8 @@ func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[stri
 	fv.frameworkPaths = fv.frameworkPaths[:0]
 	clear(fv.dirs)
 	clear(fv.files)
-	clear(fv.topEnts)
+	clear(fv.ents)
+	fv.ents = fv.ents[:0]
 	clear(fv.visited)
 	fv.missing = nil
 	fv.pathbuf.Reset()
@@ -88,12 +89,14 @@ type dirRef struct {
 	idx  uint32
 }
 
-// appendDir appends dir to dirs unless dirs has it already.
-func (fv *fsview) appendDir(dirs []dirRef, dir path.Path) ([]dirRef, bool) {
-	if slices.ContainsFunc(dirs, func(d dirRef) bool { return d.path == dir }) {
-		return dirs, false
+// appendDir appends dir to dirs unless dirs has it already, and returns
+// dir's index in pt and whether it was appended.
+func (fv *fsview) appendDir(dirs []dirRef, dir path.Path) ([]dirRef, uint32, bool) {
+	if i := slices.IndexFunc(dirs, func(d dirRef) bool { return d.path == dir }); i >= 0 {
+		return dirs, dirs[i].idx, false
 	}
-	return append(dirs, dirRef{path: dir, idx: fv.pt.Index(string(dir))}), true
+	idx := fv.pt.Index(string(dir))
+	return append(dirs, dirRef{path: dir, idx: idx}), idx, true
 }
 
 type searchPathType int
@@ -121,24 +124,25 @@ func (fv *fsview) addDir(ctx context.Context, dir path.Path, searchPath searchPa
 			return
 		}
 	}
+	var idx uint32
 	switch searchPath {
 	case noSearchPath:
 	case includeSearchPath:
 		// dir may be added to dir stack, but not in searchPaths yet?
 		var added bool
-		fv.searchPaths, added = fv.appendDir(fv.searchPaths, dir)
+		fv.searchPaths, idx, added = fv.appendDir(fv.searchPaths, dir)
 		if added && bool(log.V(1)) {
 			clog.Infof(ctx, "add dir:%d %s", len(fv.searchPaths), dir)
 		}
 	case quoteSearchPath:
 		var added bool
-		fv.quotePaths, added = fv.appendDir(fv.quotePaths, dir)
+		fv.quotePaths, idx, added = fv.appendDir(fv.quotePaths, dir)
 		if added && bool(log.V(1)) {
 			clog.Infof(ctx, "add dir[quote]:%d %s", len(fv.quotePaths), dir)
 		}
 	case frameworkSearchPath:
 		var added bool
-		fv.frameworkPaths, added = fv.appendDir(fv.frameworkPaths, dir)
+		fv.frameworkPaths, idx, added = fv.appendDir(fv.frameworkPaths, dir)
 		if added && bool(log.V(1)) {
 			clog.Infof(ctx, "add dir[framework]:%d %s", len(fv.frameworkPaths), dir)
 		}
@@ -158,16 +162,33 @@ func (fv *fsview) addDir(ctx context.Context, dir path.Path, searchPath searchPa
 	for _, sl := range symlinks {
 		fv.markVisited(path.FromClean(sl))
 	}
-	fv.topEnts[dir] = dents
+	if searchPath == noSearchPath {
+		idx = fv.pt.Index(string(dir))
+	}
+	i := int(idx)
+	if i >= len(fv.ents) {
+		fv.ents = slices.Grow(fv.ents, i+1-len(fv.ents))[:i+1]
+	}
+	fv.ents[i] = dents
 }
 
-func (fv *fsview) get(ctx context.Context, dir path.Path, name string) (path.Path, *scanResult, error) {
+// dirEnts returns the entries of the dir with index idx in pt, or nil if
+// the scan hasn't read it, skipped it, or reading it failed.
+func (fv *fsview) dirEnts(idx uint32) *sync.Map {
+	if uint(idx) >= uint(len(fv.ents)) {
+		return nil
+	}
+	return fv.ents[idx]
+}
+
+func (fv *fsview) get(ctx context.Context, d dirRef, name string) (path.Path, *scanResult, error) {
+	dir := d.path
 	top := topElem(name)
 	// don't check topEnt for framework headers
 	// since it would not work well because framework headers
 	// uses symlinks.
 	if top != ".." && !strings.HasSuffix(string(dir), ".framework/Headers") {
-		ents := fv.topEnts[dir]
+		ents := fv.dirEnts(d.idx)
 		if ents == nil {
 			if log.V(1) {
 				clog.Infof(ctx, "no dir %s for top:%s", dir, top)

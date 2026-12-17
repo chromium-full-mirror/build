@@ -132,7 +132,6 @@ var scannerPool = sync.Pool{
 				visited: make(map[sisopath.Path]bool),
 				dirs:    make(map[sisopath.Path]bool),
 				files:   make(map[sisopath.Path]*scanResult),
-				topEnts: make(map[sisopath.Path]*sync.Map),
 			},
 			macros:       make(map[string][]string),
 			included:     make(map[string]*bitmap.Bitmap),
@@ -356,10 +355,11 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 			return "", fmt.Errorf("unacceptable abs include path %q: %w", name, err)
 		}
 		rel = filepath.ToSlash(rel)
-		if s.fsview.topEnts["."] == nil {
+		dot := dirRef{path: ".", idx: s.fsview.pt.Index(".")}
+		if s.fsview.dirEnts(dot.idx) == nil {
 			s.fsview.addDir(ctx, ".", includeSearchPath)
 		}
-		incpath, sr, err := s.fsview.get(ctx, ".", rel)
+		incpath, sr, err := s.fsview.get(ctx, dot, rel)
 		if err != nil {
 			return "", err
 		}
@@ -458,7 +458,7 @@ func (s *scanner) findIn(ctx context.Context, included *bitmap.Bitmap, d dirRef,
 	if log.V(1) {
 		clog.Infof(ctx, "find check %s/%s", d.path, fname)
 	}
-	incpath, sr, err := s.fsview.get(ctx, d.path, fname)
+	incpath, sr, err := s.fsview.get(ctx, d, fname)
 	if log.V(1) {
 		clog.Infof(ctx, "fsview get %s/%s -> %q: %v", d.path, fname, incpath, err)
 	}

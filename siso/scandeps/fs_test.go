@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,7 +42,6 @@ func TestScanFileDoesNotCacheContextCancel(t *testing.T) {
 		visited: map[path.Path]bool{},
 		dirs:    map[path.Path]bool{},
 		files:   map[path.Path]*scanResult{},
-		topEnts: map[path.Path]*sync.Map{},
 	}
 	fv.reset(fsys, dir, nil, nil)
 
@@ -154,6 +152,49 @@ func TestSetFileNegativeDoesNotWinOverRegular(t *testing.T) {
 	got := fsys.setFile(root, fname, &scanResult{})
 	if got == nil {
 		t.Fatal("setFile returned nil after a negative entry was cached; scanFile would nil-deref on sr.mu.Lock()")
+	}
+}
+
+func TestDirEntsResetReusedCapacity(t *testing.T) {
+	ctx := t.Context()
+	const root = "/work"
+	makeDC := func() *dircache {
+		dc := &dircache{wait: make(chan struct{})}
+		close(dc.wait)
+		dc.ready.Store(true)
+		return dc
+	}
+	fsys := &filesystem{}
+	fsys.dircache.Store(path.JoinRoot(root, "d0"), makeDC())
+	fsys.dircache.Store(path.JoinRoot(root, "d1"), makeDC())
+
+	fv := &fsview{
+		pt:      NewPathTable(),
+		visited: map[path.Path]bool{},
+		dirs:    map[path.Path]bool{},
+		files:   map[path.Path]*scanResult{},
+	}
+	fv.reset(fsys, root, nil, nil)
+	fv.addDir(ctx, "d0", noSearchPath)
+	fv.addDir(ctx, "d1", noSearchPath)
+	if fv.dirEnts(0) == nil || fv.dirEnts(1) == nil {
+		t.Fatalf("before reset: dirEnts(0)=%v dirEnts(1)=%v; want non-nil", fv.dirEnts(0), fv.dirEnts(1))
+	}
+	capBefore := cap(fv.ents)
+
+	fv.reset(fsys, root, nil, nil)
+	if got := fv.pt.Index("unread"); got != 0 {
+		t.Fatalf("pt.Index(unread)=%d; want 0", got)
+	}
+	fv.addDir(ctx, "d1", noSearchPath)
+	if cap(fv.ents) != capBefore {
+		t.Errorf("cap(ents)=%d; want reused cap %d", cap(fv.ents), capBefore)
+	}
+	if fv.dirEnts(0) != nil {
+		t.Errorf("dirEnts(0)=%v after reset; want nil", fv.dirEnts(0))
+	}
+	if fv.dirEnts(1) == nil {
+		t.Errorf("dirEnts(1)=nil; want non-nil")
 	}
 }
 
