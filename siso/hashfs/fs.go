@@ -707,26 +707,6 @@ func (hfs *HashFS) StatIfExists(ctx context.Context, root string, fname path.Pat
 	return hfs.stat(ctx, root, fname, statOpts{needCompute: true, skipDirMtimeRefresh: true})
 }
 
-// statTracer tracks the execution time of each step in HashFS.stat.
-// It uses fixed-size arrays to avoid heap allocations in the fast path (when total time < 200ms),
-// preventing regressions in allocation tests like TestStatAllocs.
-type statTracer struct {
-	start     time.Time
-	stepStart time.Time
-	names     [10]string
-	durs      [10]time.Duration
-	count     int
-}
-
-func (t *statTracer) record(name string) {
-	if t.count < len(t.names) {
-		t.names[t.count] = name
-		t.durs[t.count] = time.Since(t.stepStart)
-		t.count++
-	}
-	t.stepStart = time.Now()
-}
-
 // StatMtime is like Stat but does not queue a digest for new entries.
 // Use when only mtime, size, cmdhash, or isChanged is needed: a queued
 // digest would race a later Update that replaces the entry, forcing a
@@ -739,20 +719,8 @@ func (hfs *HashFS) StatMtime(ctx context.Context, root string, fname path.Path) 
 // stat looks up or creates the hashfs entry for root/fname.
 // See statOpts for the optional directory-Lstat short-circuits.
 func (hfs *HashFS) stat(ctx context.Context, root string, fname path.Path, opts statOpts) (FileInfo, error) {
-	var tracer statTracer
-	tracer.start = time.Now()
-	tracer.stepStart = tracer.start
-	defer func(t *statTracer) {
-		total := time.Since(t.start)
-		if total > 200*time.Millisecond {
-			var parts []string
-			for i := range t.count {
-				parts = append(parts, fmt.Sprintf("%s:%s", t.names[i], t.durs[i]))
-			}
-			clog.Infof(ctx, "stat slow %s/%s: total %s, steps: %s", root, fname, total, strings.Join(parts, ", "))
-		}
-	}(&tracer)
-	if log.V(1) {
+	verbose := log.V(1)
+	if verbose {
 		clog.Infof(ctx, "stat @%s %s", root, fname)
 	}
 	origFname := fname
@@ -760,15 +728,14 @@ func (hfs *HashFS) stat(ctx context.Context, root string, fname path.Path, opts 
 retry:
 	// fast path
 	e, fname, _, ok := hfs.dirLookup(ctx, root, fname)
-	tracer.record("dirLookup")
-	if log.V(1) {
+	if verbose {
 		clog.Infof(ctx, "stat @%s -> %s", root, fname)
 	}
 	if origFname != fname {
 		opts.origFname = origFname
 	}
 	if ok {
-		e, err := hfs.statHit(ctx, root, fname, e, opts, &tracer)
+		e, err := hfs.statHit(ctx, root, fname, e, opts)
 		if err != nil {
 			return FileInfo{}, err
 		}
@@ -778,7 +745,7 @@ retry:
 	fullname := makeFullpath(root, fname)
 	for {
 		ev, err, _ := hfs.singleflight.Do(string(fullname), func() (any, error) {
-			return hfs.statNewEntry(ctx, root, fname, fullname, opts, &tracer)
+			return hfs.statNewEntry(ctx, root, fname, fullname, opts)
 		})
 		if errors.Is(err, errDirEvicted) {
 			if cerr := ctx.Err(); cerr != nil {
@@ -800,7 +767,7 @@ retry:
 		e = ev.(*entry)
 		break
 	}
-	hfs.markReferenced(ctx, root, fname, e, opts, &tracer)
+	hfs.markReferenced(ctx, root, fname, e, opts)
 	return FileInfo{root: root, fname: fname, e: e}, nil
 }
 
@@ -808,7 +775,7 @@ retry:
 // lazyCompute when an unreferenced entry is promoted via Stat.
 // It reads e.src without e.mu, like getErr, because src doesn't change after
 // e is stored.
-func (hfs *HashFS) markReferenced(ctx context.Context, root string, fname path.Path, e *entry, opts statOpts, tracer *statTracer) {
+func (hfs *HashFS) markReferenced(ctx context.Context, root string, fname path.Path, e *entry, opts statOpts) {
 	if opts.inReaddir || e.src == nil || !e.isUnreferenced() || ctx.Err() != nil {
 		return
 	}
@@ -818,7 +785,6 @@ func (hfs *HashFS) markReferenced(ctx context.Context, root string, fname path.P
 	if opts.needCompute {
 		// unreferenced is already cleared; don't let cancellation drop the digest.
 		hfs.digester.lazyCompute(context.WithoutCancel(ctx), string(makeFullpath(root, fname)), e)
-		tracer.record("lazyCompute")
 	}
 }
 
@@ -849,11 +815,11 @@ func (hfs *HashFS) clearAbsentAncestorsForStat(root string, fname, fullname path
 	hfs.clearAbsentAncestorsResolved(fullname, origFullname)
 }
 
-func (hfs *HashFS) statHit(ctx context.Context, root string, fname path.Path, e *entry, opts statOpts, tracer *statTracer) (*entry, error) {
+func (hfs *HashFS) statHit(ctx context.Context, root string, fname path.Path, e *entry, opts statOpts) (*entry, error) {
 	if err := e.getErr(); err != nil {
 		return nil, err
 	}
-	hfs.markReferenced(ctx, root, fname, e, opts, tracer)
+	hfs.markReferenced(ctx, root, fname, e, opts)
 	if e.isDirectory() {
 		if opts.skipDirMtimeRefresh {
 			if e.isAbsentDir() {
@@ -867,7 +833,6 @@ func (hfs *HashFS) statHit(ctx context.Context, root string, fname path.Path, e 
 		// in the directory by local run.
 		fullname := makeFullpath(root, fname)
 		lfi, err := hfs.OS.Lstat(ctx, osPathFromSlashPrefix(trimTrailingSlash(string(fullname))))
-		tracer.record("lstat")
 		switch {
 		case isNotExistOrNotDir(err):
 			// A build-without-bytes directory output (recorded from an action,
@@ -910,7 +875,6 @@ func (hfs *HashFS) statHit(ctx context.Context, root string, fname path.Path, e 
 			mtime := lfi.ModTime()
 			// adjust for clock stepback by NTP
 			err = waitUntilModTime(ctx, string(fullname), mtime)
-			tracer.record("waitUntilModTime")
 			if err != nil {
 				return e, err
 			}
@@ -929,11 +893,10 @@ func (hfs *HashFS) statHit(ctx context.Context, root string, fname path.Path, e 
 	return e, nil
 }
 
-func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullname path.Path, opts statOpts, tracer *statTracer) (*entry, error) {
+func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullname path.Path, opts statOpts) (*entry, error) {
 	// check again for racing singlefight statNewEntry.
 	origFname := fname
 	e, fname, dir, ok := hfs.dirLookup(ctx, root, fname)
-	tracer.record("dirLookup")
 	if log.V(1) {
 		clog.Infof(ctx, "stat @%s -> %s", root, fname)
 	}
@@ -941,7 +904,7 @@ func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullnam
 		opts.origFname = origFname
 	}
 	if ok {
-		return hfs.statHit(ctx, root, fname, e, opts, tracer)
+		return hfs.statHit(ctx, root, fname, e, opts)
 	}
 	resolvedFull := fullname
 	if origFname != fname {
@@ -952,7 +915,6 @@ func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullnam
 		e.setUnreferenced()
 	}
 	e.init(ctx, string(resolvedFull), hfs.getExecutables(), hfs.OS)
-	tracer.record("init")
 	if log.V(1) {
 		clog.Infof(ctx, "stat new entry %s %s", resolvedFull, e)
 	}
@@ -966,7 +928,6 @@ func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullnam
 	}
 	var err error
 	e, resolvedFull, err = hfs.storeProbeEntry(ctx, dir, origFullname, resolvedFull, resolvedFull, e)
-	tracer.record("store")
 	if err != nil {
 		var ndErr notDirResolveError
 		if isNotExistOrNotDir(probeErr) && errors.As(err, &ndErr) {
@@ -994,7 +955,6 @@ func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullnam
 	}
 	if opts.needCompute {
 		hfs.digester.lazyCompute(ctx, string(resolvedFull), e)
-		tracer.record("lazyCompute")
 	}
 	return e, nil
 }

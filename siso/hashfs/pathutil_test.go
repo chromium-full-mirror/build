@@ -570,7 +570,7 @@ func TestStatNewEntry_RecomputesResolvedFullname(t *testing.T) {
 	if err := hfs.Symlink(ctx, root, "real", "link", time.Now(), nil, nil); err != nil {
 		t.Fatalf("Symlink(link -> real): %v", err)
 	}
-	e, err := hfs.statNewEntry(ctx, root, "link/target.txt", path.JoinRoot(root, "link/target.txt"), statOpts{}, &statTracer{})
+	e, err := hfs.statNewEntry(ctx, root, "link/target.txt", path.JoinRoot(root, "link/target.txt"), statOpts{})
 	if err != nil {
 		t.Fatalf("statNewEntry(link/target.txt): %v", err)
 	}

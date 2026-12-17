@@ -482,7 +482,7 @@ func TestStat_SingleflightJoinsInReaddir(t *testing.T) {
 		_, _, _ = hfs.singleflight.Do(string(fullname), func() (any, error) {
 			close(entered)
 			<-release
-			return hfs.statNewEntry(ctx, dir, "used.h", fullname, statOpts{inReaddir: true}, &statTracer{})
+			return hfs.statNewEntry(ctx, dir, "used.h", fullname, statOpts{inReaddir: true})
 		})
 	}()
 	<-entered
