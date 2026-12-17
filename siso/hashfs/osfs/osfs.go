@@ -38,6 +38,19 @@ import (
 // to protect from thread exhaustion. b/365856347
 var LstatSemaphore = semaphore.New("osfs-lstat", runtime.GOMAXPROCS(0)*4)
 
+// writeSem bounds concurrent buffered WriteFile syscalls in WriteDigestData on
+// Windows (b/506228368). On 64-128 vCPU Windows 11 hosts, hundreds of
+// concurrent buffered writers spin at DISPATCH_LEVEL in nt!CcPostDeferredWrites
+// and starve MiMappedPageWriter. A plain channel avoids semaphore.Semaphore's
+// per-chunk trace and mutex overhead across 96 KiB flushes.
+var writeSem chan struct{}
+
+func init() {
+	if runtime.GOOS == "windows" {
+		writeSem = make(chan struct{}, min(max(runtime.GOMAXPROCS(0)/2, 4), 16))
+	}
+}
+
 const writeBufSize = 96 * 1024
 
 var bufWriterPool = sync.Pool{
@@ -335,13 +348,34 @@ func (r *measuringReader) stats() (int64, int64, time.Duration) {
 }
 
 type measuringWriter struct {
-	w     io.Writer
-	ops   int64
-	bytes int64
-	dur   time.Duration
+	ctx     context.Context
+	w       io.Writer
+	ops     int64
+	bytes   int64
+	dur     time.Duration
+	waitDur time.Duration
 }
 
 func (w *measuringWriter) Write(buf []byte) (int, error) {
+	if sem := writeSem; sem != nil && len(buf) > 0 {
+		if err := w.ctx.Err(); err != nil {
+			return 0, context.Cause(w.ctx)
+		}
+		select {
+		case sem <- struct{}{}:
+		default:
+			waitStart := time.Now()
+			defer firstbyte.PauseWatchdog(w.ctx)()
+			select {
+			case sem <- struct{}{}:
+				w.waitDur += time.Since(waitStart)
+			case <-w.ctx.Done():
+				w.waitDur += time.Since(waitStart)
+				return 0, context.Cause(w.ctx)
+			}
+		}
+		defer func() { <-sem }()
+	}
 	start := time.Now()
 	n, err := w.w.Write(buf)
 	w.ops++
@@ -469,6 +503,7 @@ func (ofs *OSFS) WriteDigestData(ctx context.Context, name string, src blob.Sour
 		if err != nil {
 			return err
 		}
+		wr.ctx = callerCtx
 		wr.w = w
 		// for standard-pd, Write IOPS per GiB is 1.5 and Throughput
 		// per GiB (MiBps) is 0.12.
@@ -480,10 +515,8 @@ func (ofs *OSFS) WriteDigestData(ctx context.Context, name string, src blob.Sour
 		n, err = io.Copy(bufw, &rd)
 		if err != nil {
 			err = fmt.Errorf("failed to call io.Copy, read %d bytes in %s: %w", n, time.Since(started), err)
-		}
-		berr := bufw.Flush()
-		if err == nil {
-			err = berr
+		} else {
+			err = bufw.Flush()
 		}
 		bufw.Reset(nil)
 		bufWriterPool.Put(bufw)
@@ -506,6 +539,9 @@ func (ofs *OSFS) WriteDigestData(ctx context.Context, name string, src blob.Sour
 	ofs.WriteDone(int(n), err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		name = fmt.Sprintf("%s r:%.02fop/s %.02fb/s w:%.02fop/s %.02fb/s", name, rd.opsPerSec(), rd.bytesPerSec(), wr.opsPerSec(), wr.bytesPerSec())
+		if wr.waitDur > 0 {
+			name = fmt.Sprintf("%s w_wait:%s", name, wr.waitDur)
+		}
 		logSlow(ctx, name, dur, err)
 	}
 	return err

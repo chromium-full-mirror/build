@@ -11,8 +11,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -485,4 +489,202 @@ func unwrap(err error) error {
 		}
 		err = u
 	}
+}
+
+// swapWriteSem replaces package-level writeSem for the duration of t.
+// Callers must not use t.Parallel().
+func swapWriteSem(t *testing.T, limit int) chan struct{} {
+	t.Helper()
+	orig := writeSem
+	sem := make(chan struct{}, limit)
+	writeSem = sem
+	t.Cleanup(func() { writeSem = orig })
+	return sem
+}
+
+type funcSource func(context.Context) (io.ReadCloser, error)
+
+func (f funcSource) Open(ctx context.Context) (io.ReadCloser, error) { return f(ctx) }
+func (funcSource) String() string                                    { return "func-source" }
+
+type writeFunc func([]byte) (int, error)
+
+func (f writeFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestWriteSem_Default(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		if writeSem == nil || cap(writeSem) < 4 || cap(writeSem) > 16 {
+			t.Fatalf("writeSem cap = %d (nil=%v); want in [4, 16] on Windows", cap(writeSem), writeSem == nil)
+		}
+		return
+	}
+	if writeSem != nil {
+		t.Fatalf("writeSem != nil on %s; want nil", runtime.GOOS)
+	}
+}
+
+func TestMeasuringWriter_BoundsConcurrency(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		swapWriteSem(t, 2)
+
+		var active atomic.Int32
+		release := make(chan struct{})
+		dst := writeFunc(func(p []byte) (int, error) {
+			active.Add(1)
+			<-release
+			active.Add(-1)
+			return len(p), nil
+		})
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				w := &measuringWriter{ctx: t.Context(), w: dst}
+				if _, err := w.Write([]byte("x")); err != nil {
+					t.Errorf("Write: %v", err)
+				}
+			})
+		}
+		synctest.Wait()
+		if got := active.Load(); got != 2 {
+			t.Errorf("concurrent writes = %d; want 2", got)
+		}
+		close(release)
+		wg.Wait()
+	})
+}
+
+func TestWriteDigestData_WatchdogPausedWhileWriteBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sem := swapWriteSem(t, 1)
+		sem <- struct{}{}
+
+		ofs := New(t.Context(), "test", Option{})
+		target := filepath.Join(t.TempDir(), "out.bin")
+		body := bytes.Repeat([]byte("a"), 256*1024)
+		var openCtx atomic.Pointer[context.Context]
+		src := funcSource(func(ctx context.Context) (io.ReadCloser, error) {
+			openCtx.Store(&ctx)
+			return io.NopCloser(bytes.NewReader(body)), nil
+		})
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- ofs.WriteDigestData(t.Context(), target, src, 0o600, 100*time.Millisecond)
+		}()
+
+		synctest.Wait()
+		time.Sleep(350 * time.Millisecond)
+		ctxPtr := openCtx.Load()
+		if ctxPtr == nil {
+			t.Fatalf("src.Open was not called")
+		}
+		if err := (*ctxPtr).Err(); err != nil {
+			t.Fatalf("watchdog canceled reader ctx while blocked on writeSem: %v", err)
+		}
+		<-sem
+
+		if err := <-errCh; err != nil {
+			t.Fatalf("WriteDigestData: %v", err)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("ReadFile(%q): %v", target, err)
+		}
+		if !bytes.Equal(got, body) {
+			t.Errorf("written length = %d; want %d with matching content", len(got), len(body))
+		}
+	})
+}
+
+func TestWriteDigestData_WatchdogFiresAfterWriteWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sem := swapWriteSem(t, 1)
+		sem <- struct{}{}
+
+		ofs := New(t.Context(), "test", Option{})
+		target := filepath.Join(t.TempDir(), "out.bin")
+		src := funcSource(func(ctx context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(io.MultiReader(
+				bytes.NewReader(make([]byte, writeBufSize)),
+				&stallingReader{ctx: ctx},
+			)), nil
+		})
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- ofs.WriteDigestData(t.Context(), target, src, 0o600, 100*time.Millisecond)
+		}()
+
+		synctest.Wait()
+		time.Sleep(250 * time.Millisecond)
+		released := time.Now()
+		<-sem
+
+		if err := <-errCh; status.Code(unwrap(err)) != codes.Aborted {
+			t.Errorf("status code = %v (err=%v); want Aborted", status.Code(unwrap(err)), err)
+		}
+		if elapsed := time.Since(released); elapsed < 100*time.Millisecond {
+			t.Errorf("watchdog fired %s after writeSem release; want >= 100ms", elapsed)
+		}
+	})
+}
+
+func TestWriteDigestData_ReadErrorDoesNotBlockOnWriteSem(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sem := swapWriteSem(t, 1)
+		sem <- struct{}{}
+
+		ofs := New(t.Context(), "test", Option{})
+		target := filepath.Join(t.TempDir(), "out.bin")
+		wantErr := errors.New("stream reset")
+		src := funcSource(func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(io.MultiReader(
+				bytes.NewReader(make([]byte, 4*1024)),
+				iotest.ErrReader(wantErr),
+			)), nil
+		})
+
+		if err := ofs.WriteDigestData(t.Context(), target, src, 0o600, 10*time.Second); !errors.Is(err, wantErr) {
+			t.Errorf("WriteDigestData err = %v; want %v", err, wantErr)
+		}
+	})
+}
+
+func TestWriteDigestData_FalseAbortWithWriteSem(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		swapWriteSem(t, 1)
+
+		ofs := New(t.Context(), "test", Option{})
+		target := filepath.Join(t.TempDir(), "out.bin")
+		ctx := ofs.WithFirstByteTimeout(t.Context(), 30*time.Millisecond)
+		src := slowCtxIgnoringSource{body: []byte("hello world"), delay: 50 * time.Millisecond}
+		if err := ofs.WriteDigestData(ctx, target, src, 0o600, 10*time.Second); err != nil {
+			t.Fatalf("WriteDigestData: %v (watchdog cancel must not abort writeSem)", err)
+		}
+	})
+}
+
+func TestWriteDigestData_CancelWhileWriteBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sem := swapWriteSem(t, 1)
+		sem <- struct{}{}
+
+		ofs := New(t.Context(), "test", Option{})
+		target := filepath.Join(t.TempDir(), "out.bin")
+		ctx, cancel := context.WithCancelCause(t.Context())
+		wantCause := errors.New("caller canceled")
+		src := promptSource{body: bytes.Repeat([]byte("z"), 128*1024)}
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- ofs.WriteDigestData(ctx, target, src, 0o600, 10*time.Second)
+		}()
+
+		synctest.Wait()
+		cancel(wantCause)
+		if err := <-errCh; !errors.Is(err, wantCause) {
+			t.Errorf("WriteDigestData err = %v; want %v", err, wantCause)
+		}
+	})
 }
