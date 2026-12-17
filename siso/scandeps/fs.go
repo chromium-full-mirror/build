@@ -141,7 +141,9 @@ func (fsys *filesystem) markDirExists(dname path.Path) bool {
 	return false
 }
 
-func (fsys *filesystem) ReadDir(ctx context.Context, workspaceRoot string, dname path.Path) (*sync.Map, []string, error) {
+// ReadDir returns the shared dircache of dname under workspaceRoot, once
+// the dir has been read.
+func (fsys *filesystem) ReadDir(ctx context.Context, workspaceRoot string, dname path.Path) (*dircache, error) {
 	fullpath := path.JoinRoot(workspaceRoot, dname)
 
 	// To avoid allocation of `dircache` in LoadOrStore, call Load first here.
@@ -198,14 +200,14 @@ func (fsys *filesystem) ReadDir(ctx context.Context, workspaceRoot string, dname
 	if !dc.ready.Load() {
 		select {
 		case <-ctx.Done():
-			return nil, nil, fmt.Errorf("readdirnames[wait]: %w", context.Cause(ctx))
+			return nil, fmt.Errorf("readdirnames[wait]: %w", context.Cause(ctx))
 		case <-dc.wait:
 		}
 	}
 	if dc.err != nil {
-		return nil, dc.symlinkTargets, dc.err
+		return nil, dc.err
 	}
-	return &dc.m, dc.symlinkTargets, nil
+	return dc, nil
 }
 
 // internShard is one shard of a typed string interning table. The

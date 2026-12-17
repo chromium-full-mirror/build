@@ -51,9 +51,9 @@ type fsview struct {
 	dirs  map[path.Path]bool
 	files map[path.Path]*scanResult
 
-	// ents holds the entries of the dirs read for this scan, by the
-	// dirs' index in pt; nil if unread, skipped, missing, or failed.
-	ents []*sync.Map
+	// read holds the dirs read for this scan, by the dirs' index in pt;
+	// nil if unread, skipped, missing, or failed.
+	read []*dircache
 
 	// result
 	visited map[path.Path]bool
@@ -76,8 +76,8 @@ func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[stri
 	fv.frameworkPaths = fv.frameworkPaths[:0]
 	clear(fv.dirs)
 	clear(fv.files)
-	clear(fv.ents)
-	fv.ents = fv.ents[:0]
+	clear(fv.read)
+	fv.read = fv.read[:0]
 	clear(fv.visited)
 	fv.missing = nil
 	fv.pathbuf.Reset()
@@ -150,7 +150,7 @@ func (fv *fsview) addDir(ctx context.Context, dir path.Path, searchPath searchPa
 	if log.V(1) {
 		clog.Infof(ctx, "add dir readdir %s", dir)
 	}
-	dents, symlinks, err := fv.fs.ReadDir(ctx, fv.workspaceRoot, dir)
+	dc, err := fv.fs.ReadDir(ctx, fv.workspaceRoot, dir)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			clog.Warningf(ctx, "failed in readdir %s: %v", dir, err)
@@ -159,26 +159,50 @@ func (fv *fsview) addDir(ctx context.Context, dir path.Path, searchPath searchPa
 	}
 	// need to add the dir, and its symlinks.
 	fv.markVisited(dir)
-	for _, sl := range symlinks {
+	for _, sl := range dc.symlinkTargets {
 		fv.markVisited(path.FromClean(sl))
 	}
 	if searchPath == noSearchPath {
 		idx = fv.pt.Index(string(dir))
 	}
 	i := int(idx)
-	if i >= len(fv.ents) {
-		fv.ents = slices.Grow(fv.ents, i+1-len(fv.ents))[:i+1]
+	if i >= len(fv.read) {
+		fv.read = slices.Grow(fv.read, i+1-len(fv.read))[:i+1]
 	}
-	fv.ents[i] = dents
+	fv.read[i] = dc
+}
+
+// visitDir does what addDir does for d with noSearchPath, but without
+// reading d again if the scan read it already.
+func (fv *fsview) visitDir(ctx context.Context, d dirRef) {
+	dc := fv.dirCache(d.idx)
+	if dc == nil {
+		fv.addDir(ctx, d.path, noSearchPath)
+		return
+	}
+	fv.markVisited(d.path)
+	for _, sl := range dc.symlinkTargets {
+		fv.markVisited(path.FromClean(sl))
+	}
+}
+
+// dirCache returns the dir with index idx in pt as the scan read it, or
+// nil if the scan hasn't read it, skipped it, or reading it failed.
+func (fv *fsview) dirCache(idx uint32) *dircache {
+	if uint(idx) >= uint(len(fv.read)) {
+		return nil
+	}
+	return fv.read[idx]
 }
 
 // dirEnts returns the entries of the dir with index idx in pt, or nil if
 // the scan hasn't read it, skipped it, or reading it failed.
 func (fv *fsview) dirEnts(idx uint32) *sync.Map {
-	if uint(idx) >= uint(len(fv.ents)) {
+	dc := fv.dirCache(idx)
+	if dc == nil {
 		return nil
 	}
-	return fv.ents[idx]
+	return &dc.m
 }
 
 func (fv *fsview) get(ctx context.Context, d dirRef, name string) (path.Path, *scanResult, error) {

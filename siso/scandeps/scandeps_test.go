@@ -1544,3 +1544,42 @@ func TestRecordFind(t *testing.T) {
 		t.Errorf("stats() after reset=%q; want %q", got, wantZeroStats)
 	}
 }
+
+// TestScanDeps_IncludeOfDir checks that a dir that a file includes as if
+// it were a header stays in the results when the scan finds a header in
+// that dir again afterwards.
+func TestScanDeps_IncludeOfDir(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+	for fname, content := range map[string]string{
+		"src/a.cc": `
+#include "foo/x.h"
+#include "foo"
+#include "foo/y.h"
+`,
+		"src/foo/x.h": "",
+		"src/foo/y.h": "",
+	} {
+		fname := filepath.Join(dir, fname)
+		if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fname, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{})
+	got, err := scanDeps.Scan(ctx, dir, Request{Sources: []path.Path{"src/a.cc"}})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	want := []path.Path{"src", "src/a.cc", "src/foo", "src/foo/x.h", "src/foo/y.h"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("scandeps diff -want +got:\n%s", diff)
+	}
+}

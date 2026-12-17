@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -100,14 +102,14 @@ func TestReadDirCanceled(t *testing.T) {
 	dc := &dircache{wait: make(chan struct{})}
 	fsys.dircache.Store(path.JoinRoot(root, dname), dc)
 
-	if _, _, err := fsys.ReadDir(ctx, root, dname); !errors.Is(err, context.Canceled) {
+	if _, err := fsys.ReadDir(ctx, root, dname); !errors.Is(err, context.Canceled) {
 		t.Errorf("ReadDir before the directory is read: err=%v; want %v", err, context.Canceled)
 	}
 	close(dc.wait)
 	dc.ready.Store(true)
-	m, _, err := fsys.ReadDir(ctx, root, dname)
-	if m != &dc.m || err != nil {
-		t.Errorf("ReadDir after the directory is read: %p, %v; want %p, nil", m, err, &dc.m)
+	got, err := fsys.ReadDir(ctx, root, dname)
+	if got != dc || err != nil {
+		t.Errorf("ReadDir after the directory is read: %p, %v; want %p, nil", got, err, dc)
 	}
 }
 
@@ -180,21 +182,129 @@ func TestDirEntsResetReusedCapacity(t *testing.T) {
 	if fv.dirEnts(0) == nil || fv.dirEnts(1) == nil {
 		t.Fatalf("before reset: dirEnts(0)=%v dirEnts(1)=%v; want non-nil", fv.dirEnts(0), fv.dirEnts(1))
 	}
-	capBefore := cap(fv.ents)
+	capBefore := cap(fv.read)
 
 	fv.reset(fsys, root, nil, nil)
 	if got := fv.pt.Index("unread"); got != 0 {
 		t.Fatalf("pt.Index(unread)=%d; want 0", got)
 	}
 	fv.addDir(ctx, "d1", noSearchPath)
-	if cap(fv.ents) != capBefore {
-		t.Errorf("cap(ents)=%d; want reused cap %d", cap(fv.ents), capBefore)
+	if cap(fv.read) != capBefore {
+		t.Errorf("cap(read)=%d; want reused cap %d", cap(fv.read), capBefore)
 	}
 	if fv.dirEnts(0) != nil {
 		t.Errorf("dirEnts(0)=%v after reset; want nil", fv.dirEnts(0))
 	}
 	if fv.dirEnts(1) == nil {
 		t.Errorf("dirEnts(1)=nil; want non-nil")
+	}
+}
+
+func TestVisitDirCacheHit(t *testing.T) {
+	ctx := t.Context()
+	const root = "/work"
+	const dir path.Path = "link_dir"
+	const target path.Path = "real_dir"
+
+	dotDC := &dircache{wait: make(chan struct{})}
+	dotDC.m.Store(string(dir), true)
+	dotDC.m.Store(string(target), true)
+	close(dotDC.wait)
+	dotDC.ready.Store(true)
+
+	dc := &dircache{
+		wait:           make(chan struct{}),
+		symlinkTargets: []string{string(target)},
+	}
+	close(dc.wait)
+	dc.ready.Store(true)
+
+	fsys := &filesystem{}
+	fsys.dircache.Store(path.JoinRoot(root, "."), dotDC)
+	fsys.dircache.Store(path.JoinRoot(root, dir), dc)
+
+	fv := &fsview{
+		pt:      NewPathTable(),
+		visited: map[path.Path]bool{},
+		dirs:    map[path.Path]bool{},
+		files:   map[path.Path]*scanResult{},
+	}
+	fv.reset(fsys, root, nil, nil)
+	fv.addDir(ctx, ".", noSearchPath)
+	fv.addDir(ctx, dir, noSearchPath)
+
+	// Mark dir and target not found through get (like including a dir as a
+	// header) so fsview's visited/order invariants stay intact.
+	fv.files[dir] = nil
+	fv.files[target] = nil
+	dot := dirRef{path: ".", idx: fv.pt.Index(".")}
+	if _, _, err := fv.get(ctx, dot, string(dir)); err == nil {
+		t.Fatalf("get(%q)=nil; want error", dir)
+	}
+	if _, _, err := fv.get(ctx, dot, string(target)); err == nil {
+		t.Fatalf("get(%q)=nil; want error", target)
+	}
+
+	// Drop fs so visitDir would panic if it called fs.ReadDir again.
+	fv.fs = nil
+
+	fv.visitDir(ctx, dirRef{path: dir, idx: fv.pt.Index(string(dir))})
+	if !fv.visited[dir] {
+		t.Errorf("visited[%q]=false; want true", dir)
+	}
+	if !fv.visited[target] {
+		t.Errorf("visited[%q]=false; want true", target)
+	}
+	want := []path.Path{".", dir, target}
+	if got := fv.results(); !slices.Equal(got, want) {
+		t.Errorf("results()=%q; want %q", got, want)
+	}
+}
+
+func TestVisitDirMissRetryAfterError(t *testing.T) {
+	ctx := t.Context()
+	const root = "/work"
+	const dir path.Path = "late_dir"
+	const target path.Path = "late_real"
+
+	dcErr := &dircache{wait: make(chan struct{}), err: fs.ErrNotExist}
+	close(dcErr.wait)
+	dcErr.ready.Store(true)
+
+	fsys := &filesystem{}
+	fsys.dircache.Store(path.JoinRoot(root, dir), dcErr)
+
+	fv := &fsview{
+		pt:      NewPathTable(),
+		visited: map[path.Path]bool{},
+		dirs:    map[path.Path]bool{},
+		files:   map[path.Path]*scanResult{},
+	}
+	fv.reset(fsys, root, nil, nil)
+
+	d := dirRef{path: dir, idx: fv.pt.Index(string(dir))}
+	fv.visitDir(ctx, d)
+	if fv.dirCache(d.idx) != nil {
+		t.Fatalf("dirCache after error=%v; want nil", fv.dirCache(d.idx))
+	}
+	if fv.visited[dir] {
+		t.Errorf("visited[%q]=true after error; want false", dir)
+	}
+
+	dcOK := &dircache{
+		wait:           make(chan struct{}),
+		symlinkTargets: []string{string(target)},
+	}
+	close(dcOK.wait)
+	dcOK.ready.Store(true)
+	fsys.dircache.Store(path.JoinRoot(root, dir), dcOK)
+
+	fv.visitDir(ctx, d)
+	if got := fv.dirCache(d.idx); got != dcOK {
+		t.Errorf("dirCache after retry=%p; want %p", got, dcOK)
+	}
+	if !fv.visited[dir] || !fv.visited[target] {
+		t.Errorf("visited[%q]=%t visited[%q]=%t; want both true", dir, fv.visited[dir], target, fv.visited[target])
 	}
 }
 
@@ -232,11 +342,11 @@ func setupReadDirBench(b *testing.B) (*filesystem, string, []path.Path) {
 	}
 
 	// Warm up dircache so every measured call hits the cached ready path.
-	if _, _, err := fsys.ReadDir(ctx, dir, ""); err != nil {
+	if _, err := fsys.ReadDir(ctx, dir, ""); err != nil {
 		b.Fatal(err)
 	}
 	for _, d := range dirs {
-		if _, _, err := fsys.ReadDir(ctx, dir, d); err != nil {
+		if _, err := fsys.ReadDir(ctx, dir, d); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -248,7 +358,7 @@ func BenchmarkReadDirSerial(b *testing.B) {
 	ctx := b.Context()
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, _, err := fsys.ReadDir(ctx, dir, dirs[0]); err != nil {
+		if _, err := fsys.ReadDir(ctx, dir, dirs[0]); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -293,7 +403,7 @@ func BenchmarkReadDirParallel(b *testing.B) {
 						if len(dc.dirs) == 1 {
 							d := dc.dirs[0]
 							for pb.Next() {
-								if _, _, err := fsys.ReadDir(ctx, dir, d); err != nil {
+								if _, err := fsys.ReadDir(ctx, dir, d); err != nil {
 									b.Error(err)
 									return
 								}
@@ -302,7 +412,7 @@ func BenchmarkReadDirParallel(b *testing.B) {
 						}
 						i := int(workerID.Add(1))
 						for pb.Next() {
-							if _, _, err := fsys.ReadDir(ctx, dir, dc.dirs[i%len(dc.dirs)]); err != nil {
+							if _, err := fsys.ReadDir(ctx, dir, dc.dirs[i%len(dc.dirs)]); err != nil {
 								b.Error(err)
 								return
 							}

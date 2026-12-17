@@ -310,11 +310,12 @@ func (s *scanner) addFrameworkDir(ctx context.Context, dir sisopath.Path) {
 }
 
 func (s *scanner) pushDir(ctx context.Context, dir sisopath.Path) {
-	s.dirstack = append(s.dirstack, dirRef{path: dir, idx: s.fsview.pt.Index(string(dir))})
+	d := dirRef{path: dir, idx: s.fsview.pt.Index(string(dir))}
+	s.dirstack = append(s.dirstack, d)
 	if len(s.dirstack) > s.maxDirstack {
 		s.maxDirstack = len(s.dirstack)
 	}
-	s.fsview.addDir(ctx, dir, noSearchPath)
+	s.fsview.visitDir(ctx, d)
 	if log.V(1) {
 		clog.Infof(ctx, "push dir <- %s", dir)
 	}
