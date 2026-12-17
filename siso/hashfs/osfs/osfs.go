@@ -413,23 +413,49 @@ func (ofs *OSFS) WriteDigestData(ctx context.Context, name string, src blob.Sour
 	}
 
 	go func() {
-		// watchdog for reader.
-		// if no operations in timeout, abort the operations.
+		// Watchdog for reader: if no operations in timeout, abort.
+		// Local waits (such as reapi's stream decoder semaphore) pause
+		// this watchdog via firstbyte.PauseWatchdog so queue time
+		// neither aborts the download nor consumes retries.
 		var prevOps, prevBytes int64
+		wait := timeout
 		for {
+			gen, canceled := fbSig.WaitWhilePaused(ctx)
+			if canceled {
+				return
+			}
+			t := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
+				t.Stop()
 				return
-			case <-time.After(timeout):
+			case <-t.C:
+			}
+			// If a local pause ran during or is active at the end of this
+			// interval, give the reader a full timeout measured from
+			// resumedAt rather than charging queue time to no_ops.
+			curGen, paused, resumedAt := fbSig.PauseState()
+			if paused {
+				prevOps, prevBytes, _ = rd.stats()
+				wait = timeout
+				continue
 			}
 			ops, bytes, dur := rd.stats()
-			if prevOps == ops || prevBytes == bytes {
-				monitoring.RecordCancellation(ctx, "bytestream-read", "no_ops")
-				cancel(status.Errorf(codes.Aborted, "no ops in %s: ops=%d bytes=%d dur=%s %s", timeout, ops, bytes, dur, time.Since(started)))
-				return
+			if prevOps != ops && prevBytes != bytes {
+				prevOps = ops
+				prevBytes = bytes
+				wait = timeout
+				continue
 			}
-			prevOps = ops
-			prevBytes = bytes
+			if curGen != gen && !resumedAt.IsZero() {
+				if rem := timeout - time.Since(resumedAt); rem > 0 {
+					wait = rem
+					continue
+				}
+			}
+			monitoring.RecordCancellation(ctx, "bytestream-read", "no_ops")
+			cancel(status.Errorf(codes.Aborted, "no ops in %s: ops=%d bytes=%d dur=%s %s", timeout, ops, bytes, dur, time.Since(started)))
+			return
 		}
 	}()
 	err := func() error {

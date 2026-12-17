@@ -12,6 +12,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	smetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc/stats"
 )
 
@@ -197,6 +199,118 @@ func TestBytestreamHandler_TransportPickSplit(t *testing.T) {
 		}
 		if got, want := s2.queueStart.Load(), begin2+pickWait.Nanoseconds(); got != want {
 			t.Errorf("queueStart = %d, want begin+pickWait %d", got, want)
+		}
+	})
+}
+
+// collectHistogram extracts count and sum from the named Float64Histogram in reader.
+func collectHistogram(t *testing.T, reader *smetric.ManualReader, name string) (count uint64, sum float64) {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != name {
+				continue
+			}
+			h, ok := m.Data.(metricdata.Histogram[float64])
+			if !ok {
+				continue
+			}
+			for _, dp := range h.DataPoints {
+				count += dp.Count
+				sum += dp.Sum
+			}
+		}
+	}
+	return count, sum
+}
+
+// Local decoder-queue wait tracked via BytestreamWaitTracker must be
+// subtracted from bytestream.read.body_download (both completed waits
+// and an in-progress wait when End fires), and SkipBodyDownload must
+// omit body_download while still recording ttfb.
+func TestBytestreamHandler_WaitTracker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := smetric.NewManualReader()
+		mp := smetric.NewMeterProvider(smetric.WithReader(reader))
+		testMeter := mp.Meter("test-bytestream")
+		origTTFB, origBody := bsTTFB, bsBodyDownload
+		var err error
+		bsTTFB, err = testMeter.Float64Histogram("bytestream.read.ttfb")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bsBodyDownload, err = testMeter.Float64Histogram("bytestream.read.body_download")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			bsTTFB, bsBodyDownload = origTTFB, origBody
+		})
+
+		h := &bytestreamStatsHandler{}
+
+		// Case 1: completed local wait of 5 s inside a 5.3 s body phase -> 300 ms recorded.
+		// An overlapping BeginWait while already waiting must not drop elapsed wait time.
+		ctx1, wt1 := WithBytestreamWaitTracker(t.Context())
+		ctx1 = h.TagRPC(ctx1, &stats.RPCTagInfo{FullMethodName: bytestreamReadMethod})
+		h.HandleRPC(ctx1, &stats.Begin{})
+		time.Sleep(50 * time.Millisecond)
+		h.HandleRPC(ctx1, &stats.InPayload{})
+		time.Sleep(100 * time.Millisecond)
+		wt1.BeginWait()
+		time.Sleep(2 * time.Second)
+		wt1.BeginWait() // overlapping call ignored
+		time.Sleep(3 * time.Second)
+		wt1.EndWait()
+		time.Sleep(200 * time.Millisecond)
+		h.HandleRPC(ctx1, &stats.End{})
+
+		if got := wt1.LocalWait(); got != 5*time.Second {
+			t.Errorf("wt1.LocalWait() = %s; want 5s", got)
+		}
+		gotCount, gotSum := collectHistogram(t, reader, "bytestream.read.body_download")
+		if gotCount != 1 || gotSum < 299 || gotSum > 301 {
+			t.Errorf("completed wait body_download = (count=%d, sum=%.1f ms); want (1, 300 ms)", gotCount, gotSum)
+		}
+
+		// Case 2: End fires while wait is still in progress (e.g. ctx cancel) -> wait excluded.
+		ctx2, wt2 := WithBytestreamWaitTracker(t.Context())
+		ctx2 = h.TagRPC(ctx2, &stats.RPCTagInfo{FullMethodName: bytestreamReadMethod})
+		h.HandleRPC(ctx2, &stats.Begin{})
+		h.HandleRPC(ctx2, &stats.InPayload{})
+		time.Sleep(80 * time.Millisecond)
+		wt2.BeginWait()
+		time.Sleep(10 * time.Second)
+		h.HandleRPC(ctx2, &stats.End{})
+		wt2.EndWait()
+
+		gotCount, gotSum = collectHistogram(t, reader, "bytestream.read.body_download")
+		if gotCount != 2 || gotSum < 379 || gotSum > 381 {
+			t.Errorf("in-progress wait body_download = (count=%d, sum=%.1f ms); want (2, 380 ms)", gotCount, gotSum)
+		}
+
+		// Case 3: SkipBodyDownload omits body_download while keeping ttfb.
+		ctx3, wt3 := WithBytestreamWaitTracker(t.Context())
+		ctx3 = h.TagRPC(ctx3, &stats.RPCTagInfo{FullMethodName: bytestreamReadMethod})
+		h.HandleRPC(ctx3, &stats.Begin{})
+		time.Sleep(40 * time.Millisecond)
+		h.HandleRPC(ctx3, &stats.InPayload{})
+		wt3.BeginWait()
+		time.Sleep(15 * time.Second)
+		wt3.SkipBodyDownload()
+		h.HandleRPC(ctx3, &stats.End{})
+
+		gotCount, _ = collectHistogram(t, reader, "bytestream.read.body_download")
+		if gotCount != 2 {
+			t.Errorf("after SkipBodyDownload, body_download count = %d; want 2 (unchanged)", gotCount)
+		}
+		ttfbCount, _ := collectHistogram(t, reader, "bytestream.read.ttfb")
+		if ttfbCount != 3 {
+			t.Errorf("ttfb count = %d; want 3", ttfbCount)
 		}
 	})
 }

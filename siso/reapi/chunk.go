@@ -14,7 +14,6 @@ import (
 	"iter"
 	"slices"
 
-	bpb "google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -25,7 +24,6 @@ import (
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/o11y/clog"
-	"go.chromium.org/build/siso/reapi/bytestreamio"
 )
 
 func (c *Client) chunkReader(ctx context.Context, d digest.Digest, fname string) (*chunkReader, error) {
@@ -233,11 +231,7 @@ func (c *Client) fetchChunks(ctx context.Context, chunks []chunk, fname string) 
 		// large chunk that not fit for BatchReadBlobs.
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		r, err := bytestreamio.Open(ctx, bpb.NewByteStreamClient(c.casDataConn), c.resourceName(chunks[0].d))
-		if err != nil {
-			return err
-		}
-		rd, err := c.newDecoder(ctx, r, chunks[0].d)
+		rd, err := c.openByteStreamDecoder(ctx, chunks[0].d)
 		if err != nil {
 			return err
 		}

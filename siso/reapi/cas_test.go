@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/klauspost/compress/zstd"
+	bpb "google.golang.org/genproto/googleapis/bytestream"
 	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -38,6 +39,8 @@ import (
 
 	"go.chromium.org/build/siso/auth/cred"
 	"go.chromium.org/build/siso/blob"
+	"go.chromium.org/build/siso/o11y/monitoring"
+	"go.chromium.org/build/siso/reapi/firstbyte"
 	"go.chromium.org/build/siso/sync/semaphore"
 )
 
@@ -2098,7 +2101,7 @@ func streamTestBlob(t *testing.T) (compressed, payload []byte) {
 func openStream(ctx context.Context, p *decoderPool, r io.Reader) (*streamDecoder, error) {
 	buf := probeBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	rd, err := p.newReader(ctx, r, buf)
+	rd, err := p.newReader(ctx, r, buf, nil, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2333,5 +2336,561 @@ func TestNewDecoder_StreamGivesDecoderBack(t *testing.T) {
 	rd.Close()
 	if n := StreamDecoderSemaphore.NumServs(); n != before {
 		t.Errorf("stream decoders lent out after Close = %d; want %d", n, before)
+	}
+}
+
+// When a waiter acquires a stream decoder within the grace period, it
+// keeps the initial stream open without calling reopen and closes that
+// stream only when the returned decoder closes.
+func TestDecoderPool_GraceWaitKeepsStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &decoderPool{sema: semaphore.New("test-zstd-stream", 1), grace: 15 * time.Second}
+		compressed, payload := streamTestBlob(t)
+		held, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatalf("openStream: %v", err)
+		}
+
+		var canceled1, reopened atomic.Int32
+		ctx, sig := firstbyte.WithSignal(t.Context())
+		ctx, wt := monitoring.WithBytestreamWaitTracker(ctx)
+
+		got := make(chan []byte, 1)
+		go func() {
+			buf := probeBufPool.Get().(*bytes.Buffer)
+			buf.Reset()
+			rd, err := p.newReader(ctx, bytes.NewReader(compressed), buf,
+				func() { canceled1.Add(1) },
+				wt,
+				func(context.Context) (io.Reader, context.CancelFunc, error) {
+					reopened.Add(1)
+					return bytes.NewReader(compressed), func() {}, nil
+				})
+			if err != nil {
+				t.Errorf("newReader: %v", err)
+				close(got)
+				return
+			}
+			if canceled1.Load() != 0 {
+				t.Errorf("stream #1 canceled before Close; want kept open")
+			}
+			b, err := io.ReadAll(rd)
+			if err != nil {
+				t.Errorf("ReadAll: %v", err)
+			}
+			rd.Close()
+			got <- b
+		}()
+
+		time.Sleep(5 * time.Second)
+		if _, paused, _ := sig.PauseState(); !paused {
+			t.Error("watchdog should be paused while waiting for decoder")
+		}
+		if canceled1.Load() != 0 {
+			t.Error("stream #1 canceled before grace elapsed")
+		}
+
+		held.Close()
+		b := <-got
+		if !bytes.Equal(b, payload) {
+			t.Errorf("decoded %d bytes; want %d", len(b), len(payload))
+		}
+		if reopened.Load() != 0 {
+			t.Errorf("reopened = %d; want 0 for wait within grace", reopened.Load())
+		}
+		if canceled1.Load() != 1 {
+			t.Errorf("stream #1 cancel count after Close = %d; want 1", canceled1.Load())
+		}
+		if _, paused, _ := sig.PauseState(); paused {
+			t.Error("watchdog remained paused after acquire")
+		}
+		if wt.Skipped() {
+			t.Error("wt.Skipped() = true; want false for wait within grace")
+		}
+		if gotWait := wt.LocalWait(); gotWait != 5*time.Second {
+			t.Errorf("wt.LocalWait() = %s; want 5s", gotWait)
+		}
+	})
+}
+
+// When waiting lasts past grace, the parked stream closes at grace while
+// keeping its FIFO place on the semaphore, then reopens once a decoder
+// frees. Double Close on a reopened decoder (buf == nil) must not double
+// release the semaphore slot.
+func TestDecoderPool_GraceExpiredClosesAndReopens(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &decoderPool{sema: semaphore.New("test-zstd-stream", 1), grace: 15 * time.Second}
+		compressed, payload := streamTestBlob(t)
+		held, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatalf("openStream: %v", err)
+		}
+
+		var canceled1, canceled2, reopened atomic.Int32
+		var pausedAtReopen atomic.Bool
+		ctx, sig := firstbyte.WithSignal(t.Context())
+		ctx, wt := monitoring.WithBytestreamWaitTracker(ctx)
+
+		sdCh := make(chan *streamDecoder, 1)
+		go func() {
+			buf := probeBufPool.Get().(*bytes.Buffer)
+			buf.Reset()
+			rd, err := p.newReader(ctx, bytes.NewReader(compressed), buf,
+				func() { canceled1.Add(1) },
+				wt,
+				func(context.Context) (io.Reader, context.CancelFunc, error) {
+					reopened.Add(1)
+					_, paused, _ := sig.PauseState()
+					pausedAtReopen.Store(paused)
+					return bytes.NewReader(compressed), func() { canceled2.Add(1) }, nil
+				})
+			if err != nil {
+				t.Errorf("newReader: %v", err)
+				close(sdCh)
+				return
+			}
+			sdCh <- rd.(*streamDecoder)
+		}()
+
+		// Advance past the 15 s grace window: stream #1 must close while the
+		// waiter remains queued on the semaphore.
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if canceled1.Load() != 1 {
+			t.Errorf("stream #1 cancel count at grace = %d; want 1", canceled1.Load())
+		}
+		if !wt.Skipped() {
+			t.Error("wt.Skipped() = false after grace expiry; want true")
+		}
+		if n := p.sema.NumWaits(); n != 1 {
+			t.Errorf("waiting streams after grace = %d; want 1", n)
+		}
+		if reopened.Load() != 0 {
+			t.Errorf("reopened before slot freed = %d; want 0", reopened.Load())
+		}
+
+		// Keep waiting past 60 s, then release the held slot.
+		time.Sleep(45 * time.Second)
+		held.Close()
+		sd := <-sdCh
+		if sd == nil {
+			t.Fatal("nil streamDecoder after reopen")
+		}
+		if pausedAtReopen.Load() {
+			t.Error("watchdog was still paused during reopen; want resumed so stalled stream #2 can abort")
+		}
+		if reopened.Load() != 1 {
+			t.Errorf("reopened = %d; want 1", reopened.Load())
+		}
+		if sd.buf != nil {
+			t.Error("reopened streamDecoder.buf != nil; want nil (probe buf already recycled at grace)")
+		}
+		got, err := io.ReadAll(sd)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Errorf("ReadAll: %d bytes, %v; want %d bytes", len(got), err, len(payload))
+		}
+		sd.Close()
+		if canceled2.Load() != 1 {
+			t.Errorf("stream #2 cancel count = %d; want 1", canceled2.Load())
+		}
+
+		// Re-acquire and verify a second Close on the reopened sd (buf == nil)
+		// does not release the slot held by third.
+		third, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatalf("third openStream: %v", err)
+		}
+		defer third.Close()
+		sd.Close() // must be a no-op
+		tctx, tcancel := context.WithTimeout(t.Context(), time.Minute)
+		defer tcancel()
+		if extra, err := openStream(tctx, p, bytes.NewReader(compressed)); err == nil {
+			extra.Close()
+			t.Error("got a second decoder after double Close on a reopened streamDecoder")
+		}
+	})
+}
+
+// Waiters that exceed grace stay in the semaphore's FIFO queue rather
+// than dropping out and rejoining behind newer arrivals.
+func TestDecoderPool_GracePreservesFIFO(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &decoderPool{sema: semaphore.New("test-zstd-stream", 1), grace: 15 * time.Second}
+		compressed, _ := streamTestBlob(t)
+		held, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatalf("openStream: %v", err)
+		}
+
+		order := make(chan string, 2)
+		startWaiter := func(name string) {
+			go func() {
+				buf := probeBufPool.Get().(*bytes.Buffer)
+				buf.Reset()
+				rd, err := p.newReader(t.Context(), bytes.NewReader(compressed), buf,
+					func() {},
+					nil,
+					func(context.Context) (io.Reader, context.CancelFunc, error) {
+						return bytes.NewReader(compressed), func() {}, nil
+					})
+				if err != nil {
+					t.Errorf("%s newReader: %v", name, err)
+					return
+				}
+				order <- name
+				rd.Close()
+			}()
+		}
+
+		startWaiter("first")
+		synctest.Wait()
+		time.Sleep(10 * time.Second)
+		startWaiter("second")
+		synctest.Wait()
+
+		// At t=15s "first" drops its stream, while "second" is still inside
+		// grace until t=25s. Release the holder at t=20s: "first" must still
+		// win because it never left the FIFO queue.
+		time.Sleep(10 * time.Second)
+		held.Close()
+		got1, got2 := <-order, <-order
+		if got1 != "first" || got2 != "second" {
+			t.Errorf("acquisition order = [%s, %s]; want [first, second]", got1, got2)
+		}
+	})
+}
+
+// If reopening fails after grace expiry, the semaphore slot must be
+// released rather than leaked.
+func TestDecoderPool_ReopenErrorReleasesSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &decoderPool{sema: semaphore.New("test-zstd-stream", 1), grace: 15 * time.Second}
+		compressed, _ := streamTestBlob(t)
+		held, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatalf("openStream: %v", err)
+		}
+
+		wantErr := errors.New("reopen unavailable")
+		errc := make(chan error, 1)
+		go func() {
+			buf := probeBufPool.Get().(*bytes.Buffer)
+			buf.Reset()
+			_, err := p.newReader(t.Context(), bytes.NewReader(compressed), buf,
+				func() {},
+				nil,
+				func(context.Context) (io.Reader, context.CancelFunc, error) {
+					return nil, nil, wantErr
+				})
+			errc <- err
+		}()
+
+		time.Sleep(20 * time.Second)
+		held.Close()
+		if err := <-errc; !errors.Is(err, wantErr) {
+			t.Fatalf("newReader err = %v; want %v", err, wantErr)
+		}
+		if n := p.sema.NumServs(); n != 0 {
+			t.Errorf("decoders lent out after reopen error = %d; want 0", n)
+		}
+	})
+}
+
+// fakeGraceByteStream serves a single zstd blob larger than probeSize and
+// tracks concurrent open streams and total opens.
+type fakeGraceByteStream struct {
+	bpb.UnimplementedByteStreamServer
+	data       []byte
+	opens      atomic.Int32
+	active     atomic.Int32
+	streamDone chan struct{}
+}
+
+func (f *fakeGraceByteStream) Read(_ *bpb.ReadRequest, stream bpb.ByteStream_ReadServer) error {
+	openNum := f.opens.Add(1)
+	f.active.Add(1)
+	defer func() {
+		f.active.Add(-1)
+		select {
+		case f.streamDone <- struct{}{}:
+		default:
+		}
+	}()
+	// Send probeSize+1 first so the client's probe fills immediately.
+	first := min(probeSize+1, len(f.data))
+	if err := stream.Send(&bpb.ReadResponse{Data: f.data[:first]}); err != nil {
+		return err
+	}
+	if openNum == 1 {
+		// Hold stream #1 open until the client's grace timer cancels it.
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	}
+	if first < len(f.data) {
+		if err := stream.Send(&bpb.ReadResponse{Data: f.data[first:]}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// End-to-end test over gRPC: openByteStreamDecoder closes a parked
+// ByteStream.Read after grace and reopens it once a stream decoder frees.
+func TestOpenByteStreamDecoder_GraceReopenOverGRPC(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		origPool := streamDecoders
+		pool := &decoderPool{sema: semaphore.New("test-zstd-grpc", 1), grace: 15 * time.Second}
+		streamDecoders = pool
+		t.Cleanup(func() { streamDecoders = origPool })
+
+		compressed, payload := streamTestBlob(t)
+		lis := bufconn.Listen(1 << 20)
+		srv := grpc.NewServer()
+		bs := &fakeGraceByteStream{data: compressed, streamDone: make(chan struct{}, 4)}
+		bpb.RegisterByteStreamServer(srv, bs)
+		go srv.Serve(lis)
+		t.Cleanup(srv.Stop)
+
+		conn, err := grpc.NewClient(
+			"passthrough:///bufnet",
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return lis.DialContext(ctx)
+			}),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithStatsHandler(monitoring.BytestreamStatsHandler()),
+			grpc.WithStatsHandler(firstbyte.Handler),
+		)
+		if err != nil {
+			t.Fatalf("grpc.NewClient: %v", err)
+		}
+		t.Cleanup(func() { conn.Close() })
+
+		c, err := NewFromConn(t.Context(), Option{
+			Instance:       "projects/test/instances/default_instance",
+			CompressedBlob: 1024,
+		}, cred.Cred{}, conn, conn, conn)
+		if err != nil {
+			t.Fatalf("NewFromConn: %v", err)
+		}
+		c.opt.compressor = rpb.Compressor_ZSTD
+
+		// Pin the single decoder slot.
+		held, err := openStream(t.Context(), pool, bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatalf("openStream held: %v", err)
+		}
+
+		d := digest.Digest{Hash: "grace-grpc", SizeBytes: int64(len(payload))}
+		gotCh := make(chan []byte, 1)
+		go func() {
+			rd, err := c.openByteStreamDecoder(t.Context(), d)
+			if err != nil {
+				t.Errorf("openByteStreamDecoder: %v", err)
+				close(gotCh)
+				return
+			}
+			defer rd.Close()
+			b, err := io.ReadAll(rd)
+			if err != nil {
+				t.Errorf("ReadAll: %v", err)
+			}
+			gotCh <- b
+		}()
+
+		// Advance past 15 s grace: stream #1 should be canceled on the server.
+		time.Sleep(15 * time.Second)
+		<-bs.streamDone
+		if got := bs.opens.Load(); got != 1 {
+			t.Errorf("opens at grace = %d; want 1", got)
+		}
+		if got := bs.active.Load(); got != 0 {
+			t.Errorf("active server streams after grace = %d; want 0", got)
+		}
+
+		// Release the decoder slot: openByteStreamDecoder reopens stream #2
+		// and decodes the full payload.
+		held.Close()
+		got := <-gotCh
+		if !bytes.Equal(got, payload) {
+			t.Errorf("decoded %d bytes; want %d", len(got), len(payload))
+		}
+		if opens := bs.opens.Load(); opens != 2 {
+			t.Errorf("total ByteStream.Read opens = %d; want 2 (probed + reopened)", opens)
+		}
+		if n := pool.sema.NumServs(); n != 0 {
+			t.Errorf("decoders lent out after Close = %d; want 0", n)
+		}
+	})
+}
+
+// Canceling ctx while waiting (both before and after grace expiry) must
+// cancel stream #1 exactly once, skip reopen, resume the watchdog, and
+// leave no leaked slots.
+func TestDecoderPool_GraceCanceledBeforeAndAfterExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cancelAfter time.Duration
+		wantSkipped bool
+		wantMinWait time.Duration
+	}{
+		{"before_grace", 5 * time.Second, false, 5 * time.Second},
+		{"after_grace", 25 * time.Second, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := &decoderPool{sema: semaphore.New("test-zstd-cancel", 1), grace: 15 * time.Second}
+				compressed, _ := streamTestBlob(t)
+				held, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+				if err != nil {
+					t.Fatalf("openStream: %v", err)
+				}
+				defer held.Close()
+
+				wantErr := errors.New("caller canceled")
+				ctx, cancel := context.WithCancelCause(t.Context())
+				ctx, sig := firstbyte.WithSignal(ctx)
+				ctx, wt := monitoring.WithBytestreamWaitTracker(ctx)
+
+				var canceled1, reopened atomic.Int32
+				errc := make(chan error, 1)
+				go func() {
+					buf := probeBufPool.Get().(*bytes.Buffer)
+					buf.Reset()
+					_, err := p.newReader(ctx, bytes.NewReader(compressed), buf,
+						func() { canceled1.Add(1) },
+						wt,
+						func(context.Context) (io.Reader, context.CancelFunc, error) {
+							reopened.Add(1)
+							return bytes.NewReader(compressed), func() {}, nil
+						})
+					errc <- err
+				}()
+
+				time.Sleep(tc.cancelAfter)
+				cancel(wantErr)
+				if err := <-errc; !errors.Is(err, wantErr) {
+					t.Fatalf("newReader err = %v; want %v", err, wantErr)
+				}
+				if got := canceled1.Load(); got != 1 {
+					t.Errorf("stream #1 cancel count = %d; want 1", got)
+				}
+				if got := reopened.Load(); got != 0 {
+					t.Errorf("reopened = %d; want 0", got)
+				}
+				if got := wt.Skipped(); got != tc.wantSkipped {
+					t.Errorf("wt.Skipped() = %v; want %v", got, tc.wantSkipped)
+				}
+				if tc.wantMinWait > 0 && wt.LocalWait() < tc.wantMinWait {
+					t.Errorf("wt.LocalWait() = %s; want >= %s", wt.LocalWait(), tc.wantMinWait)
+				}
+				if _, paused, _ := sig.PauseState(); paused {
+					t.Error("watchdog remained paused after cancel")
+				}
+			})
+		})
+	}
+}
+
+// An already-canceled ctx entering newReader when a slot is free must
+// not acquire the slot and must cancel the stream immediately.
+func TestDecoderPool_AlreadyCanceledSkipsAcquire(t *testing.T) {
+	p := &decoderPool{sema: semaphore.New("test-zstd-precanceled", 1), grace: 15 * time.Second}
+	compressed, _ := streamTestBlob(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	wantErr := errors.New("already canceled")
+	cancel(wantErr)
+
+	var canceled atomic.Int32
+	buf := probeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	rd, err := p.newReader(ctx, bytes.NewReader(compressed), buf, func() { canceled.Add(1) }, nil, nil)
+	if rd != nil || !errors.Is(err, wantErr) {
+		t.Fatalf("newReader = (%v, %v); want (nil, %v)", rd, err, wantErr)
+	}
+	if got := canceled.Load(); got != 1 {
+		t.Errorf("cancelStream count = %d; want 1", got)
+	}
+	if n := p.sema.NumServs(); n != 0 {
+		t.Errorf("decoders lent out = %d; want 0", n)
+	}
+}
+
+// newZstdDecoder must cancel stream #1 immediately both when a small blob
+// fits in the probe (io.EOF) and when probing fails with an error.
+func TestNewZstdDecoder_CancelsStreamOnProbeEOFAndError(t *testing.T) {
+	c := newZstdTestClient()
+	smallPayload := bytes.Repeat([]byte("a"), 1024)
+	smallCompressed := zstdEncode(t, smallPayload)
+	d := digest.Digest{Hash: "small-cancel", SizeBytes: int64(len(smallPayload))}
+
+	var eofCanceled atomic.Int32
+	rd, err := c.newZstdDecoder(t.Context(), bytes.NewReader(smallCompressed), d, func() { eofCanceled.Add(1) }, nil, nil)
+	if err != nil {
+		t.Fatalf("newZstdDecoder EOF path: %v", err)
+	}
+	if got := eofCanceled.Load(); got != 1 {
+		t.Errorf("cancelStream count after probe EOF = %d; want 1", got)
+	}
+	got, err := io.ReadAll(rd)
+	rd.Close()
+	if err != nil || !bytes.Equal(got, smallPayload) {
+		t.Errorf("ReadAll = %d bytes, %v; want %d bytes", len(got), err, len(smallPayload))
+	}
+
+	var errCanceled atomic.Int32
+	wantErr := errors.New("probe read reset")
+	rd, err = c.newZstdDecoder(t.Context(), errReader{err: wantErr}, d, func() { errCanceled.Add(1) }, nil, nil)
+	if rd != nil || !errors.Is(err, wantErr) {
+		t.Fatalf("newZstdDecoder error path = (%v, %v); want (nil, %v)", rd, err, wantErr)
+	}
+	if got := errCanceled.Load(); got != 1 {
+		t.Errorf("cancelStream count after probe error = %d; want 1", got)
+	}
+}
+
+// Stress the exact grace-expiry boundary concurrently against slot
+// release and context cancellation under the race detector.
+func TestDecoderPool_GraceBoundaryRace(t *testing.T) {
+	p := &decoderPool{sema: semaphore.New("test-zstd-race", 1), grace: time.Millisecond}
+	compressed, payload := streamTestBlob(t)
+	for range 40 {
+		held, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatalf("openStream: %v", err)
+		}
+		var canceled1, canceled2 atomic.Int32
+		ctx, wt := monitoring.WithBytestreamWaitTracker(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			buf := probeBufPool.Get().(*bytes.Buffer)
+			buf.Reset()
+			rd, err := p.newReader(ctx, bytes.NewReader(compressed), buf,
+				func() { canceled1.Add(1) },
+				wt,
+				func(context.Context) (io.Reader, context.CancelFunc, error) {
+					return bytes.NewReader(compressed), func() { canceled2.Add(1) }, nil
+				})
+			if err != nil {
+				done <- err
+				return
+			}
+			got, err := io.ReadAll(rd)
+			rd.Close()
+			if err == nil && !bytes.Equal(got, payload) {
+				err = fmt.Errorf("got %d bytes; want %d", len(got), len(payload))
+			}
+			done <- err
+		}()
+		time.Sleep(time.Millisecond)
+		held.Close()
+		if err := <-done; err != nil {
+			t.Fatalf("grace boundary run failed: %v", err)
+		}
+		if got := canceled1.Load(); got != 1 {
+			t.Fatalf("stream #1 cancel count = %d; want 1", got)
+		}
+		if n := p.sema.NumServs(); n != 0 {
+			t.Fatalf("decoders lent out = %d; want 0", n)
+		}
 	}
 }

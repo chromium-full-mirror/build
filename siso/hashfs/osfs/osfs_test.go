@@ -266,6 +266,162 @@ func TestWriteDigestData_CallerCancel_SurfacesAfterSuccessfulCopy(t *testing.T) 
 	}
 }
 
+// pausingSource models a ByteStream download whose Open receives its
+// probe (firing firstbyte.Signal), pauses the no_ops watchdog during a
+// local wait, and then returns a reader (which may itself stall).
+type pausingSource struct {
+	pauseDur  time.Duration
+	afterOpen func(ctx context.Context) (io.ReadCloser, error)
+}
+
+func (s pausingSource) Open(ctx context.Context) (io.ReadCloser, error) {
+	h := firstbyte.Handler
+	rpcCtx := h.TagRPC(ctx, &stats.RPCTagInfo{FullMethodName: "/google.bytestream.ByteStream/Read"})
+	h.HandleRPC(rpcCtx, &stats.InPayload{})
+
+	resume := firstbyte.PauseWatchdog(ctx)
+	defer resume()
+	t := time.NewTimer(s.pauseDur)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+	resume()
+	return s.afterOpen(ctx)
+}
+
+func (pausingSource) String() string { return "pausing-source" }
+
+// Waiting past the no_ops timeout while paused (for example waiting for
+// a stream decoder) must not abort the download.
+func TestWriteDigestData_NoOpsPausedDuringLocalWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ofs := New(t.Context(), "test", Option{})
+		target := filepath.Join(t.TempDir(), "out.bin")
+		body := []byte("decoded after long decoder wait")
+		src := pausingSource{
+			pauseDur: 5 * 30 * time.Second,
+			afterOpen: func(_ context.Context) (io.ReadCloser, error) {
+				return &promptReader{body: body}, nil
+			},
+		}
+		ctx := ofs.WithFirstByteTimeout(t.Context(), 5*time.Second)
+		if err := ofs.WriteDigestData(ctx, target, src, 0o600, 30*time.Second); err != nil {
+			t.Fatalf("WriteDigestData: %v; want nil when paused during local wait", err)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || !bytes.Equal(got, body) {
+			t.Errorf("wrote %q, %v; want %q", got, err, body)
+		}
+	})
+}
+
+// After a local pause finishes, a genuinely stalled stream must still
+// trip the no_ops watchdog after a full timeout interval.
+func TestWriteDigestData_NoOpsFiresAfterResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ofs := New(t.Context(), "test", Option{})
+		target := filepath.Join(t.TempDir(), "out.bin")
+		src := pausingSource{
+			pauseDur: 2 * 30 * time.Second,
+			afterOpen: func(ctx context.Context) (io.ReadCloser, error) {
+				return &stallingReader{ctx: ctx}, nil
+			},
+		}
+		start := time.Now()
+		err := ofs.WriteDigestData(t.Context(), target, src, 0o600, 30*time.Second)
+		elapsed := time.Since(start)
+		if err == nil || !strings.Contains(err.Error(), "no ops in 30s") {
+			t.Fatalf("WriteDigestData err = %v; want no ops in 30s", err)
+		}
+		if st, ok := status.FromError(unwrap(err)); !ok || st.Code() != codes.Aborted {
+			t.Errorf("status = %v; want Aborted", st)
+		}
+		if elapsed < 90*time.Second {
+			t.Errorf("aborted after %s; want >= 90s (60s pause + 30s timeout)", elapsed)
+		}
+	})
+}
+
+// A pause that finishes shortly before the original timeout tick must
+// grant a fresh timeout after resume rather than aborting immediately.
+func TestWriteDigestData_NoOpsFreshTimeoutAfterShortPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ofs := New(t.Context(), "test", Option{})
+		target := filepath.Join(t.TempDir(), "out.bin")
+		body := []byte("arrived 10s after resume")
+		src := pausingSource{
+			pauseDur: 25 * time.Second,
+			afterOpen: func(ctx context.Context) (io.ReadCloser, error) {
+				// Take 10 s after resume (crossing t=30s from start, well within 30s post-resume).
+				t := time.NewTimer(10 * time.Second)
+				defer t.Stop()
+				select {
+				case <-t.C:
+					return &promptReader{body: body}, nil
+				case <-ctx.Done():
+					return nil, context.Cause(ctx)
+				}
+			},
+		}
+		if err := ofs.WriteDigestData(t.Context(), target, src, 0o600, 30*time.Second); err != nil {
+			t.Fatalf("WriteDigestData: %v; want nil when post-resume wait is within timeout", err)
+		}
+	})
+}
+
+// A short pause followed immediately by a stall must abort roughly one
+// timeout after resume (not two full timeouts).
+func TestWriteDigestData_NoOpsStallAfterShortPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ofs := New(t.Context(), "test", Option{})
+		target := filepath.Join(t.TempDir(), "out.bin")
+		src := pausingSource{
+			pauseDur: 2 * time.Second,
+			afterOpen: func(ctx context.Context) (io.ReadCloser, error) {
+				return &stallingReader{ctx: ctx}, nil
+			},
+		}
+		start := time.Now()
+		err := ofs.WriteDigestData(t.Context(), target, src, 0o600, 30*time.Second)
+		elapsed := time.Since(start)
+		if err == nil || !strings.Contains(err.Error(), "no ops in 30s") {
+			t.Fatalf("WriteDigestData err = %v; want no ops in 30s", err)
+		}
+		if elapsed < 32*time.Second || elapsed > 33*time.Second {
+			t.Errorf("aborted after %s; want ~32s (2s pause + 30s timeout)", elapsed)
+		}
+	})
+}
+
+// Caller cancellation must still end a download immediately while the
+// no_ops watchdog is paused.
+func TestWriteDigestData_CallerCancelWhilePaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ofs := New(t.Context(), "test", Option{})
+		target := filepath.Join(t.TempDir(), "out.bin")
+		wantErr := errors.New("build canceled")
+		ctx, cancel := context.WithCancelCause(t.Context())
+		src := pausingSource{
+			pauseDur: 10 * time.Minute,
+			afterOpen: func(_ context.Context) (io.ReadCloser, error) {
+				return &promptReader{body: []byte("unreachable")}, nil
+			},
+		}
+		errc := make(chan error, 1)
+		go func() {
+			errc <- ofs.WriteDigestData(ctx, target, src, 0o600, 30*time.Second)
+		}()
+		time.Sleep(45 * time.Second)
+		cancel(wantErr)
+		if err := <-errc; !errors.Is(err, wantErr) {
+			t.Errorf("WriteDigestData err = %v; want %v", err, wantErr)
+		}
+	})
+}
+
 // FileSource.Size() must report the size of the file that Open reads. Open uses
 // os.Open (follows symlinks), so for a symlink to a file the unknown-size branch
 // must Stat (target size), not Lstat (the link's own length).

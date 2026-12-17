@@ -52,6 +52,103 @@ type connState struct {
 
 const bytestreamReadMethod = "/google.bytestream.ByteStream/Read"
 
+// BytestreamWaitTracker lets a ByteStream.Read caller exclude local
+// client-side queue time (such as waiting for a zstd stream decoder) from
+// bytestream.read.body_download, or omit body_download when a probed RPC
+// is closed before reading its body.
+type BytestreamWaitTracker struct {
+	mu        sync.Mutex
+	localWait int64 // completed local waits in nanoseconds
+	waitStart int64 // unix nanos when the current wait began, or 0
+	skipBody  bool  // true when RPC was closed before downloading its body
+}
+
+type waitTrackerKey struct{}
+
+// WithBytestreamWaitTracker attaches a fresh BytestreamWaitTracker to ctx
+// for the next ByteStream.Read RPC tagged against it.
+func WithBytestreamWaitTracker(ctx context.Context) (context.Context, *BytestreamWaitTracker) {
+	wt := &BytestreamWaitTracker{}
+	return context.WithValue(ctx, waitTrackerKey{}, wt), wt
+}
+
+// BeginWait marks the start of a local client-side wait on this RPC.
+// Overlapping BeginWait calls without an intervening EndWait are ignored.
+func (t *BytestreamWaitTracker) BeginWait() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.waitStart == 0 {
+		t.waitStart = time.Now().UnixNano()
+	}
+	t.mu.Unlock()
+}
+
+// EndWait finishes an active local wait and records its elapsed duration.
+func (t *BytestreamWaitTracker) EndWait() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.waitStart > 0 {
+		if d := time.Now().UnixNano() - t.waitStart; d > 0 {
+			t.localWait += d
+		}
+		t.waitStart = 0
+	}
+	t.mu.Unlock()
+}
+
+// SkipBodyDownload marks the RPC as closed before downloading its body so
+// bytestream.read.body_download is not recorded at stats.End.
+func (t *BytestreamWaitTracker) SkipBodyDownload() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.skipBody = true
+	t.mu.Unlock()
+}
+
+// LocalWait returns the completed local wait duration recorded so far.
+func (t *BytestreamWaitTracker) LocalWait() time.Duration {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return time.Duration(t.localWait)
+}
+
+// Skipped reports whether SkipBodyDownload has been called on t.
+func (t *BytestreamWaitTracker) Skipped() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.skipBody
+}
+
+// excludedNanos returns the local wait nanoseconds to subtract from
+// body_download at RPC end, and whether body_download should be skipped.
+func (t *BytestreamWaitTracker) excludedNanos(end int64) (excluded int64, skip bool) {
+	if t == nil {
+		return 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.skipBody {
+		return 0, true
+	}
+	excluded = t.localWait
+	if t.waitStart > 0 && end > t.waitStart {
+		excluded += end - t.waitStart
+	}
+	return excluded, false
+}
+
 // rpcState carries per-RPC stage timestamps, filled in by HandleRPC.
 type rpcState struct {
 	method        string       // FullMethodName captured from RPCTagInfo
@@ -61,6 +158,7 @@ type rpcState struct {
 	outHeader     atomic.Int64
 	inHeader      atomic.Int64
 	inPayload     atomic.Int64
+	waitTracker   *BytestreamWaitTracker
 	// localAddr: set at OutHeader, used to decrement perConn at End.
 	localAddr atomic.Pointer[string]
 	// remoteAddr: set at OutHeader, attached as server.address on
@@ -127,6 +225,9 @@ func (h *bytestreamStatsHandler) TagRPC(ctx context.Context, info *stats.RPCTagI
 	s := &rpcState{}
 	if info != nil {
 		s.method = info.FullMethodName
+	}
+	if wt, ok := ctx.Value(waitTrackerKey{}).(*BytestreamWaitTracker); ok {
+		s.waitTracker = wt
 	}
 	return context.WithValue(ctx, rpcStateKey{}, s)
 }
@@ -238,7 +339,10 @@ func (h *bytestreamStatsHandler) recordStages(ctx context.Context, s *rpcState, 
 		recordMs(ctx, bsServerFetch, inP-inH, perCall)
 	}
 	if inP > 0 && end > inP {
-		recordMs(ctx, bsBodyDownload, end-inP, perCall)
+		excluded, skip := s.waitTracker.excludedNanos(end)
+		if !skip {
+			recordMs(ctx, bsBodyDownload, max(end-inP-excluded, 0), perCall)
+		}
 	}
 	// begin -> first decoded ReadResponse from server (see recordReadStages).
 	if begin > 0 && inP > 0 {
@@ -323,7 +427,7 @@ func setupBytestreamMetrics() error {
 
 	bsBodyDownload, err = meter.Float64Histogram(
 		"bytestream.read.body_download",
-		metric.WithDescription("Time from first decoded ReadResponse to RPC end. Excludes the first message's transmission/decode (folded into server_fetch)."),
+		metric.WithDescription("Time from first decoded ReadResponse to RPC end, excluding local client-side queue waits and the first message's transmission/decode (folded into server_fetch)."),
 		metric.WithUnit("ms"),
 	)
 	if err != nil {

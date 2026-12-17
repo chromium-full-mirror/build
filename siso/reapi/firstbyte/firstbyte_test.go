@@ -5,8 +5,10 @@
 package firstbyte
 
 import (
+	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"google.golang.org/grpc/stats"
 )
@@ -89,4 +91,76 @@ func TestHandler_OnlyInPayloadFires(t *testing.T) {
 		t.Fatal("Signal fired on End event")
 	default:
 	}
+}
+
+func TestPauseWatchdog_NoSignalIsNoOp(t *testing.T) {
+	resume := PauseWatchdog(t.Context())
+	resume()
+	resume() // idempotent
+}
+
+func TestPauseWatchdog_BlocksUntilResumed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, sig := WithSignal(t.Context())
+
+		gen0, canceled := sig.WaitWhilePaused(ctx)
+		if canceled || gen0 != 0 {
+			t.Fatalf("WaitWhilePaused before pause = (%d, %v); want (0, false)", gen0, canceled)
+		}
+
+		resume1 := PauseWatchdog(ctx)
+		resume2 := PauseWatchdog(ctx)
+		if gen, paused, _ := sig.PauseState(); !paused || gen != 2 {
+			t.Fatalf("PauseState while nested paused = (%d, %v); want (2, true)", gen, paused)
+		}
+
+		done := make(chan uint64, 1)
+		go func() {
+			g, c := sig.WaitWhilePaused(ctx)
+			if c {
+				t.Errorf("WaitWhilePaused reported canceled while waiting for resume")
+			}
+			done <- g
+		}()
+		synctest.Wait()
+
+		// Resuming only one nested pause (even twice) must keep WaitWhilePaused blocked.
+		resume1()
+		resume1()
+		synctest.Wait()
+		select {
+		case g := <-done:
+			t.Fatalf("WaitWhilePaused unblocked after first of two resumes (gen=%d)", g)
+		default:
+		}
+
+		resume2()
+		gotGen := <-done
+		if gotGen != 4 {
+			t.Errorf("WaitWhilePaused gen after both resumes = %d; want 4", gotGen)
+		}
+		if gen, paused, resumedAt := sig.PauseState(); paused || gen != 4 || resumedAt.IsZero() {
+			t.Errorf("PauseState after resume = (%d, %v, %v); want (4, false, non-zero)", gen, paused, resumedAt)
+		}
+	})
+}
+
+func TestPauseWatchdog_WaitHonorsCtxCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		ctx, sig := WithSignal(ctx)
+		resume := PauseWatchdog(ctx)
+		defer resume()
+
+		done := make(chan bool, 1)
+		go func() {
+			_, canceled := sig.WaitWhilePaused(ctx)
+			done <- canceled
+		}()
+		synctest.Wait()
+		cancel()
+		if canceled := <-done; !canceled {
+			t.Error("WaitWhilePaused canceled = false; want true after ctx cancel")
+		}
+	})
 }

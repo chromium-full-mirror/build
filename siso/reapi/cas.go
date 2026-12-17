@@ -38,9 +38,11 @@ import (
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi/bytestreamio"
 	"go.chromium.org/build/siso/reapi/fetch"
+	"go.chromium.org/build/siso/reapi/firstbyte"
 	"go.chromium.org/build/siso/reapi/retry"
 	"go.chromium.org/build/siso/sync/semaphore"
 )
@@ -226,13 +228,65 @@ var probeBufPool = sync.Pool{
 	New: func() any { return bytes.NewBuffer(make([]byte, 0, probeSize+1+bytes.MinRead)) },
 }
 
+// streamDecoderGrace is how long a streaming zstd download keeps its
+// already-probed ByteStream.Read open while waiting for a decoder slot.
+// Shorter waits reuse the open stream without extra RPCs; longer waits
+// close the parked stream, recycle the probe buffer, stay in place in
+// the FIFO semaphore queue, and reopen a fresh stream once a slot frees.
+const streamDecoderGrace = 15 * time.Second
+
 // StreamDecoderSemaphore limits the zstd decoders that stream blobs
 // larger than the probe. Each one holds a buffer of the frame's window
 // size, whatever the size of the blob: 4 MiB for RBE's frames, 8 MiB
 // for Kajiya's.
 var StreamDecoderSemaphore = semaphore.New("reapi-zstd-stream", max(runtime.GOMAXPROCS(0), 16))
 
-var streamDecoders = &decoderPool{sema: StreamDecoderSemaphore}
+var streamDecoders = &decoderPool{sema: StreamDecoderSemaphore, grace: streamDecoderGrace}
+
+// streamReopener opens a fresh ByteStream.Read after a long decoder wait
+// closed the initial probed stream.
+type streamReopener func(context.Context) (io.Reader, context.CancelFunc, error)
+
+// openByteStreamDecoder opens a ByteStream.Read for d and wraps it in a
+// decoder. For zstd blobs, the stream runs on a child context with a
+// BytestreamWaitTracker so long waits for a stream decoder can exclude
+// queue time from body_download and close/reopen the RPC without parking
+// idle server streams.
+func (c *Client) openByteStreamDecoder(ctx context.Context, d digest.Digest) (io.ReadCloser, error) {
+	bsClient := bpb.NewByteStreamClient(c.casDataConn)
+	resName := c.resourceName(d)
+	comp := c.compressor(d)
+	if comp != rpb.Compressor_ZSTD {
+		r, err := bytestreamio.Open(ctx, bsClient, resName)
+		if err != nil {
+			return nil, err
+		}
+		return c.newDecoderForCompressor(ctx, r, d, comp)
+	}
+
+	// Open stream #1 on its own cancelable context with a wait tracker so
+	// decoderPool can exclude local queue wait from body_download or close
+	// the parked stream after streamDecoderGrace without canceling ctx.
+	sctx, cancelStream := context.WithCancel(ctx)
+	sctx, wt := monitoring.WithBytestreamWaitTracker(sctx)
+	r, err := bytestreamio.Open(sctx, bsClient, resName)
+	if err != nil {
+		cancelStream()
+		return nil, err
+	}
+	// Stream #2 (reopen) runs only after a decoder slot is already held,
+	// so it never waits on the semaphore and needs no wait tracker.
+	reopen := func(parent context.Context) (io.Reader, context.CancelFunc, error) {
+		rctx, cancel2 := context.WithCancel(parent)
+		r2, err := bytestreamio.Open(rctx, bsClient, resName)
+		if err != nil {
+			cancel2()
+			return nil, nil, err
+		}
+		return r2, cancel2, nil
+	}
+	return c.newZstdDecoder(ctx, r, d, cancelStream, wt, reopen)
+}
 
 func (c *Client) newDecoder(ctx context.Context, r io.Reader, d digest.Digest) (io.ReadCloser, error) {
 	return c.newDecoderForCompressor(ctx, r, d, c.compressor(d))
@@ -244,40 +298,55 @@ func (c *Client) newDecoderForCompressor(ctx context.Context, r io.Reader, d dig
 	case rpb.Compressor_IDENTITY:
 		return io.NopCloser(r), nil
 	case rpb.Compressor_ZSTD:
-		buf := probeBufPool.Get().(*bytes.Buffer)
-		buf.Reset()
-		// Read probeSize+1 so a reader holding exactly probeSize bytes
-		// (gRPC delivers EOF only on the read past the last byte) returns
-		// io.EOF here and is detected as fitting.
-		_, err := io.CopyN(buf, r, probeSize+1)
-		switch {
-		case errors.Is(err, io.EOF):
-			// Entire compressed blob fits in buf. Passing buf as
-			// *bytes.Buffer lets zstd use its sync DecodeAll path.
-		case err == nil:
-			// Probe filled, more data remains. MultiReader replays the
-			// probed bytes and is not a byter, so zstd uses streaming.
-			// Taking the decoder only now keeps the RPC's latency out
-			// of the time the download holds it.
-			return streamDecoders.newReader(ctx, io.MultiReader(buf, r), buf)
-		default:
-			probeBufPool.Put(buf)
-			return nil, err
-		}
-		if d.SizeBytes < freshDecoderThreshold {
-			return c.newPooledBufferedDecoder(buf)
-		}
-		sd, err := zstd.NewReader(buf, zstdDecoderOpts...)
-		if err != nil {
-			probeBufPool.Put(buf)
-			return nil, err
-		}
-		return &discardableDecoder{Decoder: sd, buf: buf}, nil
+		return c.newZstdDecoder(ctx, r, d, nil, nil, nil)
 	case rpb.Compressor_DEFLATE:
 		return flate.NewReader(r), nil
 	default:
 		return nil, fmt.Errorf("unsupported compressor %q", compressor)
 	}
+}
+
+// newZstdDecoder probes up to probeSize+1 bytes of r to pick between the
+// ring-free sync DecodeAll path and the pooled streaming decoder path.
+// It takes ownership of cancelStream on every exit path.
+func (c *Client) newZstdDecoder(ctx context.Context, r io.Reader, d digest.Digest, cancelStream context.CancelFunc, wt *monitoring.BytestreamWaitTracker, reopen streamReopener) (io.ReadCloser, error) {
+	buf := probeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+
+	// Read probeSize+1 so a reader holding exactly probeSize bytes
+	// (gRPC delivers EOF only on the read past the last byte) returns
+	// io.EOF here and is detected as fitting.
+	_, err := io.CopyN(buf, r, probeSize+1)
+	switch {
+	case errors.Is(err, io.EOF):
+		// Entire compressed blob fits in buf. The stream already reached
+		// EOF, so clean up its child context immediately.
+		if cancelStream != nil {
+			cancelStream()
+		}
+	case err == nil:
+		// Probe filled, more data remains. MultiReader replays the
+		// probed bytes and is not a byter, so zstd uses streaming.
+		// Taking the decoder only now keeps the RPC's latency out
+		// of the time the download holds it.
+		return streamDecoders.newReader(ctx, io.MultiReader(buf, r), buf, cancelStream, wt, reopen)
+	default:
+		if cancelStream != nil {
+			cancelStream()
+		}
+		probeBufPool.Put(buf)
+		return nil, err
+	}
+
+	if d.SizeBytes < freshDecoderThreshold {
+		return c.newPooledBufferedDecoder(buf)
+	}
+	sd, err := zstd.NewReader(buf, zstdDecoderOpts...)
+	if err != nil {
+		probeBufPool.Put(buf)
+		return nil, err
+	}
+	return &discardableDecoder{Decoder: sd, buf: buf}, nil
 }
 
 // newPooledBufferedDecoder takes a pooled decoder, points it at the
@@ -311,20 +380,109 @@ func (s *discardableDecoder) Close() error {
 
 // decoderPool lends out zstd decoders, at most as many at a time as
 // its semaphore allows, and reuses returned ones with their buffers.
+// When grace > 0 and reopen is supplied, a waiter blocked longer than
+// grace closes its parked stream and recycles its probe buffer while
+// keeping its FIFO place on sema, then reopens once a decoder frees.
 type decoderPool struct {
 	sema     *semaphore.Semaphore
+	grace    time.Duration
 	decoders sync.Pool
 }
 
 // newReader waits for a decoder and returns it reading src. Its Close
-// gives the decoder back and recycles buf, which src reads first.
-func (p *decoderPool) newReader(ctx context.Context, src io.Reader, buf *bytes.Buffer) (io.ReadCloser, error) {
-	_, done, err := p.sema.WaitAcquire(ctx)
-	if err != nil {
+// gives the decoder back, cancels the stream if owned, and recycles buf
+// when src still references it.
+func (p *decoderPool) newReader(ctx context.Context, src io.Reader, buf *bytes.Buffer, cancelStream context.CancelFunc, wt *monitoring.BytestreamWaitTracker, reopen streamReopener) (io.ReadCloser, error) {
+	// Reject an already-canceled context before trying the fast path.
+	if ctx.Err() != nil {
+		if cancelStream != nil {
+			cancelStream()
+		}
 		probeBufPool.Put(buf)
+		return nil, context.Cause(ctx)
+	}
+
+	// Fast uncontended path: avoid timers, watchdog pauses, and wait tracking.
+	_, done, err := p.sema.TryAcquire(ctx)
+	if err == nil {
+		return p.attach(src, buf, cancelStream, done)
+	}
+
+	// Contended path: pause the flush no_ops watchdog and track local queue
+	// time so waiting for a decoder neither aborts nor inflates body_download.
+	resumeWatchdog := firstbyte.PauseWatchdog(ctx)
+	defer resumeWatchdog()
+	wt.BeginWait()
+
+	// Arm a grace timer that closes the parked stream and frees the probe
+	// buffer if waiting lasts past grace, without leaving the FIFO queue.
+	var dropMu sync.Mutex
+	dropped := false
+	var dropTimer *time.Timer
+	var dropDone chan struct{}
+	if reopen != nil && p.grace > 0 {
+		dropDone = make(chan struct{})
+		dropTimer = time.AfterFunc(p.grace, func() {
+			defer close(dropDone)
+			dropMu.Lock()
+			defer dropMu.Unlock()
+			if !dropped {
+				dropped = true
+				wt.SkipBodyDownload()
+				if cancelStream != nil {
+					cancelStream()
+				}
+				probeBufPool.Put(buf)
+			}
+		})
+	}
+
+	_, done, err = p.sema.WaitAcquire(ctx)
+	stopped := true
+	if dropTimer != nil {
+		stopped = dropTimer.Stop()
+	}
+	dropMu.Lock()
+	wasDropped := dropped
+	dropped = true
+	dropMu.Unlock()
+	if !stopped {
+		<-dropDone
+	}
+
+	if err != nil {
+		if !wasDropped {
+			wt.EndWait()
+			if cancelStream != nil {
+				cancelStream()
+			}
+			probeBufPool.Put(buf)
+		}
 		return nil, err
 	}
+
+	if wasDropped {
+		// Resume the no_ops watchdog before reopening so a genuinely stalled
+		// second ByteStream.Read still aborts after timeout.
+		resumeWatchdog()
+		r2, cancel2, err := reopen(ctx)
+		if err != nil {
+			done(err)
+			return nil, err
+		}
+		return p.attach(r2, nil, cancel2, done)
+	}
+
+	wt.EndWait()
+	resumeWatchdog()
+	return p.attach(src, buf, cancelStream, done)
+}
+
+// attach resets a pooled or newly created zstd decoder onto src and binds it
+// to the acquired semaphore slot, optional probe buffer, and stream cancel.
+func (p *decoderPool) attach(src io.Reader, buf *bytes.Buffer, cancelStream context.CancelFunc, done func(error)) (io.ReadCloser, error) {
 	dec, ok := p.decoders.Get().(*zstd.Decoder)
+	var err error
 	if !ok {
 		dec, err = zstd.NewReader(nil, zstdDecoderOpts...)
 	}
@@ -333,10 +491,21 @@ func (p *decoderPool) newReader(ctx context.Context, src io.Reader, buf *bytes.B
 	}
 	if err != nil {
 		done(err)
-		probeBufPool.Put(buf)
+		if cancelStream != nil {
+			cancelStream()
+		}
+		if buf != nil {
+			probeBufPool.Put(buf)
+		}
 		return nil, err
 	}
-	return &streamDecoder{Decoder: dec, pool: p, done: done, buf: buf}, nil
+	return &streamDecoder{
+		Decoder: dec,
+		pool:    p,
+		done:    done,
+		buf:     buf,
+		cancel:  cancelStream,
+	}, nil
 }
 
 // streamDecoder is a decoder lent out by a decoderPool.
@@ -344,21 +513,30 @@ type streamDecoder struct {
 	*zstd.Decoder
 	pool *decoderPool
 	done func(error)
-	// buf is held alive while the MultiReader fed to the decoder still references it.
-	buf *bytes.Buffer
+	// buf is held alive while the MultiReader fed to the decoder still references it;
+	// nil when the stream was reopened directly into the decoder after a grace drop.
+	buf    *bytes.Buffer
+	cancel context.CancelFunc
 }
 
 func (s *streamDecoder) Close() error {
-	if s.buf == nil {
+	if s.done == nil {
 		return nil
 	}
 	// Reset(nil) drops the reader, and fails only on a closed decoder.
 	if s.Reset(nil) == nil {
 		s.pool.decoders.Put(s.Decoder)
 	}
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
 	s.done(nil)
-	probeBufPool.Put(s.buf)
-	s.buf = nil
+	s.done = nil
+	if s.buf != nil {
+		probeBufPool.Put(s.buf)
+		s.buf = nil
+	}
 	return nil
 }
 
@@ -543,11 +721,7 @@ func (c *Client) bytestreamioOpen(ctx context.Context, d digest.Digest, fname st
 	if c.opt.LocalCache != nil && c.opt.LocalCache.HasContent(ctx, d) {
 		return c.opt.LocalCache.Source(ctx, d, fname).Open(ctx)
 	}
-	r, err := bytestreamio.Open(ctx, bpb.NewByteStreamClient(c.casDataConn), c.resourceName(d))
-	if err != nil {
-		return nil, err
-	}
-	rd, err := c.newDecoder(ctx, r, d)
+	rd, err := c.openByteStreamDecoder(ctx, d)
 	if err != nil {
 		return nil, err
 	}
