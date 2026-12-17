@@ -1583,3 +1583,51 @@ func TestScanDeps_IncludeOfDir(t *testing.T) {
 		t.Errorf("scandeps diff -want +got:\n%s", diff)
 	}
 }
+
+func TestScannerResetNameStates(t *testing.T) {
+	s := scannerPool.New().(*scanner)
+
+	// Run 1: allocate 3 nameStates and populate all fields.
+	for i, name := range []string{"a.h", "b.h", "c.h"} {
+		ns := s.state(name)
+		ns.tried.Set(uint32(i))
+		ns.tried.Set(65 + uint32(i))
+		ns.next = i + 1
+		ns.macroDirs = append(ns.macroDirs, dirRef{path: "inc", idx: uint32(i)})
+	}
+	if s.nstates != 3 || len(s.states) != 3 {
+		t.Fatalf("after run 1: nstates=%d len(states)=%d; want 3, 3", s.nstates, len(s.states))
+	}
+	orig := slices.Clone(s.states)
+
+	// Run 2 (shrink): reset and use only 1 nameState.
+	s.reset(nil, "", nil, nil)
+	if s.nstates != 0 || len(s.nameStates) != 0 || len(s.states) != 3 {
+		t.Fatalf("after reset 1: nstates=%d len(nameStates)=%d len(states)=%d; want 0, 0, 3", s.nstates, len(s.nameStates), len(s.states))
+	}
+	ns0 := s.state("x.h")
+	if ns0 != orig[0] {
+		t.Errorf("run 2 state(x.h)=%p; want reused %p", ns0, orig[0])
+	}
+	if ns0.tried.Contains(0) || ns0.tried.Contains(65) || ns0.next != 0 || len(ns0.macroDirs) != 0 {
+		t.Errorf("run 2 state(x.h) not clean: next=%d macroDirs=%v", ns0.next, ns0.macroDirs)
+	}
+	ns0.tried.Set(7)
+	ns0.next = 4
+	ns0.macroDirs = append(ns0.macroDirs, dirRef{path: "inc2", idx: 7})
+
+	// Run 3 (regrow past previous high-water mark): all entries must start clean.
+	s.reset(nil, "", nil, nil)
+	for i, name := range []string{"p.h", "q.h", "r.h", "s.h"} {
+		ns := s.state(name)
+		if i < len(orig) && ns != orig[i] {
+			t.Errorf("run 3 state(%q)=%p; want reused %p", name, ns, orig[i])
+		}
+		if ns.tried.Contains(uint32(i)) || ns.tried.Contains(65+uint32(i)) || ns.tried.Contains(7) || ns.next != 0 || len(ns.macroDirs) != 0 {
+			t.Errorf("run 3 state(%q) not clean: next=%d macroDirs=%v", name, ns.next, ns.macroDirs)
+		}
+	}
+	if s.nstates != 4 || len(s.states) != 4 {
+		t.Errorf("after run 3: nstates=%d len(states)=%d; want 4, 4", s.nstates, len(s.states))
+	}
+}

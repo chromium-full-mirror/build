@@ -45,25 +45,17 @@ type scanner struct {
 	//  MACRO -> [X, Y]
 	macros map[string][]string
 
-	// name -> dirIndex -> visited
-	// Uses uint32 for dirIndex.
-	included map[string]*bitmap.Bitmap
+	// what the scan knows about each include name. The scan uses the first
+	// nstates entries of states, and keeps the rest cleared for reuse.
+	nameStates map[string]*nameState
+	states     []*nameState
+	nstates    int
 
 	// macro name -> value -> used?
 	macroUsed map[string]map[string]bool
 
 	// filename -> has #include MACRO
 	macroInclude map[sisopath.Path]bool
-
-	// incname -> dirs
-	// include of incname should be processed again for dirs
-	// as incname contains #include MACRO and MACRO may have been changed.
-	macroDirs map[string][]dirRef
-
-	// incname -> index of dirs
-	// include of incname was processed by the index of dirs,
-	// so no need to process it again.
-	nameDirs map[string]int
 
 	// hmap data: incpath -> filenames.
 	hmaps map[string][]sisopath.Path
@@ -113,14 +105,33 @@ func (s *scanner) stats() string {
 		s.slowest, s.slowestDur)
 }
 
-// includedBitmapPool reuses the *bitmap.Bitmap that scanner.find
-// allocates per unique include name (~30M allocs per cache-cold
-// build). Bitmaps are Clear'd before reuse, preserving cap.
-var includedBitmapPool = sync.Pool{
-	New: func() any {
-		b := bitmap.Bitmap{}
-		return &b
-	},
+// nameState is what a scan knows about an include name.
+type nameState struct {
+	// tried holds the dirs that the scan looked for the name in, by
+	// their index in pt.
+	tried bitmap.Bitmap
+
+	// next is the position in the search paths where the next search
+	// for the name starts.
+	next int
+
+	// macroDirs are the dirs to look for the name in again, because
+	// the file found there includes a macro, which may have changed.
+	macroDirs []dirRef
+}
+
+// state returns what the scan knows about the include name.
+func (s *scanner) state(name string) *nameState {
+	if ns, ok := s.nameStates[name]; ok {
+		return ns
+	}
+	if s.nstates == len(s.states) {
+		s.states = append(s.states, &nameState{})
+	}
+	ns := s.states[s.nstates]
+	s.nstates++
+	s.nameStates[name] = ns
+	return ns
 }
 
 func (s *scanner) reset(fsys *filesystem, workspaceRoot string, inputDeps map[string][]string, precomputedTrees []sisopath.Path) {
@@ -129,15 +140,15 @@ func (s *scanner) reset(fsys *filesystem, workspaceRoot string, inputDeps map[st
 	s.maxDirstack = 0
 	s.inputs = s.inputs[:0]
 	clear(s.macros)
-	for _, b := range s.included {
-		b.Clear()
-		includedBitmapPool.Put(b)
+	for _, ns := range s.states[:s.nstates] {
+		ns.tried.Clear()
+		clear(ns.macroDirs)
+		*ns = nameState{tried: ns.tried, macroDirs: ns.macroDirs[:0]}
 	}
-	clear(s.included)
+	s.nstates = 0
+	clear(s.nameStates)
 	clear(s.macroUsed)
 	clear(s.macroInclude)
-	clear(s.macroDirs)
-	clear(s.nameDirs)
 	clear(s.hmaps)
 	s.ds = s.ds[:0]
 	s.names = s.names[:0]
@@ -158,11 +169,9 @@ var scannerPool = sync.Pool{
 				files:   make(map[sisopath.Path]*scanResult),
 			},
 			macros:       make(map[string][]string),
-			included:     make(map[string]*bitmap.Bitmap),
+			nameStates:   make(map[string]*nameState),
 			macroUsed:    make(map[string]map[string]bool),
 			macroInclude: make(map[sisopath.Path]bool),
-			macroDirs:    make(map[string][]dirRef),
-			nameDirs:     make(map[string]int),
 			hmaps:        make(map[string][]sisopath.Path),
 		}
 	},
@@ -372,11 +381,7 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 		return incpath, nil
 	}
 	name = filepath.ToSlash(name)
-	included, ok := s.included[name]
-	if !ok {
-		included = includedBitmapPool.Get().(*bitmap.Bitmap)
-		s.included[name] = included
-	}
+	ns := s.state(name)
 
 	// Dirs in search order: for "...", the includers' dirs and the
 	// -iquote dirs, then the dirs to retry for macros (ds), then the -I
@@ -389,9 +394,9 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 		ds = append(ds, s.fsview.quotePaths...)
 	}
 	qi := len(ds)
-	ds = append(ds, s.macroDirs[name]...)
+	ds = append(ds, ns.macroDirs...)
 	s.ds = ds
-	tail := s.fsview.searchPaths[s.nameDirs[name]:]
+	tail := s.fsview.searchPaths[ns.next:]
 	if len(ds)+len(tail) > 0 {
 		if log.V(1) {
 			clog.Infof(ctx, "find %q dirs:%d", name, len(ds)+len(tail))
@@ -399,7 +404,7 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 		}
 		// TODO: lookup hmap appropriately.
 		for i, d := range ds {
-			incpath, sr, ok := s.findIn(ctx, included, d, name, name)
+			incpath, sr, ok := s.findIn(ctx, ns, d, name)
 			if !ok {
 				continue
 			}
@@ -413,17 +418,15 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 			return incpath, nil
 		}
 		for i, d := range tail {
-			incpath, sr, ok := s.findIn(ctx, included, d, name, name)
+			incpath, sr, ok := s.findIn(ctx, ns, d, name)
 			if !ok {
 				continue
 			}
 			s.pushInputsWithDir(ctx, incpath.Dir(), sr.includes...)
-			if i > 0 {
-				s.nameDirs[name] += i
-			}
+			ns.next += i
 			return incpath, nil
 		}
-		s.nameDirs[name] = len(tail)
+		ns.next = len(tail)
 	}
 	if len(s.fsview.frameworkPaths) > 0 {
 		fwdir, base, found := strings.Cut(name, "/")
@@ -434,7 +437,7 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 				clog.Infof(ctx, "check framework %s -> %s : %s", name, fwname, dirPaths(s.fsview.frameworkPaths))
 			}
 			for _, d := range s.fsview.frameworkPaths {
-				incpath, sr, ok := s.findIn(ctx, included, d, name, fwname)
+				incpath, sr, ok := s.findIn(ctx, ns, d, fwname)
 				if !ok {
 					continue
 				}
@@ -451,13 +454,13 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 	return "", fs.ErrNotExist
 }
 
-// findIn looks for fname in dir d, unless name was looked for in d
-// already. When it finds the file, it records the file's macros.
-func (s *scanner) findIn(ctx context.Context, included *bitmap.Bitmap, d dirRef, name, fname string) (sisopath.Path, *scanResult, bool) {
-	if included.Contains(d.idx) {
+// findIn looks for fname in dir d, unless the scan looked for the name of
+// ns in d already. When it finds the file, it records the file's macros.
+func (s *scanner) findIn(ctx context.Context, ns *nameState, d dirRef, fname string) (sisopath.Path, *scanResult, bool) {
+	if ns.tried.Contains(d.idx) {
 		return "", nil, false
 	}
-	included.Set(d.idx)
+	ns.tried.Set(d.idx)
 	if log.V(1) {
 		clog.Infof(ctx, "find check %s/%s", d.path, fname)
 	}
@@ -468,7 +471,7 @@ func (s *scanner) findIn(ctx context.Context, included *bitmap.Bitmap, d dirRef,
 	if err != nil {
 		return "", nil, false
 	}
-	s.macroCheck(ctx, d, name, incpath, sr.includes)
+	s.macroCheck(ctx, ns, d, incpath, sr.includes)
 	if log.V(1) {
 		clog.Infof(ctx, "find %s -> includes:%q defines:%q", incpath, sr.includes, sr.defines)
 	}
@@ -484,17 +487,17 @@ func dirPaths(dirs []dirRef) []sisopath.Path {
 	return paths
 }
 
-func (s *scanner) macroCheck(ctx context.Context, d dirRef, name string, incpath sisopath.Path, incnames []string) {
+func (s *scanner) macroCheck(ctx context.Context, ns *nameState, d dirRef, incpath sisopath.Path, incnames []string) {
 	for _, iname := range incnames {
 		if isMacro(iname) && !s.macroAllUsed(ctx, iname) {
 			// incname uses macro.
 			// need to try include again
 			// because macro value may have been changed.
 			if !s.macroInclude[incpath] {
-				s.macroDirs[name] = append(s.macroDirs[name], d)
+				ns.macroDirs = append(ns.macroDirs, d)
 			}
 			s.macroInclude[incpath] = true
-			s.included[name].Remove(d.idx)
+			ns.tried.Remove(d.idx)
 			return
 		}
 	}
