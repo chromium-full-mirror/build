@@ -423,10 +423,14 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 				continue
 			}
 			s.pushInputsWithDir(ctx, incpath.Dir(), sr.includes...)
-			ns.next += i
+			if ns.tried.Contains(d.idx) {
+				ns.next += i + 1
+			} else {
+				ns.next += i
+			}
 			return incpath, nil
 		}
-		ns.next = len(tail)
+		ns.next = len(s.fsview.searchPaths)
 	}
 	if len(s.fsview.frameworkPaths) > 0 {
 		fwdir, base, found := strings.Cut(name, "/")

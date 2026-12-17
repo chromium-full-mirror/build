@@ -1551,7 +1551,7 @@ func TestRecordFind(t *testing.T) {
 func TestScanDeps_IncludeOfDir(t *testing.T) {
 	ctx := t.Context()
 	dir := tempDir(t)
-	for fname, content := range map[string]string{
+	writeFiles(t, dir, map[string]string{
 		"src/a.cc": `
 #include "foo/x.h"
 #include "foo"
@@ -1559,15 +1559,7 @@ func TestScanDeps_IncludeOfDir(t *testing.T) {
 `,
 		"src/foo/x.h": "",
 		"src/foo/y.h": "",
-	} {
-		fname := filepath.Join(dir, fname)
-		if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(fname, []byte(content), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 	hashFS, err := hashfs.New(ctx, hashfs.Option{})
 	if err != nil {
 		t.Fatal(err)
@@ -1630,4 +1622,234 @@ func TestScannerResetNameStates(t *testing.T) {
 	if s.nstates != 4 || len(s.states) != 4 {
 		t.Errorf("after run 3: nstates=%d len(states)=%d; want 4, 4", s.nstates, len(s.states))
 	}
+}
+
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for fname, content := range files {
+		fname := filepath.Join(dir, fname)
+		if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fname, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestScanDeps_RepeatedInclude checks that each include of a name finds
+// the next -I dir that has it, as #include_next does, until no dir is
+// left.
+func TestScanDeps_RepeatedInclude(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+	writeFiles(t, dir, map[string]string{
+		"src/a.cc": `#include "x.h"
+#include "y.h"
+#include <foo.h>
+`,
+		"src/x.h": "#include <foo.h>\n",
+		"src/y.h": `#include <foo.h>
+#include <foo.h>
+#include <foo.h>
+`,
+		"inc1/foo.h": "",
+		"inc2/foo.h": "",
+		"inc3/foo.h": "",
+		"inc4/bar.h": "",
+	})
+	req := Request{
+		Sources: []path.Path{"src/a.cc"},
+		Dirs:    []path.Path{"inc1", "inc2", "inc4", "inc3"},
+	}
+	want := []path.Path{"inc1", "inc1/foo.h", "inc2", "inc2/foo.h", "inc3", "inc3/foo.h", "inc4", "src", "src/a.cc", "src/x.h", "src/y.h"}
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{})
+	for i := range 2 {
+		got, err := scanDeps.Scan(ctx, dir, req)
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("scan %d: scandeps diff -want +got:\n%s", i, diff)
+		}
+	}
+}
+
+func TestScannerSearchPathCursor(t *testing.T) {
+	t.Run("misses_stay_at_end", func(t *testing.T) {
+		ctx := t.Context()
+		dir := tempDir(t)
+		writeFiles(t, dir, map[string]string{
+			"src/a.cc":   "",
+			"inc1/foo.h": "",
+			"inc2/foo.h": "",
+			"inc3/foo.h": "",
+			"inc4/bar.h": "",
+		})
+		hashFS, err := hashfs.New(ctx, hashfs.Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hashFS.Close(ctx)
+		sd := New(ctx, hashFS, Options{})
+		s := sd.fs.scanner(ctx, dir, nil, nil)
+		defer s.Close()
+		s.pushDir(ctx, "src")
+		for _, d := range []path.Path{"inc1", "inc2", "inc4", "inc3"} {
+			s.addDir(ctx, d)
+		}
+
+		wantPaths := []path.Path{"inc1/foo.h", "inc2/foo.h", "inc3/foo.h"}
+		wantNext := []int{1, 2, 4}
+		for i, want := range wantPaths {
+			got, err := s.find(ctx, "<foo.h>")
+			if err != nil || got != want {
+				t.Fatalf("find %d: got %q, %v; want %q, nil", i, got, err, want)
+			}
+			if gotNext := s.state("foo.h").next; gotNext != wantNext[i] {
+				t.Errorf("after find %d: next=%d; want %d", i, gotNext, wantNext[i])
+			}
+		}
+		for _, inc := range []string{"<foo.h>", `"foo.h"`, `"foo.h"`} {
+			if got, err := s.find(ctx, inc); err == nil {
+				t.Fatalf("find(%s)=%q; want miss", inc, got)
+			}
+			if gotNext, want := s.state("foo.h").next, len(s.fsview.searchPaths); gotNext != want {
+				t.Errorf("after miss %s: next=%d; want %d", inc, gotNext, want)
+			}
+		}
+		for i := range 3 {
+			if got, err := s.find(ctx, `"missing.h"`); err == nil {
+				t.Fatalf("find missing %d=%q; want miss", i, got)
+			}
+			if gotNext, want := s.state("missing.h").next, len(s.fsview.searchPaths); gotNext != want {
+				t.Errorf("after missing %d: next=%d; want %d", i, gotNext, want)
+			}
+		}
+	})
+
+	t.Run("macro_retry_and_exhaust", func(t *testing.T) {
+		ctx := t.Context()
+		dir := tempDir(t)
+		writeFiles(t, dir, map[string]string{
+			"inc1/other.h": "",
+			"inc2/foo.h":   "#include MACRO\n",
+			"inc2/bar.h":   "#include MACRO2\n",
+			"inc2/m1.h":    "",
+			"inc2/m2.h":    "",
+			"inc3/baz.h":   "",
+		})
+		hashFS, err := hashfs.New(ctx, hashfs.Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hashFS.Close(ctx)
+		sd := New(ctx, hashFS, Options{})
+		s := sd.fs.scanner(ctx, dir, nil, nil)
+		defer s.Close()
+		for _, d := range []path.Path{"inc1", "inc2", "inc3"} {
+			s.addDir(ctx, d)
+		}
+
+		// Trigger the macroInclude alias case: inc2/foo.h is first seen via
+		// "./foo.h", so "foo.h" does not get inc2 appended to macroDirs and
+		// relies on ns.next staying at inc2's index while inc2 is untried.
+		s.setMacros(map[string]string{"MACRO": `"m1.h"`, "MACRO2": `"m1.h"`})
+		if got, err := s.find(ctx, `"./foo.h"`); err != nil || got != "inc2/foo.h" {
+			t.Fatalf("find(./foo.h)=%q, %v; want inc2/foo.h, nil", got, err)
+		}
+		s.macros["MACRO"] = append(s.macros["MACRO"], `"m2.h"`)
+		if got, err := s.find(ctx, "<foo.h>"); err != nil || got != "inc2/foo.h" {
+			t.Fatalf("find(<foo.h>) 1=%q, %v; want inc2/foo.h, nil", got, err)
+		}
+		if gotNext := s.state("foo.h").next; gotNext != 1 {
+			t.Errorf("after macro match with untried dir: next=%d; want 1", gotNext)
+		}
+		// Second lookup still reaches inc2/foo.h via tail, then advances past inc2.
+		if got, err := s.find(ctx, "<foo.h>"); err != nil || got != "inc2/foo.h" {
+			t.Fatalf("find(<foo.h>) 2=%q, %v; want inc2/foo.h, nil", got, err)
+		}
+		if gotNext := s.state("foo.h").next; gotNext != 2 {
+			t.Errorf("after macro match exhausted: next=%d; want 2", gotNext)
+		}
+		for i := range 2 {
+			if got, err := s.find(ctx, "<foo.h>"); err == nil {
+				t.Fatalf("find(<foo.h>) miss %d=%q; want miss", i, got)
+			}
+			if gotNext, want := s.state("foo.h").next, len(s.fsview.searchPaths); gotNext != want {
+				t.Errorf("after macro miss %d: next=%d; want %d", i, gotNext, want)
+			}
+		}
+
+		// Standard macroDirs retry path also stays at len(searchPaths) once exhausted.
+		if got, err := s.find(ctx, "<bar.h>"); err != nil || got != "inc2/bar.h" {
+			t.Fatalf("find(<bar.h>) 1=%q, %v; want inc2/bar.h, nil", got, err)
+		}
+		s.macros["MACRO2"] = append(s.macros["MACRO2"], `"m2.h"`)
+		if got, err := s.find(ctx, "<bar.h>"); err != nil || got != "inc2/bar.h" {
+			t.Fatalf("find(<bar.h>) 2=%q, %v; want inc2/bar.h, nil", got, err)
+		}
+		if got, err := s.find(ctx, "<bar.h>"); err != nil || got != "inc2/bar.h" {
+			t.Fatalf("find(<bar.h>) 3=%q, %v; want inc2/bar.h, nil", got, err)
+		}
+		for i := range 2 {
+			if got, err := s.find(ctx, "<bar.h>"); err == nil {
+				t.Fatalf("find(<bar.h>) miss %d=%q; want miss", i, got)
+			}
+			if gotNext, want := s.state("bar.h").next, len(s.fsview.searchPaths); gotNext != want {
+				t.Errorf("after bar.h miss %d: next=%d; want %d", i, gotNext, want)
+			}
+		}
+	})
+
+	t.Run("abs_include_appends_dot", func(t *testing.T) {
+		ctx := t.Context()
+		dir := tempDir(t)
+		writeFiles(t, dir, map[string]string{
+			"foo.h":      "",
+			"abs.h":      "",
+			"inc1/foo.h": "",
+			"inc2/bar.h": "",
+		})
+		hashFS, err := hashfs.New(ctx, hashfs.Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hashFS.Close(ctx)
+		sd := New(ctx, hashFS, Options{})
+		s := sd.fs.scanner(ctx, dir, nil, nil)
+		defer s.Close()
+		for _, d := range []path.Path{"inc1", "inc2"} {
+			s.addDir(ctx, d)
+		}
+
+		if got, err := s.find(ctx, "<foo.h>"); err != nil || got != "inc1/foo.h" {
+			t.Fatalf("find 1=%q, %v; want inc1/foo.h, nil", got, err)
+		}
+		if got, err := s.find(ctx, "<foo.h>"); err == nil {
+			t.Fatalf("find 2=%q; want miss", got)
+		}
+		if gotNext, want := s.state("foo.h").next, len(s.fsview.searchPaths); gotNext != want {
+			t.Fatalf("before abs include: next=%d; want %d", gotNext, want)
+		}
+
+		absInc := `"` + filepath.Join(dir, "abs.h") + `"`
+		if got, err := s.find(ctx, absInc); err != nil || got != "abs.h" {
+			t.Fatalf("find(%s)=%q, %v; want abs.h, nil", absInc, got, err)
+		}
+		if len(s.fsview.searchPaths) != 3 {
+			t.Fatalf("len(searchPaths)=%d; want 3 after abs include appended '.'", len(s.fsview.searchPaths))
+		}
+		if got, err := s.find(ctx, "<foo.h>"); err != nil || got != "foo.h" {
+			t.Fatalf("find after abs include=%q, %v; want foo.h, nil", got, err)
+		}
+		if gotNext, want := s.state("foo.h").next, len(s.fsview.searchPaths); gotNext != want {
+			t.Errorf("after dot match: next=%d; want %d", gotNext, want)
+		}
+	})
 }
