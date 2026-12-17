@@ -22,9 +22,10 @@ import (
 )
 
 type targetState struct {
-	dirtyErr error
-	mtime    time.Time
-	changed  bool
+	dirtyErr  error
+	mtime     time.Time
+	changed   bool
+	isSymlink bool
 }
 
 // targetMap records per-target state during a build, normalizing the key
@@ -350,21 +351,37 @@ func (s InputState) Merge(o InputState) InputState {
 // inputState returns the mtime of an input and whether it changed in the
 // build session, and caches them in b.targets.
 func inputState(ctx context.Context, b *Builder, in path.Path) (time.Time, bool, error) {
+	isDir := IsDirTarget(string(in))
 	ts, ok := b.targets.Load(string(in))
 	if ok {
+		if isDir && ts.isSymlink {
+			return time.Time{}, false, fmt.Errorf("directory input %q is a symlink; directory targets must be real directories", in)
+		}
 		// seen/phony target
 		return ts.mtime, ts.changed, ts.dirtyErr
 	}
 	var mtime time.Time
 	var changed bool
-	isDir := IsDirTarget(string(in))
 	lookupPath := DirTargetPath(string(in))
 	fsys := b.hashFS.FileSystem(ctx, b.path.WorkspaceRoot)
-	fi, err := fsys.StatMtime(lookupPath)
+	var fi fs.FileInfo
+	var err error
+	if isDir {
+		fi, err = b.hashFS.StatMtime(ctx, b.path.WorkspaceRoot, path.New(lookupPath))
+		if err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+			// Do not cache this dir-only symlink error under the shared
+			// normalized key, so non-dir consumers of the same symlink still work.
+			return mtime, changed, fmt.Errorf("directory input %q is a symlink; directory targets must be real directories", in)
+		}
+	} else {
+		fi, err = fsys.StatMtime(lookupPath)
+	}
 	if log.V(1) {
 		clog.Infof(ctx, "input %q -> %v", in, err)
 	}
-	for _, fi := range fsys.Visited(fi) {
+	visited := fsys.Visited(fi)
+	isLeafSymlink := len(visited) > 0 && visited[0].Mode()&fs.ModeSymlink != 0
+	for _, fi := range visited {
 		if mtime.Before(fi.ModTime()) {
 			mtime = fi.ModTime()
 		}
@@ -383,7 +400,8 @@ func inputState(ctx context.Context, b *Builder, in path.Path) (time.Time, bool,
 	}
 	if err != nil {
 		b.targets.StoreIfMissing(lookupPath, targetState{
-			dirtyErr: err,
+			dirtyErr:  err,
+			isSymlink: isLeafSymlink,
 		})
 		return mtime, changed, err
 	}
@@ -391,13 +409,15 @@ func inputState(ctx context.Context, b *Builder, in path.Path) (time.Time, bool,
 	if walkErr != nil {
 		// Can't determine the input's state: treat as a rebuild reason.
 		b.targets.StoreIfMissing(lookupPath, targetState{
-			dirtyErr: walkErr,
+			dirtyErr:  walkErr,
+			isSymlink: isLeafSymlink,
 		})
 		return mtime, changed, walkErr
 	}
 	b.targets.StoreIfMissing(lookupPath, targetState{
-		mtime:   emtime,
-		changed: changed,
+		mtime:     emtime,
+		changed:   changed,
+		isSymlink: isLeafSymlink,
 	})
 	return emtime, changed, nil
 }
@@ -420,7 +440,17 @@ func effectiveMtime(fsys fs.FS, statPath string, base time.Time, isDir bool) (ti
 }
 
 // dirEffectiveMtime walks a directory recursively and returns the maximum mtime across all files and subdirectories.
+// It rejects a symlink at dir rather than following it onto another tree.
 func dirEffectiveMtime(fsys fs.FS, dir string) (time.Time, error) {
+	if lfs, ok := fsys.(fs.ReadLinkFS); ok {
+		fi, err := lfs.Lstat(dir)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("walk dir %s: %w", dir, err)
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return time.Time{}, fmt.Errorf("walk dir %s: directory target is a symlink", dir)
+		}
+	}
 	var maxMtime time.Time
 	err := fs.WalkDir(fsys, dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {

@@ -415,7 +415,10 @@ func TestExpandDirInputs_EmptyDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := hfs.expandDirInputs(ctx, root, []path.Path{"empty/", "full/"})
+	got, err := hfs.expandDirInputs(ctx, root, []path.Path{"empty/", "full/"})
+	if err != nil {
+		t.Fatalf("expandDirInputs: %v", err)
+	}
 	has := func(p string) bool {
 		return slices.Contains(got, path.Path(p))
 	}

@@ -70,7 +70,10 @@ func TestExpandDirInputs_IncludesEmptySubdir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "d", "file.txt"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := hfs.expandDirInputs(t.Context(), root, []path.Path{"d/"})
+	got, err := hfs.expandDirInputs(t.Context(), root, []path.Path{"d/"})
+	if err != nil {
+		t.Fatalf("expandDirInputs(d/): %v", err)
+	}
 	if !slices.Contains(got, "d/empty") {
 		t.Errorf("expandDirInputs(d/) = %v; want it to include the empty subdir d/empty", got)
 	}
@@ -87,7 +90,10 @@ func TestExpandDirInputs_AmortizedAcrossActions(t *testing.T) {
 	const actions = 5
 	expandDirInputsWalks.Store(0)
 	for range actions {
-		got := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+		got, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+		if err != nil {
+			t.Fatalf("expandDirInputs: %v", err)
+		}
 		if len(got) != nFiles {
 			t.Fatalf("expandDirInputs returned %d files; want %d", len(got), nFiles)
 		}
@@ -107,8 +113,12 @@ func TestExpandDirInputs_InvalidatedOnUpdate(t *testing.T) {
 	mkTreeForDigest(t, root, 5)
 
 	expandDirInputsWalks.Store(0)
-	hfs.expandDirInputs(ctx, root, []path.Path{"gen/"}) // walk 1, caches
-	hfs.expandDirInputs(ctx, root, []path.Path{"gen/"}) // cache hit, no walk
+	if _, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"}); err != nil { // walk 1, caches
+		t.Fatal(err)
+	}
+	if _, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"}); err != nil { // cache hit, no walk
+		t.Fatal(err)
+	}
 	if walks := expandDirInputsWalks.Load(); walks != 1 {
 		t.Fatalf("before mutation: walks=%d; want 1 (second expand should hit cache)", walks)
 	}
@@ -123,7 +133,9 @@ func TestExpandDirInputs_InvalidatedOnUpdate(t *testing.T) {
 		t.Fatalf("Update: %v", err)
 	}
 
-	hfs.expandDirInputs(ctx, root, []path.Path{"gen/"}) // must re-walk
+	if _, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"}); err != nil { // must re-walk
+		t.Fatal(err)
+	}
 	if walks := expandDirInputsWalks.Load(); walks != 2 {
 		t.Errorf("Update under a cached dir input did not invalidate it: walks=%d; want 2 (stale expansion)", walks)
 	}
@@ -137,7 +149,10 @@ func TestExpandDirInputs_InvalidatedOnRemoveAll(t *testing.T) {
 	hfs, root := newDigestHashFS(t)
 	mkTreeForDigest(t, root, 6)
 
-	first := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+	first, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	victim := first[0]
 	if !slices.Contains(first, victim) {
 		t.Fatalf("setup: %q not in expansion %v", victim, first)
@@ -147,7 +162,10 @@ func TestExpandDirInputs_InvalidatedOnRemoveAll(t *testing.T) {
 		t.Fatalf("RemoveAll(%q): %v", victim, err)
 	}
 
-	second := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+	second, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if slices.Contains(second, victim) {
 		t.Errorf("removed file %q still in expansion %v (stale cache after RemoveAll)", victim, second)
 	}
@@ -161,11 +179,15 @@ func TestExpandDirInputs_InvalidatedOnParentRemoveAll(t *testing.T) {
 	mkTreeForDigest(t, root, 5)
 
 	expandDirInputsWalks.Store(0)
-	hfs.expandDirInputs(ctx, root, []path.Path{"gen/sub0/"})
+	if _, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/sub0/"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := hfs.RemoveAll(ctx, root, path.Path("gen")); err != nil {
 		t.Fatal(err)
 	}
-	hfs.expandDirInputs(ctx, root, []path.Path{"gen/sub0/"})
+	if _, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/sub0/"}); err != nil {
+		t.Fatal(err)
+	}
 	if w := expandDirInputsWalks.Load(); w != 2 {
 		t.Errorf("RemoveAll(gen) did not invalidate gen/sub0/: walks=%d; want 2", w)
 	}
@@ -196,20 +218,27 @@ func TestExpandDirInputs_InvalidatedByAllMutations(t *testing.T) {
 			hfs, root := newDigestHashFS(t)
 			mkTreeForDigest(t, root, 8)
 
-			first := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+			first, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if len(first) == 0 {
 				t.Fatal("empty expansion in setup")
 			}
 			// Warm the cache, then count only post-warm walks.
 			expandDirInputsWalks.Store(0)
-			hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+			if _, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"}); err != nil {
+				t.Fatal(err)
+			}
 			if w := expandDirInputsWalks.Load(); w != 0 {
 				t.Fatalf("%s: cache not warm, pre-mutation expand re-walked (walks=%d)", tc.name, w)
 			}
 
 			tc.mutate(t, hfs, root, string(first[0]))
 
-			hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+			if _, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"}); err != nil {
+				t.Fatal(err)
+			}
 			if w := expandDirInputsWalks.Load(); w != 1 {
 				t.Errorf("%s did not invalidate the cached dir-input expansion: post-mutation walks=%d; want 1", tc.name, w)
 			}
@@ -223,12 +252,16 @@ func BenchmarkExpandDirInputs(b *testing.B) {
 	ctx := b.Context()
 	hfs, root := newDigestHashFS(b)
 	mkTreeForDigest(b, root, 1000)
-	hfs.expandDirInputs(ctx, root, []path.Path{"gen/"}) // warm
+	if _, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"}); err != nil { // warm
+		b.Fatal(err)
+	}
 
 	expandDirInputsWalks.Store(0)
 	b.ReportAllocs()
 	for b.Loop() {
-		hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+		if _, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"}); err != nil {
+			b.Fatal(err)
+		}
 	}
 	b.ReportMetric(float64(expandDirInputsWalks.Load())/float64(b.N), "walks/op")
 }
@@ -359,12 +392,17 @@ func TestExpandDirInputs_UpdateDuringWalk(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(root, "other", "a"), []byte("A"), 0644); err != nil {
 					t.Fatal(err)
 				}
-				hfs.expandDirInputs(ctx, root, []path.Path{"other/"})
+				if _, err := hfs.expandDirInputs(ctx, root, []path.Path{"other/"}); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			// ReadDir("gen") already ran before updateDir visits gen/sub0/f0.dat,
 			// so this walk misses gen/newsub/newf while Update invalidates the mark.
-			first := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+			first, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if !updated {
 				t.Fatal("Ignore hook did not fire during walk")
 			}
@@ -372,7 +410,10 @@ func TestExpandDirInputs_UpdateDuringWalk(t *testing.T) {
 				t.Fatalf("first expandDirInputs(gen/) unexpectedly contained gen/newsub/newf: %v", first)
 			}
 
-			got := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+			got, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if !slices.Contains(got, "gen/newsub/newf") {
 				t.Errorf("expandDirInputs(gen/) after an update during the previous walk = %v; want it to contain gen/newsub/newf", got)
 			}
@@ -423,10 +464,11 @@ func TestExpandDirInputs_ConcurrentWalks(t *testing.T) {
 
 	expandDirInputsWalks.Store(0)
 	var got1 []path.Path
+	var err1 error
 	done1 := make(chan struct{})
 	go func() {
 		defer close(done1)
-		got1 = hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+		got1, err1 = hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
 	}()
 	defer func() {
 		releaseWalk()
@@ -447,10 +489,11 @@ func TestExpandDirInputs_ConcurrentWalks(t *testing.T) {
 	}
 
 	var got2 []path.Path
+	var err2 error
 	done2 := make(chan struct{})
 	go func() {
 		defer close(done2)
-		got2 = hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+		got2, err2 = hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
 	}()
 	defer func() {
 		releaseWalk()
@@ -478,12 +521,21 @@ func TestExpandDirInputs_ConcurrentWalks(t *testing.T) {
 	releaseWalk()
 	<-done1
 	<-done2
+	if err1 != nil {
+		t.Errorf("first walk err = %v; want nil", err1)
+	}
+	if err2 != nil {
+		t.Errorf("second walk err = %v; want nil", err2)
+	}
 	if len(got1) != nFiles || len(got2) != nFiles {
 		t.Fatalf("concurrent expandDirInputs returned %d and %d files; want %d", len(got1), len(got2), nFiles)
 	}
 
 	// The first walk's CompareAndSwap should have cached the result.
-	got3 := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+	got3, err := hfs.expandDirInputs(ctx, root, []path.Path{"gen/"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(got3) != nFiles {
 		t.Fatalf("post-walk expandDirInputs returned %d files; want %d", len(got3), nFiles)
 	}
@@ -504,7 +556,10 @@ func TestExpandDirInputs_ClearsMarkOnErrorAndEmpty(t *testing.T) {
 
 	for _, dir := range []string{"missing", "empty"} {
 		t.Run(dir, func(t *testing.T) {
-			got := hfs.expandDirInputs(ctx, root, []path.Path{path.Path(dir + "/")})
+			got, err := hfs.expandDirInputs(ctx, root, []path.Path{path.Path(dir + "/")})
+			if err != nil {
+				t.Fatalf("expandDirInputs(%s/): %v", dir, err)
+			}
 			if !slices.Equal(got, []path.Path{path.Path(dir)}) {
 				t.Errorf("expandDirInputs(%s/) = %v; want [%s]", dir, got, dir)
 			}

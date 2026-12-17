@@ -2599,7 +2599,10 @@ func (hfs *HashFS) entries(ctx context.Context, dst []merkletree.Entry, root str
 	if log.V(1) {
 		clog.Infof(ctx, "entries resolveEscapedSymlinks=%t", resolveEscapedSymlinks)
 	}
-	inputs = hfs.expandDirInputs(ctx, root, inputs)
+	inputs, err := hfs.expandDirInputs(ctx, root, inputs)
+	if err != nil {
+		return nil, err
+	}
 	ents, names, err := hfs.resolveInputEntries(ctx, root, inputs)
 	if err != nil {
 		return nil, err
@@ -2609,8 +2612,9 @@ func (hfs *HashFS) entries(ctx context.Context, dst []merkletree.Entry, root str
 
 // expandDirInputs replaces each trailing-slash directory-target input with the
 // files it contains, recursively, because REAPI input trees are built from
-// files. Inputs without a trailing slash are returned unchanged.
-func (hfs *HashFS) expandDirInputs(ctx context.Context, root string, inputs []path.Path) []path.Path {
+// files. Inputs without a trailing slash are returned unchanged. It returns an
+// error if a directory-target root itself is a symlink.
+func (hfs *HashFS) expandDirInputs(ctx context.Context, root string, inputs []path.Path) ([]path.Path, error) {
 	hasDir := false
 	for _, in := range inputs {
 		if strings.HasSuffix(string(in), "/") {
@@ -2619,7 +2623,7 @@ func (hfs *HashFS) expandDirInputs(ctx context.Context, root string, inputs []pa
 		}
 	}
 	if !hasDir {
-		return inputs
+		return inputs, nil
 	}
 	fsys := hfs.FileSystem(ctx, root)
 	expanded := make([]path.Path, 0, len(inputs))
@@ -2648,6 +2652,12 @@ func (hfs *HashFS) expandDirInputs(ctx context.Context, root string, inputs []pa
 				continue
 			}
 			walk = nil
+		}
+		if fi, lerr := hfs.StatIfExists(ctx, root, path.New(dir)); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
+			if walk != nil {
+				hfs.dirInputCache.CompareAndDelete(cacheKey, walk)
+			}
+			return nil, fmt.Errorf("directory input %q is a symlink; directory targets must be real directories", input)
 		}
 		var files []path.Path
 		var subdirs []string
@@ -2711,7 +2721,7 @@ func (hfs *HashFS) expandDirInputs(ctx context.Context, root string, inputs []pa
 		}
 		expanded = append(expanded, files...)
 	}
-	return expanded
+	return expanded, nil
 }
 
 // dirInputWalk marks a directory in dirInputCache while expandDirInputs walks

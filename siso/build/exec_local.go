@@ -570,8 +570,9 @@ func (b *Builder) checkLocalOutputs(ctx context.Context, step *Step) error {
 			continue
 		}
 		b.targets.Store(string(out), targetState{
-			mtime:   mtime,
-			changed: fi.IsChanged(),
+			mtime:     mtime,
+			changed:   fi.IsChanged(),
+			isSymlink: fi.Mode()&fs.ModeSymlink != 0,
 		})
 	}
 	// don't set result.OutputFiles etc to lazily calculate digest

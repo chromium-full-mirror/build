@@ -783,44 +783,44 @@ func TestForgetAbsentFromLocal_EvictedDirAndLeafReplacement(t *testing.T) {
 		assertCmdHash(t, hfs, dir, "out/target/keep.o", "cmd-keep")
 
 		// Symlink-keyed dirInputCache invalidated when downstream dir drops for uncached leaf.
-		mustMkdir(t, dir, "out/real2/sub")
-		mustWrite(t, dir, "out/real2/sub/a.txt", "a")
+		mustMkdir(t, dir, "out/real2/dir/sub")
+		mustWrite(t, dir, "out/real2/dir/sub/a.txt", "a")
 		mustSymlink(t, dir, "real2", "out/link2")
-		assertEntriesLen(t, hfs, dir, "out/link2/", 1)
-		mustRemove(t, dir, "out/real2/sub")
-		mustWrite(t, dir, "out/real2/sub", "now-file")
-		hfs.ForgetAbsentFromLocal(ctx, dir, []path.Path{"out/link2/sub/uncached"})
-		ents, err := hfs.Entries(ctx, dir, []path.Path{"out/link2/"})
+		assertEntriesLen(t, hfs, dir, "out/link2/dir/", 1)
+		mustRemove(t, dir, "out/real2/dir/sub")
+		mustWrite(t, dir, "out/real2/dir/sub", "now-file")
+		hfs.ForgetAbsentFromLocal(ctx, dir, []path.Path{"out/link2/dir/sub/uncached"})
+		ents, err := hfs.Entries(ctx, dir, []path.Path{"out/link2/dir/"})
 		mustNoErr(t, err)
-		if len(ents) != 1 || ents[0].Name != "out/link2/sub" {
-			t.Errorf("Entries(out/link2/) = %v, want [out/link2/sub]", ents)
+		if len(ents) != 1 || ents[0].Name != "out/link2/dir/sub" {
+			t.Errorf("Entries(out/link2/dir/) = %v, want [out/link2/dir/sub]", ents)
 		}
 
 		// Evicting an already-absent leaf dir replaced by a file still invalidates symlink dirInputCache.
-		mustMkdir(t, dir, "out/real3/sub")
-		mustWrite(t, dir, "out/real3/keep.txt", "k")
+		mustMkdir(t, dir, "out/real3/dir/sub")
+		mustWrite(t, dir, "out/real3/dir/keep.txt", "k")
 		mustSymlink(t, dir, "real3", "out/link3")
-		mustStat(t, hfs, dir, "out/real3/sub")
-		mustRemove(t, dir, "out/real3/sub")
-		hfs.ForgetAbsentFromLocal(ctx, dir, []path.Path{"out/real3/sub"})
+		mustStat(t, hfs, dir, "out/real3/dir/sub")
+		mustRemove(t, dir, "out/real3/dir/sub")
+		hfs.ForgetAbsentFromLocal(ctx, dir, []path.Path{"out/real3/dir/sub"})
 		past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
-		mustNoErr(t, os.Chtimes(filepath.Join(dir, "out/real3"), past, past))
-		ents, err = hfs.Entries(ctx, dir, []path.Path{"out/link3/"})
+		mustNoErr(t, os.Chtimes(filepath.Join(dir, "out/real3/dir"), past, past))
+		ents, err = hfs.Entries(ctx, dir, []path.Path{"out/link3/dir/"})
 		mustNoErr(t, err)
-		if len(ents) != 1 || ents[0].Name != "out/link3/keep.txt" {
-			t.Fatalf("Entries(out/link3/) before replace = %v, want [out/link3/keep.txt]", ents)
+		if len(ents) != 1 || ents[0].Name != "out/link3/dir/keep.txt" {
+			t.Fatalf("Entries(out/link3/dir/) before replace = %v, want [out/link3/dir/keep.txt]", ents)
 		}
-		mustWrite(t, dir, "out/real3/sub", "now-file")
-		hfs.ForgetAbsentFromLocal(ctx, dir, []path.Path{"out/link3/sub"})
-		ents, err = hfs.Entries(ctx, dir, []path.Path{"out/link3/"})
+		mustWrite(t, dir, "out/real3/dir/sub", "now-file")
+		hfs.ForgetAbsentFromLocal(ctx, dir, []path.Path{"out/link3/dir/sub"})
+		ents, err = hfs.Entries(ctx, dir, []path.Path{"out/link3/dir/"})
 		mustNoErr(t, err)
 		var gotNames []path.Path
 		for _, ent := range ents {
 			gotNames = append(gotNames, ent.Name)
 		}
 		slices.Sort(gotNames)
-		if !slices.Equal(gotNames, []path.Path{"out/link3/keep.txt", "out/link3/sub"}) {
-			t.Errorf("Entries(out/link3/) = %v, want [out/link3/keep.txt out/link3/sub]", gotNames)
+		if !slices.Equal(gotNames, []path.Path{"out/link3/dir/keep.txt", "out/link3/dir/sub"}) {
+			t.Errorf("Entries(out/link3/dir/) = %v, want [out/link3/dir/keep.txt out/link3/dir/sub]", gotNames)
 		}
 	})
 

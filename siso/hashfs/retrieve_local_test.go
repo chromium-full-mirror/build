@@ -291,8 +291,8 @@ func TestRetrieveUpdateEntriesFromLocal_DirInputCacheInvalidation(t *testing.T) 
 		removeRel  string
 		reportRel  path.Path
 	}{
-		{"missing_file_under_pending_symlink", "out/real/a", "out/link/a", "out/real/a", "out/link/a"},
-		{"missing_subdir_under_pending_symlink", "out/real/sub/f", "out/link/sub/f", "out/real/sub", "out/link/sub"},
+		{"missing_file_under_pending_symlink", "out/real/dir/a", "out/link/dir/a", "out/real/dir/a", "out/link/dir/a"},
+		{"missing_subdir_under_pending_symlink", "out/real/dir/sub/f", "out/link/dir/sub/f", "out/real/dir/sub", "out/link/dir/sub"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			skipSymlinkOnWindows(t)
@@ -300,15 +300,15 @@ func TestRetrieveUpdateEntriesFromLocal_DirInputCacheInvalidation(t *testing.T) 
 			dir, hfs := newTestHashFS(t, hashfs.Option{})
 			writeAndFlush(t, hfs, dir, tc.writeRel, "x", "cmd")
 			updatePendingSymlink(t, hfs, dir, "out/link", "real", "cmd-link")
-			before, err := hfs.Entries(ctx, dir, []path.Path{"out/link/"})
+			before, err := hfs.Entries(ctx, dir, []path.Path{"out/link/dir/"})
 			if err != nil || len(before) != 1 || before[0].Name != tc.wantBefore {
 				t.Fatalf("Entries(before) = %v, %v; want [%s]", before, err, tc.wantBefore)
 			}
 			mustRemove(t, dir, tc.removeRel)
 			assertRetrieveEmpty(t, hfs, dir, tc.reportRel)
-			after, err := hfs.Entries(ctx, dir, []path.Path{"out/link/"})
-			if err != nil || len(after) != 1 || after[0].Name != "out/link" {
-				t.Errorf("Entries(after) = %v, %v; want [out/link]", after, err)
+			after, err := hfs.Entries(ctx, dir, []path.Path{"out/link/dir/"})
+			if err != nil || len(after) != 1 || after[0].Name != "out/link/dir" {
+				t.Errorf("Entries(after) = %v, %v; want [out/link/dir]", after, err)
 			}
 		})
 	}
@@ -322,28 +322,28 @@ func TestRetrieveUpdateEntriesFromLocal_DirInputCacheInvalidation(t *testing.T) 
 	}{
 		{
 			name:        "evicted_target_dir_replaced_by_file_invalidates_symlink_cache",
-			cachedFiles: []path.Path{"out/d/f"},
-			report:      []path.Path{"out/link/f"},
-			checkLinks:  []path.Path{"out/link"},
+			cachedFiles: []path.Path{"out/real/d/f"},
+			report:      []path.Path{"out/link/d/f"},
+			checkLinks:  []path.Path{"out/link/d"},
 		},
 		{
 			name:        "evicted_target_dir_uncached_child_invalidates_symlink_cache",
-			cachedFiles: []path.Path{"out/d/f"},
-			report:      []path.Path{"out/link/uncached"},
-			checkLinks:  []path.Path{"out/link"},
+			cachedFiles: []path.Path{"out/real/d/f"},
+			report:      []path.Path{"out/link/d/uncached"},
+			checkLinks:  []path.Path{"out/link/d"},
 		},
 		{
 			name:        "prior_batch_path_evicted_target_invalidates_symlink_cache",
-			cachedFiles: []path.Path{"out/d/f", "out/d/g"},
-			report:      []path.Path{"out/d/f", "out/link/g"},
-			checkLinks:  []path.Path{"out/link"},
+			cachedFiles: []path.Path{"out/real/d/f", "out/real/d/g"},
+			report:      []path.Path{"out/real/d/f", "out/link/d/g"},
+			checkLinks:  []path.Path{"out/link/d"},
 		},
 		{
 			name:        "two_symlinks_same_evicted_target_invalidate_both_caches",
 			extraLinks:  []string{"out/link2"},
-			cachedFiles: []path.Path{"out/d/f"},
-			report:      []path.Path{"out/link/f", "out/link2/f"},
-			checkLinks:  []path.Path{"out/link", "out/link2"},
+			cachedFiles: []path.Path{"out/real/d/f"},
+			report:      []path.Path{"out/link/d/f", "out/link2/d/f"},
+			checkLinks:  []path.Path{"out/link/d", "out/link2/d"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -354,13 +354,13 @@ func TestRetrieveUpdateEntriesFromLocal_DirInputCacheInvalidation(t *testing.T) 
 				writeAndFlush(t, hfs, dir, f, "x", "cmd")
 			}
 			for _, link := range append([]string{"out/link"}, tc.extraLinks...) {
-				mustSymlink(t, dir, "d", link)
+				mustSymlink(t, dir, "real", link)
 				mustStat(t, hfs, dir, path.Path(link))
-				assertEntriesLen(t, hfs, dir, path.Path(link+"/"), len(tc.cachedFiles))
+				assertEntriesLen(t, hfs, dir, path.Path(link+"/d/"), len(tc.cachedFiles))
 			}
 
-			mustRemove(t, dir, "out/d")
-			mustWrite(t, dir, "out/d", "now-file")
+			mustRemove(t, dir, "out/real/d")
+			mustWrite(t, dir, "out/real/d", "now-file")
 			assertRetrieveEmpty(t, hfs, dir, tc.report...)
 			for _, link := range tc.checkLinks {
 				after, err := hfs.Entries(ctx, dir, []path.Path{path.Path(string(link) + "/")})

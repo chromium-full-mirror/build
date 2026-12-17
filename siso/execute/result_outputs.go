@@ -94,6 +94,13 @@ func dirOutputTree(ctx context.Context, hashFS *hashfs.HashFS, root, dir string,
 	// so a cached local output must too, else a cache hit materializes the
 	// output missing its empty directories. mt.Set is idempotent here.
 	fsys := hashFS.FileSystem(ctx, root)
+	fi, err := fsys.Lstat(dir)
+	if err != nil {
+		return digest.Digest{}, fmt.Errorf("enumerate dirs for dir output %s: %w", dir, err)
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		return digest.Digest{}, fmt.Errorf("dir output %q is a symlink; directory targets must be real directories", dir)
+	}
 	walkErr := fs.WalkDir(fsys, dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err

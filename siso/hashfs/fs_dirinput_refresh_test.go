@@ -41,7 +41,10 @@ func TestExpandDirInputs_InvalidatedByRefresh(t *testing.T) {
 	}
 
 	// First expansion walks the tree and memoizes [d/a] in dirInputCache.
-	first := hfs.expandDirInputs(ctx, root, []path.Path{"d/"})
+	first, err := hfs.expandDirInputs(ctx, root, []path.Path{"d/"})
+	if err != nil {
+		t.Fatalf("first expandDirInputs: %v", err)
+	}
 	if !slices.Contains(first, "d/a") || len(first) != 1 {
 		t.Fatalf("first expansion = %v; want exactly [d/a]", first)
 	}
@@ -54,7 +57,10 @@ func TestExpandDirInputs_InvalidatedByRefresh(t *testing.T) {
 		t.Fatalf("Refresh: %v", err)
 	}
 
-	second := hfs.expandDirInputs(ctx, root, []path.Path{"d/"})
+	second, err := hfs.expandDirInputs(ctx, root, []path.Path{"d/"})
+	if err != nil {
+		t.Fatalf("second expandDirInputs: %v", err)
+	}
 	if !slices.Contains(second, "d/b") {
 		t.Errorf("second expansion after Refresh = %v; want it to contain d/b "+
 			"(stale dirInputCache survived Refresh)", second)

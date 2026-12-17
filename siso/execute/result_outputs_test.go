@@ -522,3 +522,32 @@ func TestDirOutputTree_DanglingAndEscapingSymlinks(t *testing.T) {
 		}
 	}
 }
+
+func TestDirOutputTree_SymlinkRootRejected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink not available on windows")
+	}
+	ctx := t.Context()
+	hashFS, root := newHashFS(t)
+	outside, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "out"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "out/gen")); err != nil {
+		t.Fatal(err)
+	}
+
+	ds := blob.NewStore()
+	if _, err := dirOutputTree(ctx, hashFS, root, "out/gen", ds); err == nil {
+		t.Fatal("dirOutputTree(out/gen) = nil; want error rejecting symlink root")
+	}
+	if ds.Size() != 0 {
+		t.Errorf("blob.Store size = %d; want 0 (outside files must not be staged)", ds.Size())
+	}
+}

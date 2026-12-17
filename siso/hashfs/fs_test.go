@@ -3622,3 +3622,51 @@ func TestSetExecutablesBeforeWaitReady(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestEntries_DirInputSymlinkRootRejected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink not available on windows")
+	}
+	ctx := t.Context()
+	root, hfs := newTestHashFS(t, hashfs.Option{})
+
+	outside, err := filepath.EvalSymlinks(t.TempDir())
+	mustNoErr(t, err)
+	mustNoErr(t, os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0o644))
+	mustNoErr(t, os.Symlink(outside, filepath.Join(root, "linkdir")))
+
+	// A symlink at the directory-target root must be rejected without walking outside.
+	if ents, err := hfs.Entries(ctx, root, []path.Path{"linkdir/"}); err == nil {
+		t.Fatalf("Entries(linkdir/) = %v, nil; want error rejecting symlink root", ents)
+	}
+	if ents, err := hfs.RawEntries(ctx, root, []path.Path{"linkdir/"}); err == nil {
+		t.Fatalf("RawEntries(linkdir/) = %v, nil; want error rejecting symlink root", ents)
+	}
+	// Uncached absolute path with a double trailing slash must also be rejected
+	// rather than passing a trailing slash to POSIX Lstat.
+	mustNoErr(t, os.Symlink(outside, filepath.Join(root, "abslink")))
+	absDoubleSlash := path.Path(filepath.ToSlash(filepath.Join(root, "abslink")) + "//")
+	if ents, err := hfs.Entries(ctx, root, []path.Path{absDoubleSlash}); err == nil {
+		t.Fatalf("Entries(%q) = %v, nil; want error rejecting symlink root", absDoubleSlash, ents)
+	}
+	// Dangling symlink at the directory-target root must also be rejected.
+	mustNoErr(t, os.Symlink(filepath.Join(outside, "nonexistent"), filepath.Join(root, "dangling")))
+	if ents, err := hfs.Entries(ctx, root, []path.Path{"dangling/"}); err == nil {
+		t.Fatalf("Entries(dangling/) = %v, nil; want error rejecting symlink root", ents)
+	}
+
+	// An intermediate symlink (like Android OUT_DIR) with a real directory leaf must still work.
+	realOut, err := filepath.EvalSymlinks(t.TempDir())
+	mustNoErr(t, err)
+	mustNoErr(t, os.MkdirAll(filepath.Join(realOut, "gen"), 0o755))
+	mustNoErr(t, os.WriteFile(filepath.Join(realOut, "gen/a.txt"), []byte("ok"), 0o644))
+	mustNoErr(t, os.Symlink(realOut, filepath.Join(root, "out")))
+
+	ents, err := hfs.Entries(ctx, root, []path.Path{"out/gen/"})
+	if err != nil {
+		t.Fatalf("Entries(out/gen/) through symlinked ancestor err = %v; want nil", err)
+	}
+	if len(ents) != 1 || ents[0].Name != "out/gen/a.txt" {
+		t.Errorf("Entries(out/gen/) = %v; want [out/gen/a.txt]", ents)
+	}
+}

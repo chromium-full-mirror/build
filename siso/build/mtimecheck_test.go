@@ -5,6 +5,7 @@
 package build
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,6 +16,9 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"go.chromium.org/build/siso/hashfs"
+	"go.chromium.org/build/siso/path"
 )
 
 // readDirFailFS wraps an fs.FS and forces ReadDir on a specific path to fail, simulating a mid-walk failure.
@@ -98,6 +102,58 @@ func TestTargetMap_StoreIfMissing(t *testing.T) {
 	if !ok || got != fresh {
 		t.Errorf("Load(dir/) after StoreIfMissing(dir) = %+v, %t; want %+v, true", got, ok, fresh)
 	}
+}
+
+func TestInputState_SymlinkTargetMapIsolation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink not available on windows")
+	}
+	ctx := t.Context()
+
+	setup := func(t *testing.T) *Builder {
+		t.Helper()
+		ws := t.TempDir()
+		target := t.TempDir()
+		if err := os.WriteFile(filepath.Join(target, "a.txt"), []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(ws, "linkdir")); err != nil {
+			t.Fatal(err)
+		}
+		hfs, err := hashfs.New(ctx, hashfs.Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+				t.Errorf("hfs.Close: %v", err)
+			}
+		})
+		return &Builder{
+			hashFS: hfs,
+			path:   NewPath(ws, "out/siso"),
+		}
+	}
+
+	t.Run("nondir_then_dir", func(t *testing.T) {
+		b := setup(t)
+		if _, _, err := inputState(ctx, b, path.Path("linkdir")); err != nil {
+			t.Fatalf("inputState(linkdir) = %v; want nil", err)
+		}
+		if _, _, err := inputState(ctx, b, path.Path("linkdir/")); err == nil {
+			t.Fatalf("inputState(linkdir/) after inputState(linkdir) = nil; want symlink error")
+		}
+	})
+
+	t.Run("dir_then_nondir", func(t *testing.T) {
+		b := setup(t)
+		if _, _, err := inputState(ctx, b, path.Path("linkdir/")); err == nil {
+			t.Fatalf("inputState(linkdir/) = nil; want symlink error")
+		}
+		if _, _, err := inputState(ctx, b, path.Path("linkdir")); err != nil {
+			t.Fatalf("inputState(linkdir) after inputState(linkdir/) = %v; want nil", err)
+		}
+	})
 }
 
 func TestDirEffectiveMtime(t *testing.T) {
@@ -272,6 +328,44 @@ func TestDirEffectiveMtime_NonExistent(t *testing.T) {
 	if err == nil {
 		t.Fatal("dirEffectiveMtime should return error for non-existent directory")
 	}
+}
+
+func TestDirEffectiveMtime_SymlinkRootRejected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink not available on windows")
+	}
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("os_dirfs", func(t *testing.T) {
+		if _, err := dirEffectiveMtime(os.DirFS(root), "linkdir"); err == nil {
+			t.Fatal("dirEffectiveMtime(os.DirFS, linkdir) = nil; want error rejecting symlink root")
+		}
+	})
+
+	t.Run("hashfs", func(t *testing.T) {
+		hfs, err := hashfs.New(ctx, hashfs.Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hfs.Close(ctx)
+		if _, err := dirEffectiveMtime(hfs.FileSystem(ctx, root), "linkdir"); err == nil {
+			t.Fatal("dirEffectiveMtime(hashfs, linkdir) = nil; want error rejecting symlink root")
+		}
+	})
 }
 
 // mapTree builds a synthetic directory tree with n regular files spread

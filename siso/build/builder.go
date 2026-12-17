@@ -1476,8 +1476,9 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 			continue
 		}
 		b.targets.Store(string(out), targetState{
-			mtime:   fi.ModTime(),
-			changed: fi.IsChanged(),
+			mtime:     fi.ModTime(),
+			changed:   fi.IsChanged(),
+			isSymlink: fi.Mode()&fs.ModeSymlink != 0,
 		})
 	}
 	// Process directory outputs. A missing dir output is treated like a
