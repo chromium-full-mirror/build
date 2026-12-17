@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -1499,4 +1500,47 @@ func BenchmarkScanDepsParallel(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestRecordFind(t *testing.T) {
+	s := scannerPool.New().(*scanner)
+	for _, tc := range []struct {
+		name string
+		dur  time.Duration
+	}{
+		{`"b0_lo.h"`, 0},
+		{`"b0_hi.h"`, 10*time.Millisecond - 1},
+		{`"b1_lo.h"`, 10 * time.Millisecond},
+		{`"b1_hi.h"`, 100*time.Millisecond - 1},
+		{`"b2_lo.h"`, 100 * time.Millisecond},
+		{`"b2_hi.h"`, time.Second - 1},
+		{`"b3_lo.h"`, time.Second},
+		{`"b3_hi.h"`, 10*time.Second - 1},
+		{`"b4_lo.h"`, 10 * time.Second},
+		{`"b4_hi.h"`, time.Minute - 1},
+		{`<first_max.h>`, time.Minute},
+		{`<tie_max.h>`, time.Minute},
+		{`"faster.h"`, time.Second},
+	} {
+		s.recordFind(tc.name, tc.dur)
+	}
+	wantDurs := [6]int{2, 2, 2, 3, 2, 2}
+	if s.findDurs != wantDurs {
+		t.Errorf("findDurs=%v; want %v", s.findDurs, wantDurs)
+	}
+	if s.slowest != `<tie_max.h>` || s.slowestDur != time.Minute {
+		t.Errorf("slowest=%q %s; want %q %s", s.slowest, s.slowestDur, `<tie_max.h>`, time.Minute)
+	}
+	wantStats := "ds:0 i:0 n:0 find:2 10ms 2 100ms 2 1s 3 10s 2 1m 2 slowest:<tie_max.h> 1m0s"
+	if got := s.stats(); got != wantStats {
+		t.Errorf("stats()=%q; want %q", got, wantStats)
+	}
+	s.reset(nil, "", nil, nil)
+	if s.findDurs != ([6]int{}) || s.slowest != "" || s.slowestDur != 0 {
+		t.Errorf("after reset: findDurs=%v slowest=%q %s; want zero", s.findDurs, s.slowest, s.slowestDur)
+	}
+	wantZeroStats := "ds:0 i:0 n:0 find:0 10ms 0 100ms 0 1s 0 10s 0 1m 0 slowest: 0s"
+	if got := s.stats(); got != wantZeroStats {
+		t.Errorf("stats() after reset=%q; want %q", got, wantZeroStats)
+	}
 }

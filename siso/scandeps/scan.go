@@ -75,10 +75,34 @@ type scanner struct {
 	// stats
 	nextInputsCount int // count of nextInputs call
 	findCount       int // count of find call
-	// duration buckets of find: [<10ms][<100ms][<1s][<10s][<1m][>=1m]
+	// duration buckets of each Scan loop iteration:
+	// [<10ms][<100ms][<1s][<10s][<1m][>=1m]
 	findDurs   [6]int
 	slowest    string // slowest include name
 	slowestDur time.Duration
+}
+
+// recordFind records that one Scan loop iteration took dur.
+// name is the first expanded include name from that iteration.
+func (s *scanner) recordFind(name string, dur time.Duration) {
+	if dur >= s.slowestDur {
+		s.slowest = name
+		s.slowestDur = dur
+	}
+	switch {
+	case dur < 10*time.Millisecond:
+		s.findDurs[0]++
+	case dur < 100*time.Millisecond:
+		s.findDurs[1]++
+	case dur < 1*time.Second:
+		s.findDurs[2]++
+	case dur < 10*time.Second:
+		s.findDurs[3]++
+	case dur < 1*time.Minute:
+		s.findDurs[4]++
+	default:
+		s.findDurs[5]++
+	}
 }
 
 func (s *scanner) stats() string {
@@ -325,28 +349,6 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 	if name == "" {
 		return "", io.EOF
 	}
-	started := time.Now()
-	defer func() {
-		dur := time.Since(started)
-		if dur >= s.slowestDur {
-			s.slowest = name
-			s.slowestDur = dur
-		}
-		switch {
-		case dur < 10*time.Millisecond:
-			s.findDurs[0]++
-		case dur < 100*time.Millisecond:
-			s.findDurs[1]++
-		case dur < 1*time.Second:
-			s.findDurs[2]++
-		case dur < 10*time.Second:
-			s.findDurs[3]++
-		case dur < 1*time.Minute:
-			s.findDurs[4]++
-		default:
-			s.findDurs[5]++
-		}
-	}()
 	form := name[0] // '"' or '<'
 	name = name[1 : len(name)-1]
 	if filepath.IsAbs(name) {

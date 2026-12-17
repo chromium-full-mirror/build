@@ -210,22 +210,32 @@ func (s *ScanDeps) Scan(ctx context.Context, workspaceRoot string, req Request) 
 	// but we see such scan recently, so set sufficient large timeout
 	// to avoid scan failure due to timed out.
 	scanTimeout := max(req.Timeout, 60*time.Second)
-	lastCtxCheck := time.Now()
+	var lastCtxCheck, last time.Duration
+	var lastName string
 
 	for scanner.hasInputs() {
+		// Since reads only the monotonic clock, which is cheaper than Now.
 		dur := time.Since(started)
+		if lastName != "" {
+			scanner.recordFind(lastName, dur-last)
+		}
+		last = dur
 		if dur > scanTimeout {
 			return nil, fmt.Errorf("%w: dirs:%d %s setup:%s total:%s", ErrTooSlow, len(req.Dirs), scanner.stats(), setupDur, dur)
 		}
 		// ctx.Err() requires mutex lock, so not call so often.
-		if time.Since(lastCtxCheck) > 500*time.Millisecond {
+		if dur-lastCtxCheck > 500*time.Millisecond {
 			// check whether ctx is canceled.
 			if ctx.Err() != nil {
-				return nil, fmt.Errorf("ctx err in scandeps dirs:%d %s setup:%s %s: %w", len(req.Dirs), scanner.stats(), setupDur, time.Since(started), ctx.Err())
+				return nil, fmt.Errorf("ctx err in scandeps dirs:%d %s setup:%s %s: %w", len(req.Dirs), scanner.stats(), setupDur, dur, ctx.Err())
 			}
-			lastCtxCheck = time.Now()
+			lastCtxCheck = dur
 		}
 		names, err := scanner.nextInputs(ctx)
+		lastName = ""
+		if len(names) > 0 {
+			lastName = names[0]
+		}
 		if log.V(1) {
 			logNames := names
 			clog.Infof(ctx, "try include %q: %v", logNames, err)
