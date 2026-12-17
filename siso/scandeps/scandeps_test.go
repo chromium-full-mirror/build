@@ -1580,12 +1580,14 @@ func TestScannerResetNameStates(t *testing.T) {
 	s := scannerPool.New().(*scanner)
 
 	// Run 1: allocate 3 nameStates and populate all fields.
+	s.pushes = 5
 	for i, name := range []string{"a.h", "b.h", "c.h"} {
 		ns := s.state(name)
 		ns.tried.Set(uint32(i))
 		ns.tried.Set(65 + uint32(i))
 		ns.next = i + 1
 		ns.macroDirs = append(ns.macroDirs, dirRef{path: "inc", idx: uint32(i)})
+		ns.stackTried = i + 2
 	}
 	if s.nstates != 3 || len(s.states) != 3 {
 		t.Fatalf("after run 1: nstates=%d len(states)=%d; want 3, 3", s.nstates, len(s.states))
@@ -1594,29 +1596,34 @@ func TestScannerResetNameStates(t *testing.T) {
 
 	// Run 2 (shrink): reset and use only 1 nameState.
 	s.reset(nil, "", nil, nil)
-	if s.nstates != 0 || len(s.nameStates) != 0 || len(s.states) != 3 {
-		t.Fatalf("after reset 1: nstates=%d len(nameStates)=%d len(states)=%d; want 0, 0, 3", s.nstates, len(s.nameStates), len(s.states))
+	if s.nstates != 0 || len(s.nameStates) != 0 || len(s.states) != 3 || s.pushes != 0 {
+		t.Fatalf("after reset 1: nstates=%d len(nameStates)=%d len(states)=%d pushes=%d; want 0, 0, 3, 0", s.nstates, len(s.nameStates), len(s.states), s.pushes)
 	}
 	ns0 := s.state("x.h")
 	if ns0 != orig[0] {
 		t.Errorf("run 2 state(x.h)=%p; want reused %p", ns0, orig[0])
 	}
-	if ns0.tried.Contains(0) || ns0.tried.Contains(65) || ns0.next != 0 || len(ns0.macroDirs) != 0 {
-		t.Errorf("run 2 state(x.h) not clean: next=%d macroDirs=%v", ns0.next, ns0.macroDirs)
+	if ns0.tried.Contains(0) || ns0.tried.Contains(65) || ns0.next != 0 || len(ns0.macroDirs) != 0 || ns0.stackTried != 0 {
+		t.Errorf("run 2 state(x.h) not clean: next=%d macroDirs=%v stackTried=%d", ns0.next, ns0.macroDirs, ns0.stackTried)
 	}
+	s.pushes = 2
 	ns0.tried.Set(7)
 	ns0.next = 4
 	ns0.macroDirs = append(ns0.macroDirs, dirRef{path: "inc2", idx: 7})
+	ns0.stackTried = 3
 
 	// Run 3 (regrow past previous high-water mark): all entries must start clean.
 	s.reset(nil, "", nil, nil)
+	if s.pushes != 0 {
+		t.Errorf("after reset 2: pushes=%d; want 0", s.pushes)
+	}
 	for i, name := range []string{"p.h", "q.h", "r.h", "s.h"} {
 		ns := s.state(name)
 		if i < len(orig) && ns != orig[i] {
 			t.Errorf("run 3 state(%q)=%p; want reused %p", name, ns, orig[i])
 		}
-		if ns.tried.Contains(uint32(i)) || ns.tried.Contains(65+uint32(i)) || ns.tried.Contains(7) || ns.next != 0 || len(ns.macroDirs) != 0 {
-			t.Errorf("run 3 state(%q) not clean: next=%d macroDirs=%v", name, ns.next, ns.macroDirs)
+		if ns.tried.Contains(uint32(i)) || ns.tried.Contains(65+uint32(i)) || ns.tried.Contains(7) || ns.next != 0 || len(ns.macroDirs) != 0 || ns.stackTried != 0 {
+			t.Errorf("run 3 state(%q) not clean: next=%d macroDirs=%v stackTried=%d", name, ns.next, ns.macroDirs, ns.stackTried)
 		}
 	}
 	if s.nstates != 4 || len(s.states) != 4 {
@@ -1993,5 +2000,124 @@ func TestFSViewResultsUnvisitedAndReset(t *testing.T) {
 	want = []path.Path{"src", "src/b.cc", "src/foo", "src/foo/x.h"}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("run 2 results diff -want +got:\n%s", diff)
+	}
+}
+
+// TestScanDeps_QuoteIncludeOnDirStack checks that a scan looks for a name
+// that it looked for before in the dirs that were pushed on the dir stack
+// since, and again in the dirs below the dir where it found the name.
+func TestScanDeps_QuoteIncludeOnDirStack(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+	writeFiles(t, dir, map[string]string{
+		"src/a.cc": `#include <p.h>
+#include "x.h"
+#include <sub/q.h>
+`,
+		"src/x.h": "",
+		"inc1/p.h": `#include "x.h"
+#include "y.h"
+`,
+		"inc1/x.h":     "",
+		"inc1/sub/q.h": "#include \"y.h\"\n",
+		"inc1/sub/y.h": "",
+		"inc2/y.h":     "",
+	})
+	req := Request{
+		Sources: []path.Path{"src/a.cc"},
+		Dirs:    []path.Path{"inc1", "inc2"},
+	}
+	want := []path.Path{"inc1", "inc1/p.h", "inc1/sub", "inc1/sub/q.h", "inc1/sub/y.h", "inc1/x.h", "inc2", "inc2/y.h", "src", "src/a.cc", "src/x.h"}
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{})
+	for i := range 2 {
+		got, err := scanDeps.Scan(ctx, dir, req)
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("scan %d: scandeps diff -want +got:\n%s", i, diff)
+		}
+	}
+}
+
+// TestScannerFindInStackWatermark checks that findInStack updates stackTried
+// monotonically across pops and that macroCheck resets stackTried for a
+// macro-aliased dirstack hit so the next lookup retries it.
+func TestScannerFindInStackWatermark(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+	writeFiles(t, dir, map[string]string{
+		"d1/h.h":  "#include MACRO\n",
+		"d1/m1.h": "",
+		"d1/m2.h": "",
+		"d2/a.h":  "",
+	})
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	sd := New(ctx, hashFS, Options{})
+	s := sd.fs.scanner(ctx, dir, nil, nil)
+	defer s.Close()
+	s.setMacros(map[string]string{"MACRO": `"m1.h"`})
+
+	// Push d2 (push 1) and miss "h.h" to advance stackTried to 1.
+	s.pushDir(ctx, "d2")
+	if got, err := s.find(ctx, `"h.h"`); err == nil {
+		t.Fatalf("find(\"h.h\") on d2=%q; want miss", got)
+	}
+	ns := s.state("h.h")
+	if ns.stackTried != 1 {
+		t.Fatalf("after miss on d2: stackTried=%d; want 1", ns.stackTried)
+	}
+
+	// Push d1 (push 2) and hit d1/h.h via "./h.h" so s.macroInclude[d1/h.h] is set.
+	s.pushDir(ctx, "d1")
+	if got, err := s.find(ctx, `"./h.h"`); err != nil || got != "d1/h.h" {
+		t.Fatalf("find(\"./h.h\")=%q, %v; want d1/h.h, nil", got, err)
+	}
+	s.popDir(ctx) // undo pushInputsWithDir from the "./h.h" hit
+
+	// Add a new MACRO value and hit d1/h.h via "h.h". Because macroInclude already
+	// tracks d1/h.h, macroDirs stays empty and macroCheck must reset stackTried.
+	s.macros["MACRO"] = append(s.macros["MACRO"], `"m2.h"`)
+	if got, err := s.find(ctx, `"h.h"`); err != nil || got != "d1/h.h" {
+		t.Fatalf("find(\"h.h\") 1=%q, %v; want d1/h.h, nil", got, err)
+	}
+	s.popDir(ctx)
+	if len(ns.macroDirs) != 0 {
+		t.Errorf("after macro-aliased hit: macroDirs=%v; want empty", ns.macroDirs)
+	}
+	if ns.stackTried != 0 {
+		t.Errorf("after macro-aliased hit: stackTried=%d; want 0", ns.stackTried)
+	}
+
+	// Retry "h.h": findInStack must hit d1/h.h again with macroDirs empty.
+	if got, err := s.find(ctx, `"h.h"`); err != nil || got != "d1/h.h" {
+		t.Fatalf("find(\"h.h\") 2=%q, %v; want d1/h.h, nil", got, err)
+	}
+	s.popDir(ctx)
+
+	// Next lookup misses both d1 and d2 and advances stackTried to d1's push (2).
+	if got, err := s.find(ctx, `"h.h"`); err == nil {
+		t.Fatalf("find(\"h.h\") 3=%q; want miss", got)
+	}
+	if ns.stackTried != 2 {
+		t.Fatalf("after miss on d1+d2: stackTried=%d; want 2", ns.stackTried)
+	}
+
+	// Pop d1 (leaving d2 at push 1) and miss again: stackTried must not decrease.
+	s.popDir(ctx)
+	if got, err := s.find(ctx, `"h.h"`); err == nil {
+		t.Fatalf("find(\"h.h\") after pop=%q; want miss", got)
+	}
+	if ns.stackTried != 2 {
+		t.Errorf("after pop and miss: stackTried=%d; want 2", ns.stackTried)
 	}
 }
