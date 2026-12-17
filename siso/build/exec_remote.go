@@ -14,6 +14,7 @@ import (
 
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
+	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi/retry"
@@ -226,6 +227,12 @@ func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error
 		}
 		err := b.cache.GetActionResult(ctx, step.cmd)
 		if err != nil {
+			if errors.Is(err, execute.ErrOutputKindMismatch) {
+				clog.Errorf(ctx, "invalid cached action result (%v); ignore cache lookup", err)
+				step.cmd.SkipCacheLookup = true
+				step.cmd.SetActionResult(nil, false)
+				return status.Errorf(codes.NotFound, "invalid cached action result: %v", err)
+			}
 			return err
 		}
 		if experiments.Enabled("simulate-remote-cache-misses", "simulate cache miss") {

@@ -1221,13 +1221,7 @@ func (c *Cmd) entriesFromResult(ctx context.Context, ds hashfs.DataSource, updat
 		ent.CmdHash = c.CmdHash
 		entries = append(entries, ent)
 	}
-	outputSymlinks := c.actionResult.GetOutputSymlinks()
-	if len(outputSymlinks) == 0 && len(c.actionResult.GetOutputFileSymlinks())+len(c.actionResult.GetOutputDirectorySymlinks()) > 0 { //nolint:staticcheck // existing deprecation
-		outputSymlinks = slices.Concat(
-			c.actionResult.GetOutputFileSymlinks(),      //nolint:staticcheck // existing deprecation
-			c.actionResult.GetOutputDirectorySymlinks(), //nolint:staticcheck // existing deprecation
-		)
-	}
+	outputSymlinks := actionResultSymlinks(c.actionResult)
 	for _, s := range outputSymlinks {
 		if s.Target == "" {
 			continue
@@ -1297,15 +1291,8 @@ func (c *Cmd) expandDirOutputs(ctx context.Context, ds hashfs.DataSource) error 
 	if c.dirOutputsExpanded {
 		return nil
 	}
-	c.dirOutputsExpanded = true
-	files := c.actionResult.GetOutputFiles()
-	symlinks := c.actionResult.GetOutputSymlinks()
-	if len(symlinks) == 0 && len(c.actionResult.GetOutputFileSymlinks())+len(c.actionResult.GetOutputDirectorySymlinks()) > 0 { //nolint:staticcheck // existing deprecation
-		symlinks = slices.Concat(
-			c.actionResult.GetOutputFileSymlinks(),      //nolint:staticcheck // existing deprecation
-			c.actionResult.GetOutputDirectorySymlinks(), //nolint:staticcheck // existing deprecation
-		)
-	}
+	files := slices.Clip(c.actionResult.GetOutputFiles())
+	symlinks := slices.Clip(actionResultSymlinks(c.actionResult))
 	var dirs []*rpb.OutputDirectory
 	for _, d := range c.actionResult.GetOutputDirectories() {
 		dname := c.WorkDir.Join(d.GetPath())
@@ -1346,14 +1333,91 @@ func (c *Cmd) expandDirOutputs(ctx context.Context, ds hashfs.DataSource) error 
 		dirs = append(dirs, d)
 		dirs = append(dirs, ddirs...)
 	}
+	if err := c.checkOutputKinds(files, symlinks); err != nil {
+		return err
+	}
 	c.actionResult.OutputFiles = files
 	c.actionResult.OutputSymlinks = symlinks
 	c.actionResult.OutputDirectories = dirs
+	c.dirOutputsExpanded = true
+	return nil
+}
+
+// ErrOutputKindMismatch reports that an action produced a file or symlink at a
+// declared directory output or one of its ancestors.
+var ErrOutputKindMismatch = errors.New("output kind mismatch")
+
+// actionResultSymlinks returns the output symlinks from ar, falling back to the
+// deprecated OutputFileSymlinks and OutputDirectorySymlinks fields when
+// OutputSymlinks is empty.
+func actionResultSymlinks(ar *rpb.ActionResult) []*rpb.OutputSymlink {
+	symlinks := ar.GetOutputSymlinks()
+	if len(symlinks) == 0 && len(ar.GetOutputFileSymlinks())+len(ar.GetOutputDirectorySymlinks()) > 0 { //nolint:staticcheck // existing deprecation
+		symlinks = slices.Concat(
+			ar.GetOutputFileSymlinks(),      //nolint:staticcheck // existing deprecation
+			ar.GetOutputDirectorySymlinks(), //nolint:staticcheck // existing deprecation
+		)
+	}
+	return symlinks
+}
+
+// checkResultOutputKinds fails the step if a declared directory output (or any
+// of its strict ancestors) came back from the action result as a file or
+// symlink rather than a directory. This catches kind flips before
+// expandDirOutputs or HashFS.Update even when output_local=false. Only
+// trailing-slash outputs are in OutputDirs, so non-slash directory bundles
+// (e.g. .framework) are unaffected.
+func (c *Cmd) checkResultOutputKinds() error {
+	if c.actionResult == nil || len(c.OutputDirs) == 0 {
+		return nil
+	}
+	return c.checkOutputKinds(c.actionResult.GetOutputFiles(), actionResultSymlinks(c.actionResult))
+}
+
+func (c *Cmd) checkOutputKinds(files []*rpb.OutputFile, symlinks []*rpb.OutputSymlink) error {
+	if len(c.OutputDirs) == 0 {
+		return nil
+	}
+	dirSet := make(map[path.Path]bool, len(c.OutputDirs))
+	ancestorSet := make(map[path.Path]bool)
+	for _, dir := range c.OutputDirs {
+		cleanDir := path.New(strings.TrimRight(string(dir), "/"))
+		dirSet[cleanDir] = true
+		for anc := cleanDir.Dir(); anc != "" && anc != "." && anc != "/"; {
+			ancestorSet[anc] = true
+			next := anc.Dir()
+			if next == anc {
+				break
+			}
+			anc = next
+		}
+	}
+	for _, f := range files {
+		name := c.WorkDir.Join(f.GetPath())
+		if dirSet[name] {
+			return fmt.Errorf("output %q is declared as a directory but the action produced a file: %w", name, ErrOutputKindMismatch)
+		}
+		if ancestorSet[name] {
+			return fmt.Errorf("ancestor %q of declared directory output was produced as a file: %w", name, ErrOutputKindMismatch)
+		}
+	}
+	for _, s := range symlinks {
+		name := c.WorkDir.Join(s.GetPath())
+		if dirSet[name] {
+			return fmt.Errorf("output %q is declared as a directory but the action produced a symlink: %w", name, ErrOutputKindMismatch)
+		}
+		if ancestorSet[name] {
+			return fmt.Errorf("ancestor %q of declared directory output was produced as a symlink: %w", name, ErrOutputKindMismatch)
+		}
+	}
 	return nil
 }
 
 // RecordOutputs records cmd's outputs from action result in hashfs.
 func (c *Cmd) RecordOutputs(ctx context.Context, ds hashfs.DataSource, now time.Time) error {
+	if err := c.checkResultOutputKinds(); err != nil {
+		return err
+	}
 	if err := c.expandDirOutputs(ctx, ds); err != nil {
 		return fmt.Errorf("failed to expand directory outputs: %w", err)
 	}
