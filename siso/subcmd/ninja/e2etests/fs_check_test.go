@@ -109,7 +109,7 @@ func TestBuild_FSCheck_CASSwitch(t *testing.T) {
 	}
 
 	// Keep .o files remote-only (build without bytes) and materialize the final app.
-	outputLocal := func(_ context.Context, fname string) bool {
+	outputLocal := func(_ context.Context, fname string, _ bool) bool {
 		return filepath.Ext(fname) != ".o"
 	}
 
