@@ -101,6 +101,9 @@ func TestCheckDeps_EnforceDepfileOnlyPromotes(t *testing.T) {
 	}
 	setupFile("declared.h")
 	setupFile("undeclared.h")
+	setupFile("dir/a.h")
+	setupFile("dir/sub/b.h")
+	setupFile("dir2/c.h")
 
 	b := &Builder{
 		hashFS: hfs,
@@ -108,10 +111,11 @@ func TestCheckDeps_EnforceDepfileOnlyPromotes(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		sandbox map[string]string
-		deps    []string
-		wantErr error
+		name           string
+		sandbox        map[string]string
+		expandedInputs []path.Path
+		deps           []string
+		wantErr        error
 	}{
 		{
 			name:    "no_sandbox_allows_undeclared",
@@ -128,6 +132,26 @@ func TestCheckDeps_EnforceDepfileOnlyPromotes(t *testing.T) {
 			sandbox: map[string]string{"backend": "landlock"},
 			deps:    []string{"../../declared.h", "../../undeclared.h"},
 			wantErr: DepsError{UnsandboxedInputs: []string{"../../undeclared.h"}},
+		},
+		{
+			name:           "landlock_allows_file_under_dir_input",
+			sandbox:        map[string]string{"backend": "landlock"},
+			expandedInputs: []path.Path{"dir/"},
+			deps:           []string{"../../dir", "../../dir/a.h", "../../dir/sub/b.h"},
+		},
+		{
+			name:           "landlock_rejects_file_under_dir_without_trailing_slash",
+			sandbox:        map[string]string{"backend": "landlock"},
+			expandedInputs: []path.Path{"dir"},
+			deps:           []string{"../../dir/a.h"},
+			wantErr:        DepsError{UnsandboxedInputs: []string{"../../dir/a.h"}},
+		},
+		{
+			name:           "landlock_rejects_sibling_dir_with_same_prefix",
+			sandbox:        map[string]string{"backend": "landlock"},
+			expandedInputs: []path.Path{"dir/"},
+			deps:           []string{"../../dir/a.h", "../../dir2/c.h"},
+			wantErr:        DepsError{UnsandboxedInputs: []string{"../../dir2/c.h"}},
 		},
 		{
 			name: "landlock_disabled_allows_undeclared",
@@ -169,11 +193,15 @@ func TestCheckDeps_EnforceDepfileOnlyPromotes(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			expInputs := tc.expandedInputs
+			if expInputs == nil {
+				expInputs = []path.Path{"declared.h"}
+			}
 			step := &Step{
 				def: &fakeStepDef{
 					sandbox: tc.sandbox,
 					expandedInputs: func(context.Context) []path.Path {
-						return []path.Path{"declared.h"}
+						return expInputs
 					},
 				},
 				cmd: &execute.Cmd{

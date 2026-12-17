@@ -653,13 +653,42 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 		return fmt.Errorf("check deps: no cmd outputs")
 	}
 
-	var ninjaInputs map[string]bool
+	var ninjaInputs map[path.Path]bool
+	var ninjaDirInputs map[path.Path]bool
 	if step.enforceDepfileOnlyPromotes {
 		expInputs := step.def.ExpandedInputs(ctx)
-		ninjaInputs = make(map[string]bool, len(expInputs))
+		ninjaInputs = make(map[path.Path]bool, len(expInputs))
 		for _, in := range expInputs {
-			ninjaInputs[string(in)] = true
+			if IsDirTarget(string(in)) {
+				if ninjaDirInputs == nil {
+					ninjaDirInputs = make(map[path.Path]bool)
+				}
+				p := path.New(DirTargetPath(string(in)))
+				ninjaDirInputs[p] = true
+				ninjaInputs[p] = true
+			} else {
+				ninjaInputs[path.New(string(in))] = true
+			}
 		}
+	}
+	isDeclaredInput := func(input path.Path) bool {
+		if ninjaInputs[input] {
+			return true
+		}
+		if len(ninjaDirInputs) == 0 {
+			return false
+		}
+		for d := input.Dir(); d != "." && d != "/"; {
+			if ninjaDirInputs[d] {
+				return true
+			}
+			next := d.Dir()
+			if next == d {
+				break
+			}
+			d = next
+		}
+		return false
 	}
 
 	missingDepsCheckEnabled := b.missingDepsCheckEnabled()
@@ -751,7 +780,8 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 		}
 
 		// Sandboxed actions can only use depfiles to promote order-only to implicit deps
-		if step.enforceDepfileOnlyPromotes && !ninjaInputs[string(input)] {
+		// (or files under a declared directory input).
+		if step.enforceDepfileOnlyPromotes && !isDeclaredInput(input) {
 			unsandboxed = append(unsandboxed, dep)
 			continue
 		}
