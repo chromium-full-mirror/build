@@ -370,3 +370,385 @@ func TestRecordOutputs_DirOutputInvalidTreeEntryName(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordOutputs_IgnoresUndeclaredOutputs(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Errorf("hfs.Close: %v", err)
+		}
+	}()
+
+	fileDigest := digest.SHA256.FromBytes([]byte("ok")).Proto()
+	depDigest := digest.SHA256.FromBytes([]byte("main.o: main.cc")).Proto()
+	addDigest := digest.SHA256.FromBytes([]byte("extra")).Proto()
+
+	// Valid declared directory output containing an Android-style absolute
+	// symlink member: must still be preserved.
+	dirTreeData, err := blob.FromProtoMessage(digest.SHA256, &rpb.Tree{
+		Root: &rpb.Directory{
+			Symlinks: []*rpb.SymlinkNode{{
+				Name:   "modules",
+				Target: "/vendor_dlkm/lib/modules",
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Non-slash directory bundle declared in Outputs (e.g. .framework): must still expand.
+	bundleTreeData, err := blob.FromProtoMessage(digest.SHA256, &rpb.Tree{
+		Root: &rpb.Directory{
+			Files: []*rpb.FileNode{{
+				Name:   "Info.plist",
+				Digest: fileDigest,
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	undeclaredTreeData, err := blob.FromProtoMessage(digest.SHA256, &rpb.Tree{
+		Root: &rpb.Directory{
+			Files: []*rpb.FileNode{{
+				Name:   "leaked.txt",
+				Digest: fileDigest,
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ds := blob.NewStore()
+	ds.Set(dirTreeData)
+	ds.Set(bundleTreeData)
+	ds.Set(undeclaredTreeData)
+	forbidDS := &forbidDigestDataSource{
+		inner:     storeDataSource{s: ds},
+		forbidden: map[digest.Digest]bool{undeclaredTreeData.Digest(): true},
+	}
+
+	c := &Cmd{
+		WorkspaceRoot: root,
+		WorkDir:       "out/Default",
+		Outputs:       []path.Path{"out/Default/main.o", "out/Default/App.framework"},
+		OutputDirs:    []path.Path{"out/Default/gendir"},
+		Depfile:       "out/Default/main.o.d",
+		HashFS:        hfs,
+		CmdHash:       []byte("cmd"),
+	}
+	c.InitOutputs()
+	// Simulate a Starlark-added additional output (present in c.Outputs after InitOutputs).
+	c.Outputs = append(c.Outputs, "out/Default/extra.map")
+
+	c.SetActionResult(&rpb.ActionResult{
+		OutputFiles: []*rpb.OutputFile{
+			{Path: "main.o", Digest: fileDigest},
+			{Path: "main.o.d", Digest: depDigest},
+			{Path: "extra.map", Digest: addDigest},
+			{Path: "../../undeclared_file.txt", Digest: fileDigest},
+			{Path: "../../../outside.txt", Digest: fileDigest},
+			{Path: "../..", Digest: fileDigest},
+			{Path: "../../C:/drive_abs.txt", Digest: fileDigest},
+		},
+		OutputSymlinks: []*rpb.OutputSymlink{
+			{Path: "../../srcdir", Target: "/victim-home"},
+			{Path: "../../../outside_link", Target: "/victim-home"},
+			{Path: "unrelated_link", Target: "/victim-home"},
+			{Path: "../../C:/drive_abs_link", Target: "/victim-home"},
+		},
+		OutputDirectories: []*rpb.OutputDirectory{
+			{Path: "gendir", TreeDigest: dirTreeData.Digest().Proto()},
+			{Path: "App.framework", TreeDigest: bundleTreeData.Digest().Proto()},
+			{Path: "../../undeclared_dir", TreeDigest: undeclaredTreeData.Digest().Proto()},
+		},
+	}, false)
+
+	if err := c.RecordOutputs(ctx, forbidDS, time.Now()); err != nil {
+		t.Fatalf("RecordOutputs() = %v; want nil", err)
+	}
+	if len(forbidDS.fetched) > 0 {
+		t.Errorf("undeclared tree digests were fetched: %v", forbidDS.fetched)
+	}
+
+	// Declared outputs (including depfile, Starlark additional output, Android
+	// symlink member inside OutputDir, and non-slash bundle) must be recorded.
+	for _, want := range []path.Path{
+		"out/Default/main.o",
+		"out/Default/main.o.d",
+		"out/Default/extra.map",
+		"out/Default/gendir/modules",
+		"out/Default/App.framework/Info.plist",
+	} {
+		if _, err := hfs.Stat(ctx, root, want); err != nil {
+			t.Errorf("declared output %q missing from hashfs: %v", want, err)
+		}
+	}
+	// Starlark additional output keeps no CmdHash.
+	if fi, err := hfs.Stat(ctx, root, "out/Default/extra.map"); err == nil && len(fi.CmdHash()) != 0 {
+		t.Errorf("additional output extra.map CmdHash = %x; want empty", fi.CmdHash())
+	}
+
+	// Undeclared and workspace-escaping entries must not be recorded in hashfs.
+	for _, unwanted := range []path.Path{
+		"srcdir",
+		"undeclared_file.txt",
+		"out/Default/unrelated_link",
+		"undeclared_dir",
+		"../outside.txt",
+		"../outside_link",
+	} {
+		if fi, err := hfs.Stat(ctx, root, unwanted); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("undeclared entry %q recorded in hashfs: fi=%v err=%v; want not exist", unwanted, fi, err)
+		}
+	}
+}
+
+type forbidDigestDataSource struct {
+	inner     hashfs.DataSource
+	forbidden map[digest.Digest]bool
+	fetched   []digest.Digest
+}
+
+func (f *forbidDigestDataSource) Source(ctx context.Context, d digest.Digest, fname string) blob.Source {
+	if f.forbidden[d] {
+		f.fetched = append(f.fetched, d)
+	}
+	return f.inner.Source(ctx, d, fname)
+}
+
+func TestRecordOutputs_DepfileSymlinkAndDirIgnored(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Errorf("hfs.Close: %v", err)
+		}
+	}()
+
+	depTreeData, err := blob.FromProtoMessage(digest.SHA256, &rpb.Tree{Root: &rpb.Directory{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds := blob.NewStore()
+	ds.Set(depTreeData)
+	forbidDS := &forbidDigestDataSource{
+		inner:     storeDataSource{s: ds},
+		forbidden: map[digest.Digest]bool{depTreeData.Digest(): true},
+	}
+
+	c := &Cmd{
+		WorkspaceRoot: root,
+		WorkDir:       "out/Default",
+		Outputs:       []path.Path{"out/Default/main.o"},
+		Depfile:       "out/Default/main.o.d",
+		HashFS:        hfs,
+		CmdHash:       []byte("cmd"),
+	}
+	c.InitOutputs()
+	c.SetActionResult(&rpb.ActionResult{
+		OutputSymlinks: []*rpb.OutputSymlink{
+			{Path: "main.o.d", Target: "/etc/passwd"},
+		},
+		OutputDirectories: []*rpb.OutputDirectory{
+			{Path: "main.o.d", TreeDigest: depTreeData.Digest().Proto()},
+		},
+	}, false)
+
+	if err := c.RecordOutputs(ctx, forbidDS, time.Now()); err != nil {
+		t.Fatalf("RecordOutputs() = %v; want nil", err)
+	}
+	if len(forbidDS.fetched) > 0 {
+		t.Errorf("depfile OutputDirectory tree was fetched: %v", forbidDS.fetched)
+	}
+	if fi, err := hfs.Stat(ctx, root, "out/Default/main.o.d"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("depfile symlink/dir recorded in hashfs: fi=%v err=%v; want not exist", fi, err)
+	}
+}
+
+func TestRecordOutputs_RejectsChildUnderOutputSymlink(t *testing.T) {
+	ctx := t.Context()
+	fileDigest := digest.SHA256.FromBytes([]byte("pwn")).Proto()
+	emptyTreeData, err := blob.FromProtoMessage(digest.SHA256, &rpb.Tree{Root: &rpb.Directory{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds := blob.NewStore()
+	ds.Set(emptyTreeData)
+
+	for _, tc := range []struct {
+		name       string
+		outputs    []path.Path
+		outputDirs []path.Path
+		result     *rpb.ActionResult
+	}{
+		{
+			name:    "file_under_regular_output_symlink",
+			outputs: []path.Path{"out/Default/foo.o"},
+			result: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{
+					{Path: "foo.o", Target: "../../srcdir"},
+				},
+				OutputFiles: []*rpb.OutputFile{
+					{Path: "foo.o/pwned", Digest: fileDigest},
+				},
+			},
+		},
+		{
+			name:       "file_under_dir_member_symlink",
+			outputDirs: []path.Path{"out/Default/gendir"},
+			result: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{
+					{Path: "gendir/sub", Target: "../../srcdir"},
+				},
+				OutputFiles: []*rpb.OutputFile{
+					{Path: "gendir/sub/pwned", Digest: fileDigest},
+				},
+			},
+		},
+		{
+			name:       "file_collides_with_output_symlink",
+			outputDirs: []path.Path{"out/Default/gendir"},
+			result: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{
+					{Path: "gendir/sub", Target: "../../srcdir/victim"},
+				},
+				OutputFiles: []*rpb.OutputFile{
+					{Path: "gendir/sub", Digest: fileDigest},
+				},
+			},
+		},
+		{
+			name:       "dir_collides_with_output_symlink",
+			outputDirs: []path.Path{"out/Default/gendir"},
+			result: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{
+					{Path: "gendir/sub", Target: "../../srcdir"},
+				},
+				OutputDirectories: []*rpb.OutputDirectory{
+					{Path: "gendir/sub", TreeDigest: emptyTreeData.Digest().Proto()},
+				},
+			},
+		},
+		{
+			name:       "duplicate_output_symlink",
+			outputDirs: []path.Path{"out/Default/gendir"},
+			result: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{
+					{Path: "gendir/sub", Target: "../../srcdir/a"},
+					{Path: "gendir/sub", Target: "../../srcdir/b"},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			hfs, err := hashfs.New(ctx, hashfs.Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+					t.Errorf("hfs.Close: %v", err)
+				}
+			}()
+			c := &Cmd{
+				WorkspaceRoot: root,
+				WorkDir:       "out/Default",
+				Outputs:       tc.outputs,
+				OutputDirs:    tc.outputDirs,
+				HashFS:        hfs,
+				CmdHash:       []byte("cmd"),
+			}
+			c.InitOutputs()
+			c.SetActionResult(tc.result, false)
+
+			err = c.RecordOutputs(ctx, storeDataSource{s: ds}, time.Now())
+			if !errors.Is(err, ErrOutputKindMismatch) {
+				t.Fatalf("RecordOutputs() = %v; want %v", err, ErrOutputKindMismatch)
+			}
+			if fi, statErr := hfs.Stat(ctx, root, "srcdir/pwned"); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("escaped entry srcdir/pwned recorded in hashfs: fi=%v err=%v", fi, statErr)
+			}
+		})
+	}
+}
+
+func TestCheckResultSymlinkAncestors_CaseInsensitive(t *testing.T) {
+	fileDigest := digest.SHA256.FromBytes([]byte("pwn")).Proto()
+	emptyTreeDigest := digest.SHA256.FromBytes(nil).Proto()
+
+	for _, tc := range []struct {
+		name   string
+		result *rpb.ActionResult
+	}{
+		{
+			name: "file_under_case_colliding_symlink",
+			result: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{
+					{Path: "gendir/SUB", Target: "../../srcdir"},
+				},
+				OutputFiles: []*rpb.OutputFile{
+					{Path: "gendir/sub/pwned", Digest: fileDigest},
+				},
+			},
+		},
+		{
+			name: "file_at_case_colliding_symlink",
+			result: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{
+					{Path: "gendir/SUB", Target: "../../srcdir/victim"},
+				},
+				OutputFiles: []*rpb.OutputFile{
+					{Path: "gendir/sub", Digest: fileDigest},
+				},
+			},
+		},
+		{
+			name: "dir_at_case_colliding_symlink",
+			result: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{
+					{Path: "gendir/SUB", Target: "../../srcdir"},
+				},
+				OutputDirectories: []*rpb.OutputDirectory{
+					{Path: "gendir/sub", TreeDigest: emptyTreeDigest},
+				},
+			},
+		},
+		{
+			name: "duplicate_case_colliding_symlink",
+			result: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{
+					{Path: "gendir/sub", Target: "../../srcdir/a"},
+					{Path: "gendir/SUB", Target: "../../srcdir/b"},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Cmd{
+				WorkDir:    "out/Default",
+				OutputDirs: []path.Path{"out/Default/gendir"},
+			}
+			c.InitOutputs()
+			c.SetActionResult(tc.result, false)
+
+			if err := c.checkResultSymlinkAncestorsWithCase(true); !errors.Is(err, ErrOutputKindMismatch) {
+				t.Errorf("checkResultSymlinkAncestorsWithCase(true) = %v; want %v", err, ErrOutputKindMismatch)
+			}
+			if err := c.checkResultSymlinkAncestorsWithCase(false); err != nil {
+				t.Errorf("checkResultSymlinkAncestorsWithCase(false) = %v; want nil", err)
+			}
+		})
+	}
+}

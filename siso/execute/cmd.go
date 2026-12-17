@@ -1170,10 +1170,69 @@ func (c *Cmd) isOutputFile(fname path.Path) bool {
 	if c.outfiles[fname] {
 		return true
 	}
-	for dir := fname.Dir(); dir != "." && dir != "/" && dir != ""; dir = dir.Dir() {
+	for dir := fname.Dir(); dir != "." && dir != "/" && dir != ""; {
 		if c.outfiles[dir] {
 			return true
 		}
+		next := dir.Dir()
+		if next == dir {
+			break
+		}
+		dir = next
+	}
+	return false
+}
+
+// declaredOutputMatcher checks whether an ActionResult path is workspace-local
+// and matches a requested output of the command (Outputs, OutputDirs, outfiles,
+// and optionally Depfile for regular files) or lives under one of them. It
+// lazily indexes Outputs/OutputDirs on the first c.outfiles miss so large
+// results stay O((N+M)*depth) while the common path stays allocation-free.
+type declaredOutputMatcher struct {
+	cmd        *Cmd
+	extraBuilt bool
+	extra      map[path.Path]bool
+}
+
+func (m *declaredOutputMatcher) match(fname path.Path, allowDepfile bool) bool {
+	if fname == "" || fname == "." || fname.IsAbs() || !filepath.IsLocal(string(fname)) {
+		return false
+	}
+	if m.cmd.isOutputFile(fname) {
+		return true
+	}
+	if allowDepfile && m.cmd.Depfile != "" && fname == path.New(string(m.cmd.Depfile)) {
+		return true
+	}
+	if !m.extraBuilt {
+		m.extraBuilt = true
+		n := len(m.cmd.Outputs) + len(m.cmd.OutputDirs)
+		if n > 0 {
+			m.extra = make(map[path.Path]bool, n)
+			for _, out := range m.cmd.Outputs {
+				if out != "" {
+					m.extra[path.New(strings.TrimRight(string(out), "/"))] = true
+				}
+			}
+			for _, dir := range m.cmd.OutputDirs {
+				if dir != "" {
+					m.extra[path.New(strings.TrimRight(string(dir), "/"))] = true
+				}
+			}
+		}
+	}
+	if m.extra[fname] {
+		return true
+	}
+	for dir := fname.Dir(); dir != "." && dir != "/" && dir != ""; {
+		if m.extra[dir] {
+			return true
+		}
+		next := dir.Dir()
+		if next == dir {
+			break
+		}
+		dir = next
 	}
 	return false
 }
@@ -1182,12 +1241,17 @@ func (c *Cmd) isOutputFile(fname path.Path) bool {
 // output file entries will be recorded with cmdhash.
 // additional output file entries will be recorded without cmdhash.
 func (c *Cmd) entriesFromResult(ctx context.Context, ds hashfs.DataSource, updatedTime time.Time) (entries, additionalEntries []hashfs.UpdateEntry) {
+	matcher := declaredOutputMatcher{cmd: c}
 	for _, f := range c.actionResult.GetOutputFiles() {
 		if f.Digest == nil {
 			continue
 		}
 		pname := c.WorkDir.Join(f.Path)
 		if c.IsAuxiliary(pname) && !c.isOutputFile(pname) {
+			continue
+		}
+		if !matcher.match(pname, true) {
+			clog.Warningf(ctx, "ignore undeclared output file %q", pname)
 			continue
 		}
 
@@ -1230,6 +1294,10 @@ func (c *Cmd) entriesFromResult(ctx context.Context, ds hashfs.DataSource, updat
 		if c.IsAuxiliary(pname) && !c.isOutputFile(pname) {
 			continue
 		}
+		if !matcher.match(pname, false) {
+			clog.Warningf(ctx, "ignore undeclared output symlink %q -> %q", pname, s.Target)
+			continue
+		}
 
 		mode := fs.FileMode(0644) | fs.ModeSymlink
 		entries = append(entries, hashfs.UpdateEntry{
@@ -1250,6 +1318,10 @@ func (c *Cmd) entriesFromResult(ctx context.Context, ds hashfs.DataSource, updat
 		// It just needs to add the directories here because it assumes that they have already been expanded by ninja State.
 		pname := c.WorkDir.Join(dd.Path)
 		if c.IsAuxiliary(pname) && !c.isOutputFile(pname) {
+			continue
+		}
+		if !matcher.match(pname, false) {
+			clog.Warningf(ctx, "ignore undeclared output directory %q", pname)
 			continue
 		}
 
@@ -1293,6 +1365,7 @@ func (c *Cmd) expandDirOutputs(ctx context.Context, ds hashfs.DataSource) error 
 	}
 	files := slices.Clip(c.actionResult.GetOutputFiles())
 	symlinks := slices.Clip(actionResultSymlinks(c.actionResult))
+	matcher := declaredOutputMatcher{cmd: c}
 	var dirs []*rpb.OutputDirectory
 	for _, d := range c.actionResult.GetOutputDirectories() {
 		dname := c.WorkDir.Join(d.GetPath())
@@ -1301,6 +1374,10 @@ func (c *Cmd) expandDirOutputs(ctx context.Context, ds hashfs.DataSource) error 
 		// declared output is a real output: expand it.
 		if c.IsAuxiliary(dname) && !c.isOutputFile(dname) {
 			dirs = append(dirs, d)
+			continue
+		}
+		if !matcher.match(dname, false) {
+			clog.Warningf(ctx, "ignore undeclared output directory %q", dname)
 			continue
 		}
 		treeDigest := digest.FromProto(d.GetTreeDigest())
@@ -1416,6 +1493,111 @@ func (c *Cmd) checkOutputKinds(files []*rpb.OutputFile, symlinks []*rpb.OutputSy
 	return nil
 }
 
+// checkResultSymlinkAncestors rejects an ActionResult that emits a declared
+// symlink colliding with or acting as an ancestor of another declared output
+// (case-insensitively on Windows and macOS). HashFS.Update commits entries in
+// lexicographical order, so an entry at or beneath an output symlink would
+// alias or traverse the symlink target.
+func (c *Cmd) checkResultSymlinkAncestors() error {
+	return c.checkResultSymlinkAncestorsWithCase(runtime.GOOS == "windows" || runtime.GOOS == "darwin")
+}
+
+func (c *Cmd) checkResultSymlinkAncestorsWithCase(caseInsensitive bool) error {
+	if c.actionResult == nil {
+		return nil
+	}
+	outputSymlinks := actionResultSymlinks(c.actionResult)
+	if len(outputSymlinks) == 0 {
+		return nil
+	}
+	keyOf := func(p path.Path) path.Path {
+		if caseInsensitive {
+			return path.Path(strings.ToLower(string(p)))
+		}
+		return p
+	}
+	matcher := declaredOutputMatcher{cmd: c}
+	symSet := make(map[path.Path]path.Path, len(outputSymlinks))
+	for _, s := range outputSymlinks {
+		if s.Target == "" {
+			continue
+		}
+		pname := c.WorkDir.Join(s.Path)
+		if c.IsAuxiliary(pname) && !c.isOutputFile(pname) {
+			continue
+		}
+		if !matcher.match(pname, false) {
+			continue
+		}
+		key := keyOf(pname)
+		if prev, dup := symSet[key]; dup {
+			return fmt.Errorf("output symlink %q collides with %q: %w", pname, prev, ErrOutputKindMismatch)
+		}
+		symSet[key] = pname
+	}
+	if len(symSet) == 0 {
+		return nil
+	}
+	checkPath := func(pname path.Path, checkSelf bool) error {
+		if checkSelf {
+			if sym, ok := symSet[keyOf(pname)]; ok {
+				return fmt.Errorf("output %q collides with output symlink %q: %w", pname, sym, ErrOutputKindMismatch)
+			}
+		}
+		for anc := pname.Dir(); anc != "." && anc != "/" && anc != ""; {
+			if sym, ok := symSet[keyOf(anc)]; ok {
+				return fmt.Errorf("output %q traverses output symlink %q: %w", pname, sym, ErrOutputKindMismatch)
+			}
+			next := anc.Dir()
+			if next == anc {
+				break
+			}
+			anc = next
+		}
+		return nil
+	}
+	for _, f := range c.actionResult.GetOutputFiles() {
+		if f.Digest == nil {
+			continue
+		}
+		pname := c.WorkDir.Join(f.Path)
+		if !matcher.match(pname, true) {
+			continue
+		}
+		if err := checkPath(pname, true); err != nil {
+			return err
+		}
+	}
+	for _, s := range outputSymlinks {
+		if s.Target == "" {
+			continue
+		}
+		pname := c.WorkDir.Join(s.Path)
+		if c.IsAuxiliary(pname) && !c.isOutputFile(pname) {
+			continue
+		}
+		if !matcher.match(pname, false) {
+			continue
+		}
+		if err := checkPath(pname, false); err != nil {
+			return err
+		}
+	}
+	for _, dd := range c.actionResult.GetOutputDirectories() {
+		pname := c.WorkDir.Join(dd.Path)
+		if c.IsAuxiliary(pname) && !c.isOutputFile(pname) {
+			continue
+		}
+		if !matcher.match(pname, false) {
+			continue
+		}
+		if err := checkPath(pname, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // RecordOutputs records cmd's outputs from action result in hashfs.
 func (c *Cmd) RecordOutputs(ctx context.Context, ds hashfs.DataSource, now time.Time) error {
 	if err := c.checkResultOutputKinds(); err != nil {
@@ -1423,6 +1605,9 @@ func (c *Cmd) RecordOutputs(ctx context.Context, ds hashfs.DataSource, now time.
 	}
 	if err := c.expandDirOutputs(ctx, ds); err != nil {
 		return fmt.Errorf("failed to expand directory outputs: %w", err)
+	}
+	if err := c.checkResultSymlinkAncestors(); err != nil {
+		return err
 	}
 	// Replace, not merge: drop any previously recorded subtree for each
 	// directory output so a member removed from the new tree does not linger.
