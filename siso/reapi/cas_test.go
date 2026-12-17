@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -37,6 +38,7 @@ import (
 
 	"go.chromium.org/build/siso/auth/cred"
 	"go.chromium.org/build/siso/blob"
+	"go.chromium.org/build/siso/sync/semaphore"
 )
 
 // errReader returns err on every Read.
@@ -234,7 +236,7 @@ func TestNewDecoder_ZSTDPreBufferRoundTrip(t *testing.T) {
 	compressed := zstdEncode(t, payload)
 
 	d := digest.Digest{Hash: "test-prebuffer", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(bytes.NewReader(compressed), d)
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(compressed), d)
 	if err != nil {
 		t.Fatalf("newDecoder: %v", err)
 	}
@@ -261,14 +263,14 @@ func TestNewDecoder_ZSTDStreamingRoundTrip(t *testing.T) {
 	compressed := zstdEncode(t, payload)
 
 	d := digest.Digest{Hash: "test-streaming", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(bytes.NewReader(compressed), d)
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(compressed), d)
 	if err != nil {
 		t.Fatalf("newDecoder: %v", err)
 	}
 	t.Cleanup(func() { rd.Close() })
 
-	if _, ok := rd.(*discardableDecoder); !ok {
-		t.Errorf("got %T; want *discardableDecoder for blob above probe", rd)
+	if _, ok := rd.(*streamDecoder); !ok {
+		t.Errorf("got %T; want *streamDecoder for blob above probe", rd)
 	}
 	got, err := io.ReadAll(rd)
 	if err != nil {
@@ -293,7 +295,7 @@ func TestNewDecoder_ZSTDHighlyCompressibleLargeBlob(t *testing.T) {
 	}
 
 	d := digest.Digest{Hash: "test-compressible-large", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(bytes.NewReader(compressed), d)
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(compressed), d)
 	if err != nil {
 		t.Fatalf("newDecoder: %v", err)
 	}
@@ -311,20 +313,19 @@ func TestNewDecoder_ZSTDHighlyCompressibleLargeBlob(t *testing.T) {
 	}
 }
 
-// Discardable decoders must drop, not pool: window-sized h.b would
-// poison the pool. sync.Pool exposes no Put hook, so this test uses
-// an indirect proxy: pooledDecoder.Close calls Reset(nil), leaving
-// the underlying *zstd.Decoder usable; discardableDecoder.Close calls
-// Decoder.Close, after which Reset(nil) returns ErrDecoderClosed.
+// Discardable decoders must drop, not pool: the decoded copy in
+// syncStream.dstBuf would poison the pool. sync.Pool exposes no Put
+// hook, so this test uses an indirect proxy: pooledDecoder.Close calls
+// Reset(nil), leaving the underlying *zstd.Decoder usable;
+// discardableDecoder.Close calls Decoder.Close, after which Reset(nil)
+// returns ErrDecoderClosed.
 func TestNewDecoder_DiscardableDoesNotPool(t *testing.T) {
 	c := newZstdTestClient()
-	rnd := rand.NewChaCha8([32]byte{3})
 	payload := make([]byte, freshDecoderThreshold+probeSize)
-	rnd.Read(payload)
 	compressed := zstdEncode(t, payload)
 
 	d := digest.Digest{Hash: "test-no-pool", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(bytes.NewReader(compressed), d)
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(compressed), d)
 	if err != nil {
 		t.Fatalf("newDecoder: %v", err)
 	}
@@ -357,7 +358,7 @@ func TestNewDecoder_PreBufferReturnsToPool(t *testing.T) {
 	compressed := zstdEncode(t, payload)
 
 	d := digest.Digest{Hash: "test-pool", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(bytes.NewReader(compressed), d)
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(compressed), d)
 	if err != nil {
 		t.Fatalf("newDecoder: %v", err)
 	}
@@ -385,7 +386,7 @@ func TestNewDecoder_IdentityPassthrough(t *testing.T) {
 
 	payload := []byte("hello world")
 	d := digest.Digest{Hash: "test-identity", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(bytes.NewReader(payload), d)
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(payload), d)
 	if err != nil {
 		t.Fatalf("newDecoder: %v", err)
 	}
@@ -406,7 +407,7 @@ func TestBufferedDecoder_CloseReleasesBuffer(t *testing.T) {
 	compressed := zstdEncode(t, payload)
 
 	d := digest.Digest{Hash: "test-lifetime", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(bytes.NewReader(compressed), d)
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(compressed), d)
 	if err != nil {
 		t.Fatalf("newDecoder: %v", err)
 	}
@@ -439,7 +440,7 @@ func TestNewDecoder_ZSTDExactProbeSize(t *testing.T) {
 	}
 
 	d := digest.Digest{Hash: "test-exact-probe", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(bytes.NewReader(compressed), d)
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(compressed), d)
 	if err != nil {
 		t.Fatalf("newDecoder: %v", err)
 	}
@@ -457,10 +458,9 @@ func TestNewDecoder_ZSTDExactProbeSize(t *testing.T) {
 	}
 }
 
-// A blob one byte over probeSize must take the streaming branch. With
-// d.SizeBytes below freshDecoderThreshold it shares a pool decoder
-// (bufferedDecoder); the *discardableDecoder fresh-decoder path is
-// covered by TestNewDecoder_ZSTDStreamingRoundTrip.
+// A blob one byte over probeSize must take the streaming branch, even
+// with d.SizeBytes far below freshDecoderThreshold: a streaming decoder
+// holds a window-sized buffer whatever the blob's size.
 func TestNewDecoder_ZSTDProbeSizePlusOne(t *testing.T) {
 	c := newZstdTestClient()
 	compressed, payload := zstdBlobOfCompressedSize(t, probeSize+1, [32]byte{100})
@@ -469,14 +469,14 @@ func TestNewDecoder_ZSTDProbeSizePlusOne(t *testing.T) {
 	}
 
 	d := digest.Digest{Hash: "test-probe-plus-one", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(bytes.NewReader(compressed), d)
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(compressed), d)
 	if err != nil {
 		t.Fatalf("newDecoder: %v", err)
 	}
 	t.Cleanup(func() { rd.Close() })
 
-	if _, ok := rd.(*bufferedDecoder); !ok {
-		t.Errorf("got %T; want *bufferedDecoder for streaming via pool decoder", rd)
+	if _, ok := rd.(*streamDecoder); !ok {
+		t.Errorf("got %T; want *streamDecoder for compressed size = probeSize+1", rd)
 	}
 	got, err := io.ReadAll(rd)
 	if err != nil {
@@ -514,7 +514,7 @@ func TestNewDecoder_ZSTDProbeReadError(t *testing.T) {
 	r := &errAfterReader{data: compressed[:len(compressed)/2], err: wantErr}
 
 	d := digest.Digest{Hash: "test-probe-error", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(r, d)
+	rd, err := c.newDecoder(t.Context(), r, d)
 	if rd != nil {
 		t.Errorf("got non-nil decoder %T on error path", rd)
 	}
@@ -532,7 +532,7 @@ func TestNewDecoder_DoubleCloseBuffered(t *testing.T) {
 	compressed := zstdEncode(t, payload)
 
 	d := digest.Digest{Hash: "test-double-close-buffered", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(bytes.NewReader(compressed), d)
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(compressed), d)
 	if err != nil {
 		t.Fatalf("newDecoder: %v", err)
 	}
@@ -552,13 +552,11 @@ func TestNewDecoder_DoubleCloseBuffered(t *testing.T) {
 
 func TestNewDecoder_DoubleCloseDiscardable(t *testing.T) {
 	c := newZstdTestClient()
-	rnd := rand.NewChaCha8([32]byte{42})
 	payload := make([]byte, freshDecoderThreshold+probeSize)
-	rnd.Read(payload)
 	compressed := zstdEncode(t, payload)
 
 	d := digest.Digest{Hash: "test-double-close-discardable", SizeBytes: int64(len(payload))}
-	rd, err := c.newDecoder(bytes.NewReader(compressed), d)
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(compressed), d)
 	if err != nil {
 		t.Fatalf("newDecoder: %v", err)
 	}
@@ -2082,5 +2080,258 @@ func TestProbeBufFitsProbe(t *testing.T) {
 	}
 	if got := buf.Cap(); got != before {
 		t.Errorf("probe buffer capacity after a full probe = %d; want %d", got, before)
+	}
+}
+
+// streamTestBlob returns a zstd stream too large for the probe, and its
+// payload.
+func streamTestBlob(t *testing.T) (compressed, payload []byte) {
+	t.Helper()
+	rnd := rand.NewChaCha8([32]byte{5})
+	payload = make([]byte, 2*probeSize)
+	rnd.Read(payload)
+	return zstdEncode(t, payload), payload
+}
+
+// openStream takes a decoder from p for r. newReader only recycles the
+// probe buf, so an empty one stands in for a filled one.
+func openStream(ctx context.Context, p *decoderPool, r io.Reader) (*streamDecoder, error) {
+	buf := probeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	rd, err := p.newReader(ctx, r, buf)
+	if err != nil {
+		return nil, err
+	}
+	return rd.(*streamDecoder), nil
+}
+
+func TestDecoderPool_WaitsForClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &decoderPool{sema: semaphore.New("test-zstd-stream", 2)}
+		compressed, payload := streamTestBlob(t)
+		var held []*streamDecoder
+		for range 2 {
+			sd, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+			if err != nil {
+				t.Fatalf("openStream: %v", err)
+			}
+			held = append(held, sd)
+		}
+
+		got := make(chan []byte)
+		go func() {
+			sd, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+			if err != nil {
+				t.Errorf("third openStream: %v", err)
+				close(got)
+				return
+			}
+			defer sd.Close()
+			b, err := io.ReadAll(sd)
+			if err != nil {
+				t.Errorf("ReadAll: %v", err)
+			}
+			got <- b
+		}()
+		synctest.Wait()
+		select {
+		case <-got:
+			t.Fatal("third stream got a decoder while two of two are lent out")
+		default:
+		}
+		if n := p.sema.NumWaits(); n != 1 {
+			t.Errorf("waiting streams = %d; want 1", n)
+		}
+
+		held[0].Close()
+		if b := <-got; !bytes.Equal(b, payload) {
+			t.Errorf("third stream decoded %d bytes; want %d", len(b), len(payload))
+		}
+		held[1].Close()
+		synctest.Wait()
+		if n := p.sema.NumServs(); n != 0 {
+			t.Errorf("decoders lent out after Close = %d; want 0", n)
+		}
+	})
+}
+
+func TestDecoderPool_CanceledWhileWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &decoderPool{sema: semaphore.New("test-zstd-stream", 1)}
+		compressed, _ := streamTestBlob(t)
+		held, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatalf("openStream: %v", err)
+		}
+
+		ctx, cancel := context.WithCancelCause(t.Context())
+		errc := make(chan error)
+		go func() {
+			sd, err := openStream(ctx, p, bytes.NewReader(compressed))
+			if sd != nil {
+				sd.Close()
+			}
+			errc <- err
+		}()
+		synctest.Wait()
+		wantErr := errors.New("flush watchdog fired")
+		cancel(wantErr)
+		if err := <-errc; !errors.Is(err, wantErr) {
+			t.Errorf("openStream canceled while waiting: err=%v; want %v", err, wantErr)
+		}
+
+		ctx, cancel2 := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel2()
+		if sd, err := openStream(ctx, p, bytes.NewReader(compressed)); !errors.Is(err, context.DeadlineExceeded) {
+			if sd != nil {
+				sd.Close()
+			}
+			t.Errorf("openStream with a deadline: err=%v; want %v", err, context.DeadlineExceeded)
+		}
+
+		held.Close()
+		if n := p.sema.NumServs(); n != 0 {
+			t.Errorf("decoders lent out after Close = %d; want 0", n)
+		}
+	})
+}
+
+func TestDecoderPool_ReusesDecoders(t *testing.T) {
+	p := &decoderPool{sema: semaphore.New("test-zstd-stream", 1)}
+	compressed, payload := streamTestBlob(t)
+	decoders := make(map[*zstd.Decoder]bool)
+	const n = 100
+	for range n {
+		sd, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatalf("openStream: %v", err)
+		}
+		got, err := io.ReadAll(sd)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("ReadAll: %d bytes, %v; want %d bytes", len(got), err, len(payload))
+		}
+		decoders[sd.Decoder] = true
+		sd.Close()
+	}
+	// sync.Pool may drop a returned decoder, and with the race detector
+	// it drops a quarter of them on purpose.
+	if len(decoders) > n/2 {
+		t.Errorf("%d streams used %d decoders; want most decoders reused", n, len(decoders))
+	}
+}
+
+// A stream that fails mid-way must still give its decoder back, and the
+// decoder must decode the next stream correctly.
+func TestDecoderPool_ReleasesOnError(t *testing.T) {
+	p := &decoderPool{sema: semaphore.New("test-zstd-stream", 1)}
+	compressed, payload := streamTestBlob(t)
+	for _, tc := range []struct {
+		name string
+		r    io.Reader
+	}{
+		{"truncated", bytes.NewReader(compressed[:len(compressed)/2])},
+		{"read error", &errAfterReader{data: compressed[:len(compressed)/2], err: errors.New("stream reset")}},
+	} {
+		sd, err := openStream(t.Context(), p, tc.r)
+		if err != nil {
+			t.Fatalf("%s: openStream: %v", tc.name, err)
+		}
+		if _, err := io.Copy(io.Discard, sd); err == nil {
+			t.Errorf("%s: decoding succeeded; want an error", tc.name)
+		}
+		sd.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		sd, err = openStream(ctx, p, bytes.NewReader(compressed))
+		cancel()
+		if err != nil {
+			t.Fatalf("%s: openStream after a failed stream: %v", tc.name, err)
+		}
+		got, err := io.ReadAll(sd)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Errorf("%s: next stream decoded %d bytes, %v; want %d bytes", tc.name, len(got), err, len(payload))
+		}
+		sd.Close()
+	}
+}
+
+// A second Close must not give the decoder back again: that would let
+// one more decoder than the limit be lent out.
+func TestDecoderPool_DoubleClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &decoderPool{sema: semaphore.New("test-zstd-stream", 1)}
+		compressed, _ := streamTestBlob(t)
+		first, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatalf("openStream: %v", err)
+		}
+		first.Close()
+		second, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+		if err != nil {
+			t.Fatalf("openStream: %v", err)
+		}
+		defer second.Close()
+		if err := first.Close(); err != nil {
+			t.Errorf("second Close: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if sd, err := openStream(ctx, p, bytes.NewReader(compressed)); err == nil {
+			sd.Close()
+			t.Error("got a second decoder from a pool of one after a double Close")
+		}
+	})
+}
+
+func TestDecoderPool_ManyStreams(t *testing.T) {
+	const limit = 3
+	p := &decoderPool{sema: semaphore.New("test-zstd-stream", limit)}
+	compressed, payload := streamTestBlob(t)
+	var lent, maxLent atomic.Int32
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			sd, err := openStream(t.Context(), p, bytes.NewReader(compressed))
+			if err != nil {
+				t.Errorf("openStream: %v", err)
+				return
+			}
+			n := lent.Add(1)
+			for m := maxLent.Load(); n > m && !maxLent.CompareAndSwap(m, n); m = maxLent.Load() {
+			}
+			got, err := io.ReadAll(sd)
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Errorf("ReadAll: %d bytes, %v; want %d bytes", len(got), err, len(payload))
+			}
+			lent.Add(-1)
+			sd.Close()
+		})
+	}
+	wg.Wait()
+	if m := maxLent.Load(); m > limit {
+		t.Errorf("decoders lent out at once = %d; want at most %d", m, limit)
+	}
+}
+
+// Client streams through the shared pool and gives the decoder back on
+// Close.
+func TestNewDecoder_StreamGivesDecoderBack(t *testing.T) {
+	c := newZstdTestClient()
+	compressed, payload := streamTestBlob(t)
+	d := digest.Digest{Hash: "test-stream-pool", SizeBytes: int64(len(payload))}
+	before := StreamDecoderSemaphore.NumServs()
+	rd, err := c.newDecoder(t.Context(), bytes.NewReader(compressed), d)
+	if err != nil {
+		t.Fatalf("newDecoder: %v", err)
+	}
+	if n := StreamDecoderSemaphore.NumServs(); n != before+1 {
+		t.Errorf("stream decoders lent out = %d; want %d", n, before+1)
+	}
+	if _, err := io.Copy(io.Discard, rd); err != nil {
+		t.Fatalf("Copy: %v", err)
+	}
+	rd.Close()
+	if n := StreamDecoderSemaphore.NumServs(); n != before {
+		t.Errorf("stream decoders lent out after Close = %d; want %d", n, before)
 	}
 }

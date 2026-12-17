@@ -674,6 +674,7 @@ func (b *Builder) SemaStats() []semaphore.Stat {
 		b.reSchedStat,
 		b.reWorkerStat,
 		reapi.FileSemaphore.Stat(),
+		reapi.StreamDecoderSemaphore.Stat(),
 		remoteexec.Semaphore.Stat(), // remoteexec-digest
 		b.reapiclient.UploadSemaphore().Stat(),
 		b.rewrapSema.Stat(),
@@ -900,6 +901,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		osfs.LstatSemaphore,
 		reapi.LocalCacheSemaphore,
 		reapi.FileSemaphore,
+		reapi.StreamDecoderSemaphore,
 		gccutil.Semaphore,
 		msvcutil.Semaphore,
 		remoteexec.Semaphore,

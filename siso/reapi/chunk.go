@@ -237,7 +237,7 @@ func (c *Client) fetchChunks(ctx context.Context, chunks []chunk, fname string) 
 		if err != nil {
 			return err
 		}
-		rd, err := c.newDecoder(r, chunks[0].d)
+		rd, err := c.newDecoder(ctx, r, chunks[0].d)
 		if err != nil {
 			return err
 		}
@@ -294,7 +294,7 @@ func (c *Client) fetchChunks(ctx context.Context, chunks []chunk, fname string) 
 				return fmt.Errorf("failed to read chunk %s: %w", res.Digest, st.Err())
 			}
 			d := digest.FromProto(res.Digest)
-			data, err := c.decodeForBatchRead(d, res.Data, res.Compressor)
+			data, err := c.decodeForBatchRead(ctx, d, res.Data, res.Compressor)
 			if err != nil {
 				return err
 			}

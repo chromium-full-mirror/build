@@ -575,7 +575,7 @@ func walkTreeBatchRead[S any](
 			if rd.Status.GetCode() != 0 {
 				return fmt.Errorf("blob %s resp: %w", dd, status.FromProto(rd.Status).Err())
 			}
-			data, err := c.decodeForBatchRead(dd, rd.Data, rd.Compressor)
+			data, err := c.decodeForBatchRead(ctx, dd, rd.Data, rd.Compressor)
 			if err != nil {
 				return fmt.Errorf("blob %s decode: %w", dd, err)
 			}
