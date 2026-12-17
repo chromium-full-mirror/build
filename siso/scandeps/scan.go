@@ -25,11 +25,10 @@ import (
 
 // scanner is a C++ dependency scanner per request.
 type scanner struct {
-	pt     *PathTable
 	fsview *fsview
 
 	// dir stack for #include "...".
-	dirstack    []sisopath.Path
+	dirstack    []dirRef
 	maxDirstack int
 
 	// input stack
@@ -59,7 +58,7 @@ type scanner struct {
 	// incname -> dirs
 	// include of incname should be processed again for dirs
 	// as incname contains #include MACRO and MACRO may have been changed.
-	macroDirs map[string][]sisopath.Path
+	macroDirs map[string][]dirRef
 
 	// incname -> index of dirs
 	// include of incname was processed by the index of dirs,
@@ -70,7 +69,7 @@ type scanner struct {
 	hmaps map[string][]sisopath.Path
 
 	// allocation
-	ds    []sisopath.Path
+	ds    []dirRef
 	names []string
 
 	// stats
@@ -101,7 +100,6 @@ var includedBitmapPool = sync.Pool{
 }
 
 func (s *scanner) reset(fsys *filesystem, workspaceRoot string, inputDeps map[string][]string, precomputedTrees []sisopath.Path) {
-	s.pt.Reset()
 	s.fsview.reset(fsys, workspaceRoot, inputDeps, precomputedTrees)
 	s.dirstack = s.dirstack[:0]
 	s.maxDirstack = 0
@@ -129,8 +127,8 @@ func (s *scanner) reset(fsys *filesystem, workspaceRoot string, inputDeps map[st
 var scannerPool = sync.Pool{
 	New: func() any {
 		return &scanner{
-			pt: NewPathTable(),
 			fsview: &fsview{
+				pt:      NewPathTable(),
 				visited: make(map[sisopath.Path]bool),
 				dirs:    make(map[sisopath.Path]bool),
 				files:   make(map[sisopath.Path]*scanResult),
@@ -140,7 +138,7 @@ var scannerPool = sync.Pool{
 			included:     make(map[string]*bitmap.Bitmap),
 			macroUsed:    make(map[string]map[string]bool),
 			macroInclude: make(map[sisopath.Path]bool),
-			macroDirs:    make(map[string][]sisopath.Path),
+			macroDirs:    make(map[string][]dirRef),
 			nameDirs:     make(map[string]int),
 			hmaps:        make(map[string][]sisopath.Path),
 		}
@@ -289,7 +287,7 @@ func (s *scanner) addFrameworkDir(ctx context.Context, dir sisopath.Path) {
 }
 
 func (s *scanner) pushDir(ctx context.Context, dir sisopath.Path) {
-	s.dirstack = append(s.dirstack, dir)
+	s.dirstack = append(s.dirstack, dirRef{path: dir, idx: s.fsview.pt.Index(string(dir))})
 	if len(s.dirstack) > s.maxDirstack {
 		s.maxDirstack = len(s.dirstack)
 	}
@@ -303,7 +301,7 @@ func (s *scanner) popDir(ctx context.Context) {
 	if len(s.dirstack) == 0 {
 		return
 	}
-	dir := s.dirstack[len(s.dirstack)-1]
+	dir := s.dirstack[len(s.dirstack)-1].path
 	s.dirstack = s.dirstack[:len(s.dirstack)-1]
 	if log.V(1) {
 		clog.Infof(ctx, "pop dir -> %s", dir)
@@ -377,6 +375,9 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 		s.included[name] = included
 	}
 
+	// Dirs in search order: for "...", the includers' dirs and the
+	// -iquote dirs, then the dirs to retry for macros (ds), then the -I
+	// dirs after where name was found last (tail).
 	ds := s.ds[:0]
 	if form == '"' {
 		for _, d := range slices.Backward(s.dirstack) {
@@ -386,52 +387,40 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 	}
 	qi := len(ds)
 	ds = append(ds, s.macroDirs[name]...)
-	mi := len(ds)
-	ds = append(ds, s.fsview.searchPaths[s.nameDirs[name]:]...)
-	if len(ds) > 0 {
+	s.ds = ds
+	tail := s.fsview.searchPaths[s.nameDirs[name]:]
+	if len(ds)+len(tail) > 0 {
 		if log.V(1) {
-			clog.Infof(ctx, "find %q dirs:%d", name, len(ds))
-			clog.Infof(ctx, "dirs %d %d %q", qi, mi, ds)
+			clog.Infof(ctx, "find %q dirs:%d", name, len(ds)+len(tail))
+			clog.Infof(ctx, "dirs %d %d %q %q", qi, len(ds), dirPaths(ds), dirPaths(tail))
 		}
 		// TODO: lookup hmap appropriately.
-		s.ds = ds
-		for i, dir := range ds {
-			dirIndex := s.pt.Index(string(dir))
-			if included.Contains(dirIndex) {
+		for i, d := range ds {
+			incpath, sr, ok := s.findIn(ctx, included, d, name, name)
+			if !ok {
 				continue
 			}
-			included.Set(dirIndex)
-			if log.V(1) {
-				clog.Infof(ctx, "find check %s/%s", dir, name)
-			}
-			incpath, sr, err := s.fsview.get(ctx, dir, name)
-			if log.V(1) {
-				clog.Infof(ctx, "fsview get %s/%s -> %q: %v", dir, name, incpath, err)
-			}
-			if err != nil {
-				continue
-			}
-			s.macroCheck(ctx, dirIndex, name, incpath, sr.includes)
 			// `#include "xx"` in incpath may include "xx"
 			// from the dir of incpath.
-			dir := incpath.Dir()
-
-			if log.V(1) {
-				clog.Infof(ctx, "find %s -> includes:%q defines:%q", incpath, sr.includes, sr.defines)
-			}
-
-			s.updateMacros(sr.defines)
-			if i >= qi && i < mi {
-				s.pushMacroInputs(ctx, dir, sr.includes...)
+			if i >= qi {
+				s.pushMacroInputs(ctx, incpath.Dir(), sr.includes...)
 			} else {
-				s.pushInputsWithDir(ctx, dir, sr.includes...)
-			}
-			if i > mi {
-				s.nameDirs[name] += i - mi
+				s.pushInputsWithDir(ctx, incpath.Dir(), sr.includes...)
 			}
 			return incpath, nil
 		}
-		s.nameDirs[name] = len(ds) - mi
+		for i, d := range tail {
+			incpath, sr, ok := s.findIn(ctx, included, d, name, name)
+			if !ok {
+				continue
+			}
+			s.pushInputsWithDir(ctx, incpath.Dir(), sr.includes...)
+			if i > 0 {
+				s.nameDirs[name] += i
+			}
+			return incpath, nil
+		}
+		s.nameDirs[name] = len(tail)
 	}
 	if len(s.fsview.frameworkPaths) > 0 {
 		fwdir, base, found := strings.Cut(name, "/")
@@ -439,36 +428,16 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 			// framework import "Foo/Bar.h" -> "Foo.framework/Headers/Bar.h"
 			fwname := path.Join(fwdir+".framework", "Headers", base)
 			if log.V(1) {
-				clog.Infof(ctx, "check framework %s -> %s : %s", name, fwname, s.fsview.frameworkPaths)
+				clog.Infof(ctx, "check framework %s -> %s : %s", name, fwname, dirPaths(s.fsview.frameworkPaths))
 			}
-			for _, dir := range s.fsview.frameworkPaths {
-				dirIndex := s.pt.Index(string(dir))
-				if included.Contains(dirIndex) {
+			for _, d := range s.fsview.frameworkPaths {
+				incpath, sr, ok := s.findIn(ctx, included, d, name, fwname)
+				if !ok {
 					continue
 				}
-				included.Set(dirIndex)
-				if log.V(1) {
-					clog.Infof(ctx, "find check %s/%s", dir, fwname)
-				}
-				incpath, sr, err := s.fsview.get(ctx, dir, fwname)
-				if log.V(1) {
-					clog.Infof(ctx, "fsview get %s/%s -> %q: %v", dir, name, incpath, err)
-				}
-				if err != nil {
-					continue
-				}
-				s.macroCheck(ctx, dirIndex, name, incpath, sr.includes)
-
 				// `#include "xx"` in incpath may include "xx"
 				// from the dir of incpath.
-				dir := incpath.Dir()
-
-				if log.V(1) {
-					clog.Infof(ctx, "find %s -> includes:%q defines:%q", incpath, sr.includes, sr.defines)
-				}
-
-				s.updateMacros(sr.defines)
-				s.pushInputsWithDir(ctx, dir, sr.includes...)
+				s.pushInputsWithDir(ctx, incpath.Dir(), sr.includes...)
 				return incpath, nil
 			}
 		}
@@ -479,22 +448,50 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 	return "", fs.ErrNotExist
 }
 
-func (s *scanner) macroCheck(ctx context.Context, dirIndex uint32, name string, incpath sisopath.Path, incnames []string) {
+// findIn looks for fname in dir d, unless name was looked for in d
+// already. When it finds the file, it records the file's macros.
+func (s *scanner) findIn(ctx context.Context, included *bitmap.Bitmap, d dirRef, name, fname string) (sisopath.Path, *scanResult, bool) {
+	if included.Contains(d.idx) {
+		return "", nil, false
+	}
+	included.Set(d.idx)
+	if log.V(1) {
+		clog.Infof(ctx, "find check %s/%s", d.path, fname)
+	}
+	incpath, sr, err := s.fsview.get(ctx, d.path, fname)
+	if log.V(1) {
+		clog.Infof(ctx, "fsview get %s/%s -> %q: %v", d.path, fname, incpath, err)
+	}
+	if err != nil {
+		return "", nil, false
+	}
+	s.macroCheck(ctx, d, name, incpath, sr.includes)
+	if log.V(1) {
+		clog.Infof(ctx, "find %s -> includes:%q defines:%q", incpath, sr.includes, sr.defines)
+	}
+	s.updateMacros(sr.defines)
+	return incpath, sr, true
+}
+
+func dirPaths(dirs []dirRef) []sisopath.Path {
+	paths := make([]sisopath.Path, len(dirs))
+	for i, d := range dirs {
+		paths[i] = d.path
+	}
+	return paths
+}
+
+func (s *scanner) macroCheck(ctx context.Context, d dirRef, name string, incpath sisopath.Path, incnames []string) {
 	for _, iname := range incnames {
 		if isMacro(iname) && !s.macroAllUsed(ctx, iname) {
 			// incname uses macro.
 			// need to try include again
 			// because macro value may have been changed.
 			if !s.macroInclude[incpath] {
-				dir, err := s.pt.Path(dirIndex)
-				if err != nil {
-					clog.Warningf(ctx, "failed to get path for index %d: %v", dirIndex, err)
-					return
-				}
-				s.macroDirs[name] = append(s.macroDirs[name], sisopath.FromClean(dir))
+				s.macroDirs[name] = append(s.macroDirs[name], d)
 			}
 			s.macroInclude[incpath] = true
-			s.included[name].Remove(dirIndex)
+			s.included[name].Remove(d.idx)
 			return
 		}
 	}

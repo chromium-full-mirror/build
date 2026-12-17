@@ -35,14 +35,17 @@ type fsview struct {
 	// precomputed trees for this include dirs (framework, sysroots).
 	precomputedTrees []path.Path
 
+	// pt numbers the dirs of this scan.
+	pt *PathTable
+
 	// search path: i.e. -I
-	searchPaths []path.Path
+	searchPaths []dirRef
 
 	// quote search path: i.e. -iquote
-	quotePaths []path.Path
+	quotePaths []dirRef
 
 	// framework search path: i.e. -F
-	frameworkPaths []path.Path
+	frameworkPaths []dirRef
 
 	// true:exist false:notExist noEntry:not-checked-yet
 	dirs  map[path.Path]bool
@@ -67,6 +70,7 @@ func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[stri
 	fv.workspaceRoot = workspaceRoot
 	fv.inputDeps = inputDeps
 	fv.precomputedTrees = precomputedTrees
+	fv.pt.Reset()
 	fv.searchPaths = fv.searchPaths[:0]
 	fv.quotePaths = fv.quotePaths[:0]
 	fv.frameworkPaths = fv.frameworkPaths[:0]
@@ -76,6 +80,20 @@ func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[stri
 	clear(fv.visited)
 	fv.missing = nil
 	fv.pathbuf.Reset()
+}
+
+// dirRef is a dir of a scan with its index in the scan's PathTable.
+type dirRef struct {
+	path path.Path
+	idx  uint32
+}
+
+// appendDir appends dir to dirs unless dirs has it already.
+func (fv *fsview) appendDir(dirs []dirRef, dir path.Path) ([]dirRef, bool) {
+	if slices.ContainsFunc(dirs, func(d dirRef) bool { return d.path == dir }) {
+		return dirs, false
+	}
+	return append(dirs, dirRef{path: dir, idx: fv.pt.Index(string(dir))}), true
 }
 
 type searchPathType int
@@ -107,28 +125,22 @@ func (fv *fsview) addDir(ctx context.Context, dir path.Path, searchPath searchPa
 	case noSearchPath:
 	case includeSearchPath:
 		// dir may be added to dir stack, but not in searchPaths yet?
-		seen := slices.Contains(fv.searchPaths, dir)
-		if !seen {
-			fv.searchPaths = append(fv.searchPaths, dir)
-			if log.V(1) {
-				clog.Infof(ctx, "add dir:%d %s", len(fv.searchPaths), dir)
-			}
+		var added bool
+		fv.searchPaths, added = fv.appendDir(fv.searchPaths, dir)
+		if added && bool(log.V(1)) {
+			clog.Infof(ctx, "add dir:%d %s", len(fv.searchPaths), dir)
 		}
 	case quoteSearchPath:
-		seen := slices.Contains(fv.quotePaths, dir)
-		if !seen {
-			fv.quotePaths = append(fv.quotePaths, dir)
-			if log.V(1) {
-				clog.Infof(ctx, "add dir[quote]:%d %s", len(fv.quotePaths), dir)
-			}
+		var added bool
+		fv.quotePaths, added = fv.appendDir(fv.quotePaths, dir)
+		if added && bool(log.V(1)) {
+			clog.Infof(ctx, "add dir[quote]:%d %s", len(fv.quotePaths), dir)
 		}
 	case frameworkSearchPath:
-		seen := slices.Contains(fv.frameworkPaths, dir)
-		if !seen {
-			fv.frameworkPaths = append(fv.frameworkPaths, dir)
-			if log.V(1) {
-				clog.Infof(ctx, "add dir[framework]:%d %s", len(fv.frameworkPaths), dir)
-			}
+		var added bool
+		fv.frameworkPaths, added = fv.appendDir(fv.frameworkPaths, dir)
+		if added && bool(log.V(1)) {
+			clog.Infof(ctx, "add dir[framework]:%d %s", len(fv.frameworkPaths), dir)
 		}
 	}
 	if log.V(1) {
@@ -155,13 +167,14 @@ func (fv *fsview) get(ctx context.Context, dir path.Path, name string) (path.Pat
 	// since it would not work well because framework headers
 	// uses symlinks.
 	if top != ".." && !strings.HasSuffix(string(dir), ".framework/Headers") {
-		if fv.topEnts[dir] == nil {
+		ents := fv.topEnts[dir]
+		if ents == nil {
 			if log.V(1) {
 				clog.Infof(ctx, "no dir %s for top:%s", dir, top)
 			}
 			return "", nil, fs.ErrNotExist
 		}
-		if _, ok := fv.topEnts[dir].Load(top); !ok {
+		if _, ok := ents.Load(top); !ok {
 			if log.V(1) {
 				clog.Infof(ctx, "not found in %s for top:%s", dir, top)
 			}

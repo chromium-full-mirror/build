@@ -39,6 +39,7 @@ func TestScanFileDoesNotCacheContextCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	fv := &fsview{
+		pt:      NewPathTable(),
 		visited: map[path.Path]bool{},
 		dirs:    map[path.Path]bool{},
 		files:   map[path.Path]*scanResult{},
