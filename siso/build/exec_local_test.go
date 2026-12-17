@@ -276,11 +276,14 @@ func TestCheckLocalOutputs_DirWalkErrorStoresDirtyErr(t *testing.T) {
 				changed: false,
 			})
 
-			// Record dirOut in HashFS as a dangling symlink: HashFS.Stat succeeds
-			// (returning the symlink entry itself), while FileSystem's WalkDir
-			// follows the symlink and fails with fs.ErrNotExist.
-			err := env.hashFS.Symlink(ctx, env.dir, "nonexistent_target", dirOut, time.Now(), []byte("cmdhash"), []byte("edgehash"))
-			if err != nil {
+			// Record dirOut in HashFS as a real directory whose on-disk directory
+			// was removed: HashFS.Stat succeeds (returning the cached directory
+			// entry), while FileSystem's WalkDir tries to ReadDir on disk and
+			// fails with fs.ErrNotExist.
+			if err := env.hashFS.Mkdir(ctx, env.dir, dirOut, []byte("cmdhash"), []byte("edgehash")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(env.dir, string(dirOut))); err != nil {
 				t.Fatal(err)
 			}
 
@@ -305,7 +308,7 @@ func TestCheckLocalOutputs_DirWalkErrorStoresDirtyErr(t *testing.T) {
 				},
 			}
 
-			err = tc.run(b, step)
+			err := tc.run(b, step)
 			if tc.required {
 				if !errors.Is(err, fs.ErrNotExist) {
 					t.Errorf("err=%v; want %v", err, fs.ErrNotExist)

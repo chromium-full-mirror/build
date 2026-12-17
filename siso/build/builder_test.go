@@ -11,6 +11,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -267,4 +269,223 @@ func TestOutputs_OutputLocal_MissingRequiredOutput(t *testing.T) {
 	if !errors.Is(ts.dirtyErr, fs.ErrNotExist) {
 		t.Errorf("b.targets.Load(%q).dirtyErr=%v; want %v (full state: %+v)", outRel, ts.dirtyErr, fs.ErrNotExist, ts)
 	}
+}
+
+func TestOutputs_DirOutputWrongKind(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().Truncate(time.Second)
+
+	for _, tc := range []struct {
+		name        string
+		outputLocal bool
+		entry       func(dirRel path.Path, outside string) hashfs.UpdateEntry
+		wantErr     string
+		needSymlink bool
+	}{
+		{
+			name:        "file_output_local_false",
+			outputLocal: false,
+			entry: func(dirRel path.Path, _ string) hashfs.UpdateEntry {
+				return hashfs.UpdateEntry{
+					Name: dirRel,
+					Entry: &merkletree.Entry{
+						Name: dirRel,
+						Data: blob.FromBytes(digest.SHA256, string(dirRel), []byte("not a dir")),
+					},
+					Mode:        0644,
+					ModTime:     now,
+					UpdatedTime: now,
+					IsChanged:   true,
+					CmdHash:     []byte("cmd"),
+				}
+			},
+			wantErr: "declared as a directory but the command produced a non-directory",
+		},
+		{
+			name:        "symlink_output_local_false",
+			outputLocal: false,
+			needSymlink: true,
+			entry: func(dirRel path.Path, outside string) hashfs.UpdateEntry {
+				return hashfs.UpdateEntry{
+					Name: dirRel,
+					Entry: &merkletree.Entry{
+						Name:   dirRel,
+						Target: outside,
+					},
+					Mode:        0644 | fs.ModeSymlink,
+					ModTime:     now,
+					UpdatedTime: now,
+					IsChanged:   true,
+					CmdHash:     []byte("cmd"),
+				}
+			},
+			wantErr: "declared as a directory but the command produced a symlink",
+		},
+		{
+			name:        "symlink_output_local_true",
+			outputLocal: true,
+			needSymlink: true,
+			entry: func(dirRel path.Path, outside string) hashfs.UpdateEntry {
+				return hashfs.UpdateEntry{
+					Name: dirRel,
+					Entry: &merkletree.Entry{
+						Name:   dirRel,
+						Target: outside,
+					},
+					Mode:        0644 | fs.ModeSymlink,
+					ModTime:     now,
+					UpdatedTime: now,
+					IsChanged:   true,
+					CmdHash:     []byte("cmd"),
+				}
+			},
+			wantErr: "declared as a directory but the command produced a symlink",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.needSymlink && runtime.GOOS == "windows" {
+				t.Skip("symlink not available on windows")
+			}
+			outside := t.TempDir()
+			if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			env := newRacingTestEnv(t, &reapitest.Fake{})
+			hfs, err := hashfs.New(ctx, hashfs.Option{
+				OutputLocal: func(context.Context, string) bool { return tc.outputLocal },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+					t.Errorf("hfs.Close: %v", err)
+				}
+			})
+			b := env.newBuilder(t, nil)
+			b.hashFS = hfs
+
+			dirRel := path.Path("out/siso/gen/dir_out")
+			siblingRel := path.Path("out/siso/gen/sibling.txt")
+			if err := hfs.Update(ctx, env.dir, []hashfs.UpdateEntry{
+				tc.entry(dirRel, outside),
+				{
+					Name: siblingRel,
+					Entry: &merkletree.Entry{
+						Name: siblingRel,
+						Data: blob.FromBytes(digest.SHA256, string(siblingRel), []byte("sibling")),
+					},
+					Mode:        0644,
+					ModTime:     now,
+					UpdatedTime: now,
+					IsChanged:   true,
+					CmdHash:     []byte("cmd"),
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := &execute.Cmd{
+				HashFS:        hfs,
+				WorkspaceRoot: env.dir,
+				Outputs:       []path.Path{siblingRel},
+				OutputDirs:    []path.Path{dirRel},
+			}
+			cmd.SetActionResult(&rpb.ActionResult{ExitCode: 0}, false)
+			step := &Step{
+				outputPaths:    []string{"gen/sibling.txt", "gen/dir_out/"},
+				cmd:            cmd,
+				state:          &stepState{},
+				startReported:  new(sync.Once),
+				finishReported: new(sync.Once),
+				def: fakeStepDef{
+					actionName: "gen",
+					outputs:    []path.Path{siblingRel, dirRel + "/"},
+				},
+			}
+
+			err = b.outputs(ctx, step)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("outputs() = %v; want error containing %q", err, tc.wantErr)
+			}
+			if ts, ok := b.targets.Load(string(dirRel)); !ok || ts.dirtyErr == nil {
+				t.Errorf("b.targets.Load(%q) = %+v, %v; want dirtyErr set", dirRel, ts, ok)
+			}
+			if _, statErr := os.Lstat(filepath.Join(env.dir, string(dirRel))); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("wrong-kind dir output materialized on disk: lstat err = %v; want not exist", statErr)
+			}
+			if _, statErr := os.Lstat(filepath.Join(env.dir, string(siblingRel))); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("sibling output materialized on disk after dir kind error: lstat err = %v; want not exist", statErr)
+			}
+		})
+	}
+
+	t.Run("preserves_preexisting_dir_on_disk", func(t *testing.T) {
+		env := newRacingTestEnv(t, &reapitest.Fake{})
+		hfs, err := hashfs.New(ctx, hashfs.Option{
+			OutputLocal: func(context.Context, string) bool { return false },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+				t.Errorf("hfs.Close: %v", err)
+			}
+		})
+		b := env.newBuilder(t, nil)
+		b.hashFS = hfs
+
+		dirRel := path.Path("out/siso/gen/dir_out")
+		keepFile := filepath.Join(env.dir, string(dirRel), "keep.txt")
+		if err := os.MkdirAll(filepath.Dir(keepFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keepFile, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Record a wrong-kind file entry in HashFS over the existing dir.
+		if err := hfs.Update(ctx, env.dir, []hashfs.UpdateEntry{{
+			Name: dirRel,
+			Entry: &merkletree.Entry{
+				Name: dirRel,
+				Data: blob.FromBytes(digest.SHA256, string(dirRel), []byte("not a dir")),
+			},
+			Mode:        0644,
+			ModTime:     now,
+			UpdatedTime: now,
+			IsChanged:   true,
+			CmdHash:     []byte("new-cmd"),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := &execute.Cmd{
+			HashFS:        hfs,
+			WorkspaceRoot: env.dir,
+			OutputDirs:    []path.Path{dirRel},
+		}
+		cmd.SetActionResult(&rpb.ActionResult{ExitCode: 0}, false)
+		step := &Step{
+			outputPaths:    []string{"gen/dir_out/"},
+			cmd:            cmd,
+			state:          &stepState{},
+			startReported:  new(sync.Once),
+			finishReported: new(sync.Once),
+			def: fakeStepDef{
+				actionName: "gen",
+				outputs:    []path.Path{dirRel + "/"},
+			},
+		}
+
+		err = b.outputs(ctx, step)
+		if err == nil || !strings.Contains(err.Error(), "declared as a directory but the command produced a non-directory") {
+			t.Fatalf("outputs() = %v; want wrong-kind error", err)
+		}
+		if _, statErr := os.Stat(keepFile); statErr != nil {
+			t.Errorf("pre-existing dir member %q was deleted before kind check: %v", keepFile, statErr)
+		}
+	})
 }

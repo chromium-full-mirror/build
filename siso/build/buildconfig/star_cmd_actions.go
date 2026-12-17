@@ -158,7 +158,7 @@ func starActionsFix(thread *starlark.Thread, fn *starlark.Builtin, args starlark
 	if outputsValue != nil {
 		// TODO: drop cmd.OutputDirs and use tailing-/ as dir target.
 		seen := make(map[string]bool)
-		var outputFiles, outputDirs []string
+		var outputFiles, outputDirs []path.Path
 		for _, out := range outputs {
 			if out == "" {
 				continue
@@ -167,15 +167,14 @@ func starActionsFix(thread *starlark.Thread, fn *starlark.Builtin, args starlark
 				continue
 			}
 			seen[out] = true
-			out, isDir := strings.CutSuffix(out, "/")
-			if isDir {
-				outputDirs = append(outputDirs, out)
+			if strings.HasSuffix(out, "/") {
+				outputDirs = append(outputDirs, path.New(strings.TrimRight(out, "/")))
 			} else {
-				outputFiles = append(outputFiles, out)
+				outputFiles = append(outputFiles, path.New(out))
 			}
 		}
-		c.cmd.Outputs = path.Paths(outputFiles)
-		c.cmd.OutputDirs = path.Paths(outputDirs)
+		c.cmd.Outputs = outputFiles
+		c.cmd.OutputDirs = outputDirs
 	}
 	if auxiliaryLogOutputFilesValue != nil {
 		c.cmd.AuxiliaryLogOutputFiles = path.Paths(uniqueList(auxiliaryLogOutputFiles))

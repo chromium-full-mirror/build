@@ -1485,6 +1485,28 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 	dirFsys := b.hashFS.FileSystem(ctx, step.cmd.WorkspaceRoot)
 	for _, dir := range step.cmd.OutputDirs {
 		targetKey := string(dir)
+		fi, err := b.hashFS.Stat(ctx, step.cmd.WorkspaceRoot, dir)
+		if err != nil {
+			b.targets.Store(targetKey, targetState{
+				dirtyErr: err,
+			})
+			if isRequiredOutput(dir, defOutputs) {
+				if experiments.Enabled("ignore-missing-outputs", "") {
+					b.hashFS.AddMissingOutput(ctx, step.cmd.WorkspaceRoot, dir)
+				} else {
+					return fmt.Errorf("missing dir output %s: %w", dir, err)
+				}
+			}
+			clog.Warningf(ctx, "missing dir output %s: %v", dir, err)
+			continue
+		}
+		if err := checkDirOutputMode(dir, fi.Mode()); err != nil {
+			b.hashFS.Forget(ctx, step.cmd.WorkspaceRoot, []sisopath.Path{dir})
+			b.targets.Store(targetKey, targetState{
+				dirtyErr: err,
+			})
+			return err
+		}
 		// A flush only adds files, so prune members the new tree dropped (the
 		// local exec path instead wipes pre-run via ResetDirOutput). Prune
 		// before anything walks the tree: a walk picks up still-on-disk files
@@ -1510,21 +1532,6 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 				clog.Infof(ctx, "output_local=false but local dir exists: %q", dir)
 				local = true
 			}
-		}
-		fi, err := b.hashFS.Stat(ctx, step.cmd.WorkspaceRoot, dir)
-		if err != nil {
-			b.targets.Store(targetKey, targetState{
-				dirtyErr: err,
-			})
-			if isRequiredOutput(dir, defOutputs) {
-				if experiments.Enabled("ignore-missing-outputs", "") {
-					b.hashFS.AddMissingOutput(ctx, step.cmd.WorkspaceRoot, dir)
-				} else {
-					return fmt.Errorf("missing dir output %s: %w", dir, err)
-				}
-			}
-			clog.Warningf(ctx, "missing dir output %s: %v", dir, err)
-			continue
 		}
 		mtime, walkErr := effectiveMtime(dirFsys, string(dir), fi.ModTime(), true)
 		if walkErr != nil {
@@ -1554,6 +1561,45 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 		mspan.Close(nil)
 		if err != nil {
 			return fmt.Errorf("%w: %w", errFlushOutput, err)
+		}
+	}
+	return nil
+}
+
+// checkDirOutputMode rejects a declared directory output whose mode is not a
+// real directory (a symlink would tie the tree to files outside the action, and
+// a regular file is the wrong kind). Non-slash outputs are not checked
+// (chromium .framework bundles are directory-valued).
+func checkDirOutputMode(dir sisopath.Path, mode fs.FileMode) error {
+	if mode&fs.ModeSymlink != 0 {
+		return fmt.Errorf("output %q is declared as a directory but the command produced a symlink; a directory output must be a real directory", dir)
+	}
+	if !mode.IsDir() {
+		return fmt.Errorf("output %q is declared as a directory but the command produced a non-directory", dir)
+	}
+	return nil
+}
+
+// checkDirOutputKinds Lstats each declared directory output on local disk and
+// fails unless it is a real directory. Absent outputs are left to the caller's
+// missing-output handling.
+func (b *Builder) checkDirOutputKinds(ctx context.Context, step *Step) error {
+	for _, dir := range step.cmd.OutputDirs {
+		cleanDir := sisopath.New(strings.TrimRight(string(dir), "/"))
+		fullpath := string(sisopath.JoinRoot(step.cmd.WorkspaceRoot, cleanDir))
+		fi, err := b.hashFS.OS.Lstat(ctx, fullpath)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("stat dir output %q: %w", dir, err)
+		}
+		if err := checkDirOutputMode(cleanDir, fi.Mode()); err != nil {
+			b.hashFS.Forget(ctx, step.cmd.WorkspaceRoot, []sisopath.Path{cleanDir})
+			b.targets.Store(string(cleanDir), targetState{
+				dirtyErr: err,
+			})
+			return err
 		}
 	}
 	return nil

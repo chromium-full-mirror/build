@@ -1708,6 +1708,79 @@ func TestRecordOutputsFromLocal_JailNestedDirOutput(t *testing.T) {
 	}
 }
 
+func TestRecordOutputsFromLocal_OutputDirWrongKindNormalized(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name      string
+		outputDir path.Path
+		symlink   bool
+		wantErr   string
+	}{
+		{
+			name:      "trailing_slash_file",
+			outputDir: "gen/",
+			wantErr:   "produced a non-directory",
+		},
+		{
+			name:      "uncleaned_file",
+			outputDir: "sub/../gen",
+			wantErr:   "produced a non-directory",
+		},
+		{
+			name:      "trailing_slash_symlink",
+			outputDir: "gen/",
+			symlink:   true,
+			wantErr:   "produced a symlink",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			root, err := filepath.EvalSymlinks(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(root, "sub"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(root, "gen")
+			if tc.symlink {
+				realDir := filepath.Join(root, "real")
+				if err := os.MkdirAll(realDir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(realDir, target); err != nil {
+					t.Skipf("symlink unsupported: %v", err)
+				}
+			} else {
+				if err := os.WriteFile(target, []byte("not a dir"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hashFS, err := hashfs.New(ctx, hashfs.Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hashFS.Close(ctx)
+			if err := hashFS.WaitReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+			c := &Cmd{
+				WorkspaceRoot: root,
+				OutputDirs:    []path.Path{tc.outputDir},
+				HashFS:        hashFS,
+			}
+			c.InitOutputs()
+			err = c.RecordOutputsFromLocal(ctx, time.Now())
+			if err == nil {
+				t.Fatalf("RecordOutputsFromLocal() = nil; want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("RecordOutputsFromLocal() err = %v; want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestNormalizeEnvVars(t *testing.T) {
 	for _, tc := range []struct {
 		name          string

@@ -1711,6 +1711,23 @@ func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
 	}
 	entries = c.computeOutputEntries(entries, now, c.CmdHash)
 	entries = append(entries, additionalEntries...)
+	if len(c.OutputDirs) > 0 {
+		dirSet := make(map[path.Path]bool, len(c.OutputDirs))
+		for _, dir := range c.OutputDirs {
+			dirSet[path.New(strings.TrimRight(string(dir), "/"))] = true
+		}
+		for _, ent := range entries {
+			if !dirSet[path.New(strings.TrimRight(string(ent.Name), "/"))] {
+				continue
+			}
+			if ent.Mode&fs.ModeSymlink != 0 {
+				return fmt.Errorf("output %q is declared as a directory but the command produced a symlink; a directory output must be a real directory", ent.Name)
+			}
+			if !ent.Mode.IsDir() {
+				return fmt.Errorf("output %q is declared as a directory but the command produced a non-directory", ent.Name)
+			}
+		}
+	}
 	err := c.HashFS.Update(ctx, c.WorkspaceRoot, entries)
 	if err != nil {
 		return fmt.Errorf("failed to update hashfs from local: %w", err)
