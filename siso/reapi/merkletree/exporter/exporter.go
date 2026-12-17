@@ -103,6 +103,9 @@ func (e *Exporter) exportDir(ctx context.Context, dir string, d digest.Digest, w
 	if err != nil {
 		return fmt.Errorf("failed to unmarshal dir for %s from %s: %w", dir, d, err)
 	}
+	if err := merkletree.ValidateDirectoryEntries(curdir); err != nil {
+		return err
+	}
 	for _, f := range curdir.Files {
 		e.eg.Go(func() error {
 			return e.sema.Do(ctx, func(ctx context.Context) error {
@@ -169,7 +172,10 @@ func (e *Exporter) ExportTree(ctx context.Context, dir string, d digest.Digest, 
 	if err != nil {
 		return err
 	}
-	files, symlinks, dirs := merkletree.Traverse(ctx, e.client.DigestFunction(), dir, root, ds)
+	files, symlinks, dirs, err := merkletree.Traverse(ctx, e.client.DigestFunction(), dir, root, ds)
+	if err != nil {
+		return err
+	}
 	if w == nil {
 		for _, file := range files {
 			e.eg.Go(func() error {

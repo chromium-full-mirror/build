@@ -18,6 +18,7 @@ import (
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi/merkletree"
 )
 
 func TestRecordOutputs_DirOutputWrongKind(t *testing.T) {
@@ -263,6 +264,108 @@ func TestRecordOutputs_DirOutputWrongKind(t *testing.T) {
 			}
 			if _, statErr := hfs.Stat(ctx, root, outputDirs[0]); !errors.Is(statErr, fs.ErrNotExist) {
 				t.Errorf("hfs.Stat(%s) = %v; want %v", outputDirs[0], statErr, fs.ErrNotExist)
+			}
+		})
+	}
+}
+
+func TestRecordOutputs_DirOutputInvalidTreeEntryName(t *testing.T) {
+	ctx := t.Context()
+	fileDigest := digest.SHA256.FromBytes([]byte("x")).Proto()
+	emptyDirData, err := blob.FromProtoMessage(digest.SHA256, &rpb.Directory{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		tree *rpb.Tree
+	}{
+		{
+			name: "escaping_symlink_name",
+			tree: &rpb.Tree{
+				Root: &rpb.Directory{
+					Symlinks: []*rpb.SymlinkNode{{
+						Name:   "../../../srcdir",
+						Target: "/outside",
+					}},
+				},
+			},
+		},
+		{
+			name: "escaping_file_name",
+			tree: &rpb.Tree{
+				Root: &rpb.Directory{
+					Files: []*rpb.FileNode{{
+						Name:   "../escape.txt",
+						Digest: fileDigest,
+					}},
+				},
+			},
+		},
+		{
+			name: "dotdot_directory_name",
+			tree: &rpb.Tree{
+				Root: &rpb.Directory{
+					Directories: []*rpb.DirectoryNode{{
+						Name:   "..",
+						Digest: emptyDirData.Digest().Proto(),
+					}},
+				},
+				Children: []*rpb.Directory{{}},
+			},
+		},
+		{
+			name: "abs_file_name",
+			tree: &rpb.Tree{
+				Root: &rpb.Directory{
+					Files: []*rpb.FileNode{{
+						Name:   "/etc/passwd",
+						Digest: fileDigest,
+					}},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			hfs, err := hashfs.New(ctx, hashfs.Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+					t.Errorf("hfs.Close: %v", err)
+				}
+			}()
+			treeData, err := blob.FromProtoMessage(digest.SHA256, tc.tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ds := blob.NewStore()
+			ds.Set(treeData)
+
+			c := &Cmd{
+				WorkspaceRoot: root,
+				WorkDir:       "out/Default",
+				OutputDirs:    []path.Path{"out/Default/gendir"},
+				HashFS:        hfs,
+				CmdHash:       []byte("cmd"),
+			}
+			c.InitOutputs()
+			c.SetActionResult(&rpb.ActionResult{
+				OutputDirectories: []*rpb.OutputDirectory{{
+					Path:       "gendir",
+					TreeDigest: treeData.Digest().Proto(),
+				}},
+			}, false)
+
+			err = c.RecordOutputs(ctx, storeDataSource{s: ds}, time.Now())
+			if !errors.Is(err, merkletree.ErrBadPath) {
+				t.Fatalf("RecordOutputs() = %v; want %v", err, merkletree.ErrBadPath)
+			}
+			if _, statErr := hfs.Stat(ctx, root, "out/Default/gendir"); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("hfs.Stat(out/Default/gendir) = %v; want %v", statErr, fs.ErrNotExist)
 			}
 		})
 	}

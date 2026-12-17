@@ -1313,7 +1313,10 @@ func (c *Cmd) expandDirOutputs(ctx context.Context, ds hashfs.DataSource) error 
 		if err != nil {
 			return fmt.Errorf("parse tree for dir output %s %s: %w", d.GetPath(), treeDigest, err)
 		}
-		dfiles, dsymlinks, ddirs := merkletree.Traverse(ctx, c.HashFS.DigestFunction(), d.GetPath(), root, store)
+		dfiles, dsymlinks, ddirs, err := merkletree.Traverse(ctx, c.HashFS.DigestFunction(), d.GetPath(), root, store)
+		if err != nil {
+			return fmt.Errorf("traverse tree for dir output %s %s: %w", d.GetPath(), treeDigest, err)
+		}
 		// merkletree.Traverse joins with the OS separator; REAPI output paths
 		// (and the hashfs keys they feed) are always forward-slash, so
 		// normalize for Windows.

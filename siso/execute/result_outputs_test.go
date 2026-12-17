@@ -60,7 +60,10 @@ func traverseTree(t *testing.T, ds *blob.Store, td digest.Digest, base string) m
 	if err != nil {
 		t.Fatalf("ParseTree: %v", err)
 	}
-	gotFiles, _, _ := merkletree.Traverse(t.Context(), digest.SHA256, base, rootDir, parseStore)
+	gotFiles, _, _, err := merkletree.Traverse(t.Context(), digest.SHA256, base, rootDir, parseStore)
+	if err != nil {
+		t.Fatalf("Traverse: %v", err)
+	}
 	contents := make(map[string]string, len(gotFiles))
 	for _, f := range gotFiles {
 		path := filepath.ToSlash(f.GetPath())
@@ -133,7 +136,10 @@ func traverseTreeDirs(t *testing.T, ds *blob.Store, td digest.Digest, base strin
 	if err != nil {
 		t.Fatalf("ParseTree: %v", err)
 	}
-	_, _, gotDirs := merkletree.Traverse(t.Context(), digest.SHA256, base, rootDir, parseStore)
+	_, _, gotDirs, err := merkletree.Traverse(t.Context(), digest.SHA256, base, rootDir, parseStore)
+	if err != nil {
+		t.Fatalf("Traverse: %v", err)
+	}
 	var paths []string
 	for _, d := range gotDirs {
 		paths = append(paths, filepath.ToSlash(d.GetPath()))
@@ -458,7 +464,10 @@ func TestDirOutputTree_DanglingAndEscapingSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseTree: %v", err)
 	}
-	_, gotSymlinkNodes, gotDirNodes := merkletree.Traverse(ctx, digest.SHA256, "vendor", rootDir, parseStore)
+	_, gotSymlinkNodes, gotDirNodes, err := merkletree.Traverse(ctx, digest.SHA256, "vendor", rootDir, parseStore)
+	if err != nil {
+		t.Fatalf("Traverse: %v", err)
+	}
 	gotSymlinks := make(map[string]string, len(gotSymlinkNodes))
 	for _, s := range gotSymlinkNodes {
 		gotSymlinks[filepath.ToSlash(s.GetPath())] = s.GetTarget()
