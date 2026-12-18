@@ -192,6 +192,7 @@ type scanResult struct {
 
 	done     bool
 	includes []string
+	macros   []string // the includes that are macros
 	defines  []macroDef
 
 	// symlinkTargets are file paths used to access the file
@@ -234,15 +235,12 @@ func (s *scanner) pushInputsWithDir(ctx context.Context, dir sisopath.Path, ins 
 	s.pushInputs(ins...)
 }
 
-func (s *scanner) pushMacroInputs(ctx context.Context, dir sisopath.Path, ins ...string) {
+// pushMacroInputs pushes dir and the includes in macros, which are
+// macros. It doesn't push the other includes of the file again.
+func (s *scanner) pushMacroInputs(ctx context.Context, dir sisopath.Path, macros []string) {
 	s.pushDir(ctx, dir)
 	s.inputs = append(s.inputs, "") // pop dir
-	// only include macro again. i.e. no need to include non-macro path.
-	for _, in := range slices.Backward(ins) {
-		if isMacro(in) {
-			s.inputs = append(s.inputs, in)
-		}
-	}
+	s.pushInputs(macros...)
 }
 
 func (s *scanner) hasInputs() bool {
@@ -442,7 +440,7 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 		}
 		for _, d := range ns.macroDirs {
 			if incpath, sr, ok := s.findIn(ctx, ns, d, name); ok {
-				s.pushMacroInputs(ctx, incpath.Dir(), sr.includes...)
+				s.pushMacroInputs(ctx, incpath.Dir(), sr.macros)
 				return incpath, nil
 			}
 		}
@@ -556,7 +554,7 @@ func (s *scanner) findIn(ctx context.Context, ns *nameState, d dirRef, fname str
 	if err != nil {
 		return "", nil, false
 	}
-	s.macroCheck(ctx, ns, d, incpath, sr.includes)
+	s.macroCheck(ctx, ns, d, incpath, sr.macros)
 	if log.V(1) {
 		clog.Infof(ctx, "find %s -> includes:%q defines:%q", incpath, sr.includes, sr.defines)
 	}
@@ -572,9 +570,12 @@ func dirPaths(dirs []dirRef) []sisopath.Path {
 	return paths
 }
 
-func (s *scanner) macroCheck(ctx context.Context, ns *nameState, d dirRef, incpath sisopath.Path, incnames []string) {
-	for _, iname := range incnames {
-		if isMacro(iname) && !s.macroAllUsed(ctx, iname) {
+// macroCheck makes the scan look for the name of ns in d again, if a macro
+// in macros, the macro includes of incpath, has values that the scan
+// hasn't included yet.
+func (s *scanner) macroCheck(ctx context.Context, ns *nameState, d dirRef, incpath sisopath.Path, macros []string) {
+	for _, iname := range macros {
+		if !s.macroAllUsed(ctx, iname) {
 			// incname uses macro.
 			// need to try include again
 			// because macro value may have been changed.

@@ -465,7 +465,11 @@ func (fv *fsview) scanFile(ctx context.Context, fname path.Path) (*scanResult, e
 	sr.err = err
 	sr.includes = make([]string, 0, len(includes))
 	for _, incname := range includes {
-		sr.includes = append(sr.includes, fv.fs.intern(incname))
+		inc := fv.fs.intern(incname)
+		sr.includes = append(sr.includes, inc)
+		if isMacro(inc) {
+			sr.macros = append(sr.macros, inc)
+		}
 	}
 	sr.defines = make([]macroDef, 0, len(defines))
 	for k, v := range defines {
