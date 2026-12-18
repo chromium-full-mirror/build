@@ -65,7 +65,7 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 		if err == nil {
 			return nil
 		}
-		clog.Infof(ctx, "racing: cache miss: %v", err)
+		logCacheCheckError(ctx, err)
 	}
 	if ctx.Err() != nil {
 		// The step can't run, and execRemoteCache leaves the inputs

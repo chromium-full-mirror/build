@@ -227,7 +227,7 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 					return b.fallbackLocal(ctx, step, err)
 				}
 				needCheckCache = false
-				clog.Infof(ctx, "cmd cache miss: %v", err)
+				logCacheCheckError(ctx, err)
 			}
 		}
 		if ctx.Err() != nil {
@@ -291,7 +291,7 @@ func (b *Builder) runRemoteStep(ctx context.Context, step *Step, cacheCheck bool
 		if b.cacheLookupFailed(err) {
 			return err
 		}
-		clog.Infof(ctx, "cmd cache miss: %v", err)
+		logCacheCheckError(ctx, err)
 	}
 	if ctx.Err() != nil {
 		return context.Cause(ctx)

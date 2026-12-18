@@ -201,6 +201,22 @@ func (b *Builder) execRemote(ctx context.Context, step *Step) error {
 	return b.outputs(ctx, step)
 }
 
+// isCacheMiss reports whether err from execRemoteCache means that the
+// cache has no result for the step. Other errors (such as timeouts) don't
+// indicate a cache miss.
+func isCacheMiss(err error) bool {
+	return status.Code(err) == codes.NotFound
+}
+
+// logCacheCheckError logs why execRemoteCache did not return a cached result.
+func logCacheCheckError(ctx context.Context, err error) {
+	if isCacheMiss(err) {
+		clog.Infof(ctx, "cmd cache miss: %v", err)
+		return
+	}
+	clog.Warningf(ctx, "cmd cache check failed: %v", err)
+}
+
 func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error) {
 	ctx, span := trace.NewSpan(ctx, spanExecRemoteCache)
 	defer span.Close(nil)
