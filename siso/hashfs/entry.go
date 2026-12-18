@@ -32,6 +32,10 @@ import (
 	"go.chromium.org/build/siso/reapi/retry"
 )
 
+// tmpFileSuffix is appended to temporary files created during flush so
+// updateDir skips them when scanning a directory.
+const tmpFileSuffix = ".siso_tmp"
+
 // entry represents a file, directory, or symlink in hashfs.
 //
 // The type of entry is determined by the following invariants:
@@ -478,7 +482,7 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 			// don't scan temporary file by readdir.
 			// it may cause race on windows.
 			// b/294318963 b/381947692
-			if strings.HasSuffix(name, ".tmp") || strings.HasPrefix(name, ".tempfile.") || strings.HasSuffix(name, ".siso_tmp") {
+			if strings.HasSuffix(name, ".tmp") || strings.HasPrefix(name, ".tempfile.") || strings.HasSuffix(name, tmpFileSuffix) {
 				continue
 			}
 			if hfs.opt.Ignore(ctx, filepath.Join(dname, name)) {
@@ -498,7 +502,7 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 			// don't scan temporary file by readdir.
 			// it may cause race on windows.
 			// b/294318963 b/381947692
-			if strings.HasSuffix(name, ".tmp") || strings.HasPrefix(name, ".tempfile.") || strings.HasSuffix(name, ".siso_tmp") {
+			if strings.HasSuffix(name, ".tmp") || strings.HasPrefix(name, ".tempfile.") || strings.HasSuffix(name, tmpFileSuffix) {
 				continue
 			}
 			if hfs.opt.Ignore(ctx, filepath.Join(dname, name)) {
@@ -621,7 +625,7 @@ func (e *entry) isSymlink() bool {
 	return e.target != ""
 }
 
-func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, timeout time.Duration, onFlushed func()) (retErr error) {
+func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, tmpSuffix string, timeout time.Duration, onFlushed func()) (retErr error) {
 	defer func() {
 		if retErr != nil {
 			// flush failed, so may need to flush again.
@@ -648,7 +652,7 @@ func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, timeou
 	case e.isSymlink():
 		return e.flushSymlink(ctx, fname, osfs)
 	default:
-		return e.flushRegularFile(ctx, fname, osfs, timeout)
+		return e.flushRegularFile(ctx, fname, osfs, tmpSuffix, timeout)
 	}
 }
 
@@ -827,7 +831,7 @@ func (e *entry) flushSymlink(ctx context.Context, fname string, osfs *osfs.OSFS)
 
 // flushRegularFile writes a regular file to disk from its data source,
 // handling hardlinks, clonefile optimization, and mtime updates.
-func (e *entry) flushRegularFile(ctx context.Context, fname string, osfs *osfs.OSFS, timeout time.Duration) error {
+func (e *entry) flushRegularFile(ctx context.Context, fname string, osfs *osfs.OSFS, tmpSuffix string, timeout time.Duration) error {
 	started := time.Now()
 	mtime := e.getMtime()
 
@@ -882,7 +886,7 @@ func (e *entry) flushRegularFile(ctx context.Context, fname string, osfs *osfs.O
 		clog.Infof(ctx, "flush %s: empty file", fname)
 		err = osfs.WriteFile(ctx, fname, nil, 0644)
 	case len(e.buf) > 0:
-		err = e.flushBuf(ctx, fname, osfs, removeReason)
+		err = e.flushBuf(ctx, fname, osfs, tmpSuffix, removeReason)
 	case d.IsZero():
 		return fmt.Errorf("no data: retrieve %s: ", fname)
 	case removeReason == "" && e.isSourceFile(osfs, fname):
@@ -890,7 +894,7 @@ func (e *entry) flushRegularFile(ctx context.Context, fname string, osfs *osfs.O
 		// link), so just fix permissions.
 		err = osfs.Chmod(ctx, fname, e.mode)
 	default:
-		err = e.flushWrite(ctx, fname, osfs, started, timeout, removeReason)
+		err = e.flushWrite(ctx, fname, osfs, tmpSuffix, started, timeout, removeReason)
 	}
 	if err != nil {
 		return err
@@ -964,7 +968,7 @@ func (e *entry) isSourceFile(osfs *osfs.OSFS, fname string) bool {
 // flushBuf writes e.buf to fname. For an inPlace entry, it creates fname
 // directly if it doesn't exist, which saves creating a temp file and
 // renaming it. Otherwise it writes fname atomically.
-func (e *entry) flushBuf(ctx context.Context, fname string, osfs *osfs.OSFS, removeReason string) error {
+func (e *entry) flushBuf(ctx context.Context, fname string, osfs *osfs.OSFS, tmpSuffix, removeReason string) error {
 	if e.inPlace {
 		err := osfs.CreateFile(ctx, fname, e.buf, e.mode)
 		if !errors.Is(err, fs.ErrExist) {
@@ -973,7 +977,17 @@ func (e *entry) flushBuf(ctx context.Context, fname string, osfs *osfs.OSFS, rem
 		}
 	}
 	clog.Infof(ctx, "flush %s from embedded buf", fname)
-	return writeFileAtomic(ctx, fname, osfs, e.buf, e.mode, removeReason)
+	return writeFileAtomic(ctx, fname, osfs, tmpSuffix, e.buf, e.mode, removeReason)
+}
+
+func renameTemp(ctx context.Context, osfs *osfs.OSFS, tmpname, fname string) error {
+	err := osfs.Rename(ctx, tmpname, fname)
+	if err != nil {
+		if rerr := osfs.Remove(ctx, tmpname); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			clog.Warningf(ctx, "flush %s: remove tmp %s: %v", fname, tmpname, rerr)
+		}
+	}
+	return err
 }
 
 // writeFileAtomic writes data to fname via a temp file and rename, so a
@@ -981,9 +995,9 @@ func (e *entry) flushBuf(ctx context.Context, fname string, osfs *osfs.OSFS, rem
 // partially-written file. rename atomically replaces an existing regular file
 // (including a hardlink). A non-regular dst (removeReason != "") is removed
 // first, mirroring flushWrite, since rename can't replace a directory.
-func writeFileAtomic(ctx context.Context, fname string, osfs *osfs.OSFS, data []byte, perm fs.FileMode, removeReason string) error {
-	tmpname := filepath.Join(filepath.Dir(fname), "."+filepath.Base(fname)+".siso_tmp")
-	if err := osfs.WriteFile(ctx, tmpname, data, perm); err != nil {
+func writeFileAtomic(ctx context.Context, fname string, osfs *osfs.OSFS, tmpSuffix string, data []byte, perm fs.FileMode, removeReason string) error {
+	tmpname, err := osfs.WriteTempFile(ctx, filepath.Dir(fname), tmpSuffix, data, perm)
+	if err != nil {
 		return err
 	}
 	if removeReason != "" {
@@ -993,12 +1007,12 @@ func writeFileAtomic(ctx context.Context, fname string, osfs *osfs.OSFS, data []
 			clog.Infof(ctx, "flush %s: remove %s", fname, removeReason)
 		}
 	}
-	return osfs.Rename(ctx, tmpname, fname)
+	return renameTemp(ctx, osfs, tmpname, fname)
 }
 
 // flushWrite writes file data to fname, trying clone first if supported,
 // falling back to tmp+rename.
-func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, started time.Time, timeout time.Duration, removeReason string) error {
+func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, tmpSuffix string, started time.Time, timeout time.Duration, removeReason string) error {
 	d := e.digest()
 	lsrc, ok := osfs.AsFileSource(e.src)
 
@@ -1031,7 +1045,8 @@ func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, s
 	if ok {
 		srcname = lsrc.Fname
 	}
-	tmpname := filepath.Join(filepath.Dir(fname), "."+filepath.Base(fname)+".siso_tmp")
+	dir := filepath.Dir(fname)
+	var tmpname string
 	ctx, cancel := fetch.ContextWithTimeout(ctx, d)
 	defer cancel()
 	// Skip the first-byte watchdog for local FileSource: no gRPC
@@ -1052,7 +1067,8 @@ func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, s
 		}
 		attempt++
 		start := time.Now()
-		werr := osfs.WriteDigestData(callCtx, tmpname, e.src, e.mode, timeout)
+		var werr error
+		tmpname, werr = osfs.WriteDigestDataTemp(callCtx, dir, tmpSuffix, e.src, e.mode, timeout)
 		if retryAfterWatchdog {
 			monitoring.RecordRetryDuration(ctx, "bytestream-read", time.Since(start), werr)
 		}
@@ -1060,7 +1076,7 @@ func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, s
 		return werr
 	})
 	if err != nil {
-		return fmt.Errorf("flush tmp %s size=%d %s: %w", tmpname, d.SizeBytes, time.Since(started), err)
+		return fmt.Errorf("flush tmp %s size=%d %s: %w", fname, d.SizeBytes, time.Since(started), err)
 	}
 	if removeReason != "" {
 		if err := osfs.Remove(ctx, fname); err != nil {
@@ -1070,5 +1086,5 @@ func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, s
 		}
 	}
 	clog.Infof(ctx, "flush %s %s from source %s", fname, d, srcname)
-	return osfs.Rename(ctx, tmpname, fname)
+	return renameTemp(ctx, osfs, tmpname, fname)
 }

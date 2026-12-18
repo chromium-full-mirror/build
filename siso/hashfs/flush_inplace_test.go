@@ -18,10 +18,8 @@ import (
 	"go.chromium.org/build/siso/path"
 )
 
-// TestFlush_WriteFileInPlace checks how a file written by
-// WriteFileInPlace or WriteFile is flushed. To see which path the flush
-// takes, a directory blocks the temp file name, so a flush via temp file
-// and rename fails.
+// TestFlush_WriteFileInPlace checks content, mode, mtime, and stale-file
+// replacement when flushing files written by WriteFileInPlace or WriteFile.
 func TestFlush_WriteFileInPlace(t *testing.T) {
 	const name = "gen/out.rsp"
 	const content = "new content"
@@ -46,95 +44,156 @@ func TestFlush_WriteFileInPlace(t *testing.T) {
 		onDisk string
 		// hardlink makes the existing file a hardlink.
 		hardlink bool
-		// wantAtomic is whether the flush goes via a temp file.
-		wantAtomic bool
+		// wantWErrs is the expected write-error count (CreateFile ErrExist fallback).
+		wantWErrs int64
 	}{
 		{name: "in_place_absent", inPlace: true},
-		{name: "in_place_stale_file", inPlace: true, onDisk: "stale", wantAtomic: true},
-		{name: "in_place_stale_hardlink", inPlace: true, onDisk: "stale", hardlink: true, wantAtomic: true},
-		{name: "atomic_absent", wantAtomic: true},
-		{name: "atomic_stale_file", onDisk: "stale", wantAtomic: true},
+		{name: "in_place_stale_file", inPlace: true, onDisk: "stale", wantWErrs: 1},
+		{name: "in_place_stale_hardlink", inPlace: true, onDisk: "stale", hardlink: true, wantWErrs: 1},
+		{name: "atomic_absent"},
+		{name: "atomic_stale_file", onDisk: "stale"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.hardlink && runtime.GOOS == "windows" {
 				t.Skip("no hardlink test on windows")
 			}
-			for _, blockTmp := range []bool{true, false} {
-				ctx := t.Context()
-				root, err := filepath.EvalSymlinks(t.TempDir())
-				if err != nil {
+			ctx := t.Context()
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			fname := filepath.Join(root, name)
+			if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
+				t.Fatal(err)
+			}
+			other := filepath.Join(root, "other")
+			var oldFI os.FileInfo
+			if tc.onDisk != "" {
+				if err := os.WriteFile(fname, []byte(tc.onDisk), 0644); err != nil {
 					t.Fatal(err)
 				}
-				fname := filepath.Join(root, name)
-				if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
-					t.Fatal(err)
-				}
-				other := filepath.Join(root, "other")
-				if tc.onDisk != "" {
-					if err := os.WriteFile(fname, []byte(tc.onDisk), 0644); err != nil {
-						t.Fatal(err)
-					}
-					if tc.hardlink {
-						if err := os.Link(fname, other); err != nil {
-							t.Fatal(err)
-						}
-					}
-				}
-				tmpname := filepath.Join(filepath.Dir(fname), "."+filepath.Base(fname)+".siso_tmp")
-				if blockTmp {
-					if err := os.MkdirAll(filepath.Join(tmpname, "blocker"), 0755); err != nil {
-						t.Fatal(err)
-					}
-				}
-				hfs, err := New(ctx, Option{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				write := hfs.WriteFile
-				if tc.inPlace {
-					write = hfs.WriteFileInPlace
-				}
-				if err := write(ctx, root, path.Path(name), []byte(content), false, mtime, nil, nil); err != nil {
-					t.Fatal(err)
-				}
-				err = hfs.Flush(ctx, root, []path.Path{path.Path(name)})
-				if cerr := hfs.Close(context.WithoutCancel(ctx)); cerr != nil {
-					t.Errorf("Close=%v", cerr)
-				}
-				if blockTmp {
-					if gotAtomic := err != nil; gotAtomic != tc.wantAtomic {
-						t.Fatalf("blocked tmp: Flush=%v; atomic=%t, want %t", err, gotAtomic, tc.wantAtomic)
-					}
-					continue
-				}
-				if err != nil {
-					t.Fatalf("Flush=%v", err)
-				}
-				buf, err := os.ReadFile(fname)
-				if err != nil || string(buf) != content {
-					t.Errorf("content=%q, %v; want %q", buf, err, content)
-				}
-				fi, err := os.Lstat(fname)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !fi.ModTime().Equal(mtime) {
-					t.Errorf("mtime=%v; want %v", fi.ModTime(), mtime)
-				}
-				if fi.Mode().Perm() != wantMode {
-					t.Errorf("mode=%v; want %v", fi.Mode().Perm(), wantMode)
-				}
-				if _, err := os.Lstat(tmpname); !errors.Is(err, fs.ErrNotExist) {
-					t.Errorf("tmp file left: %v", err)
-				}
+				oldFI = statFile(t, fname)
 				if tc.hardlink {
-					buf, err := os.ReadFile(other)
-					if err != nil || string(buf) != tc.onDisk {
-						t.Errorf("other link content=%q, %v; want %q unchanged", buf, err, tc.onDisk)
+					if err := os.Link(fname, other); err != nil {
+						t.Fatal(err)
 					}
 				}
 			}
+			hfs, err := New(ctx, Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			write := hfs.WriteFile
+			if tc.inPlace {
+				write = hfs.WriteFileInPlace
+			}
+			if err := write(ctx, root, path.Path(name), []byte(content), false, mtime, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			before := hfs.OS.Stats()
+			err = hfs.Flush(ctx, root, []path.Path{path.Path(name)})
+			after := hfs.OS.Stats()
+			if cerr := hfs.Close(context.WithoutCancel(ctx)); cerr != nil {
+				t.Errorf("Close=%v", cerr)
+			}
+			if err != nil {
+				t.Fatalf("Flush=%v", err)
+			}
+			if gotWErrs := after.WErrs - before.WErrs; gotWErrs != tc.wantWErrs {
+				t.Errorf("WErrs=%d, want %d", gotWErrs, tc.wantWErrs)
+			}
+			buf, err := os.ReadFile(fname)
+			if err != nil || string(buf) != content {
+				t.Errorf("content=%q, %v; want %q", buf, err, content)
+			}
+			fi, err := os.Lstat(fname)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !fi.ModTime().Equal(mtime) {
+				t.Errorf("mtime=%v; want %v", fi.ModTime(), mtime)
+			}
+			if fi.Mode().Perm() != wantMode {
+				t.Errorf("mode=%v; want %v", fi.Mode().Perm(), wantMode)
+			}
+			if oldFI != nil && os.SameFile(oldFI, statFile(t, fname)) {
+				t.Errorf("expected stale file to be replaced atomically, got same file")
+			}
+			entries, err := os.ReadDir(filepath.Dir(fname))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != filepath.Base(name) {
+				t.Errorf("unexpected dir entries: %v", entries)
+			}
+			if tc.hardlink {
+				buf, err := os.ReadFile(other)
+				if err != nil || string(buf) != tc.onDisk {
+					t.Errorf("other link content=%q, %v; want %q unchanged", buf, err, tc.onDisk)
+				}
+			}
 		})
+	}
+}
+
+// statFile returns FileInfo via (*os.File).Stat rather than os.Lstat so that
+// on Windows the file ID is populated eagerly instead of lazily reopening the
+// path inside os.SameFile (which would read a replacement file after Flush).
+func statFile(t *testing.T, fname string) os.FileInfo {
+	t.Helper()
+	f, err := os.Open(fname)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := f.Stat()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi
+}
+
+func flushAbsentOps(t *testing.T, inPlace bool) int64 {
+	t.Helper()
+	const name = "gen/out.rsp"
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "gen"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := New(ctx, Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := hfs.Close(context.WithoutCancel(ctx)); cerr != nil {
+			t.Errorf("Close=%v", cerr)
+		}
+	}()
+	write := hfs.WriteFile
+	if inPlace {
+		write = hfs.WriteFileInPlace
+	}
+	if err := write(ctx, root, name, []byte("new content"), false, time.Unix(1000000000, 0), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	before := hfs.OS.Stats()
+	if err := hfs.Flush(ctx, root, []path.Path{name}); err != nil {
+		t.Fatalf("Flush=%v", err)
+	}
+	return hfs.OS.Stats().Ops - before.Ops
+}
+
+func TestFlush_WriteFileInPlace_SkipsRenameWhenAbsent(t *testing.T) {
+	inPlaceOps := flushAbsentOps(t, true)
+	atomicOps := flushAbsentOps(t, false)
+	if atomicOps != inPlaceOps+1 {
+		t.Errorf("atomic Ops=%d, in-place Ops=%d; want atomic = in-place + 1 (Rename)", atomicOps, inPlaceOps)
 	}
 }
 

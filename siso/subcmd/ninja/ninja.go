@@ -992,6 +992,9 @@ func (c *Command) setupHashFS(ctx context.Context, buildPath *build.Path, ds bui
 	defer trace.Begin(ctx, "setupHashFS").End()
 	c.fsopt.DataSource = ds
 	c.fsopt.OutputLocal = c.outputLocal
+	if !c.dryRun {
+		c.fsopt.TempDirsFile = filepath.Join(c.stateDir, ".siso_tmp_dirs")
+	}
 	if c.logDir == "." || c.logDir == buildPath.AbsBase() {
 		cwd := buildPath.AbsBase()
 		// ignore siso files not to be captured by ReadDir

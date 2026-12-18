@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -80,13 +81,13 @@ func (r *promptReader) Close() error { return nil }
 func TestWriteDigestData_FirstByteTimeout_Fires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		ctx := ofs.WithFirstByteTimeout(t.Context(), 100*time.Millisecond)
 
 		// timeout=10s so the no-ops watchdog can't be the one to fire.
-		err := ofs.WriteDigestData(ctx, target, stallingSource{}, 0o600, 10*time.Second)
+		_, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", stallingSource{}, 0o600, 10*time.Second)
 		if err == nil {
-			t.Fatalf("WriteDigestData: nil err on stalled source")
+			t.Fatalf("WriteDigestDataTemp: nil err on stalled source")
 		}
 		if !strings.Contains(err.Error(), "no first byte in 100ms") {
 			t.Errorf("err did not name the pre-first-byte watchdog: %v", err)
@@ -104,12 +105,12 @@ func TestWriteDigestData_FirstByteTimeout_Fires(t *testing.T) {
 func TestWriteDigestData_FirstByteTimeout_DoesNotFireWhenDataFlows(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		ctx := ofs.WithFirstByteTimeout(t.Context(), 50*time.Millisecond)
 		body := []byte("hello world")
-		err := ofs.WriteDigestData(ctx, target, promptSource{body: body}, 0o600, 10*time.Second)
+		_, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", promptSource{body: body}, 0o600, 10*time.Second)
 		if err != nil {
-			t.Fatalf("WriteDigestData: %v", err)
+			t.Fatalf("WriteDigestDataTemp: %v", err)
 		}
 	})
 }
@@ -133,13 +134,13 @@ func (signalingSource) String() string { return "signaling-source" }
 func TestWriteDigestData_FirstByteSignal_StandsDownWatchdog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		// 25ms watchdog; signal fires inside Open, so watchdog must not fire.
 		ctx := ofs.WithFirstByteTimeout(t.Context(), 25*time.Millisecond)
 		body := []byte("hello world")
-		err := ofs.WriteDigestData(ctx, target, signalingSource{body: body}, 0o600, 10*time.Second)
+		_, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", signalingSource{body: body}, 0o600, 10*time.Second)
 		if err != nil {
-			t.Fatalf("WriteDigestData: %v", err)
+			t.Fatalf("WriteDigestDataTemp: %v", err)
 		}
 	})
 }
@@ -149,10 +150,10 @@ func TestWriteDigestData_FirstByteSignal_StandsDownWatchdog(t *testing.T) {
 func TestWriteDigestData_FirstByteTimeout_Disabled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
-		err := ofs.WriteDigestData(t.Context(), target, stallingSource{}, 0o600, 100*time.Millisecond)
+		dir := t.TempDir()
+		_, err := ofs.WriteDigestDataTemp(t.Context(), dir, ".siso_tmp", stallingSource{}, 0o600, 100*time.Millisecond)
 		if err == nil {
-			t.Fatalf("WriteDigestData: nil err with both watchdogs nominally active")
+			t.Fatalf("WriteDigestDataTemp: nil err with both watchdogs nominally active")
 		}
 		if strings.Contains(err.Error(), "no first byte") {
 			t.Errorf("watchdog not opted in but pre-first-byte fired: %v", err)
@@ -197,17 +198,17 @@ func (r *slowReader) Close() error { return nil }
 
 // 30ms watchdog, 50ms-per-read source -> watchdog fires before the
 // first Read returns. Reader ignores ctx; io.Copy completes normally.
-// WriteDigestData must report success.
+// WriteDigestDataTemp must report success.
 func TestWriteDigestData_FalseAbort_LocalSourceCompletesAfterWatchdog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		ctx := ofs.WithFirstByteTimeout(t.Context(), 30*time.Millisecond)
 		body := []byte("hello world")
 		src := slowCtxIgnoringSource{body: body, delay: 50 * time.Millisecond}
-		err := ofs.WriteDigestData(ctx, target, src, 0o600, 10*time.Second)
+		_, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", src, 0o600, 10*time.Second)
 		if err != nil {
-			t.Fatalf("WriteDigestData: %v (watchdog cancel must not override successful copy)", err)
+			t.Fatalf("WriteDigestDataTemp: %v (watchdog cancel must not override successful copy)", err)
 		}
 	})
 }
@@ -253,7 +254,7 @@ func (r *cancelOnReadReader) Close() error { return nil }
 // renames/Chtimes after the caller gave up). No watchdog is armed here.
 func TestWriteDigestData_CallerCancel_SurfacesAfterSuccessfulCopy(t *testing.T) {
 	ofs := New(t.Context(), "test", Option{})
-	target := filepath.Join(t.TempDir(), "out.bin")
+	dir := t.TempDir()
 
 	wantErr := errors.New("flush canceled by caller")
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -261,9 +262,9 @@ func TestWriteDigestData_CallerCancel_SurfacesAfterSuccessfulCopy(t *testing.T) 
 	src := cancelOnReadSource{body: []byte("hello world"), cancel: cancel, cause: wantErr}
 
 	// timeout=10s so the no-ops watchdog can't fire first.
-	err := ofs.WriteDigestData(ctx, target, src, 0o600, 10*time.Second)
+	_, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", src, 0o600, 10*time.Second)
 	if err == nil {
-		t.Fatalf("WriteDigestData: nil err; caller cancellation dropped after a successful copy")
+		t.Fatalf("WriteDigestDataTemp: nil err; caller cancellation dropped after a successful copy")
 	}
 	if !errors.Is(err, wantErr) {
 		t.Errorf("err = %v, want caller cause %v", err, wantErr)
@@ -303,7 +304,7 @@ func (pausingSource) String() string { return "pausing-source" }
 func TestWriteDigestData_NoOpsPausedDuringLocalWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		body := []byte("decoded after long decoder wait")
 		src := pausingSource{
 			pauseDur: 5 * 30 * time.Second,
@@ -312,8 +313,9 @@ func TestWriteDigestData_NoOpsPausedDuringLocalWait(t *testing.T) {
 			},
 		}
 		ctx := ofs.WithFirstByteTimeout(t.Context(), 5*time.Second)
-		if err := ofs.WriteDigestData(ctx, target, src, 0o600, 30*time.Second); err != nil {
-			t.Fatalf("WriteDigestData: %v; want nil when paused during local wait", err)
+		target, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", src, 0o600, 30*time.Second)
+		if err != nil {
+			t.Fatalf("WriteDigestDataTemp: %v; want nil when paused during local wait", err)
 		}
 		got, err := os.ReadFile(target)
 		if err != nil || !bytes.Equal(got, body) {
@@ -327,7 +329,7 @@ func TestWriteDigestData_NoOpsPausedDuringLocalWait(t *testing.T) {
 func TestWriteDigestData_NoOpsFiresAfterResume(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		src := pausingSource{
 			pauseDur: 2 * 30 * time.Second,
 			afterOpen: func(ctx context.Context) (io.ReadCloser, error) {
@@ -335,10 +337,10 @@ func TestWriteDigestData_NoOpsFiresAfterResume(t *testing.T) {
 			},
 		}
 		start := time.Now()
-		err := ofs.WriteDigestData(t.Context(), target, src, 0o600, 30*time.Second)
+		_, err := ofs.WriteDigestDataTemp(t.Context(), dir, ".siso_tmp", src, 0o600, 30*time.Second)
 		elapsed := time.Since(start)
 		if err == nil || !strings.Contains(err.Error(), "no ops in 30s") {
-			t.Fatalf("WriteDigestData err = %v; want no ops in 30s", err)
+			t.Fatalf("WriteDigestDataTemp err = %v; want no ops in 30s", err)
 		}
 		if st, ok := status.FromError(unwrap(err)); !ok || st.Code() != codes.Aborted {
 			t.Errorf("status = %v; want Aborted", st)
@@ -354,7 +356,7 @@ func TestWriteDigestData_NoOpsFiresAfterResume(t *testing.T) {
 func TestWriteDigestData_NoOpsFreshTimeoutAfterShortPause(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		body := []byte("arrived 10s after resume")
 		src := pausingSource{
 			pauseDur: 25 * time.Second,
@@ -370,8 +372,8 @@ func TestWriteDigestData_NoOpsFreshTimeoutAfterShortPause(t *testing.T) {
 				}
 			},
 		}
-		if err := ofs.WriteDigestData(t.Context(), target, src, 0o600, 30*time.Second); err != nil {
-			t.Fatalf("WriteDigestData: %v; want nil when post-resume wait is within timeout", err)
+		if _, err := ofs.WriteDigestDataTemp(t.Context(), dir, ".siso_tmp", src, 0o600, 30*time.Second); err != nil {
+			t.Fatalf("WriteDigestDataTemp: %v; want nil when post-resume wait is within timeout", err)
 		}
 	})
 }
@@ -381,7 +383,7 @@ func TestWriteDigestData_NoOpsFreshTimeoutAfterShortPause(t *testing.T) {
 func TestWriteDigestData_NoOpsStallAfterShortPause(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		src := pausingSource{
 			pauseDur: 2 * time.Second,
 			afterOpen: func(ctx context.Context) (io.ReadCloser, error) {
@@ -389,10 +391,10 @@ func TestWriteDigestData_NoOpsStallAfterShortPause(t *testing.T) {
 			},
 		}
 		start := time.Now()
-		err := ofs.WriteDigestData(t.Context(), target, src, 0o600, 30*time.Second)
+		_, err := ofs.WriteDigestDataTemp(t.Context(), dir, ".siso_tmp", src, 0o600, 30*time.Second)
 		elapsed := time.Since(start)
 		if err == nil || !strings.Contains(err.Error(), "no ops in 30s") {
-			t.Fatalf("WriteDigestData err = %v; want no ops in 30s", err)
+			t.Fatalf("WriteDigestDataTemp err = %v; want no ops in 30s", err)
 		}
 		if elapsed < 32*time.Second || elapsed > 33*time.Second {
 			t.Errorf("aborted after %s; want ~32s (2s pause + 30s timeout)", elapsed)
@@ -405,7 +407,7 @@ func TestWriteDigestData_NoOpsStallAfterShortPause(t *testing.T) {
 func TestWriteDigestData_CallerCancelWhilePaused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		wantErr := errors.New("build canceled")
 		ctx, cancel := context.WithCancelCause(t.Context())
 		src := pausingSource{
@@ -416,12 +418,13 @@ func TestWriteDigestData_CallerCancelWhilePaused(t *testing.T) {
 		}
 		errc := make(chan error, 1)
 		go func() {
-			errc <- ofs.WriteDigestData(ctx, target, src, 0o600, 30*time.Second)
+			_, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", src, 0o600, 30*time.Second)
+			errc <- err
 		}()
 		time.Sleep(45 * time.Second)
 		cancel(wantErr)
 		if err := <-errc; !errors.Is(err, wantErr) {
-			t.Errorf("WriteDigestData err = %v; want %v", err, wantErr)
+			t.Errorf("WriteDigestDataTemp err = %v; want %v", err, wantErr)
 		}
 	})
 }
@@ -478,6 +481,272 @@ func TestFileSourceGitSHA1OverSymlink(t *testing.T) {
 	}
 	if got, want := data.Digest().SizeBytes, int64(len(content)); got != want {
 		t.Errorf("digest size = %d, want %d", got, want)
+	}
+}
+
+func expectedMode(t *testing.T, perm fs.FileMode) fs.FileMode {
+	t.Helper()
+	ref := filepath.Join(t.TempDir(), "ref")
+	if err := os.WriteFile(ref, nil, perm); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode().Perm()
+}
+
+func TestWriteTempFile(t *testing.T) {
+	ctx := t.Context()
+	ofs := New(ctx, "test", Option{})
+	for _, perm := range []fs.FileMode{0o644, 0o755} {
+		dir := t.TempDir()
+		wantMode := expectedMode(t, perm)
+		gotPath, err := ofs.WriteTempFile(ctx, dir, ".siso_tmp", []byte("hello"), perm)
+		if err != nil {
+			t.Fatalf("WriteTempFile(perm=%#o) = %v", perm, err)
+		}
+		if filepath.Dir(gotPath) != dir {
+			t.Errorf("dir = %q, want %q", filepath.Dir(gotPath), dir)
+		}
+		gotBase := filepath.Base(gotPath)
+		if !IsTempFileName(gotBase, ".siso_tmp") {
+			t.Errorf("basename = %q, want .<rand>.siso_tmp", gotBase)
+		}
+		fi, err := os.Lstat(gotPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != wantMode {
+			t.Errorf("perm=%#o: mode = %v, want %v", perm, fi.Mode().Perm(), wantMode)
+		}
+		buf, err := os.ReadFile(gotPath)
+		if err != nil || string(buf) != "hello" {
+			t.Errorf("content = %q, %v; want %q", buf, err, "hello")
+		}
+	}
+}
+
+func TestWriteTempFile_MissingDir(t *testing.T) {
+	ctx := t.Context()
+	ofs := New(ctx, "test", Option{})
+	missing := filepath.Join(t.TempDir(), "missing")
+	if _, err := ofs.WriteTempFile(ctx, missing, ".siso_tmp", []byte("x"), 0o644); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("WriteTempFile(%q) = _, %v; want ErrNotExist", missing, err)
+	}
+}
+
+func TestWriteTempFile_RejectsPathSeparator(t *testing.T) {
+	ctx := t.Context()
+	ofs := New(ctx, "test", Option{})
+	suffix := string(os.PathSeparator) + ".siso_tmp"
+	if _, err := ofs.WriteTempFile(ctx, t.TempDir(), suffix, []byte("x"), 0o644); err == nil {
+		t.Errorf("WriteTempFile(suffix=%q) = nil, want error", suffix)
+	}
+}
+
+func TestCreateTempFile_SkipsExistingAndSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	existingTarget := filepath.Join(outside, "existing")
+	if err := os.WriteFile(existingTarget, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missingTarget := filepath.Join(outside, "missing")
+
+	regPath := filepath.Join(dir, ".0000000000000001.siso_tmp")
+	if err := os.WriteFile(regPath, []byte("occupied"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seq := []uint64{1, 4}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(existingTarget, filepath.Join(dir, ".0000000000000002.siso_tmp")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(missingTarget, filepath.Join(dir, ".0000000000000003.siso_tmp")); err != nil {
+			t.Fatal(err)
+		}
+		seq = []uint64{1, 2, 3, 4}
+	}
+	idx := 0
+	f, err := createTempFileWithRand(dir, ".siso_tmp", 0o644, func() uint64 {
+		v := seq[idx]
+		idx++
+		return v
+	})
+	if err != nil {
+		t.Fatalf("createTempFileWithRand: %v", err)
+	}
+	if _, err := f.WriteString("new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := filepath.Base(f.Name()), ".0000000000000004.siso_tmp"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if buf, err := os.ReadFile(regPath); err != nil || string(buf) != "occupied" {
+		t.Errorf("occupied file = %q, %v; want %q", buf, err, "occupied")
+	}
+	if buf, err := os.ReadFile(existingTarget); err != nil || string(buf) != "keep" {
+		t.Errorf("existing symlink target = %q, %v; want %q", buf, err, "keep")
+	}
+	if _, err := os.Lstat(missingTarget); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("dangling symlink target exists: err=%v", err)
+	}
+}
+
+func TestCreateTempFile_ExhaustedRetries(t *testing.T) {
+	dir := t.TempDir()
+	occupied := filepath.Join(dir, ".0000000000000001.siso_tmp")
+	if err := os.WriteFile(occupied, []byte("occupied"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := createTempFileWithRand(dir, ".siso_tmp", 0o644, func() uint64 { return 1 }); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("createTempFileWithRand() = _, %v; want ErrExist", err)
+	}
+}
+
+type failingOpenSource struct{ err error }
+
+func (s failingOpenSource) Open(context.Context) (io.ReadCloser, error) { return nil, s.err }
+func (failingOpenSource) String() string                                { return "failing-open-source" }
+
+func TestWriteDigestDataTemp(t *testing.T) {
+	ctx := t.Context()
+	ofs := New(ctx, "test", Option{})
+	dir := t.TempDir()
+	wantMode := expectedMode(t, 0o755)
+	gotPath, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", promptSource{body: []byte("payload")}, 0o755, 10*time.Second)
+	if err != nil {
+		t.Fatalf("WriteDigestDataTemp: %v", err)
+	}
+	gotBase := filepath.Base(gotPath)
+	if !IsTempFileName(gotBase, ".siso_tmp") {
+		t.Errorf("basename = %q, want .<rand>.siso_tmp", gotBase)
+	}
+	fi, err := os.Lstat(gotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != wantMode {
+		t.Errorf("mode = %v, want %v", fi.Mode().Perm(), wantMode)
+	}
+	if buf, err := os.ReadFile(gotPath); err != nil || string(buf) != "payload" {
+		t.Errorf("content = %q, %v; want %q", buf, err, "payload")
+	}
+}
+
+func TestWriteDigestDataTemp_NoFileOnOpenError(t *testing.T) {
+	ofs := New(t.Context(), "test", Option{})
+	dir := t.TempDir()
+	wantErr := errors.New("open failed")
+	gotPath, err := ofs.WriteDigestDataTemp(t.Context(), dir, ".siso_tmp", failingOpenSource{err: wantErr}, 0o644, 10*time.Second)
+	if !errors.Is(err, wantErr) || gotPath != "" {
+		t.Fatalf("WriteDigestDataTemp() = (%q, %v), want (\"\", %v)", gotPath, err, wantErr)
+	}
+	assertDirEmpty(t, dir)
+}
+
+func TestWriteDigestDataTemp_RemovesOnStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ofs := New(t.Context(), "test", Option{})
+		dir := t.TempDir()
+		ctx := ofs.WithFirstByteTimeout(t.Context(), 50*time.Millisecond)
+		gotPath, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", stallingSource{}, 0o644, 10*time.Second)
+		if err == nil || gotPath != "" {
+			t.Fatalf("WriteDigestDataTemp() = (%q, %v), want empty path and error", gotPath, err)
+		}
+		assertDirEmpty(t, dir)
+	})
+}
+
+func TestWriteDigestDataTemp_RemovesOnCallerCancelAfterCopy(t *testing.T) {
+	ofs := New(t.Context(), "test", Option{})
+	dir := t.TempDir()
+	wantErr := errors.New("caller canceled")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	src := cancelOnReadSource{body: []byte("hello"), cancel: cancel, cause: wantErr}
+	gotPath, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", src, 0o644, 10*time.Second)
+	if !errors.Is(err, wantErr) || gotPath != "" {
+		t.Fatalf("WriteDigestDataTemp() = (%q, %v), want (\"\", %v)", gotPath, err, wantErr)
+	}
+	assertDirEmpty(t, dir)
+}
+
+func TestIsTempFileName(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		suffix string
+		want   bool
+	}{
+		{name: ".0123456789abcdef.siso_tmp", suffix: ".siso_tmp", want: true},
+		{name: ".0123456789abcdef.fedcba9876543210.siso_tmp", suffix: ".fedcba9876543210.siso_tmp", want: true},
+		{name: ".out.0123456789abcdef.siso_tmp", suffix: ".siso_tmp", want: false},
+		{name: ".out.siso_tmp", suffix: ".siso_tmp", want: false},
+		{name: ".0123456789abcde.siso_tmp", suffix: ".siso_tmp", want: false},
+		{name: ".0123456789ABCDEF.siso_tmp", suffix: ".siso_tmp", want: false},
+		{name: "0123456789abcdef.siso_tmp", suffix: ".siso_tmp", want: false},
+		{name: ".0123456789abcdef.other", suffix: ".siso_tmp", want: false},
+	} {
+		if got := IsTempFileName(tc.name, tc.suffix); got != tc.want {
+			t.Errorf("IsTempFileName(%q, %q) = %t, want %t", tc.name, tc.suffix, got, tc.want)
+		}
+	}
+}
+
+func TestBeforeTempFile(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	var calls []string
+	var dirEmptyOnCall bool
+	ofs := New(ctx, "test", Option{
+		BeforeTempFile: func(_ context.Context, d string) {
+			calls = append(calls, d)
+			entries, err := os.ReadDir(d)
+			if err == nil && len(entries) == 0 {
+				dirEmptyOnCall = true
+			}
+		},
+	})
+	if _, err := ofs.WriteTempFile(ctx, dir, string(os.PathSeparator)+".siso_tmp", []byte("x"), 0o644); err == nil {
+		t.Fatal("expected separator error")
+	}
+	if _, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", failingOpenSource{err: errors.New("boom")}, 0o644, time.Second); err == nil {
+		t.Fatal("expected open error")
+	}
+	if len(calls) != 0 {
+		t.Fatalf("BeforeTempFile called on invalid/failed-open calls: %v", calls)
+	}
+	if _, err := ofs.WriteTempFile(ctx, dir, ".siso_tmp", []byte("x"), 0o644); err != nil {
+		t.Fatalf("WriteTempFile=%v", err)
+	}
+	if !dirEmptyOnCall {
+		t.Error("BeforeTempFile was not called before temp file creation")
+	}
+	if _, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", promptSource{body: []byte("y")}, 0o644, time.Second); err != nil {
+		t.Fatalf("WriteDigestDataTemp=%v", err)
+	}
+	if len(calls) != 2 || calls[0] != dir || calls[1] != dir {
+		t.Errorf("BeforeTempFile calls=%v, want [%q %q]", calls, dir, dir)
+	}
+}
+
+func assertDirEmpty(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Errorf("dir %s not empty: %v", dir, names)
 	}
 }
 
@@ -560,7 +829,7 @@ func TestWriteDigestData_WatchdogPausedWhileWriteBlocked(t *testing.T) {
 		sem <- struct{}{}
 
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		body := bytes.Repeat([]byte("a"), 256*1024)
 		var openCtx atomic.Pointer[context.Context]
 		src := funcSource(func(ctx context.Context) (io.ReadCloser, error) {
@@ -568,9 +837,14 @@ func TestWriteDigestData_WatchdogPausedWhileWriteBlocked(t *testing.T) {
 			return io.NopCloser(bytes.NewReader(body)), nil
 		})
 
-		errCh := make(chan error, 1)
+		type result struct {
+			path string
+			err  error
+		}
+		resCh := make(chan result, 1)
 		go func() {
-			errCh <- ofs.WriteDigestData(t.Context(), target, src, 0o600, 100*time.Millisecond)
+			p, err := ofs.WriteDigestDataTemp(t.Context(), dir, ".siso_tmp", src, 0o600, 100*time.Millisecond)
+			resCh <- result{path: p, err: err}
 		}()
 
 		synctest.Wait()
@@ -584,9 +858,11 @@ func TestWriteDigestData_WatchdogPausedWhileWriteBlocked(t *testing.T) {
 		}
 		<-sem
 
-		if err := <-errCh; err != nil {
-			t.Fatalf("WriteDigestData: %v", err)
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("WriteDigestDataTemp: %v", res.err)
 		}
+		target := res.path
 		got, err := os.ReadFile(target)
 		if err != nil {
 			t.Fatalf("ReadFile(%q): %v", target, err)
@@ -603,7 +879,7 @@ func TestWriteDigestData_WatchdogFiresAfterWriteWait(t *testing.T) {
 		sem <- struct{}{}
 
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		src := funcSource(func(ctx context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(io.MultiReader(
 				bytes.NewReader(make([]byte, writeBufSize)),
@@ -613,7 +889,8 @@ func TestWriteDigestData_WatchdogFiresAfterWriteWait(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- ofs.WriteDigestData(t.Context(), target, src, 0o600, 100*time.Millisecond)
+			_, err := ofs.WriteDigestDataTemp(t.Context(), dir, ".siso_tmp", src, 0o600, 100*time.Millisecond)
+			errCh <- err
 		}()
 
 		synctest.Wait()
@@ -636,7 +913,7 @@ func TestWriteDigestData_ReadErrorDoesNotBlockOnWriteSem(t *testing.T) {
 		sem <- struct{}{}
 
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		wantErr := errors.New("stream reset")
 		src := funcSource(func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(io.MultiReader(
@@ -645,8 +922,8 @@ func TestWriteDigestData_ReadErrorDoesNotBlockOnWriteSem(t *testing.T) {
 			)), nil
 		})
 
-		if err := ofs.WriteDigestData(t.Context(), target, src, 0o600, 10*time.Second); !errors.Is(err, wantErr) {
-			t.Errorf("WriteDigestData err = %v; want %v", err, wantErr)
+		if _, err := ofs.WriteDigestDataTemp(t.Context(), dir, ".siso_tmp", src, 0o600, 10*time.Second); !errors.Is(err, wantErr) {
+			t.Errorf("WriteDigestDataTemp err = %v; want %v", err, wantErr)
 		}
 	})
 }
@@ -656,11 +933,11 @@ func TestWriteDigestData_FalseAbortWithWriteSem(t *testing.T) {
 		swapWriteSem(t, 1)
 
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		ctx := ofs.WithFirstByteTimeout(t.Context(), 30*time.Millisecond)
 		src := slowCtxIgnoringSource{body: []byte("hello world"), delay: 50 * time.Millisecond}
-		if err := ofs.WriteDigestData(ctx, target, src, 0o600, 10*time.Second); err != nil {
-			t.Fatalf("WriteDigestData: %v (watchdog cancel must not abort writeSem)", err)
+		if _, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", src, 0o600, 10*time.Second); err != nil {
+			t.Fatalf("WriteDigestDataTemp: %v (watchdog cancel must not abort writeSem)", err)
 		}
 	})
 }
@@ -671,20 +948,21 @@ func TestWriteDigestData_CancelWhileWriteBlocked(t *testing.T) {
 		sem <- struct{}{}
 
 		ofs := New(t.Context(), "test", Option{})
-		target := filepath.Join(t.TempDir(), "out.bin")
+		dir := t.TempDir()
 		ctx, cancel := context.WithCancelCause(t.Context())
 		wantCause := errors.New("caller canceled")
 		src := promptSource{body: bytes.Repeat([]byte("z"), 128*1024)}
 
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- ofs.WriteDigestData(ctx, target, src, 0o600, 10*time.Second)
+			_, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", src, 0o600, 10*time.Second)
+			errCh <- err
 		}()
 
 		synctest.Wait()
 		cancel(wantCause)
 		if err := <-errCh; !errors.Is(err, wantCause) {
-			t.Errorf("WriteDigestData err = %v; want %v", err, wantCause)
+			t.Errorf("WriteDigestDataTemp err = %v; want %v", err, wantCause)
 		}
 	})
 }

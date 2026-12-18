@@ -8,13 +8,18 @@ package osfs
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,7 +43,7 @@ import (
 // to protect from thread exhaustion. b/365856347
 var LstatSemaphore = semaphore.New("osfs-lstat", runtime.GOMAXPROCS(0)*4)
 
-// writeSem bounds concurrent buffered WriteFile syscalls in WriteDigestData on
+// writeSem bounds concurrent buffered WriteFile syscalls in WriteDigestDataTemp on
 // Windows (b/506228368). On 64-128 vCPU Windows 11 hosts, hundreds of
 // concurrent buffered writers spin at DISPATCH_LEVEL in nt!CcPostDeferredWrites
 // and starve MiMappedPageWriter. A plain channel avoids semaphore.Semaphore's
@@ -74,6 +79,7 @@ type OSFS struct {
 	onCog           bool
 	cartFS          *cartfsutil.Client
 	abfs            *abfsutil.Client
+	beforeTempFile  func(ctx context.Context, dir string)
 }
 
 // Option is an option for osfs.
@@ -96,6 +102,11 @@ type Option struct {
 	CartFS *cartfsutil.Client
 	// ABFS is client of ABFS.
 	ABFS *abfsutil.Client
+
+	// BeforeTempFile, if non-nil, is called with the target directory
+	// immediately before WriteTempFile or WriteDigestDataTemp creates a
+	// temporary file in it (after validating inputs and opening src).
+	BeforeTempFile func(ctx context.Context, dir string)
 }
 
 func (o *Option) RegisterFlags(flagSet *flag.FlagSet) {
@@ -126,6 +137,7 @@ func New(ctx context.Context, name string, opt Option) *OSFS {
 		onCog:           opt.OnCog,
 		cartFS:          opt.CartFS,
 		abfs:            opt.ABFS,
+		beforeTempFile:  opt.BeforeTempFile,
 	}
 }
 
@@ -293,14 +305,114 @@ func createFile(name string, data []byte, perm fs.FileMode) error {
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(data)
+	return writeAndClose(f, data)
+}
+
+func writeAndClose(f *os.File, data []byte) error {
+	_, err := f.Write(data)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		_ = os.Remove(name)
+		_ = os.Remove(f.Name())
 	}
 	return err
+}
+
+const (
+	tempRandHexLen = 16
+	maxTempRetries = 10000
+)
+
+var errTempSuffixHasSeparator = errors.New("temp file suffix contains path separator")
+
+func hasPathSeparator(s string) bool {
+	for i := range len(s) {
+		if os.IsPathSeparator(s[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsTempRandHex reports whether s is a lowercase hex token of the length
+// generated for temporary filenames by WriteTempFile and WriteDigestDataTemp.
+func IsTempRandHex(s string) bool {
+	if len(s) != tempRandHexLen {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// IsTempFileName reports whether name matches the basename produced by
+// WriteTempFile and WriteDigestDataTemp for suffix: ".<rand><suffix>".
+func IsTempFileName(name, suffix string) bool {
+	stem, ok := strings.CutSuffix(name, suffix)
+	return ok && len(stem) == tempRandHexLen+1 && stem[0] == '.' && IsTempRandHex(stem[1:])
+}
+
+func (ofs *OSFS) createTempFile(ctx context.Context, dir, suffix string, perm fs.FileMode) (*os.File, error) {
+	if hasPathSeparator(suffix) {
+		return nil, &os.PathError{Op: "createtemp", Path: suffix, Err: errTempSuffixHasSeparator}
+	}
+	if ofs.beforeTempFile != nil {
+		ofs.beforeTempFile(ctx, dir)
+	}
+	return createTempFileWithRand(dir, suffix, perm, rand.Uint64)
+}
+
+func createTempFileWithRand(dir, suffix string, perm fs.FileMode, nextRand func() uint64) (*os.File, error) {
+	if hasPathSeparator(suffix) {
+		return nil, &os.PathError{Op: "createtemp", Path: suffix, Err: errTempSuffixHasSeparator}
+	}
+	var rbuf [8]byte
+	var hexBuf [tempRandHexLen]byte
+	for range maxTempRetries {
+		binary.BigEndian.PutUint64(rbuf[:], nextRand())
+		hex.Encode(hexBuf[:], rbuf[:])
+		name := filepath.Join(dir, "."+string(hexBuf[:])+suffix)
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return f, err
+	}
+	return nil, &os.PathError{Op: "createtemp", Path: filepath.Join(dir, ".*"+suffix), Err: fs.ErrExist}
+}
+
+// WriteTempFile creates a new hidden temporary file in dir named
+// ".<rand><suffix>" (16 lowercase hex chars) using O_CREATE|O_EXCL with perm
+// (subject to umask), writes data, and returns the created file's path. On
+// write or close failure, the partially written file is removed.
+func (ofs *OSFS) WriteTempFile(ctx context.Context, dir, suffix string, data []byte, perm fs.FileMode) (string, error) {
+	started := time.Now()
+	name, err := ofs.writeTempFile(ctx, dir, suffix, data, perm)
+	ofs.WriteDone(len(data), err)
+	if dur := time.Since(started); dur > 1*time.Minute {
+		logName := name
+		if logName == "" {
+			logName = dir
+		}
+		logSlow(ctx, logName, dur, err)
+	}
+	return name, err
+}
+
+func (ofs *OSFS) writeTempFile(ctx context.Context, dir, suffix string, data []byte, perm fs.FileMode) (string, error) {
+	f, err := ofs.createTempFile(ctx, dir, suffix, perm)
+	if err != nil {
+		return "", err
+	}
+	if err := writeAndClose(f, data); err != nil {
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 type measuringReader struct {
@@ -400,7 +512,7 @@ func (w *measuringWriter) bytesPerSec() float64 {
 
 type firstByteTimeoutCtxKey struct{}
 
-// WithFirstByteTimeout opts a single WriteDigestData call into the
+// WithFirstByteTimeout opts a single WriteDigestDataTemp call into the
 // pre-first-byte watchdog with the given duration. Without this on
 // ctx, no watchdog runs.
 func (*OSFS) WithFirstByteTimeout(ctx context.Context, d time.Duration) context.Context {
@@ -412,10 +524,12 @@ func firstByteTimeoutFromCtx(ctx context.Context) (time.Duration, bool) {
 	return d, ok
 }
 
-// WriteDigestData writes digest source into the named file.
-func (ofs *OSFS) WriteDigestData(ctx context.Context, name string, src blob.Source, perm fs.FileMode, timeout time.Duration) error {
+// WriteDigestDataTemp is like WriteTempFile, but streams src into the file,
+// removing any created file if the operation fails or ctx is canceled.
+func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, src blob.Source, perm fs.FileMode, timeout time.Duration) (string, error) {
 	started := time.Now()
 	var n int64
+	var createdName string
 	var rd measuringReader
 	var wr measuringWriter
 	// fbSig.Fired() closes on the gRPC InPayload event (true
@@ -499,10 +613,11 @@ func (ofs *OSFS) WriteDigestData(ctx context.Context, name string, src blob.Sour
 		}
 		defer r.Close()
 		rd.r = r
-		w, err := os.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+		w, err := ofs.createTempFile(callerCtx, dir, suffix, perm)
 		if err != nil {
 			return err
 		}
+		createdName = w.Name()
 		wr.ctx = callerCtx
 		wr.w = w
 		// for standard-pd, Write IOPS per GiB is 1.5 and Throughput
@@ -538,13 +653,23 @@ func (ofs *OSFS) WriteDigestData(ctx context.Context, name string, src blob.Sour
 	}
 	ofs.WriteDone(int(n), err)
 	if dur := time.Since(started); dur > 1*time.Minute {
+		name := createdName
+		if name == "" {
+			name = dir
+		}
 		name = fmt.Sprintf("%s r:%.02fop/s %.02fb/s w:%.02fop/s %.02fb/s", name, rd.opsPerSec(), rd.bytesPerSec(), wr.opsPerSec(), wr.bytesPerSec())
 		if wr.waitDur > 0 {
 			name = fmt.Sprintf("%s w_wait:%s", name, wr.waitDur)
 		}
 		logSlow(ctx, name, dur, err)
 	}
-	return err
+	if err != nil {
+		if createdName != "" {
+			_ = os.Remove(createdName)
+		}
+		return "", err
+	}
+	return createdName, nil
 }
 
 // DigestFunction returns the content digest function used by this filesystem.

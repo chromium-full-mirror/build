@@ -77,10 +77,16 @@ type Option struct {
 	// SHA-256.
 	DigestFunction digest.Function
 
-	StateFile       string // filename that HashFS saves its state to
-	CompressLevel   int    // compression level (0 = uncompressed, 1 = fastest, 10 = best)
-	CompressThreads int    // number of threads to use for data compression
-	UseMmap         bool   // use mmap for reading/writing state files
+	StateFile string // filename that HashFS saves its state to
+	// TempDirsFile, when non-empty, tracks directories where flush creates
+	// temporary files so a subsequent New can sweep leftover temp files after
+	// an unclean exit (e.g. SIGKILL or OOM). Created lazily on the first
+	// temp-file flush and removed on Close. Callers must hold exclusive
+	// ownership of this file (e.g. via .siso_lock).
+	TempDirsFile    string
+	CompressLevel   int  // compression level (0 = uncompressed, 1 = fastest, 10 = best)
+	CompressThreads int  // number of threads to use for data compression
+	UseMmap         bool // use mmap for reading/writing state files
 
 	KeepTainted bool // keep manually modified generated file
 

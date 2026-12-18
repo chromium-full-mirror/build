@@ -150,6 +150,9 @@ type HashFS struct {
 	// writer for updated entries journal.
 	journal journalWriter
 
+	// tmpDirs tracks directories that received temp files for crash recovery.
+	tmpDirs *tmpDirLog
+
 	// setStateMu guards stateLoad and stateLoading, and coordinates
 	// SetExecutables with SetState/WaitReady.
 	setStateMu   sync.Mutex
@@ -194,6 +197,11 @@ func New(ctx context.Context, opt Option) (*HashFS, error) {
 	if opt.DigestFunction.IsZero() {
 		opt.DigestFunction = digest.SHA256
 	}
+	var tmpDirs *tmpDirLog
+	if opt.TempDirsFile != "" {
+		tmpDirs = newTmpDirLog(ctx, opt.TempDirsFile)
+		opt.OSFSOption.BeforeTempFile = tmpDirs.record
+	}
 	opt.OSFSOption.OnCog = opt.CogFS != nil
 	opt.OSFSOption.CartFS = opt.CartFS
 	opt.OSFSOption.ABFS = opt.ABFS
@@ -206,6 +214,7 @@ func New(ctx context.Context, opt Option) (*HashFS, error) {
 		opt:       opt,
 		directory: &directory{isRoot: true},
 		OS:        osfs.New(ctx, "fs", opt.OSFSOption),
+		tmpDirs:   tmpDirs,
 
 		digester: digester{
 			fn:        opt.DigestFunction,
@@ -434,6 +443,7 @@ func (hfs *HashFS) shouldSkipSave() bool {
 func (hfs *HashFS) Close(ctx context.Context) error {
 	clog.Infof(ctx, "fs close")
 	hfs.digester.stop(ctx)
+	hfs.tmpDirs.close(ctx)
 	if hfs.opt.CartFS != nil {
 		cerr := hfs.opt.CartFS.Close()
 		if cerr != nil {
@@ -3468,6 +3478,13 @@ type flushedDirEntry struct {
 	e     *entry
 }
 
+func (hfs *HashFS) tmpFileSuffix() string {
+	if hfs.tmpDirs != nil {
+		return hfs.tmpDirs.suffix
+	}
+	return tmpFileSuffix
+}
+
 // Flush flushes cached information for files under workspaceRoot to local disk.
 func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path.Path) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -3577,7 +3594,7 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 				hfs.invalidateDirInputCachePair(fname, resolved)
 				hfs.clearAbsentAncestorsPair(fname, resolved)
 			}
-			err = e.flush(ctx, string(fname), hfs.OS, max(fetch.Timeout(e.digest()), hfs.opt.MinFlushTimeout), onFlushed)
+			err = e.flush(ctx, string(fname), hfs.OS, hfs.tmpFileSuffix(), max(fetch.Timeout(e.digest()), hfs.opt.MinFlushTimeout), onFlushed)
 			done(err)
 			if err != nil {
 				// Cancel and drain member flushes already launched, so no
@@ -3607,7 +3624,7 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 					}
 				}
 			}
-			err = e.flush(ctx, string(fname), hfs.OS, max(fetch.Timeout(e.digest()), hfs.opt.MinFlushTimeout), onFlushed)
+			err = e.flush(ctx, string(fname), hfs.OS, hfs.tmpFileSuffix(), max(fetch.Timeout(e.digest()), hfs.opt.MinFlushTimeout), onFlushed)
 			// flush should not fail with cas not found error.
 			// but if it failed, current recorded digest should
 			// be wrong, so should delete from the hashfs.
