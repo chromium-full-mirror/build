@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	stdpath "path"
 	"time"
 
 	log "github.com/golang/glog"
@@ -442,30 +443,54 @@ func effectiveMtime(fsys fs.FS, statPath string, base time.Time, isDir bool) (ti
 // dirEffectiveMtime walks a directory recursively and returns the maximum mtime across all files and subdirectories.
 // It rejects a symlink at dir rather than following it onto another tree.
 func dirEffectiveMtime(fsys fs.FS, dir string) (time.Time, error) {
+	// Stat the root without following a leaf symlink when fsys supports Lstat.
+	var rootInfo fs.FileInfo
+	var err error
 	if lfs, ok := fsys.(fs.ReadLinkFS); ok {
-		fi, err := lfs.Lstat(dir)
+		rootInfo, err = lfs.Lstat(dir)
 		if err != nil {
 			return time.Time{}, fmt.Errorf("walk dir %s: %w", dir, err)
 		}
-		if fi.Mode()&fs.ModeSymlink != 0 {
+		if rootInfo.Mode()&fs.ModeSymlink != 0 {
 			return time.Time{}, fmt.Errorf("walk dir %s: directory target is a symlink", dir)
 		}
+	} else {
+		rootInfo, err = fs.Stat(fsys, dir)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("walk dir %s: %w", dir, err)
+		}
 	}
-	var maxMtime time.Time
-	err := fs.WalkDir(fsys, dir, func(path string, d fs.DirEntry, err error) error {
+	maxMtime := rootInfo.ModTime()
+	if !rootInfo.IsDir() {
+		return maxMtime, nil
+	}
+
+	// Descend into subdirectories before calling ent.Info so HashFS.ReadDir
+	// refreshes each subdirectory's cached mtime via entry.updateDir without
+	// calling fs.Stat per subdirectory (which fails on virtual subdirs).
+	var walk func(d string) error
+	walk = func(d string) error {
+		ents, err := fs.ReadDir(fsys, d)
 		if err != nil {
 			return err
 		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if info.ModTime().After(maxMtime) {
-			maxMtime = info.ModTime()
+		for _, ent := range ents {
+			if ent.IsDir() {
+				if err := walk(stdpath.Join(d, ent.Name())); err != nil {
+					return err
+				}
+			}
+			info, err := ent.Info()
+			if err != nil {
+				return err
+			}
+			if info.ModTime().After(maxMtime) {
+				maxMtime = info.ModTime()
+			}
 		}
 		return nil
-	})
-	if err != nil {
+	}
+	if err := walk(dir); err != nil {
 		return time.Time{}, fmt.Errorf("walk dir %s: %w", dir, err)
 	}
 	return maxMtime, nil

@@ -17,8 +17,12 @@ import (
 	"testing/fstest"
 	"time"
 
+	"go.chromium.org/build/hashigo/digest"
+
+	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi/merkletree"
 )
 
 // readDirFailFS wraps an fs.FS and forces ReadDir on a specific path to fail, simulating a mid-walk failure.
@@ -319,6 +323,300 @@ func TestDirEffectiveMtime_FileDeletion(t *testing.T) {
 	if !mtime2.After(mtime1) {
 		t.Errorf("mtime after deletion (%v) should be after mtime before deletion (%v)", mtime2, mtime1)
 	}
+}
+
+func TestDirEffectiveMtime_HashFSDeletion(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		deleted   string
+		removeAll bool
+	}{
+		{name: "root_file", deleted: "testdir/a.txt"},
+		{name: "subdir_file", deleted: "testdir/sub/b.txt"},
+		{name: "deep_file", deleted: "testdir/a/b/c.txt"},
+		{name: "nested_subdir", deleted: "testdir/a/b", removeAll: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			old := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+			for _, name := range []string{"testdir/a.txt", "testdir/sub/b.txt", "testdir/a/b/c.txt"} {
+				p := filepath.Join(root, name)
+				if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte("content"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range []string{
+				"testdir/a.txt",
+				"testdir/sub/b.txt",
+				"testdir/a/b/c.txt",
+				"testdir/a/b",
+				"testdir/a",
+				"testdir/sub",
+				"testdir",
+			} {
+				if err := os.Chtimes(filepath.Join(root, name), old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hfs, err := hashfs.New(ctx, hashfs.Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hfs.Close(ctx)
+			fsys := hfs.FileSystem(ctx, root)
+			first, err := dirEffectiveMtime(fsys, "testdir")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !first.Equal(old) {
+				t.Fatalf("dirEffectiveMtime before deletion = %v; want %v", first, old)
+			}
+
+			delPath := filepath.Join(root, tc.deleted)
+			if tc.removeAll {
+				if err := os.RemoveAll(delPath); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Remove(delPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := dirEffectiveMtime(fsys, "testdir")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.After(first) {
+				t.Errorf("dirEffectiveMtime after deletion = %v; want after %v", got, first)
+			}
+		})
+	}
+
+	t.Run("intermediate_symlink_parent", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink not available on windows")
+		}
+		ctx := t.Context()
+		root := t.TempDir()
+		old := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+		p := filepath.Join(root, "real", "testdir", "sub", "b.txt")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("content"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("real", filepath.Join(root, "link")); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{
+			"real/testdir/sub/b.txt",
+			"real/testdir/sub",
+			"real/testdir",
+			"real",
+		} {
+			if err := os.Chtimes(filepath.Join(root, name), old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hfs, err := hashfs.New(ctx, hashfs.Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hfs.Close(ctx)
+		fsys := hfs.FileSystem(ctx, root)
+		first, err := dirEffectiveMtime(fsys, "link/testdir")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !first.Equal(old) {
+			t.Fatalf("dirEffectiveMtime before deletion = %v; want %v", first, old)
+		}
+
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		got, err := dirEffectiveMtime(fsys, "link/testdir")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.After(first) {
+			t.Errorf("dirEffectiveMtime after deletion = %v; want after %v", got, first)
+		}
+	})
+}
+
+func TestDirEffectiveMtime_DotRoot(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	newer := old.Add(30 * time.Minute)
+	sub := filepath.Join(root, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(sub, "a.txt")
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(f, newer, newer); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{sub, root} {
+		if err := os.Chtimes(d, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("os_dirfs", func(t *testing.T) {
+		got, err := dirEffectiveMtime(os.DirFS(root), ".")
+		if err != nil {
+			t.Fatalf("dirEffectiveMtime(os.DirFS, .) = %v; want nil", err)
+		}
+		if !got.Equal(newer) {
+			t.Errorf("dirEffectiveMtime(os.DirFS, .) = %v; want %v", got, newer)
+		}
+	})
+
+	t.Run("hashfs", func(t *testing.T) {
+		hfs, err := hashfs.New(ctx, hashfs.Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hfs.Close(ctx)
+		got, err := dirEffectiveMtime(hfs.FileSystem(ctx, root), ".")
+		if err != nil {
+			t.Fatalf("dirEffectiveMtime(hashfs, .) = %v; want nil", err)
+		}
+		if !got.Equal(newer) {
+			t.Errorf("dirEffectiveMtime(hashfs, .) = %v; want %v", got, newer)
+		}
+	})
+}
+
+// TestDirEffectiveMtime_HashFSVirtualSubdir verifies that dirEffectiveMtime
+// succeeds when a HashFS directory contains a virtual intermediate
+// subdirectory (created by storeNewIntermediateDir) that does not exist on
+// local disk.
+func TestDirEffectiveMtime_HashFSVirtualSubdir(t *testing.T) {
+	setupDir := func(t *testing.T) (string, time.Time) {
+		t.Helper()
+		root := t.TempDir()
+		old := time.Now().Add(-time.Hour).Truncate(time.Second)
+		genDir := filepath.Join(root, "out", "gen")
+		if err := os.MkdirAll(genDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(genDir, old, old); err != nil {
+			t.Fatal(err)
+		}
+		return root, old
+	}
+
+	newHashFS := func(t *testing.T, ctx context.Context) *hashfs.HashFS {
+		t.Helper()
+		hfs, err := hashfs.New(ctx, hashfs.Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+				t.Errorf("hfs.Close: %v", err)
+			}
+		})
+		return hfs
+	}
+
+	assertVirtualWalk := func(t *testing.T, ctx context.Context, hfs *hashfs.HashFS, root string, old, minExpected time.Time) {
+		t.Helper()
+		if _, err := os.Lstat(filepath.Join(root, "out", "gen", "sub")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("os.Lstat(out/gen/sub) err = %v; want fs.ErrNotExist", err)
+		}
+		got, err := dirEffectiveMtime(hfs.FileSystem(ctx, root), "out/gen")
+		if err != nil {
+			t.Fatalf("dirEffectiveMtime(out/gen) = %v; want nil", err)
+		}
+		if !got.After(old) || got.Before(minExpected) {
+			t.Errorf("dirEffectiveMtime(out/gen) = %v; want > %v and >= %v", got, old, minExpected)
+		}
+	}
+
+	fileTime := time.Now().Add(-time.Minute).Truncate(time.Second)
+
+	t.Run("unflushed_writefile", func(t *testing.T) {
+		ctx := t.Context()
+		root, old := setupDir(t)
+		hfs := newHashFS(t, ctx)
+		if err := hfs.WriteFile(ctx, root, "out/gen/sub/a.txt", []byte("a"), false, fileTime, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		assertVirtualWalk(t, ctx, hfs, root, old, fileTime)
+	})
+
+	t.Run("unflushed_copy", func(t *testing.T) {
+		ctx := t.Context()
+		root, old := setupDir(t)
+		if err := os.WriteFile(filepath.Join(root, "src.txt"), []byte("src"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		hfs := newHashFS(t, ctx)
+		if err := hfs.Copy(ctx, root, "src.txt", "out/gen/sub/a.txt", fileTime, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		assertVirtualWalk(t, ctx, hfs, root, old, fileTime)
+	})
+
+	t.Run("unflushed_symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink not available on windows")
+		}
+		ctx := t.Context()
+		root, old := setupDir(t)
+		hfs := newHashFS(t, ctx)
+		if err := hfs.Symlink(ctx, root, "target.txt", "out/gen/sub/link", fileTime, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		assertVirtualWalk(t, ctx, hfs, root, old, fileTime)
+	})
+
+	t.Run("remote_bwob_and_state_reload", func(t *testing.T) {
+		ctx := t.Context()
+		root, old := setupDir(t)
+		hfs := newHashFS(t, ctx)
+		content := []byte("remote")
+		actionDigest := blob.FromBytes(digest.SHA256, "action", []byte("action")).Digest()
+		err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+			Name: "out/gen/sub/remote.txt",
+			Entry: &merkletree.Entry{
+				Name: "out/gen/sub/remote.txt",
+				Data: blob.FromBytes(digest.SHA256, "out/gen/sub/remote.txt", content),
+			},
+			Size:        int64(len(content)),
+			Mode:        0o644,
+			ModTime:     fileTime,
+			UpdatedTime: fileTime,
+			CmdHash:     []byte("cmd"),
+			Action:      actionDigest,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertVirtualWalk(t, ctx, hfs, root, old, fileTime)
+
+		state := hfs.State(ctx)
+		hfs2 := newHashFS(t, ctx)
+		if err := hfs2.SetState(ctx, state); err != nil {
+			t.Fatal(err)
+		}
+		if err := hfs2.WaitReady(ctx); err != nil {
+			t.Fatal(err)
+		}
+		assertVirtualWalk(t, ctx, hfs2, root, old, fileTime)
+	})
 }
 
 func TestDirEffectiveMtime_NonExistent(t *testing.T) {
