@@ -56,51 +56,26 @@ func (ds DataSource) DigestData(ctx context.Context, d digest.Digest, fname stri
 }
 
 // Source returns a blob.Source for the given digest and filename.
-func (ds DataSource) Source(_ context.Context, d digest.Digest, fname string) blob.Source {
-	return source{
-		dataSource: ds,
-		d:          d,
-		fname:      fname,
+func (ds DataSource) Source(ctx context.Context, d digest.Digest, fname string) blob.Source {
+	if cs := ds.CacheStore(); cs != nil {
+		return cs.Source(ctx, d, fname)
 	}
+	return noDataSource{fname: fname}
 }
 
-type source struct {
-	dataSource DataSource
-	d          digest.Digest
-	fname      string
+// noDataSource returns an error when neither a REAPI client nor a local cache
+// is configured.
+type noDataSource struct {
+	fname string
 }
 
-func (s source) Open(ctx context.Context) (io.ReadCloser, error) {
-	var r io.ReadCloser
-	var err error
-	if s.dataSource.Cache != nil {
-		src := s.dataSource.Cache.Source(ctx, s.d, s.fname)
-		if src != nil {
-			r, err = src.Open(ctx)
-			if err == nil {
-				return r, nil
-			}
-		}
-		// fallback
-	}
-	if s.dataSource.Client != nil {
-		r, err = s.dataSource.Client.GetReader(ctx, s.d, s.fname)
-		if err == nil {
-			return r, nil
-		}
-	}
-	// ctx may be deadline exceeded or canceled.
-	// if so, return such error.
-	// DeadlineExceeded would trigger retry in hashfs flush.
+func (s noDataSource) Open(ctx context.Context) (io.ReadCloser, error) {
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
-	}
-	if err != nil {
-		return nil, err
 	}
 	return nil, errors.New("no client or cache in datasource")
 }
 
-func (s source) String() string {
+func (s noDataSource) String() string {
 	return fmt.Sprintf("dataSource:%s", s.fname)
 }

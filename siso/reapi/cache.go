@@ -5,6 +5,7 @@
 package reapi
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -122,6 +123,12 @@ type digestSource struct {
 }
 
 func (s digestSource) Open(ctx context.Context) (io.ReadCloser, error) {
+	if s.c == nil {
+		return nil, fmt.Errorf("reapi is not configured")
+	}
+	if s.d.SizeBytes == 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
 	// The context passed to bytestreamioOpen is used for the gRPC stream.
 	// We need to cancel this context to close the stream when we are done reading
 	// or if an error occurs during setup, otherwise we leak the stream until the

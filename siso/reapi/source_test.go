@@ -67,7 +67,7 @@ func (l *methodLog) dialOptions() []grpc.DialOption {
 	}
 }
 
-func TestGetReader_ByteStreamOnDataConn(t *testing.T) {
+func TestCacheStoreSource_ByteStreamOnDataConn(t *testing.T) {
 	ctx := t.Context()
 	small := []byte("an output of a step that ran in this build")
 	smallDigest := digest.SHA256.FromBytes(small)
@@ -123,10 +123,10 @@ func TestGetReader_ByteStreamOnDataConn(t *testing.T) {
 		batchReadBlobs = "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs"
 	)
 
-	t.Run("GetReader", func(t *testing.T) {
-		r, err := client.GetReader(ctx, smallDigest, "out/small")
+	t.Run("Source", func(t *testing.T) {
+		r, err := client.CacheStore().Source(ctx, smallDigest, "out/small").Open(ctx)
 		if err != nil {
-			t.Fatalf("GetReader: %v", err)
+			t.Fatalf("Source.Open: %v", err)
 		}
 		got, err := io.ReadAll(r)
 		if cerr := r.Close(); err == nil {
@@ -136,7 +136,7 @@ func TestGetReader_ByteStreamOnDataConn(t *testing.T) {
 			t.Fatalf("read: %v", err)
 		}
 		if !bytes.Equal(got, small) {
-			t.Errorf("GetReader content = %q, want %q", got, small)
+			t.Errorf("Source content = %q, want %q", got, small)
 		}
 		if n := data.count(byteStreamRead); n != 1 {
 			t.Errorf("ByteStream.Read calls on the data connection = %d, want 1", n)
@@ -146,12 +146,12 @@ func TestGetReader_ByteStreamOnDataConn(t *testing.T) {
 		}
 	})
 
-	t.Run("GetReaderEmpty", func(t *testing.T) {
+	t.Run("SourceEmpty", func(t *testing.T) {
 		before := data.count(byteStreamRead)
 		readsBefore := client.IOMetrics().Stats().ROps
-		r, err := client.GetReader(ctx, digest.SHA256.FromBytes(nil), "out/empty")
+		r, err := client.CacheStore().Source(ctx, digest.SHA256.FromBytes(nil), "out/empty").Open(ctx)
 		if err != nil {
-			t.Fatalf("GetReader: %v", err)
+			t.Fatalf("Source.Open: %v", err)
 		}
 		got, err := io.ReadAll(r)
 		if cerr := r.Close(); err == nil {

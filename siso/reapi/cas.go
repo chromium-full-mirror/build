@@ -618,25 +618,6 @@ func (c *Client) Get(ctx context.Context, d digest.Digest, name string) ([]byte,
 	return buf, nil
 }
 
-// GetReader returns an io.ReadCloser to stream the blob content from CAS.
-// It always uses the ByteStream API on the data connections regardless of
-// blob size, keeping downloads off the connections used for cache lookups.
-// The caller must close the returned reader.
-func (c *Client) GetReader(ctx context.Context, d digest.Digest, name string) (io.ReadCloser, error) {
-	if c == nil {
-		return nil, fmt.Errorf("reapi is not configured")
-	}
-	if d.SizeBytes == 0 {
-		return io.NopCloser(bytes.NewReader(nil)), nil
-	}
-	src := digestSource{
-		c:     c,
-		d:     d,
-		fname: name,
-	}
-	return src.Open(ctx)
-}
-
 // getWithBatchReadBlobs fetches the content of blob using BatchReadBlobs rpc of CAS.
 func (c *Client) getWithBatchReadBlobs(ctx context.Context, d digest.Digest, name string) ([]byte, error) {
 	started := time.Now()

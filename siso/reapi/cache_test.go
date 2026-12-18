@@ -277,11 +277,11 @@ func TestBytestreamioOpen_LocalCache(t *testing.T) {
 		t.Fatal("localCache should not have content yet")
 	}
 
-	// Read via client.GetReader (which calls digestSource.Open -> bytestreamioOpen).
+	// Read via CacheStore.Source (which calls digestSource.Open -> bytestreamioOpen).
 	// Should read from ByteStream and write through into localCache.
-	r, err := client.GetReader(ctx, d, "file.txt")
+	r, err := client.CacheStore().Source(ctx, d, "file.txt").Open(ctx)
 	if err != nil {
-		t.Fatalf("client.GetReader: %v", err)
+		t.Fatalf("CacheStore.Source.Open: %v", err)
 	}
 	got, err := io.ReadAll(r)
 	r.Close()
@@ -313,9 +313,9 @@ func TestBytestreamioOpen_LocalCache(t *testing.T) {
 		t.Fatalf("localCache.SetContent: %v", err)
 	}
 
-	r2, err := client.GetReader(ctx, d2, "cached_only.txt")
+	r2, err := client.CacheStore().Source(ctx, d2, "cached_only.txt").Open(ctx)
 	if err != nil {
-		t.Fatalf("client.GetReader for locally cached content: %v", err)
+		t.Fatalf("CacheStore.Source.Open for locally cached content: %v", err)
 	}
 	got2, err := io.ReadAll(r2)
 	r2.Close()

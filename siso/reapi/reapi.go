@@ -99,7 +99,8 @@ type Option struct {
 
 	// Threshold that decides whether Get uses ByteStream API
 	// (compression-aware) instead of BatchReadBlobs if blob size is
-	// bigger than this. GetReader always uses ByteStream API.
+	// bigger than this. Streaming reads through CacheStore.Source always
+	// use ByteStream API.
 	ByteStreamReadThreshold int64
 
 	// Threshold that decides whether to use Chunked Blobs.
