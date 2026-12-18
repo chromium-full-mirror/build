@@ -71,6 +71,11 @@ type dircache struct {
 	// wait waits for setting up other fields.
 	wait chan struct{}
 
+	// joinDir is the workspace-relative dir path for which joins caches
+	// (include name -> local joined path). Immutable after creation.
+	joinDir path.Path
+	joins   readmap.Map[string, path.Path] // include name -> local joined path
+
 	// initial holds the entries read by ReadDir. Populated once before
 	// close(wait) and ready.Store(true), and strictly read-only afterward.
 	initial map[string]struct{}
@@ -319,7 +324,8 @@ func (fsys *filesystem) ReadDir(ctx context.Context, workspaceRoot string, dname
 	dv, loaded := fsys.dircache.Load(fullpath)
 	if !loaded {
 		dv, loaded = fsys.dircache.LoadOrStore(fullpath, &dircache{
-			wait: make(chan struct{}),
+			wait:    make(chan struct{}),
+			joinDir: dname,
 		})
 	}
 

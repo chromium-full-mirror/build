@@ -5,7 +5,6 @@
 package scandeps
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"hash/maphash"
@@ -79,9 +78,6 @@ type fsview struct {
 	// or a path twice.
 	order     []path.Path
 	unvisited bool
-
-	// reuse allocations for pathJoin.
-	pathbuf bytes.Buffer
 }
 
 func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[string][]string, precomputedTrees []path.Path) {
@@ -108,7 +104,6 @@ func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[stri
 	clear(fv.order)
 	fv.order = fv.order[:0]
 	fv.unvisited = false
-	fv.pathbuf.Reset()
 }
 
 // dirRef is a dir of a scan with its index in the scan's PathTable.
@@ -361,11 +356,12 @@ func (fv *fsview) useSearchList(ctx context.Context, gen int64) {
 func (fv *fsview) get(ctx context.Context, d dirRef, name string) (path.Path, *scanResult, error) {
 	dir := d.path
 	top := topElem(name)
+	var dc *dircache
 	// don't check topEnt for framework headers
 	// since it would not work well because framework headers
 	// uses symlinks.
 	if top != ".." && !strings.HasSuffix(string(dir), ".framework/Headers") {
-		dc := fv.dirCache(d.idx)
+		dc = fv.dirCache(d.idx)
 		if dc == nil {
 			if log.V(1) {
 				clog.Infof(ctx, "no dir %s for top:%s", dir, top)
@@ -379,11 +375,11 @@ func (fv *fsview) get(ctx context.Context, d dirRef, name string) (path.Path, *s
 			return "", nil, fs.ErrNotExist
 		}
 	}
-	incpath := fv.pathJoin(dir, name)
+	incpath, local := joinCached(dc, dir, name)
 	if log.V(1) {
 		clog.Infof(ctx, "find path %s/%s -> %s", dir, name, incpath)
 	}
-	if !filepath.IsLocal(string(incpath)) {
+	if !local {
 		// out of exxecroot?
 		if log.V(1) {
 			clog.Infof(ctx, "find not local")
@@ -665,23 +661,85 @@ func topElem(name string) string {
 	return name
 }
 
-func (fv *fsview) pathJoin(dir path.Path, fname string) path.Path {
+// isCleanLocalRel reports whether s is a non-empty, already-clean,
+// forward-slash relative path without ".", "..", empty segments, or '\'.
+// On POSIX, such a path is unchanged by path.New and satisfies filepath.IsLocal.
+func isCleanLocalRel(s string) bool {
+	if len(s) == 0 || s[0] == '/' || s[len(s)-1] == '/' {
+		return false
+	}
+	segStart := 0
+	for i := range len(s) {
+		switch s[i] {
+		case '\\':
+			return false
+		case '/':
+			seg := s[segStart:i]
+			if len(seg) == 0 || seg == "." || seg == ".." {
+				return false
+			}
+			segStart = i + 1
+		}
+	}
+	seg := s[segStart:]
+	return seg != "." && seg != ".."
+}
+
+// joinCached returns the normalized path of name in dir and whether it
+// is local, caching local results in dc.joins when dc matches dir.
+func joinCached(dc *dircache, dir path.Path, name string) (path.Path, bool) {
+	if dir == "" || dir == "." {
+		return pathJoinLocal(dir, name)
+	}
+	if dc != nil && dc.joinDir != "" && dc.joinDir == dir {
+		if incpath, ok := dc.joins.Load(name); ok {
+			return incpath, true
+		}
+		incpath, local := pathJoinLocal(dir, name)
+		if !local {
+			return incpath, false
+		}
+		var key string
+		if strings.HasSuffix(string(incpath), name) {
+			key = string(incpath[len(incpath)-len(name):])
+		} else {
+			key = strings.Clone(name)
+		}
+		dc.joins.LoadOrStore(key, incpath)
+		return incpath, true
+	}
+	return pathJoinLocal(dir, name)
+}
+
+// pathJoinLocal joins dir and fname, normalizing with path.New when needed,
+// and reports whether the resulting path is local.
+func pathJoinLocal(dir path.Path, fname string) (path.Path, bool) {
 	// fname comes verbatim from an #include directive. In headers generated
 	// on Windows it can contain backslashes or redundant slashes, so
-	// normalize with path.New. A non-clean path here would end up in the
-	// remote input tree, where the compiler cannot resolve the include.
-	fv.pathbuf.Reset()
+	// normalize non-clean paths with path.New. A non-clean path here would
+	// end up in the remote input tree, where the compiler cannot resolve
+	// the include.
 	if dir == "" || dir == "." {
-		return path.New(fname)
+		if isCleanLocalRel(fname) {
+			incpath := path.FromClean(fname)
+			if runtime.GOOS != "windows" {
+				return incpath, true
+			}
+			return incpath, filepath.IsLocal(fname)
+		}
+		incpath := path.New(fname)
+		return incpath, filepath.IsLocal(string(incpath))
 	}
-	if strings.HasPrefix(fname, ".") {
-		// e.g. "./foo.h", "../foo/bar.h"
-		return path.New(string(dir) + "/" + fname)
+	if isCleanLocalRel(string(dir)) && isCleanLocalRel(fname) {
+		joined := string(dir) + "/" + fname
+		incpath := path.FromClean(joined)
+		if runtime.GOOS != "windows" {
+			return incpath, true
+		}
+		return incpath, filepath.IsLocal(joined)
 	}
-	fv.pathbuf.WriteString(string(dir))
-	fv.pathbuf.WriteByte('/')
-	fv.pathbuf.WriteString(fname)
-	return path.New(fv.pathbuf.String())
+	incpath := path.New(string(dir) + "/" + fname)
+	return incpath, filepath.IsLocal(string(incpath))
 }
 
 // getHmap returns hmap excluding files that aren't under workspaceRoot.

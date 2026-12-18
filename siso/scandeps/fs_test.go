@@ -379,6 +379,113 @@ func TestUseSearchListSkipsAllDynamicAndRespectsCap(t *testing.T) {
 	}
 }
 
+func TestPathJoinLocalMatchesReference(t *testing.T) {
+	refJoin := func(dir path.Path, fname string) (path.Path, bool) {
+		var incpath path.Path
+		if dir == "" || dir == "." {
+			incpath = path.New(fname)
+		} else {
+			incpath = path.New(string(dir) + "/" + fname)
+		}
+		return incpath, filepath.IsLocal(string(incpath))
+	}
+
+	dirs := []path.Path{
+		"",
+		".",
+		"..",
+		"a",
+		"a/b",
+		"out/siso/gen",
+		".hidden",
+		"../outside",
+		"/abs/dir",
+		"a//b",
+		"a/b/",
+	}
+	fnames := []string{
+		"",
+		".",
+		"..",
+		"foo.h",
+		"bar/baz.h",
+		".hidden.h",
+		"..dots.h",
+		"a/.hidden/b.h",
+		"./foo.h",
+		"../foo.h",
+		"../../foo.h",
+		"../../../foo.h",
+		"a/../b.h",
+		"a/./b.h",
+		"a//b.h",
+		"/abs.h",
+		"foo/",
+		"a/.",
+		"a/..",
+		`a\b.h`,
+	}
+
+	for _, dir := range dirs {
+		for _, fname := range fnames {
+			gotPath, gotLocal := pathJoinLocal(dir, fname)
+			wantPath, wantLocal := refJoin(dir, fname)
+			if gotPath != wantPath || gotLocal != wantLocal {
+				t.Errorf("pathJoinLocal(%q, %q) = (%q, %t); want (%q, %t)",
+					dir, fname, gotPath, gotLocal, wantPath, wantLocal)
+			}
+		}
+	}
+}
+
+func TestJoinCached(t *testing.T) {
+	dc := &dircache{joinDir: "out/gen"}
+
+	// First call populates dc.joins; subsequent calls return the cached result.
+	gotPath, gotLocal := joinCached(dc, "out/gen", "sub/foo.h")
+	if gotPath != "out/gen/sub/foo.h" || !gotLocal {
+		t.Fatalf("joinCached = (%q, %t); want (%q, true)", gotPath, gotLocal, "out/gen/sub/foo.h")
+	}
+
+	// Non-local paths return local=false and are not stored in dc.joins.
+	gotPath, gotLocal = joinCached(dc, "out/gen", "../../../escape.h")
+	if gotPath != "../escape.h" || gotLocal {
+		t.Fatalf("joinCached escape = (%q, %t); want (%q, false)", gotPath, gotLocal, "../escape.h")
+	}
+	if _, ok := dc.joins.Load("../../../escape.h"); ok {
+		t.Errorf("dc.joins unexpectedly cached non-local path")
+	}
+
+	// A mismatched dir (e.g. from another workspace root sharing dc) must not
+	// read or pollute dc.joins.
+	gotPath, gotLocal = joinCached(dc, "gen", "sub/foo.h")
+	if gotPath != "gen/sub/foo.h" || !gotLocal {
+		t.Fatalf("joinCached mismatched dir = (%q, %t); want (%q, true)", gotPath, gotLocal, "gen/sub/foo.h")
+	}
+	gotPath, gotLocal = joinCached(dc, "out/gen", "sub/foo.h")
+	if gotPath != "out/gen/sub/foo.h" || !gotLocal {
+		t.Fatalf("joinCached after mismatch = (%q, %t); want (%q, true)", gotPath, gotLocal, "out/gen/sub/foo.h")
+	}
+
+	// Warm hits and root-dir clean joins must not allocate.
+	if allocs := testing.AllocsPerRun(100, func() {
+		p, ok := joinCached(dc, "out/gen", "sub/foo.h")
+		if p != "out/gen/sub/foo.h" || !ok {
+			t.Fatal("unexpected cached join")
+		}
+		p, ok = joinCached(nil, "", "sub/foo.h")
+		if p != "sub/foo.h" || !ok {
+			t.Fatal("unexpected root join")
+		}
+		p, ok = joinCached(nil, ".", "sub/foo.h")
+		if p != "sub/foo.h" || !ok {
+			t.Fatal("unexpected dot join")
+		}
+	}); allocs != 0 {
+		t.Errorf("joinCached warm hit / root join allocs = %v; want 0", allocs)
+	}
+}
+
 func TestDirEntsResetReusedCapacity(t *testing.T) {
 	ctx := t.Context()
 	const root = "/work"
