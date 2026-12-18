@@ -390,7 +390,7 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 		}
 		rel = filepath.ToSlash(rel)
 		dot := dirRef{path: ".", idx: s.fsview.pt.Index(".")}
-		if s.fsview.dirEnts(dot.idx) == nil {
+		if s.fsview.dirCache(dot.idx) == nil {
 			s.fsview.addDir(ctx, ".", includeSearchPath)
 		}
 		incpath, sr, err := s.fsview.get(ctx, dot, rel)

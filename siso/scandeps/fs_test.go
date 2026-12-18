@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -202,8 +203,8 @@ func TestDirEntsResetReusedCapacity(t *testing.T) {
 	fv.reset(fsys, root, nil, nil)
 	fv.addDir(ctx, "d0", noSearchPath)
 	fv.addDir(ctx, "d1", noSearchPath)
-	if fv.dirEnts(0) == nil || fv.dirEnts(1) == nil {
-		t.Fatalf("before reset: dirEnts(0)=%v dirEnts(1)=%v; want non-nil", fv.dirEnts(0), fv.dirEnts(1))
+	if fv.dirCache(0) == nil || fv.dirCache(1) == nil {
+		t.Fatalf("before reset: dirCache(0)=%v dirCache(1)=%v; want non-nil", fv.dirCache(0), fv.dirCache(1))
 	}
 	capBefore := cap(fv.read)
 
@@ -215,11 +216,11 @@ func TestDirEntsResetReusedCapacity(t *testing.T) {
 	if cap(fv.read) != capBefore {
 		t.Errorf("cap(read)=%d; want reused cap %d", cap(fv.read), capBefore)
 	}
-	if fv.dirEnts(0) != nil {
-		t.Errorf("dirEnts(0)=%v after reset; want nil", fv.dirEnts(0))
+	if fv.dirCache(0) != nil {
+		t.Errorf("dirCache(0)=%v after reset; want nil", fv.dirCache(0))
 	}
-	if fv.dirEnts(1) == nil {
-		t.Errorf("dirEnts(1)=nil; want non-nil")
+	if fv.dirCache(1) == nil {
+		t.Errorf("dirCache(1)=nil; want non-nil")
 	}
 }
 
@@ -229,9 +230,13 @@ func TestVisitDirCacheHit(t *testing.T) {
 	const dir path.Path = "link_dir"
 	const target path.Path = "real_dir"
 
-	dotDC := &dircache{wait: make(chan struct{})}
-	dotDC.m.Store(string(dir), true)
-	dotDC.m.Store(string(target), true)
+	dotDC := &dircache{
+		wait: make(chan struct{}),
+		initial: map[string]struct{}{
+			string(dir):    {},
+			string(target): {},
+		},
+	}
 	close(dotDC.wait)
 	dotDC.ready.Store(true)
 
@@ -328,6 +333,109 @@ func TestVisitDirMissRetryAfterError(t *testing.T) {
 	}
 	if !fv.visited[dir] || !fv.visited[target] {
 		t.Errorf("visited[%q]=%t visited[%q]=%t; want both true", dir, fv.visited[dir], target, fv.visited[target])
+	}
+}
+
+func TestDircacheInitialAndAdded(t *testing.T) {
+	dc := &dircache{
+		wait: make(chan struct{}),
+		initial: map[string]struct{}{
+			"a.h": {},
+			"b.h": {},
+		},
+	}
+	close(dc.wait)
+	dc.ready.Store(true)
+
+	// Initial entries are found without touching added.
+	if !dc.has("a.h") || !dc.has("b.h") {
+		t.Fatalf("has(initial) = false; want true")
+	}
+	if dc.has("c.h") {
+		t.Fatalf("has(c.h) before add = true; want false")
+	}
+	if dc.hasAdded.Load() {
+		t.Fatalf("hasAdded before add = true; want false")
+	}
+
+	// Adding an already-initial entry returns false and keeps hasAdded false.
+	if dc.add("a.h") {
+		t.Fatalf("add(a.h) = true; want false")
+	}
+	if dc.hasAdded.Load() {
+		t.Fatalf("hasAdded after add(initial) = true; want false")
+	}
+
+	// Adding a new entry returns true once, then false on duplicate add.
+	if !dc.add("c.h") {
+		t.Fatalf("add(c.h) = false; want true")
+	}
+	if !dc.has("c.h") {
+		t.Fatalf("has(c.h) after add = false; want true")
+	}
+	if dc.add("c.h") {
+		t.Fatalf("duplicate add(c.h) = true; want false")
+	}
+}
+
+func TestDircacheConcurrent(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "init.h"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Errorf("hfs.Close: %v", err)
+		}
+	})
+	fsys := &filesystem{hashfs: hfs, seed: maphash.MakeSeed()}
+	hfs.Notify(fsys.update)
+
+	dc, err := fsys.ReadDir(ctx, dir, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dc.has("init.h") {
+		t.Fatal("ReadDir missing init.h")
+	}
+
+	// Concurrently read initial and added names while adding new names.
+	const n = 200
+	var addedCount [n]atomic.Int32
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range n {
+				name := fmt.Sprintf("gen%d.h", i)
+				if g%2 == 0 {
+					if dc.add(name) {
+						addedCount[i].Add(1)
+					}
+					if !dc.has(name) {
+						t.Errorf("has(%s) after add = false; want true", name)
+					}
+				} else {
+					if !dc.has("init.h") {
+						t.Errorf("has(init.h) = false; want true")
+					}
+					_ = dc.has(name)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for i := range n {
+		if got := addedCount[i].Load(); got != 1 {
+			t.Errorf("gen%d.h reported added %d times; want 1", i, got)
+		}
+		if !dc.has(fmt.Sprintf("gen%d.h", i)) {
+			t.Errorf("gen%d.h missing after concurrent adds", i)
+		}
 	}
 }
 

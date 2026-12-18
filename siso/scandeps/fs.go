@@ -58,9 +58,43 @@ type dircache struct {
 	// wait waits for setting up other fields.
 	wait chan struct{}
 
-	m              sync.Map
+	// initial holds the entries read by ReadDir. Populated once before
+	// close(wait) and ready.Store(true), and strictly read-only afterward.
+	initial map[string]struct{}
+
+	// hasAdded and added record entries added later by update.
+	// Writers store into added before setting hasAdded so readers observing
+	// hasAdded == true see the entry.
+	hasAdded atomic.Bool
+	added    sync.Map // name -> struct{}
+
 	symlinkTargets []string
 	err            error
+}
+
+// has reports whether name is in the directory cache.
+// Must only be called after dc is ready.
+func (dc *dircache) has(name string) bool {
+	if _, ok := dc.initial[name]; ok {
+		return true
+	}
+	if !dc.hasAdded.Load() {
+		return false
+	}
+	_, ok := dc.added.Load(name)
+	return ok
+}
+
+// add records name in the directory cache and reports whether it was newly
+// added (not already present in initial or added).
+// Must only be called after dc is ready.
+func (dc *dircache) add(name string) bool {
+	if _, ok := dc.initial[name]; ok {
+		return false
+	}
+	_, loaded := dc.added.LoadOrStore(name, struct{}{})
+	dc.hasAdded.Store(true)
+	return !loaded
 }
 
 // update updates filesystem modification by fi.
@@ -105,7 +139,7 @@ func (fsys *filesystem) update(ctx context.Context, fi *hashfs.FileInfo) {
 			continue
 		}
 		if base != "" {
-			dc.m.LoadOrStore(base, true)
+			dc.add(base)
 		}
 		base = string(dname.Base())
 		dname = dname.Dir()
@@ -184,11 +218,15 @@ func (fsys *filesystem) ReadDir(ctx context.Context, workspaceRoot string, dname
 			}
 			dc.err = err
 			dc.symlinkTargets = visited
-			for _, de := range dents {
-				if log.V(1) {
-					clog.Infof(ctx, "dirent %q %q", fullpath, de.Name())
+			if len(dents) > 0 {
+				m := make(map[string]struct{}, len(dents))
+				for _, de := range dents {
+					if log.V(1) {
+						clog.Infof(ctx, "dirent %q %q", fullpath, de.Name())
+					}
+					m[fsys.pathIntern(de.Name())] = struct{}{}
 				}
-				dc.m.Store(fsys.pathIntern(de.Name()), true)
+				dc.initial = m
 			}
 			walkName := fullpath
 			for !strings.HasSuffix(string(walkName), "/") {

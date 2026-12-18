@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 
 	log "github.com/golang/glog"
 
@@ -205,16 +204,6 @@ func (fv *fsview) dirCache(idx uint32) *dircache {
 	return fv.read[idx]
 }
 
-// dirEnts returns the entries of the dir with index idx in pt, or nil if
-// the scan hasn't read it, skipped it, or reading it failed.
-func (fv *fsview) dirEnts(idx uint32) *sync.Map {
-	dc := fv.dirCache(idx)
-	if dc == nil {
-		return nil
-	}
-	return &dc.m
-}
-
 func (fv *fsview) get(ctx context.Context, d dirRef, name string) (path.Path, *scanResult, error) {
 	dir := d.path
 	top := topElem(name)
@@ -222,14 +211,14 @@ func (fv *fsview) get(ctx context.Context, d dirRef, name string) (path.Path, *s
 	// since it would not work well because framework headers
 	// uses symlinks.
 	if top != ".." && !strings.HasSuffix(string(dir), ".framework/Headers") {
-		ents := fv.dirEnts(d.idx)
-		if ents == nil {
+		dc := fv.dirCache(d.idx)
+		if dc == nil {
 			if log.V(1) {
 				clog.Infof(ctx, "no dir %s for top:%s", dir, top)
 			}
 			return "", nil, fs.ErrNotExist
 		}
-		if _, ok := ents.Load(top); !ok {
+		if !dc.has(top) {
 			if log.V(1) {
 				clog.Infof(ctx, "not found in %s for top:%s", dir, top)
 			}
