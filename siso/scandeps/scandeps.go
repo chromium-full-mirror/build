@@ -214,25 +214,27 @@ func (s *ScanDeps) Scan(ctx context.Context, workspaceRoot string, req Request) 
 	var lastName string
 
 	for scanner.hasInputs() {
-		// Since reads only the monotonic clock, which is cheaper than Now.
-		dur := time.Since(started)
-		if lastName != "" {
-			scanner.recordFind(lastName, dur-last)
-		}
-		last = dur
-		if dur > scanTimeout {
-			return nil, fmt.Errorf("%w: dirs:%d %s setup:%s total:%s", ErrTooSlow, len(req.Dirs), scanner.stats(), setupDur, dur)
-		}
-		// ctx.Err() requires mutex lock, so not call so often.
-		if dur-lastCtxCheck > 500*time.Millisecond {
-			// check whether ctx is canceled.
-			if ctx.Err() != nil {
-				return nil, fmt.Errorf("ctx err in scandeps dirs:%d %s setup:%s %s: %w", len(req.Dirs), scanner.stats(), setupDur, dur, ctx.Err())
+		if scanner.nextInputsCount%includesPerClockRead == 0 {
+			// Since reads only the monotonic clock, which is cheaper than Now.
+			dur := time.Since(started)
+			if lastName != "" {
+				scanner.recordGroup(lastName, dur-last)
+				lastName = ""
 			}
-			lastCtxCheck = dur
+			last = dur
+			if dur > scanTimeout {
+				return nil, fmt.Errorf("%w: dirs:%d %s setup:%s total:%s", ErrTooSlow, len(req.Dirs), scanner.stats(), setupDur, dur)
+			}
+			// ctx.Err() requires mutex lock, so not call so often.
+			if dur-lastCtxCheck > 500*time.Millisecond {
+				// check whether ctx is canceled.
+				if ctx.Err() != nil {
+					return nil, fmt.Errorf("ctx err in scandeps dirs:%d %s setup:%s %s: %w", len(req.Dirs), scanner.stats(), setupDur, dur, ctx.Err())
+				}
+				lastCtxCheck = dur
+			}
 		}
 		names, err := scanner.nextInputs(ctx)
-		lastName = ""
 		if len(names) > 0 {
 			lastName = names[0]
 		}

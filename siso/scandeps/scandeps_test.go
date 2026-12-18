@@ -6,14 +6,17 @@ package scandeps
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -1502,7 +1505,7 @@ func BenchmarkScanDepsParallel(b *testing.B) {
 	})
 }
 
-func TestRecordFind(t *testing.T) {
+func TestRecordGroup(t *testing.T) {
 	s := scannerPool.New().(*scanner)
 	for _, tc := range []struct {
 		name string
@@ -1522,24 +1525,24 @@ func TestRecordFind(t *testing.T) {
 		{`<tie_max.h>`, time.Minute},
 		{`"faster.h"`, time.Second},
 	} {
-		s.recordFind(tc.name, tc.dur)
+		s.recordGroup(tc.name, tc.dur)
 	}
 	wantDurs := [6]int{2, 2, 2, 3, 2, 2}
-	if s.findDurs != wantDurs {
-		t.Errorf("findDurs=%v; want %v", s.findDurs, wantDurs)
+	if s.groupDurs != wantDurs {
+		t.Errorf("groupDurs=%v; want %v", s.groupDurs, wantDurs)
 	}
 	if s.slowest != `<tie_max.h>` || s.slowestDur != time.Minute {
 		t.Errorf("slowest=%q %s; want %q %s", s.slowest, s.slowestDur, `<tie_max.h>`, time.Minute)
 	}
-	wantStats := "ds:0 i:0 n:0 find:2 10ms 2 100ms 2 1s 3 10s 2 1m 2 slowest:<tie_max.h> 1m0s"
+	wantStats := "ds:0 i:0 n:0 groups of 64 includes:2 10ms 2 100ms 2 1s 3 10s 2 1m 2 slowest up to <tie_max.h>:1m0s"
 	if got := s.stats(); got != wantStats {
 		t.Errorf("stats()=%q; want %q", got, wantStats)
 	}
 	s.reset(nil, "", nil, nil)
-	if s.findDurs != ([6]int{}) || s.slowest != "" || s.slowestDur != 0 {
-		t.Errorf("after reset: findDurs=%v slowest=%q %s; want zero", s.findDurs, s.slowest, s.slowestDur)
+	if s.groupDurs != ([6]int{}) || s.slowest != "" || s.slowestDur != 0 {
+		t.Errorf("after reset: groupDurs=%v slowest=%q %s; want zero", s.groupDurs, s.slowest, s.slowestDur)
 	}
-	wantZeroStats := "ds:0 i:0 n:0 find:0 10ms 0 100ms 0 1s 0 10s 0 1m 0 slowest: 0s"
+	wantZeroStats := "ds:0 i:0 n:0 groups of 64 includes:0 10ms 0 100ms 0 1s 0 10s 0 1m 0 slowest up to :0s"
 	if got := s.stats(); got != wantZeroStats {
 		t.Errorf("stats() after reset=%q; want %q", got, wantZeroStats)
 	}
@@ -2120,4 +2123,139 @@ func TestScannerFindInStackWatermark(t *testing.T) {
 	if ns.stackTried != 2 {
 		t.Errorf("after pop and miss: stackTried=%d; want 2", ns.stackTried)
 	}
+}
+
+// TestScanDeps_CancelStopsSlowScan checks that a slow scan checks the
+// clock every includesPerClockRead includes for cancellation and timeout,
+// names the slowest group, and does not misattribute empty macro groups.
+func TestScanDeps_CancelStopsSlowScan(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+	files := map[string]string{}
+	var src strings.Builder
+	for i := range 2 * includesPerClockRead {
+		fmt.Fprintf(&src, "#include \"h%d.h\"\n", i)
+		files[fmt.Sprintf("src/h%d.h", i)] = ""
+	}
+	files["src/a.cc"] = src.String()
+
+	// Build a second source whose middle group of includesPerClockRead
+	// includes consists entirely of undefined macros (empty nextInputs batches).
+	var emptyGroupSrc strings.Builder
+	emptyGroupSrc.WriteString("#include \"h0.h\"\n")
+	for range includesPerClockRead - 2 {
+		emptyGroupSrc.WriteString("#include UNDEF_MACRO\n")
+	}
+	for range includesPerClockRead {
+		emptyGroupSrc.WriteString("#include UNDEF_MACRO\n")
+	}
+	emptyGroupSrc.WriteString("#include \"h1.h\"\n")
+	for range includesPerClockRead {
+		emptyGroupSrc.WriteString("#include \"h2.h\"\n")
+	}
+	files["src/empty_group.cc"] = emptyGroupSrc.String()
+	writeFiles(t, dir, files)
+
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{})
+
+	// Warm caches outside synctest so no ReadDir or CPPScanSema work runs
+	// inside the virtual-clock bubble.
+	for _, s := range []path.Path{"src/a.cc", "src/empty_group.cc"} {
+		if _, err := scanDeps.Scan(ctx, dir, Request{Sources: []path.Path{s}}); err != nil {
+			t.Fatalf("warmup Scan(%s): %v", s, err)
+		}
+	}
+
+	slowestRe := regexp.MustCompile(`slowest up to (\S+):(\S+)`)
+
+	t.Run("cancel", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			const wait = 600 * time.Millisecond
+			_, err := scanDeps.Scan(cctx, dir, Request{
+				Sources: []path.Path{"src/a.cc"},
+				Missing: func(p path.Path) bool {
+					if p == "src/h0.h" {
+						time.Sleep(wait)
+						cancel()
+					}
+					return false
+				},
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Scan=%v; want %v", err, context.Canceled)
+			}
+			if want := fmt.Sprintf(" i:%d ", includesPerClockRead); !strings.Contains(err.Error(), want) {
+				t.Errorf("Scan=%v; want error after %d includes", err, includesPerClockRead)
+			}
+			m := slowestRe.FindStringSubmatch(err.Error())
+			if m == nil {
+				t.Fatalf("Scan=%v; want slowest group", err)
+			}
+			if dur, err := time.ParseDuration(m[2]); err != nil || dur < wait {
+				t.Errorf("slowest group took %s; want at least %s", m[2], wait)
+			}
+		})
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const wait = 61 * time.Second
+			_, err := scanDeps.Scan(t.Context(), dir, Request{
+				Sources: []path.Path{"src/a.cc"},
+				Missing: func(p path.Path) bool {
+					if p == "src/h0.h" {
+						time.Sleep(wait)
+					}
+					return false
+				},
+			})
+			if !errors.Is(err, ErrTooSlow) {
+				t.Fatalf("Scan=%v; want %v", err, ErrTooSlow)
+			}
+			if want := fmt.Sprintf(" i:%d ", includesPerClockRead); !strings.Contains(err.Error(), want) {
+				t.Errorf("Scan=%v; want error after %d includes", err, includesPerClockRead)
+			}
+			m := slowestRe.FindStringSubmatch(err.Error())
+			if m == nil {
+				t.Fatalf("Scan=%v; want slowest group", err)
+			}
+			if dur, err := time.ParseDuration(m[2]); err != nil || dur < wait {
+				t.Errorf("slowest group took %s; want at least %s", m[2], wait)
+			}
+		})
+	})
+
+	t.Run("empty_group", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			const wait = 600 * time.Millisecond
+			_, err := scanDeps.Scan(cctx, dir, Request{
+				Sources: []path.Path{"src/empty_group.cc"},
+				Missing: func(p path.Path) bool {
+					if p == "src/h1.h" {
+						time.Sleep(wait)
+						cancel()
+					}
+					return false
+				},
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Scan=%v; want %v", err, context.Canceled)
+			}
+			// Group 1 had h0.h (<10ms), group 2 was all undefined macros
+			// (not recorded), and group 3 had h1.h (600ms, <1s).
+			wantBuckets := fmt.Sprintf("groups of %d includes:1 10ms 0 100ms 1 1s", includesPerClockRead)
+			if !strings.Contains(err.Error(), wantBuckets) {
+				t.Errorf("Scan=%v; want %q", err, wantBuckets)
+			}
+		})
+	})
 }

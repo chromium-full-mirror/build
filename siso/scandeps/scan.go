@@ -67,41 +67,45 @@ type scanner struct {
 	// stats
 	nextInputsCount int // count of nextInputs call
 	findCount       int // count of find call
-	// duration buckets of each Scan loop iteration:
+	// duration buckets of groups of includesPerClockRead includes:
 	// [<10ms][<100ms][<1s][<10s][<1m][>=1m]
-	findDurs   [6]int
-	slowest    string // slowest include name
+	groupDurs  [6]int
+	slowest    string // last include name of the slowest group
 	slowestDur time.Duration
 }
 
-// recordFind records that one Scan loop iteration took dur.
-// name is the first expanded include name from that iteration.
-func (s *scanner) recordFind(name string, dur time.Duration) {
+// includesPerClockRead is how many includes Scan handles between two
+// reads of the clock.
+const includesPerClockRead = 64
+
+// recordGroup records that the last group of includes took dur. name
+// names the last include in the group.
+func (s *scanner) recordGroup(name string, dur time.Duration) {
 	if dur >= s.slowestDur {
 		s.slowest = name
 		s.slowestDur = dur
 	}
 	switch {
 	case dur < 10*time.Millisecond:
-		s.findDurs[0]++
+		s.groupDurs[0]++
 	case dur < 100*time.Millisecond:
-		s.findDurs[1]++
+		s.groupDurs[1]++
 	case dur < 1*time.Second:
-		s.findDurs[2]++
+		s.groupDurs[2]++
 	case dur < 10*time.Second:
-		s.findDurs[3]++
+		s.groupDurs[3]++
 	case dur < 1*time.Minute:
-		s.findDurs[4]++
+		s.groupDurs[4]++
 	default:
-		s.findDurs[5]++
+		s.groupDurs[5]++
 	}
 }
 
 func (s *scanner) stats() string {
-	return fmt.Sprintf("ds:%d i:%d n:%d find:%d 10ms %d 100ms %d 1s %d 10s %d 1m %d slowest:%s %s",
+	return fmt.Sprintf("ds:%d i:%d n:%d groups of %d includes:%d 10ms %d 100ms %d 1s %d 10s %d 1m %d slowest up to %s:%s",
 		s.maxDirstack,
-		s.nextInputsCount, s.findCount,
-		s.findDurs[0], s.findDurs[1], s.findDurs[2], s.findDurs[3], s.findDurs[4], s.findDurs[5],
+		s.nextInputsCount, s.findCount, includesPerClockRead,
+		s.groupDurs[0], s.groupDurs[1], s.groupDurs[2], s.groupDurs[3], s.groupDurs[4], s.groupDurs[5],
 		s.slowest, s.slowestDur)
 }
 
@@ -158,7 +162,7 @@ func (s *scanner) reset(fsys *filesystem, workspaceRoot string, inputDeps map[st
 	s.names = s.names[:0]
 	s.nextInputsCount = 0
 	s.findCount = 0
-	s.findDurs = [6]int{}
+	s.groupDurs = [6]int{}
 	s.slowest = ""
 	s.slowestDur = 0
 }
