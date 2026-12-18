@@ -1254,6 +1254,91 @@ func putSeenSet(seen map[path.Path]bool) {
 	seenSetPool.Put(seen)
 }
 
+// nodeSet is a set of node IDs, as a bitmap from nodeSetPool. Its zero
+// value is empty, and init makes it ready to add IDs.
+type nodeSet struct {
+	words  []uint64
+	pooled *[]uint64
+	// touched records word indices with non-zero bits when at most
+	// len(touched) words were written, so release can zero only those
+	// words instead of clearing the full bitmap on large graphs.
+	touched  [64]uint32
+	ntouched int
+}
+
+var nodeSetPool sync.Pool // *[]uint64, all zero
+
+// init makes the set hold the IDs of numNodes nodes, if it doesn't yet.
+func (s *nodeSet) init(numNodes int) {
+	if s.words != nil {
+		return
+	}
+	n := (numNodes + 63) / 64
+	if w, ok := nodeSetPool.Get().(*[]uint64); ok && len(*w) >= n {
+		s.pooled = w
+		s.words = *w
+		return
+	}
+	words := make([]uint64, n)
+	s.pooled = &words
+	s.words = words
+}
+
+// add adds id to the set and reports whether it wasn't in the set.
+func (s *nodeSet) add(id int) bool {
+	wi := id / 64
+	bit := uint64(1) << (id % 64)
+	w := &s.words[wi]
+	prev := *w
+	if prev&bit != 0 {
+		return false
+	}
+	if prev == 0 {
+		if s.ntouched < len(s.touched) {
+			s.touched[s.ntouched] = uint32(wi)
+		}
+		s.ntouched++
+	}
+	*w = prev | bit
+	return true
+}
+
+// release empties the set and returns its memory to nodeSetPool.
+func (s *nodeSet) release() {
+	if s.words == nil {
+		return
+	}
+	if s.ntouched <= len(s.touched) {
+		for _, wi := range s.touched[:s.ntouched] {
+			s.words[wi] = 0
+		}
+	} else {
+		clear(s.words)
+	}
+	nodeSetPool.Put(s.pooled)
+	s.words = nil
+	s.pooled = nil
+	s.ntouched = 0
+}
+
+// addSeenNode adds the target path of n to seen and returns it, unless
+// seen has it already. inSeen are the nodes whose target path is in
+// seen.
+func (g *globals) addSeenNode(seen map[path.Path]bool, inSeen *nodeSet, n *ninjautil.Node) (path.Path, bool) {
+	if inSeen.words == nil {
+		inSeen.init(g.nstate.NumNodes())
+	}
+	if !inSeen.add(n.ID()) {
+		return "", false
+	}
+	p := g.targetPath(n)
+	if seen[p] {
+		return "", false
+	}
+	seen[p] = true
+	return p, true
+}
+
 // dedupSetPool and bigDedupSetPool pool the dedup maps of
 // DepsBaseInputs, whose size is known when they are taken. Get maps with
 // getDedupSet and return them with putDedupSet.
@@ -1388,13 +1473,15 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 		iseen := getSeenSet()
 		defer putSeenSet(iseen)
 		maps.Copy(iseen, seen)
+		var inISeen nodeSet
+		defer inISeen.release()
 		filter := s.rule.IndirectInputs.Filter(ctx, "indirect_inputs")
 		for _, in := range s.edge.Inputs() {
 			edge, ok := in.InEdge()
 			if !ok {
 				continue
 			}
-			inputs = s.appendIndirectInputs(ctx, filter, edge, inputs, iseen)
+			inputs = s.appendIndirectInputs(ctx, filter, edge, inputs, iseen, &inISeen)
 		}
 		// and need to expand inputs for toolchain input etc.
 	}
@@ -1423,6 +1510,9 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 	inputs = globals.expandInputs(ctx, inputs)
 	var newInputs []path.Path
 	changed := false
+	// inSeen are nodes whose target path is in seen.
+	var inSeen nodeSet
+	defer inSeen.release()
 	// unmarked are edges whose inputs are not in seen yet, which only
 	// matters when seen is read again.
 	var unmarked []*ninjautil.Edge
@@ -1454,18 +1544,15 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 		}
 		for _, e := range unmarked {
 			for _, in := range e.Inputs() {
-				seen[globals.targetPath(in)] = true
+				globals.addSeenNode(seen, &inSeen, in)
 			}
 		}
 		unmarked = unmarked[:0]
 		var ins []path.Path
 		for _, in := range er.edge.Inputs() {
-			p := globals.targetPath(in)
-			if seen[p] {
-				continue
+			if p, ok := globals.addSeenNode(seen, &inSeen, in); ok {
+				ins = append(ins, p)
 			}
-			seen[p] = true
-			ins = append(ins, p)
 		}
 		if er.replace {
 			if s.rule.Debug {
@@ -1507,12 +1594,9 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 			// so step depends on the main output of this step can access
 			// additional outputs of this step (in local run).
 			for _, out := range edgeOuts[1:] {
-				o := globals.targetPath(out)
-				if seen[o] {
-					continue
+				if o, ok := globals.addSeenNode(seen, &inSeen, out); ok {
+					ins = append(ins, o)
 				}
-				seen[o] = true
-				ins = append(ins, o)
 			}
 		}
 		inputs = append(inputs, ins...)
@@ -1715,17 +1799,17 @@ func (w indirectWalk) walk(ctx context.Context, edge *ninjautil.Edge) (build.Inp
 }
 
 // appendIndirectInputs appends indirect inputs edge into inputs that matches with filter function, and updates seen.
-func (s *StepDef) appendIndirectInputs(ctx context.Context, filter func(context.Context, string, bool) bool, edge *ninjautil.Edge, inputs []path.Path, seen map[path.Path]bool) []path.Path {
+// inSeen are the nodes whose target path is in seen.
+func (s *StepDef) appendIndirectInputs(ctx context.Context, filter func(context.Context, string, bool) bool, edge *ninjautil.Edge, inputs []path.Path, seen map[path.Path]bool, inSeen *nodeSet) []path.Path {
 	edgeName := edge.RuleName()
 	globals := s.globals
 	if !edge.IsPhony() {
 		// allow to use outputs of the edge.
 		for _, out := range edge.Outputs() {
-			p := globals.targetPath(out)
-			if seen[p] {
+			p, ok := globals.addSeenNode(seen, inSeen, out)
+			if !ok {
 				continue
 			}
-			seen[p] = true
 			if !filter(ctx, string(p), s.rule.Debug) {
 				if s.rule.Debug {
 					clog.Infof(ctx, "input from ninja indirect[output] ignored: %s: %s", edgeName, p)
@@ -1740,11 +1824,10 @@ func (s *StepDef) appendIndirectInputs(ctx context.Context, filter func(context.
 	}
 	var nextEdges []*ninjautil.Edge
 	for _, in := range edge.Inputs() {
-		p := globals.targetPath(in)
-		if seen[p] {
+		p, ok := globals.addSeenNode(seen, inSeen, in)
+		if !ok {
 			continue
 		}
-		seen[p] = true
 		edge, ok := in.InEdge()
 		if ok {
 			nextEdges = append(nextEdges, edge)
@@ -1761,7 +1844,7 @@ func (s *StepDef) appendIndirectInputs(ctx context.Context, filter func(context.
 		inputs = append(inputs, p)
 	}
 	for _, edge := range nextEdges {
-		inputs = s.appendIndirectInputs(ctx, filter, edge, inputs, seen)
+		inputs = s.appendIndirectInputs(ctx, filter, edge, inputs, seen, inSeen)
 	}
 	return inputs
 }

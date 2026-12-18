@@ -409,6 +409,198 @@ build out: r a.o m.a z.stamp
 	}
 }
 
+// TestExpandedInputs_shared_target_path checks that an input of an
+// accumulate step is seen when an earlier input's edge has another node
+// with the same target path.
+func TestExpandedInputs_shared_target_path(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	writeTestFiles(t, dir, "src/x.cc", "src/y.cc", "out/Default/gen/x.h", "out/Default/a.o", "out/Default/b.o", "out/Default/m.a")
+	g, state := newTestGraph(t, dir, `rule cc
+  command = cc
+rule archive
+  command = ar
+rule r
+  command = x
+build a.o: cc ../../src/x.cc || gen/./x.h
+build b.o: cc ../../src/y.cc
+build m.a b.a: archive b.o gen/x.h ../../src/x.cc
+build out: r a.o m.a
+`)
+	sc := &StepConfig{
+		Rules: []*StepRule{
+			{Name: "cc", ActionName: "cc"},
+			{Name: "archive", ActionName: "archive", Accumulate: true},
+			{Name: "r", ActionName: "r"},
+		},
+	}
+	if err := sc.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.globals.stepConfig = sc
+	for _, target := range []string{"a.o", "b.o", "m.a"} {
+		newTestStepDef(t, g, state, target)
+	}
+	s := newTestStepDef(t, g, state, "out")
+	want := []path.Path{"out/Default/a.o", "out/Default/m.a", "out/Default/b.o", "out/Default/b.a"}
+	for range 2 {
+		if diff := cmp.Diff(want, s.ExpandedInputs(ctx)); diff != "" {
+			t.Errorf("ExpandedInputs; diff -want +got:\n%s", diff)
+		}
+	}
+}
+
+// TestExpandedInputs_indirect_shared_target_path checks that indirect
+// inputs don't walk the edge of a node whose target path another node
+// added before.
+func TestExpandedInputs_indirect_shared_target_path(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	writeTestFiles(t, dir, "src/main.cc", "src/d.h", "out/Default/a.h", "out/Default/b.h", "out/Default/gen/c.h")
+	g, state := newTestGraph(t, dir, `rule gen
+  command = gen
+rule cc
+  command = cc
+build gen/c.h: gen ../../src/d.h
+build a.h: gen || gen/./c.h
+build b.h: gen gen/c.h
+build out: cc ../../src/main.cc a.h b.h
+`)
+	sc := &StepConfig{
+		Rules: []*StepRule{
+			{Name: "gen", ActionName: "gen"},
+			{Name: "cc", ActionName: "cc", IndirectInputs: &PathFilter{Includes: []string{"*.h"}}},
+		},
+	}
+	if err := sc.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.globals.stepConfig = sc
+	for _, target := range []string{"gen/c.h", "a.h", "b.h"} {
+		newTestStepDef(t, g, state, target)
+	}
+	s := newTestStepDef(t, g, state, "out")
+	want := []path.Path{"out/Default/a.h", "out/Default/b.h", "out/Default/gen/c.h", "src/main.cc"}
+	if diff := cmp.Diff(want, s.ExpandedInputs(ctx)); diff != "" {
+		t.Errorf("ExpandedInputs; diff -want +got:\n%s", diff)
+	}
+}
+
+func TestNodeSet(t *testing.T) {
+	var s nodeSet
+	s.release()
+
+	// Basic add, duplicate add, and sparse clear with multiple bits per word.
+	s.init(10000)
+	words := s.words
+	for _, id := range []int{0, 1, 63, 64, 129, 9999} {
+		if !s.add(id) {
+			t.Errorf("add(%d)=false; want true", id)
+		}
+		if s.add(id) {
+			t.Errorf("add(%d) again=true; want false", id)
+		}
+	}
+	if s.ntouched != 4 {
+		t.Errorf("ntouched=%d; want 4", s.ntouched)
+	}
+	s.release()
+	for i, w := range words {
+		if w != 0 {
+			t.Fatalf("sparse release left words[%d]=%#x; want 0", i, w)
+		}
+	}
+
+	// Exact boundary: touching len(s.touched) distinct words still uses sparse clear.
+	s.init(10000)
+	words = s.words
+	for i := range len(s.touched) {
+		if !s.add(i * 64) {
+			t.Fatalf("boundary add(%d)=false; want true", i*64)
+		}
+		if !s.add(i*64 + 17) {
+			t.Fatalf("boundary add(%d)=false; want true", i*64+17)
+		}
+	}
+	if s.ntouched != len(s.touched) {
+		t.Errorf("boundary ntouched=%d; want %d", s.ntouched, len(s.touched))
+	}
+	s.release()
+	for i, w := range words {
+		if w != 0 {
+			t.Fatalf("boundary release left words[%d]=%#x; want 0", i, w)
+		}
+	}
+
+	// Overflow fallback: touching more than len(s.touched) words clears all words.
+	s.init(10000)
+	words = s.words
+	for i := range len(s.touched) + 32 {
+		if !s.add(i * 64) {
+			t.Fatalf("overflow add(%d)=false; want true", i*64)
+		}
+		if !s.add(i*64 + 63) {
+			t.Fatalf("overflow add(%d)=false; want true", i*64+63)
+		}
+	}
+	if s.ntouched <= len(s.touched) {
+		t.Errorf("overflow ntouched=%d; want > %d", s.ntouched, len(s.touched))
+	}
+	s.release()
+	for i, w := range words {
+		if w != 0 {
+			t.Fatalf("overflow release left words[%d]=%#x; want 0", i, w)
+		}
+	}
+
+	// Reuse after release sees an empty set.
+	s.init(10000)
+	if !s.add(64) {
+		t.Errorf("add(64) after release=false; want true")
+	}
+	s.release()
+
+	// Steady-state init + add + release must not allocate on the heap.
+	allocs := testing.AllocsPerRun(100, func() {
+		var ns nodeSet
+		ns.init(10000)
+		ns.add(0)
+		ns.add(64)
+		ns.add(9999)
+		ns.release()
+	})
+	if allocs != 0 {
+		t.Errorf("nodeSet init+add+release allocs=%v; want 0", allocs)
+	}
+}
+
+func BenchmarkNodeSet(b *testing.B) {
+	const numNodes = 4_000_000
+	var warm nodeSet
+	warm.init(numNodes)
+	warm.release()
+
+	for _, tc := range []struct {
+		name  string
+		words int
+	}{
+		{name: "sparse_16_words", words: 16},
+		{name: "dense_128_words", words: 128},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var s nodeSet
+				s.init(numNodes)
+				for i := range tc.words {
+					s.add(i * 1024)
+				}
+				s.release()
+			}
+		})
+	}
+}
+
 func TestExpandedInputs_solibs(t *testing.T) {
 	ctx := t.Context()
 	state := ninjautil.NewState()
