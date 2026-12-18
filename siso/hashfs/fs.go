@@ -42,6 +42,7 @@ import (
 	"go.chromium.org/build/siso/reapi/fetch"
 	"go.chromium.org/build/siso/reapi/merkletree"
 	"go.chromium.org/build/siso/resource"
+	"go.chromium.org/build/siso/sync/readmap"
 	"go.chromium.org/build/siso/sync/semaphore"
 	"go.chromium.org/build/siso/toolsupport/abfsutil"
 	"go.chromium.org/build/siso/toolsupport/cartfsutil"
@@ -180,6 +181,15 @@ type HashFS struct {
 	ledgerMu             sync.RWMutex
 	buildLabelDictionary map[uint32]*pb.BuildLabelMetadata
 	fileBuildLabels      map[string]uint64
+
+	// dirs caches directories that dirLookup reached without crossing symlinks.
+	// Entries are invalidated individually via directory.isDetached (deleted on
+	// detached hits) and globally on Refresh via refreshGen and dirs.Clear.
+	// Because readmap allocates items from immutable 64-item slabs, detached
+	// *directory pointers in a slab remain reachable until Refresh calls Clear
+	// or the process exits; HashFS lives for a single build unless refreshed.
+	dirs       readmap.ShardedMap[dirKey, cachedDir]
+	refreshGen atomic.Uint64
 }
 
 // New creates a HashFS.
@@ -537,20 +547,15 @@ func (hfs *HashFS) OnCartFS() bool {
 	return hfs.opt.CartFS != nil
 }
 
-func needPathClean(names ...string) bool {
-	for _, name := range names {
-		// even on windows, we use /-path in hashfs.
-		if strings.Contains(name, `\`) {
-			return true
-		}
-		if strings.Contains(name, "//") {
-			return true
-		}
-		if hasDotElement(name) {
-			return true
-		}
+func needPathClean(name string) bool {
+	// even on windows, we use /-path in hashfs.
+	if strings.Contains(name, `\`) {
+		return true
 	}
-	return false
+	if strings.Contains(name, "//") {
+		return true
+	}
+	return hasDotElement(name)
 }
 
 // hasDotElement reports whether name contains a "." or ".." path element.
@@ -590,8 +595,24 @@ func (hfs *HashFS) dirLookup(ctx context.Context, root string, fname path.Path) 
 	if fname.IsAbs() {
 		return hfs.directory.lookup(ctx, fname)
 	}
-	if needPathClean(root, string(fname)) {
+	if needPathClean(root) || needPathClean(string(fname)) {
 		return hfs.directory.lookup(ctx, path.JoinRoot(root, fname))
+	}
+	gen := hfs.refreshGen.Load()
+	key, base := dirKeyOf(root, fname)
+	if base != "" {
+		if cd, ok := hfs.dirs.Load(key); ok && cd.gen == gen {
+			if !cd.dir.isDetached() {
+				e, ok := cd.dir.child(base)
+				if !cd.dir.isDetached() {
+					if !ok {
+						return nil, fname, nil, false
+					}
+					return e, fname, cd.dir, true
+				}
+			}
+			hfs.dirs.Delete(key)
+		}
 	}
 	e, resolvedRoot, _, ok := hfs.directory.lookup(ctx, path.Path(root))
 	if !ok {
@@ -613,6 +634,13 @@ func (hfs *HashFS) dirLookup(ctx context.Context, root string, fname path.Path) 
 		return hfs.directory.lookup(ctx, path.JoinRoot(string(resolvedRoot), fname))
 	}
 	e, dir, resolved, ok := e.directory.lookupEntry(ctx, fname)
+	// dirLookup already returned early above if root crossed a symlink, and
+	// lookupEntry returns no dir if it followed a symlink. A symlink may
+	// change its target without replacing a directory, so dirLookup caches
+	// no dir found through one.
+	if dir != nil && base != "" && !dir.isDetached() {
+		hfs.dirs.Store(key.clone(), cachedDir{gen: gen, dir: dir})
+	}
 	if ok {
 		return e, fname, dir, true
 	}
@@ -3816,6 +3844,8 @@ func (hfs *HashFS) Refresh(ctx context.Context) error {
 	hfs.loaded.Store(false)
 	hfs.absent.dirs.Store(0)
 	hfs.directory = &directory{isRoot: true, absent: &hfs.absent}
+	hfs.refreshGen.Add(1)
+	hfs.dirs.Clear()
 	// The tree is rebuilt from state, so any memoized directory-input
 	// expansion is detached from it; drop the cache and its gate.
 	hfs.dirInputCache.Clear()
