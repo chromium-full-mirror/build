@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/hashigo/digest"
@@ -49,6 +50,15 @@ type Fake struct {
 	DigestFunction digest.Function
 
 	ExecuteFunc func(*Fake, *rpb.Action) (*rpb.ActionResult, error)
+
+	// Bufconn makes the server listen in memory instead of on a TCP
+	// port. A test in a synctest bubble needs that, because the bubble's
+	// clock stands still while a goroutine waits for the network.
+	Bufconn bool
+
+	// ServerOptions are extra options for the gRPC server, such as the
+	// interceptors of Calls.
+	ServerOptions []grpc.ServerOption
 }
 
 // fn returns the fake server's digest function (SHA-256 by default).
@@ -81,6 +91,7 @@ func (f *Fake) MaxParallelism() int { return 0 }
 
 type testServer struct {
 	addr     string
+	dialOpts []grpc.DialOption
 	cleanups []func()
 	closed   chan struct{}
 }
@@ -90,11 +101,22 @@ func newServer(ctx context.Context, t testing.TB, fake *Fake) *testServer {
 	s := &testServer{
 		closed: make(chan struct{}),
 	}
-	lis, err := net.Listen("tcp", "localhost:0")
-	if err != nil {
-		t.Fatal(err)
+	var lis net.Listener
+	if fake.Bufconn {
+		buf := bufconn.Listen(1 << 20)
+		lis = buf
+		s.addr = "passthrough:///bufconn"
+		s.dialOpts = append(s.dialOpts, grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return buf.DialContext(ctx)
+		}))
+	} else {
+		var err error
+		lis, err = net.Listen("tcp", "localhost:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.addr = lis.Addr().String()
 	}
-	s.addr = lis.Addr().String()
 	fake.Addr = s.addr
 	t.Logf("fake reapi at %s", s.addr)
 
@@ -102,7 +124,7 @@ func newServer(ctx context.Context, t testing.TB, fake *Fake) *testServer {
 	// Wait for in-flight RPC handlers (e.g. detached CAS uploads via
 	// BatchUpdateBlobs) to return before Stop returns, so they don't race
 	// with dir's t.TempDir RemoveAll cleanup. b/575196094
-	serv := grpc.NewServer(grpc.WaitForHandlers(true))
+	serv := grpc.NewServer(append([]grpc.ServerOption{grpc.WaitForHandlers(true)}, fake.ServerOptions...)...)
 
 	cfg := server.Config{}
 	if !fake.DigestFunction.IsZero() {
@@ -180,6 +202,7 @@ func NewWithOption(ctx context.Context, t testing.TB, fake *Fake, opt reapi.Opti
 		opt.Instance = "projects/siso-test/instances/default_instance"
 	}
 	dialOpts = append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, dialOpts...)
+	dialOpts = append(dialOpts, s.dialOpts...)
 	conn, err := grpc.NewClient(s.addr, dialOpts...)
 	if err != nil {
 		t.Fatal(err)
