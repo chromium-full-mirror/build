@@ -114,7 +114,7 @@ func (c *LocalCache) GetActionResult(ctx context.Context, d digest.Digest) (*rpb
 		result = &rpb.ActionResult{}
 		err = proto.Unmarshal(b, result)
 		if err != nil {
-			return fmt.Errorf("failed to unmarshal %s: %w", fname, err)
+			return status.Errorf(codes.NotFound, "failed to unmarshal %s: %v", fname, err)
 		}
 		if err := os.Chtimes(fname, c.timestamp, c.timestamp); err != nil {
 			clog.Warningf(ctx, "Failed to update mtime for %s: %v", fname, err)

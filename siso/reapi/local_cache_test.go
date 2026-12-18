@@ -5,10 +5,13 @@
 package reapi
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/hashigo/digest"
@@ -43,6 +46,25 @@ func TestActionResultCache(t *testing.T) {
 	got, err := cache.GetActionResult(ctx, digest)
 	if err != nil || !proto.Equal(got, want) {
 		t.Errorf("cache.GetActionResult(%v) = %v, %v; want %v, nil", digest, got, err, want)
+	}
+}
+
+// An entry that can't be read counts as absent, so that the step runs.
+func TestActionResultCache_BrokenEntry(t *testing.T) {
+	ctx := t.Context()
+	cache, err := NewLocalCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := makeDigest("action")
+	if err := cache.SetActionResult(ctx, d, &rpb.ActionResult{StdoutRaw: []byte("stdout")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cache.actionCacheFilename(d), []byte("not a proto"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.GetActionResult(ctx, d); status.Code(err) != codes.NotFound {
+		t.Errorf("GetActionResult error = %v, want NotFound", err)
 	}
 }
 
