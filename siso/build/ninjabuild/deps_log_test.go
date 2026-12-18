@@ -397,3 +397,51 @@ func TestRecord_SnapshotIsolation(t *testing.T) {
 		t.Fatalf("dl.Close()=%v", err)
 	}
 }
+
+func TestUpdate_GrowsGeometrically(t *testing.T) {
+	ctx := t.Context()
+	const n = 100000
+	rec := &depsRecord{}
+	allocs := testing.AllocsPerRun(1, func() {
+		d := &depsLog{}
+		for i := range n {
+			d.update(ctx, int64(i), rec)
+		}
+	})
+	if allocs > 100 {
+		t.Errorf("update of %d new outputs: allocs=%v; want <= 100", n, allocs)
+	}
+
+	// A sparse jump that crosses capacity must retain earlier entries and leave nil gaps.
+	d := &depsLog{}
+	first := &depsRecord{mtime: 1}
+	second := &depsRecord{mtime: 2}
+	if existed := d.update(ctx, 2, first); existed {
+		t.Errorf("update(2) existed=true; want false")
+	}
+	jumpID := int64(cap(d.deps) + 50)
+	if existed := d.update(ctx, jumpID, second); existed {
+		t.Errorf("update(%d) existed=true; want false", jumpID)
+	}
+	if got, want := len(d.deps), int(jumpID)+1; got != want {
+		t.Fatalf("len(d.deps)=%d; want %d", got, want)
+	}
+	if d.deps[2] != first {
+		t.Errorf("d.deps[2]=%v; want %v", d.deps[2], first)
+	}
+	if d.deps[jumpID] != second {
+		t.Errorf("d.deps[%d]=%v; want %v", jumpID, d.deps[jumpID], second)
+	}
+	for i := range d.deps {
+		if i == 2 || i == int(jumpID) {
+			continue
+		}
+		if d.deps[i] != nil {
+			t.Errorf("d.deps[%d]=%v; want nil", i, d.deps[i])
+			break
+		}
+	}
+	if existed := d.update(ctx, 2, second); !existed {
+		t.Errorf("second update(2) existed=false; want true")
+	}
+}

@@ -600,16 +600,8 @@ func (d *depsLog) openForWrite() error {
 func (d *depsLog) update(ctx context.Context, outID int64, rec *depsRecord) bool {
 	existed := int(outID) < len(d.deps)
 	if !existed {
-		if int(outID) < cap(d.deps) {
-			d.deps = d.deps[:outID+1]
-		} else {
-			// manually manage resizing, append would allocate ~1.5x what is needed
-			// this is problematic because we need to handle lots of filenames
-			newCap := ((outID + 100) / 100) * 100
-			newDeps := make([]*depsRecord, outID+1, newCap)
-			copy(newDeps, d.deps)
-			d.deps = newDeps
-		}
+		newLen := int(outID) + 1
+		d.deps = slices.Grow(d.deps, newLen-len(d.deps))[:newLen]
 	}
 	if log.V(3) {
 		clog.Infof(ctx, "update deps out=%d deps=%v", outID, rec)
