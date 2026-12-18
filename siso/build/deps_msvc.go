@@ -91,7 +91,11 @@ func (msvc depsMSVC) fixCmdInputs(ctx context.Context, b *Builder, cmd *execute.
 	if msvc.treeInput != nil {
 		fn = msvc.treeInput
 	}
-	cmd.TreeInputs = append(cmd.TreeInputs, treeInputs(ctx, fn, params.Sysroots, append(params.Dirs, params.QuoteDirs...))...)
+	treeEntries, err := treeInputs(ctx, fn, params.Sysroots, append(params.Dirs, params.QuoteDirs...))
+	if err != nil {
+		return nil, err
+	}
+	cmd.TreeInputs = append(cmd.TreeInputs, treeEntries...)
 	clog.Infof(ctx, "treeInputs=%v", cmd.TreeInputs)
 	return inputs, nil
 }

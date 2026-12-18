@@ -43,13 +43,16 @@ type flakyServer struct {
 	attempts int
 }
 
-func (f *flakyServer) intercept(_ context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+func (f *flakyServer) intercept(_ context.Context, _ any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
 	f.mu.Lock()
 	f.attempts++
 	n := f.attempts
 	f.mu.Unlock()
 	if err := f.reply(n); err != nil {
 		return nil, err
+	}
+	if info.FullMethod == rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName {
+		return &rpb.FindMissingBlobsResponse{}, nil
 	}
 	return &rpb.ActionResult{}, nil
 }
@@ -70,6 +73,7 @@ func dialWithServiceConfig(t *testing.T, f *flakyServer) *grpc.ClientConn {
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer(grpc.UnaryInterceptor(f.intercept))
 	rpb.RegisterActionCacheServer(srv, rpb.UnimplementedActionCacheServer{})
+	rpb.RegisterContentAddressableStorageServer(srv, rpb.UnimplementedContentAddressableStorageServer{})
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 
@@ -100,6 +104,11 @@ func updateActionResult(ctx context.Context, conn *grpc.ClientConn) error {
 
 func getActionResult(ctx context.Context, conn *grpc.ClientConn) error {
 	_, err := rpb.NewActionCacheClient(conn).GetActionResult(ctx, &rpb.GetActionResultRequest{})
+	return err
+}
+
+func findMissingBlobs(ctx context.Context, conn *grpc.ClientConn) error {
+	_, err := rpb.NewContentAddressableStorageClient(conn).FindMissingBlobs(ctx, &rpb.FindMissingBlobsRequest{})
 	return err
 }
 
@@ -166,10 +175,17 @@ func TestServiceConfigRetries(t *testing.T) {
 			wantCode:     codes.NotFound,
 		},
 		{
-			// Client.lookup retries GetActionResult itself. gRPC must
-			// not multiply those attempts.
+			// Client.lookup retries GetActionResult and FindMissingBlobs
+			// itself. gRPC must not multiply those attempts.
 			name:         "GetActionResultUnavailable",
 			call:         getActionResult,
+			reply:        func(int) error { return status.Error(codes.Unavailable, "backend unavailable") },
+			wantAttempts: 1,
+			wantCode:     codes.Unavailable,
+		},
+		{
+			name:         "FindMissingBlobsUnavailable",
+			call:         findMissingBlobs,
 			reply:        func(int) error { return status.Error(codes.Unavailable, "backend unavailable") },
 			wantAttempts: 1,
 			wantCode:     codes.Unavailable,

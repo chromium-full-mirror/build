@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -29,6 +30,7 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
+	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
@@ -1005,5 +1007,98 @@ func TestLabelInputDeps(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Errorf("labelInputDeps allocs=%v; want 0", allocs)
+	}
+}
+
+func TestTreeInputs(t *testing.T) {
+	lookupErr := reapi.LookupError{Service: "CAS", Address: "fake", Attempts: 6, Err: context.DeadlineExceeded}
+	for _, tc := range []struct {
+		name string
+		errs map[string]error
+		want []merkletree.TreeEntry
+		// wantLookupError says that treeInputs fails with lookupErr.
+		wantLookupError bool
+	}{
+		{
+			name: "all",
+			want: []merkletree.TreeEntry{{Name: "sysroot"}, {Name: "include"}},
+		},
+		{
+			name: "dir_without_subtree",
+			errs: map[string]error{"include": errors.New("not in input_deps")},
+			want: []merkletree.TreeEntry{{Name: "sysroot"}},
+		},
+		{
+			name:            "cas_without_answer_for_precomputed_dir",
+			errs:            map[string]error{"sysroot": lookupErr},
+			wantLookupError: true,
+		},
+		{
+			name:            "cas_without_answer_for_dir",
+			errs:            map[string]error{"include": fmt.Errorf("subtree: %w", lookupErr)},
+			wantLookupError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fn := func(_ context.Context, dir string) (merkletree.TreeEntry, error) {
+				if err := tc.errs[dir]; err != nil {
+					return merkletree.TreeEntry{}, err
+				}
+				return merkletree.TreeEntry{Name: path.Path(dir)}, nil
+			}
+			got, err := treeInputs(t.Context(), fn, []string{"sysroot"}, []string{"include"})
+			if _, ok := errors.AsType[reapi.LookupError](err); ok != tc.wantLookupError || (err != nil && !ok) {
+				t.Errorf("treeInputs error = %v, want a LookupError: %t", err, tc.wantLookupError)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("treeInputs diff -want +got:\n%s", diff)
+			}
+		})
+	}
+}
+
+// When the CAS gives no answer for a subtree, the deps processors fail
+// to collect the step's inputs. They must not go on without the subtree.
+func TestFixCmdInputs_SubtreeWithoutAnswer(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Builder{
+		path:   NewPath(dir, "out/siso"),
+		hashFS: hashFS,
+		graph:  fakeGraph{},
+	}
+	treeInput := func(context.Context, string) (merkletree.TreeEntry, error) {
+		return merkletree.TreeEntry{}, reapi.LookupError{Service: "CAS", Address: "fake", Attempts: 6, Err: context.DeadlineExceeded}
+	}
+	for _, tc := range []struct {
+		name         string
+		args         []string
+		fixCmdInputs func(context.Context, *Builder, *execute.Cmd) ([]string, error)
+	}{
+		{
+			name:         "gcc",
+			args:         []string{"clang", "-I../../include", "-c", "../../a.cc", "-o", "a.o"},
+			fixCmdInputs: depsGCC{treeInput: treeInput}.fixCmdInputs,
+		},
+		{
+			name:         "msvc",
+			args:         []string{"clang-cl.exe", "/I../../include", "/c", "../../a.cc", "/Foa.obj"},
+			fixCmdInputs: depsMSVC{treeInput: treeInput}.fixCmdInputs,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := &execute.Cmd{Args: tc.args, WorkspaceRoot: dir, WorkDir: "out/siso"}
+			_, err := tc.fixCmdInputs(ctx, b, cmd)
+			if _, ok := errors.AsType[reapi.LookupError](err); !ok {
+				t.Errorf("fixCmdInputs error = %v, want a LookupError", err)
+			}
+			if len(cmd.TreeInputs) != 0 {
+				t.Errorf("cmd.TreeInputs = %v, want none", cmd.TreeInputs)
+			}
+		})
 	}
 }

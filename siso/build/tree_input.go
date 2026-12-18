@@ -31,8 +31,12 @@ import (
 	"go.chromium.org/build/siso/reapi/retry"
 )
 
-func treeInputs(ctx context.Context, fn func(context.Context, string) (merkletree.TreeEntry, error), precomputedDirs, dirs []string) []merkletree.TreeEntry {
+// treeInputs resolves subtrees for dirs via fn. Per-dir errors omit that
+// dir, except reapi.LookupError, which aborts the whole call because the
+// CAS didn't respond.
+func treeInputs(ctx context.Context, fn func(context.Context, string) (merkletree.TreeEntry, error), precomputedDirs, dirs []string) ([]merkletree.TreeEntry, error) {
 	treeEntries := make([]merkletree.TreeEntry, len(precomputedDirs)+len(dirs))
+	errs := make([]error, len(treeEntries))
 	var wg sync.WaitGroup
 	wg.Add(len(treeEntries))
 	for i, dir := range precomputedDirs {
@@ -41,6 +45,7 @@ func treeInputs(ctx context.Context, fn func(context.Context, string) (merkletre
 			ti, err := fn(ctx, dir)
 			if err != nil {
 				clog.Warningf(ctx, "treeinput[precomputed] %s: %v", dir, err)
+				errs[i] = err
 				return
 			}
 			treeEntries[i] = ti
@@ -55,16 +60,22 @@ func treeInputs(ctx context.Context, fn func(context.Context, string) (merkletre
 				if log.V(1) {
 					clog.Infof(ctx, "treeinput[dir] %s: %v", dir, err)
 				}
+				errs[i0+i] = err
 				return
 			}
 			treeEntries[i0+i] = ti
 		}()
 	}
 	wg.Wait()
+	for _, err := range errs {
+		if _, ok := errors.AsType[reapi.LookupError](err); ok {
+			return nil, err
+		}
+	}
 	treeEntries = slices.DeleteFunc(treeEntries, func(e merkletree.TreeEntry) bool {
 		return e.Name == ""
 	})
-	return treeEntries
+	return treeEntries, nil
 }
 
 func (b *Builder) resolveSymlinkForInputDeps(ctx context.Context, dir, labelSuffix string, inputDeps map[string][]string) (string, []string, error) {
@@ -330,6 +341,19 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 	rootDS.Set(data)
 	ds.Delete(st.d)
 	missings, err := b.reapiclient.Missing(ctx, []digest.Digest{st.d})
+	if err != nil {
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+			clog.Warningf(ctx, "subtree check is canceled %s %s: %v", dir, st.d, err)
+		} else {
+			clog.Warningf(ctx, "failed to check subtree data %s: %v", dir, err)
+		}
+		st.err = err
+		if !isPermanentUploadError(err) {
+			evict = true
+		}
+		return
+	}
 	// UploadAll already retries transient RPC errors, so only retry
 	// DeadlineExceeded (e.g. timeout in service config) while ctx is alive.
 	fullUpload := func(ctx context.Context) error {
@@ -366,7 +390,7 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 		}
 		return err
 	}
-	if err == nil && len(missings) == 0 {
+	if len(missings) == 0 {
 		clog.Infof(ctx, "subtree data is ready %s %s", dir, st.d)
 		ready()
 		// make sure all data are uploaded in background.
@@ -389,7 +413,7 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 		clog.Infof(ctx, "subtree data confirmed %s %s", dir, st.d)
 		return
 	}
-	clog.Infof(ctx, "need to upload subtree data %s (missings=%d): %v", dir, len(missings), err)
+	clog.Infof(ctx, "need to upload subtree data %s", dir)
 	if err := fullUpload(ctx); err != nil {
 		if ctx.Err() != nil {
 			clog.Warningf(ctx, "subtree upload is canceled %s %s: %v", dir, st.d, err)

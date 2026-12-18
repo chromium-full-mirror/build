@@ -84,7 +84,11 @@ func (gcc depsGCC) fixCmdInputs(ctx context.Context, b *Builder, cmd *execute.Cm
 	precomputedDirs := make([]string, 0, len(params.Sysroots)+len(params.Frameworks))
 	precomputedDirs = append(precomputedDirs, params.Sysroots...)
 	precomputedDirs = append(precomputedDirs, params.Frameworks...)
-	cmd.TreeInputs = append(cmd.TreeInputs, treeInputs(ctx, fn, precomputedDirs, append(params.Dirs, params.QuoteDirs...))...)
+	treeEntries, err := treeInputs(ctx, fn, precomputedDirs, append(params.Dirs, params.QuoteDirs...))
+	if err != nil {
+		return nil, err
+	}
+	cmd.TreeInputs = append(cmd.TreeInputs, treeEntries...)
 	return inputs, nil
 }
 

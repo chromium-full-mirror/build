@@ -7,7 +7,9 @@ package reapi_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -29,23 +31,33 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/auth/cred"
+	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/reapi"
 )
 
-// lookupServer is an action cache whose answers the test decides. It
-// counts the requests of every method.
+// lookupServer is an action cache and a CAS whose answers the test
+// decides. It counts the requests of every method.
 type lookupServer struct {
 	// answer returns the error for request n (1-based) of a method, or
 	// nil for the method's normal answer. To simulate a hanging service,
 	// block until ctx is done.
 	answer func(ctx context.Context, n int) error
+	// missing makes FindMissingBlobs answer that it has none of the
+	// blobs.
+	missing bool
+	// capabilities, if non-nil, is returned by GetCapabilities without
+	// consulting answer.
+	capabilities *rpb.ServerCapabilities
 
 	mu       sync.Mutex
 	requests map[string]int
 }
 
-func (s *lookupServer) intercept(ctx context.Context, _ any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+func (s *lookupServer) intercept(ctx context.Context, req any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+	if info.FullMethod == rpb.Capabilities_GetCapabilities_FullMethodName && s.capabilities != nil {
+		return s.capabilities, nil
+	}
 	s.mu.Lock()
 	if s.requests == nil {
 		s.requests = make(map[string]int)
@@ -53,18 +65,48 @@ func (s *lookupServer) intercept(ctx context.Context, _ any, info *grpc.UnarySer
 	s.requests[info.FullMethod]++
 	n := s.requests[info.FullMethod]
 	s.mu.Unlock()
+	if info.FullMethod == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
+		return &rpb.BatchUpdateBlobsResponse{}, nil
+	}
 	if err := s.answer(ctx, n); err != nil {
 		return nil, err
+	}
+	if info.FullMethod == rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName {
+		resp := &rpb.FindMissingBlobsResponse{}
+		if s.missing {
+			resp.MissingBlobDigests = req.(*rpb.FindMissingBlobsRequest).GetBlobDigests()
+		}
+		return resp, nil
 	}
 	return &rpb.ActionResult{
 		OutputFiles: []*rpb.OutputFile{{Path: "out.o", Digest: digest.SHA256.Empty().Proto()}},
 	}, nil
 }
 
-func (s *lookupServer) count() int {
+// unknown counts the requests to services that s does not serve, such
+// as ByteStream.
+func (s *lookupServer) unknown(_ any, stream grpc.ServerStream) error {
+	method, _ := grpc.MethodFromServerStream(stream)
+	s.mu.Lock()
+	if s.requests == nil {
+		s.requests = make(map[string]int)
+	}
+	s.requests[method]++
+	s.mu.Unlock()
+	return status.Error(codes.Unimplemented, "unknown service")
+}
+
+func (s *lookupServer) count(method string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.requests[rpb.ActionCache_GetActionResult_FullMethodName]
+	return s.requests[method]
+}
+
+// methods returns the methods that got a request.
+func (s *lookupServer) methods() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Sorted(maps.Keys(s.requests))
 }
 
 // newLookupClient serves s over bufconn and returns a client that dials
@@ -78,8 +120,10 @@ func newLookupClient(t *testing.T, s *lookupServer) *reapi.Client {
 func newLookupClientWith(t *testing.T, s *lookupServer, opt reapi.Option) *reapi.Client {
 	t.Helper()
 	lis := bufconn.Listen(1 << 20)
-	srv := grpc.NewServer(grpc.UnaryInterceptor(s.intercept))
+	srv := grpc.NewServer(grpc.UnaryInterceptor(s.intercept), grpc.UnknownServiceHandler(s.unknown))
 	rpb.RegisterActionCacheServer(srv, rpb.UnimplementedActionCacheServer{})
+	rpb.RegisterContentAddressableStorageServer(srv, rpb.UnimplementedContentAddressableStorageServer{})
+	rpb.RegisterCapabilitiesServer(srv, rpb.UnimplementedCapabilitiesServer{})
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 
@@ -111,6 +155,7 @@ func unavailable(context.Context, int) error {
 }
 
 func TestGetActionResult_Lookup(t *testing.T) {
+	const method = rpb.ActionCache_GetActionResult_FullMethodName
 	for _, tc := range []struct {
 		name   string
 		answer func(ctx context.Context, n int) error
@@ -239,7 +284,7 @@ func TestGetActionResult_Lookup(t *testing.T) {
 					if got := status.Code(lerr.Err); got != tc.wantLookupErrorLastErrCode {
 						t.Errorf("last error = %v, want code %v", lerr.Err, tc.wantLookupErrorLastErrCode)
 					}
-					if got := s.count(); lerr.Attempts != got {
+					if got := s.count(method); lerr.Attempts != got {
 						t.Errorf("LookupError.Attempts = %d, but the server got %d requests", lerr.Attempts, got)
 					}
 					if code := status.Code(err); code != codes.Unknown {
@@ -257,7 +302,7 @@ func TestGetActionResult_Lookup(t *testing.T) {
 						t.Errorf("GetActionResult = %v, want the server's result", result)
 					}
 				}
-				if got := s.count(); got < tc.minRequests || got > tc.maxRequests {
+				if got := s.count(method); got < tc.minRequests || got > tc.maxRequests {
 					t.Errorf("the server got %d requests, want %d to %d", got, tc.minRequests, tc.maxRequests)
 				}
 				if elapsed < tc.minDuration || elapsed > tc.maxDuration {
@@ -271,6 +316,7 @@ func TestGetActionResult_Lookup(t *testing.T) {
 // A lookup stops immediately when the caller's context is canceled or hits
 // its own deadline shorter than the 60 s lookup timeout.
 func TestGetActionResult_LookupCanceled(t *testing.T) {
+	const method = rpb.ActionCache_GetActionResult_FullMethodName
 	t.Run("during_attempt", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s := &lookupServer{answer: hang}
@@ -304,7 +350,7 @@ func TestGetActionResult_LookupCanceled(t *testing.T) {
 			if elapsed := time.Since(start); elapsed != 100*time.Millisecond {
 				t.Errorf("GetActionResult took %s, want 100ms", elapsed)
 			}
-			if got := s.count(); got != 1 {
+			if got := s.count(method); got != 1 {
 				t.Errorf("the server got %d requests, want 1", got)
 			}
 		})
@@ -334,6 +380,7 @@ func TestGetActionResult_LookupCanceled(t *testing.T) {
 // Disabling GetActionResultTimeout lets the first attempt run up to the full
 // per-attempt deadline without a 2 s cut.
 func TestGetActionResult_FirstAttemptTimeoutDisabled(t *testing.T) {
+	const method = rpb.ActionCache_GetActionResult_FullMethodName
 	orig := reapi.GetActionResultTimeout
 	reapi.GetActionResultTimeout = 0
 	t.Cleanup(func() { reapi.GetActionResultTimeout = orig })
@@ -357,7 +404,7 @@ func TestGetActionResult_FirstAttemptTimeoutDisabled(t *testing.T) {
 		if len(result.GetOutputFiles()) != 1 {
 			t.Errorf("GetActionResult = %v, want the server's result", result)
 		}
-		if got := s.count(); got != 1 {
+		if got := s.count(method); got != 1 {
 			t.Errorf("the server got %d requests, want 1", got)
 		}
 		if elapsed := time.Since(start); elapsed != 5*time.Second {
@@ -518,6 +565,298 @@ func TestGetActionResult_LookupErrorNamesCASAddress(t *testing.T) {
 		_, err := client.GetActionResult(t.Context(), digest.SHA256.Empty())
 		if lerr, ok := errors.AsType[reapi.LookupError](err); !ok || lerr.Address != "casnet" {
 			t.Errorf("GetActionResult error = %v, want a LookupError of casnet", err)
+		}
+	})
+}
+
+func TestMissing_Lookup(t *testing.T) {
+	const method = rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName
+	for _, tc := range []struct {
+		name   string
+		answer func(ctx context.Context, n int) error
+
+		// wantErr is a substring of the LookupError, or "" when the
+		// CAS answers.
+		wantErr                  string
+		minRequests, maxRequests int
+		minDuration, maxDuration time.Duration
+	}{
+		{
+			name:        "answers",
+			answer:      func(context.Context, int) error { return nil },
+			minRequests: 1,
+			maxRequests: 1,
+		},
+		{
+			// Every attempt gets 10 s, so the sixth runs into the
+			// 60 s, unless the backoffs before it took too long.
+			name:        "hangs",
+			answer:      hang,
+			wantErr:     "the CAS at bufnet did not answer in 60s",
+			minRequests: 5,
+			maxRequests: 6,
+			minDuration: 60 * time.Second,
+			maxDuration: 60 * time.Second,
+		},
+		{
+			name:        "unavailable",
+			answer:      unavailable,
+			wantErr:     "the CAS at bufnet did not answer in ",
+			minRequests: 11,
+			maxRequests: 11,
+			minDuration: 6 * time.Second,
+			maxDuration: 60 * time.Second,
+		},
+		{
+			name: "answers_on_the_third_attempt",
+			answer: func(ctx context.Context, n int) error {
+				if n < 3 {
+					return unavailable(ctx, n)
+				}
+				return nil
+			},
+			minRequests: 3,
+			maxRequests: 3,
+			maxDuration: 2 * time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &lookupServer{answer: tc.answer}
+				client := newLookupClient(t, s)
+				data := blob.FromBytes(digest.SHA256, "input", []byte("input"))
+
+				start := time.Now()
+				missing, err := client.Missing(t.Context(), []digest.Digest{data.Digest()})
+				elapsed := time.Since(start)
+
+				if tc.wantErr != "" {
+					if _, ok := errors.AsType[reapi.LookupError](err); !ok || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Errorf("Missing error = %v, want a LookupError with %q", err, tc.wantErr)
+					}
+				} else if err != nil || len(missing) != 0 {
+					t.Errorf("Missing = %v, %v, want no missing blob", missing, err)
+				}
+				if got := s.count(method); got < tc.minRequests || got > tc.maxRequests {
+					t.Errorf("the server got %d requests, want %d to %d", got, tc.minRequests, tc.maxRequests)
+				}
+				if elapsed < tc.minDuration || elapsed > tc.maxDuration {
+					t.Errorf("Missing took %s, want %s to %s", elapsed, tc.minDuration, tc.maxDuration)
+				}
+			})
+		})
+	}
+}
+
+// When FindMissingBlobs gets no answer, UploadAll must not take the
+// blobs for missing and upload them.
+func TestUploadAll_NoUploadWithoutAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		answer func(ctx context.Context, n int) error
+	}{
+		{name: "hangs", answer: hang},
+		{name: "unavailable", answer: unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &lookupServer{answer: tc.answer}
+				client := newLookupClient(t, s)
+				ds := blob.NewStore()
+				ds.Set(blob.FromBytes(digest.SHA256, "small", []byte("input")))
+				ds.Set(blob.FromBytes(digest.SHA256, "large", make([]byte, 8<<20)))
+
+				start := time.Now()
+				n, err := client.UploadAll(t.Context(), ds)
+				if _, ok := errors.AsType[reapi.LookupError](err); !ok || n != 0 {
+					t.Errorf("UploadAll = %d, %v, want 0 and a LookupError", n, err)
+				}
+				if elapsed := time.Since(start); elapsed > 60*time.Second {
+					t.Errorf("UploadAll took %s, want at most 60s", elapsed)
+				}
+				want := []string{rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName}
+				if got := s.methods(); !slices.Equal(got, want) {
+					t.Errorf("the server got requests for %v, want only %v", got, want)
+				}
+			})
+		})
+	}
+}
+
+// When an upload fails and the check after it gets no answer, UploadAll
+// fails with the LookupError, so that its caller can tell a CAS without
+// an answer from a failed upload.
+func TestUploadAll_CheckAfterFailedUploadWithoutAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &lookupServer{
+			missing: true,
+			answer: func(ctx context.Context, n int) error {
+				if n == 1 {
+					return nil
+				}
+				return unavailable(ctx, n)
+			},
+		}
+		client := newLookupClient(t, s)
+		ds := blob.NewStore()
+		ds.Set(blob.FromBytes(digest.SHA256, "large", make([]byte, 8<<20)))
+
+		_, err := client.UploadAll(t.Context(), ds)
+		if _, ok := errors.AsType[reapi.LookupError](err); !ok {
+			t.Errorf("UploadAll error = %v, want a LookupError", err)
+		} else if n := strings.Count(err.Error(), "did not answer"); n != 1 {
+			t.Errorf("UploadAll error repeated LookupError %d times: %v", n, err)
+		}
+	})
+}
+
+// When a LookupError happens while streaming one of several large blobs,
+// UploadAll stops immediately rather than running a full lookup cycle for each
+// remaining blob serially.
+func TestUploadAll_MultipleLargeBlobsFailsFastOnLookupError(t *testing.T) {
+	const (
+		findMissingMethod = rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName
+		byteStreamWrite   = "/google.bytestream.ByteStream/Write"
+	)
+	synctest.Test(t, func(t *testing.T) {
+		s := &lookupServer{
+			missing: true,
+			answer: func(ctx context.Context, n int) error {
+				if n == 1 {
+					return nil
+				}
+				return hang(ctx, n)
+			},
+		}
+		client := newLookupClient(t, s)
+		ds := blob.NewStore()
+		for i := range byte(3) {
+			buf := make([]byte, 5<<20)
+			buf[0] = i + 1
+			ds.Set(blob.FromBytes(digest.SHA256, "large", buf))
+		}
+
+		start := time.Now()
+		_, err := client.UploadAll(t.Context(), ds)
+		elapsed := time.Since(start)
+		if _, ok := errors.AsType[reapi.LookupError](err); !ok {
+			t.Fatalf("UploadAll error = %v, want a LookupError", err)
+		}
+		if elapsed > 60*time.Second {
+			t.Errorf("UploadAll took %s, want at most 60s (one lookup cycle)", elapsed)
+		}
+		if got := s.count(byteStreamWrite); got != 1 {
+			t.Errorf("ByteStream Write calls = %d, want 1", got)
+		}
+		// 1 initial FindMissingBlobs + 5..6 hanging retries for the first blob.
+		if got := s.count(findMissingMethod); got < 6 || got > 7 {
+			t.Errorf("FindMissingBlobs calls = %d, want 6 to 7", got)
+		}
+	})
+}
+
+// When a batch recheck hits a LookupError, UploadAll returns immediately
+// without proceeding to stream large blobs.
+func TestUploadAll_BatchRecheckLookupErrorStopsStreamUpload(t *testing.T) {
+	const byteStreamWrite = "/google.bytestream.ByteStream/Write"
+	synctest.Test(t, func(t *testing.T) {
+		s := &lookupServer{
+			missing: true,
+			answer: func(ctx context.Context, n int) error {
+				if n == 1 {
+					return nil
+				}
+				return unavailable(ctx, n)
+			},
+		}
+		client := newLookupClient(t, s)
+		ds := blob.NewStore()
+		ds.Set(blob.FromBytes(digest.SHA256, "small", []byte("small blob")))
+		ds.Set(blob.FromBytes(digest.SHA256, "large", make([]byte, 5<<20)))
+
+		_, err := client.UploadAll(t.Context(), ds)
+		if _, ok := errors.AsType[reapi.LookupError](err); !ok {
+			t.Fatalf("UploadAll error = %v, want a LookupError", err)
+		}
+		if got := s.count(byteStreamWrite); got != 0 {
+			t.Errorf("ByteStream Write calls = %d, want 0 after batch LookupError", got)
+		}
+	})
+}
+
+// When chunkUpload fails with a LookupError, bytestreamioUpload returns it
+// immediately without falling back to ByteStream.Write (on a drained reader)
+// or triggering a second FindMissingBlobs cycle in streamOneBlob.
+func TestUploadAll_ChunkUploadLookupErrorNoFallbackOrRecheck(t *testing.T) {
+	const (
+		findMissingMethod = rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName
+		byteStreamWrite   = "/google.bytestream.ByteStream/Write"
+	)
+	localCache, err := reapi.NewLocalCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalCache: %v", err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		s := &lookupServer{
+			missing: true,
+			capabilities: &rpb.ServerCapabilities{
+				CacheCapabilities: &rpb.CacheCapabilities{
+					DigestFunctions:        []rpb.DigestFunction_Value{rpb.DigestFunction_SHA256},
+					MaxBatchTotalSizeBytes: 1024,
+					SpliceBlobSupport:      true,
+					FastCdc_2020Params:     &rpb.FastCdc2020Params{AvgChunkSizeBytes: 1024},
+				},
+			},
+			answer: func(ctx context.Context, n int) error {
+				if n == 1 {
+					return nil
+				}
+				return unavailable(ctx, n)
+			},
+		}
+		client := newLookupClientWith(t, s, reapi.Option{
+			Address:               "bufnet",
+			LocalCache:            localCache,
+			ChunkedBlobsThreshold: 100,
+		})
+		if err := client.Init(t.Context()); err != nil {
+			t.Fatalf("client.Init: %v", err)
+		}
+
+		buf := make([]byte, 16<<10)
+		for i := range buf {
+			buf[i] = byte(i*31 + 7)
+		}
+		ds := blob.NewStore()
+		ds.Set(blob.FromBytes(digest.SHA256, "chunked", buf))
+
+		start := time.Now()
+		_, err := client.UploadAll(t.Context(), ds)
+		elapsed := time.Since(start)
+		if _, ok := errors.AsType[reapi.LookupError](err); !ok {
+			t.Fatalf("UploadAll error = %v, want a LookupError", err)
+		}
+		if elapsed > 60*time.Second {
+			t.Errorf("UploadAll took %s, want at most 60s (single lookup cycle)", elapsed)
+		}
+		if got := s.count(byteStreamWrite); got != 0 {
+			t.Errorf("ByteStream Write calls = %d, want 0 after chunkUpload LookupError", got)
+		}
+		// 1 initial FindMissingBlobs for the full blob + 11 attempts for its chunks.
+		if got := s.count(findMissingMethod); got != 12 {
+			t.Errorf("FindMissingBlobs calls = %d, want 12 (no second recheck in streamOneBlob)", got)
+		}
+	})
+}
+
+func TestMissing_LookupErrorNamesCASAddress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &lookupServer{answer: unavailable}
+		client := newLookupClientWith(t, s, reapi.Option{Address: "bufnet", CASAddress: "casnet"})
+		data := blob.FromBytes(digest.SHA256, "input", []byte("input"))
+		_, err := client.Missing(t.Context(), []digest.Digest{data.Digest()})
+		if lerr, ok := errors.AsType[reapi.LookupError](err); !ok || lerr.Address != "casnet" {
+			t.Errorf("Missing error = %v, want a LookupError of casnet", err)
 		}
 	})
 }

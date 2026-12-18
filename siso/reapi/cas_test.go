@@ -39,6 +39,7 @@ import (
 
 	"go.chromium.org/build/siso/auth/cred"
 	"go.chromium.org/build/siso/blob"
+	"go.chromium.org/build/siso/o11y/iometrics"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/reapi/firstbyte"
 	"go.chromium.org/build/siso/sync/semaphore"
@@ -1565,51 +1566,50 @@ func TestProcessBatchUpdateBlobsReq_NoResponseExistsSkipsRetry(t *testing.T) {
 
 func TestProcessBatchUpdateBlobsReq_NoResponseRecheckTimeoutRetries(t *testing.T) {
 	t.Parallel()
-	pA, pB := []byte("acked"), []byte("recheck-timeout")
-	dA := digest.SHA256.FromBytes(pA)
-	dB := digest.SHA256.FromBytes(pB)
+	synctest.Test(t, func(t *testing.T) {
+		pA, pB := []byte("acked"), []byte("recheck-timeout")
+		dA := digest.SHA256.FromBytes(pA)
+		dB := digest.SHA256.FromBytes(pB)
 
-	fake := &fakeBatchUpdateCAS{
-		updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, call int) (*rpb.BatchUpdateBlobsResponse, error) {
-			if call == 0 {
+		fake := &fakeBatchUpdateCAS{
+			updateFn: func(_ context.Context, _ *rpb.BatchUpdateBlobsRequest, _ int) (*rpb.BatchUpdateBlobsResponse, error) {
 				return &rpb.BatchUpdateBlobsResponse{
 					Responses: []*rpb.BatchUpdateBlobsResponse_Response{
 						batchUpdateRespEntry(dA, codes.OK, ""),
 					},
 				}, nil
-			}
-			return &rpb.BatchUpdateBlobsResponse{
-				Responses: []*rpb.BatchUpdateBlobsResponse_Response{
-					batchUpdateRespEntry(dB, codes.OK, ""),
-				},
-			}, nil
-		},
-		missingFn: func(_ context.Context, _ *rpb.FindMissingBlobsRequest, _ int) (*rpb.FindMissingBlobsResponse, error) {
-			return nil, status.Error(codes.DeadlineExceeded, "find missing timed out")
-		},
-	}
-	ctx := t.Context()
-	env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA, pB)
-
-	if err := env.process(ctx); err != nil {
-		t.Fatalf("processBatchUpdateBlobsReq() = %v, want nil", err)
-	}
-	if got := env.missing.get(); len(got) != 0 {
-		t.Errorf("processBatchUpdateBlobsReq() missingBlobs = %v, want empty", got)
-	}
-	wantBatches := [][]digest.Digest{
-		{dA, dB},
-		{dB},
-	}
-	if diff := cmp.Diff(wantBatches, fake.updateDigestBatches()); diff != "" {
-		t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
-	}
-	wantOK := uploadOpState{done: true, code: codes.OK, known: "known"}
-	for _, d := range []digest.Digest{dA, dB} {
-		if got := env.uploadOpState(d); got != wantOK {
-			t.Errorf("uploadOp[%s] = %+v, want %+v", d, got, wantOK)
+			},
+			missingFn: func(_ context.Context, _ *rpb.FindMissingBlobsRequest, _ int) (*rpb.FindMissingBlobsResponse, error) {
+				return nil, status.Error(codes.DeadlineExceeded, "find missing timed out")
+			},
 		}
-	}
+		ctx := t.Context()
+		env := newBatchUpdateTestEnv(ctx, t, fake, Option{MaxRetries: 2}, pA, pB)
+
+		err := env.process(ctx)
+		if _, ok := errors.AsType[LookupError](err); !ok {
+			t.Fatalf("processBatchUpdateBlobsReq() = %v, want LookupError", err)
+		}
+		gotMissing := env.missing.get()
+		if len(gotMissing) != 1 || gotMissing[0].Digest != dB {
+			t.Fatalf("processBatchUpdateBlobsReq() missingBlobs = %v, want 1 entry for %s", gotMissing, dB)
+		}
+		if _, ok := errors.AsType[LookupError](gotMissing[0].Err); !ok {
+			t.Errorf("missingBlobs[0].Err = %v, want LookupError", gotMissing[0].Err)
+		}
+		wantBatches := [][]digest.Digest{
+			{dA, dB},
+		}
+		if diff := cmp.Diff(wantBatches, fake.updateDigestBatches()); diff != "" {
+			t.Errorf("BatchUpdateBlobs digest batches mismatch (-want +got):\n%s", diff)
+		}
+		if got, want := env.uploadOpState(dA), (uploadOpState{done: true, code: codes.OK, known: "known"}); got != want {
+			t.Errorf("uploadOp[%s] = %+v, want %+v", dA, got, want)
+		}
+		if got, want := env.uploadOpState(dB), (uploadOpState{done: true, code: codes.Unknown, known: "absent"}); got != want {
+			t.Errorf("uploadOp[%s] = %+v, want %+v", dB, got, want)
+		}
+	})
 }
 
 func TestProcessBatchUpdateBlobsReq_NoResponseRecheckNonRetriable(t *testing.T) {
@@ -2894,5 +2894,46 @@ func TestDecoderPool_GraceBoundaryRace(t *testing.T) {
 		if n := p.sema.NumServs(); n != 0 {
 			t.Fatalf("decoders lent out = %d; want 0", n)
 		}
+	}
+}
+
+// When the parent ctx is already canceled before workers run (or between
+// batches/blobs), uploadWithBatchUpdateBlobs and uploadWithByteStream must
+// return the cancellation cause rather than reporting success with 0 missing.
+func TestUpload_CanceledContextReturnsError(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{name: "batch_small_blob", data: []byte("small")},
+		{name: "stream_large_blob", data: make([]byte, defaultBatchUpdateByteLimit+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wantCause := errors.New("parent context canceled")
+			ctx, cancel := context.WithCancelCause(t.Context())
+			cancel(wantCause)
+
+			c := &Client{
+				digestFn: digest.SHA256,
+				m:        iometrics.New("reapi"),
+			}
+			b := blob.FromBytes(digest.SHA256, tc.name, tc.data)
+			d := b.Digest()
+			ds := blob.NewStore()
+			ds.Set(b)
+			uploads := map[digest.Digest]*uploadOp{
+				d: newUploadOp(c, d),
+			}
+
+			n, err := c.upload(ctx, ds, []digest.Digest{d}, uploads)
+			if !errors.Is(err, wantCause) {
+				t.Errorf("upload() = %d, %v; want error wrapping %v", n, err, wantCause)
+			}
+			if n != 0 {
+				t.Errorf("upload() uploaded = %d; want 0", n)
+			}
+		})
 	}
 }
