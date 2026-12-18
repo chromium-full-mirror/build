@@ -157,6 +157,29 @@ func TestSetFileNegativeDoesNotWinOverRegular(t *testing.T) {
 	}
 }
 
+func TestDirState(t *testing.T) {
+	fsys := &filesystem{}
+	const root = "/work"
+	const dir path.Path = "out/gen"
+
+	if exist, ok := fsys.getDir(root, dir); exist || ok {
+		t.Fatalf("getDir on empty map = %t, %t; want false, false", exist, ok)
+	}
+	fsys.setDir(root, dir, false)
+	if exist, ok := fsys.getDir(root, dir); exist || !ok {
+		t.Fatalf("getDir after setDir(false) = %t, %t; want false, true", exist, ok)
+	}
+	if existed := fsys.markDirExists(path.JoinRoot(root, dir)); existed {
+		t.Fatalf("markDirExists after missing = true; want false")
+	}
+	if existed := fsys.markDirExists(path.JoinRoot(root, dir)); !existed {
+		t.Fatalf("markDirExists second call = false; want true")
+	}
+	if exist, ok := fsys.getDir(root, dir); !exist || !ok {
+		t.Fatalf("getDir after markDirExists = %t, %t; want true, true", exist, ok)
+	}
+}
+
 func TestDirEntsResetReusedCapacity(t *testing.T) {
 	ctx := t.Context()
 	const root = "/work"

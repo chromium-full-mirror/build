@@ -17,6 +17,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/sync/shardmap"
 )
 
 // filesystem is mirror of hashfs to optimize for scandeps access pattern.
@@ -26,8 +27,9 @@ import (
 type filesystem struct {
 	hashfs *hashfs.HashFS
 
+	dirs shardmap.Map[path.Path, dirState] // full path of a dir -> whether it exists
+
 	// shard by basename to reduce lock contention
-	dirs  sync.Map // basename -> dir -> []dirents
 	files sync.Map // basename -> files -> *scanresult
 
 	dircache sync.Map // dir -> base -> bool
@@ -125,19 +127,22 @@ func (fsys *filesystem) forgetFile(fname path.Path) {
 	}
 }
 
+// dirState is whether a dir exists, as the filesystem knows.
+type dirState uint8
+
+const (
+	dirUnknown dirState = iota
+	dirExists
+	dirMissing
+)
+
+// markDirExists records that dname, a full path, exists, and reports
+// whether the filesystem knew it.
 func (fsys *filesystem) markDirExists(dname path.Path) bool {
-	v, _ := fsys.dirs.LoadOrStore(string(dname.Base()), new(sync.Map))
-	m := v.(*sync.Map)
-	v, ok := m.Load(dname)
-	if !ok {
-		m.Store(dname, true)
-		return false
-	}
-	exist := v.(bool)
-	if exist {
+	if st, _ := fsys.dirs.Load(dname); st == dirExists {
 		return true
 	}
-	m.Store(dname, true)
+	fsys.dirs.Store(dname, dirExists)
 	return false
 }
 
@@ -254,21 +259,16 @@ func (fsys *filesystem) pathIntern(v string) string {
 }
 
 func (fsys *filesystem) getDir(workspaceRoot string, dname path.Path) (exist, ok bool) {
-	base := string(dname.Base())
-	v, _ := fsys.dirs.LoadOrStore(base, new(sync.Map))
-	m := v.(*sync.Map)
-	v, ok = m.Load(path.JoinRoot(workspaceRoot, dname))
-	if !ok {
-		return false, false
-	}
-	exist = v.(bool)
-	return exist, true
+	st, _ := fsys.dirs.Load(path.JoinRoot(workspaceRoot, dname))
+	return st == dirExists, st != dirUnknown
 }
 
 func (fsys *filesystem) setDir(workspaceRoot string, dname path.Path, exist bool) {
-	v, _ := fsys.dirs.LoadOrStore(string(dname.Base()), new(sync.Map))
-	m := v.(*sync.Map)
-	m.Store(path.JoinRoot(workspaceRoot, dname), exist)
+	st := dirMissing
+	if exist {
+		st = dirExists
+	}
+	fsys.dirs.Store(path.JoinRoot(workspaceRoot, dname), st)
 }
 
 func (fsys *filesystem) getFile(workspaceRoot string, fname path.Path) (*scanResult, bool) {
