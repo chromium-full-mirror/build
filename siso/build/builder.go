@@ -1720,14 +1720,14 @@ func (b *Builder) TraceEnabled() bool {
 	return b.tracer.Enabled() || b.traceExporter != nil || b.tracePprof.Enabled()
 }
 
-func (b *Builder) finalizeTrace(ctx context.Context, tc *trace.Context, step *Step) {
+func (b *Builder) finalizeTrace(ctx context.Context, tc *trace.Context, spans []trace.SpanData, step *Step) {
 	if tc == nil {
 		return
 	}
-	b.tracer.Record(b.traceEvents(ctx, tc, step))
-	b.traceStats.update(tc)
+	b.tracer.Record(b.traceEvents(ctx, spans, step))
+	b.traceStats.update(spans)
 	b.traceExporter.Export(ctx, tc)
-	b.tracePprof.Add(ctx, tc)
+	b.tracePprof.Add(ctx, spans)
 }
 
 func (b *Builder) ActiveSteps() []ActiveStepInfo {

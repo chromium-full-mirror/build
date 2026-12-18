@@ -117,8 +117,10 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 			step.metrics.Err = retErr != nil
 			// Some timings are measured using spans instead, extrapolate those
 			// into the step metrics now.
+			var spans []trace.SpanData
 			if tc != nil {
-				step.metrics.updateFromTrace(tc.Spans(), b.start)
+				spans = tc.Spans()
+				step.metrics.updateFromTrace(spans, b.start)
 			}
 			step.metrics.done(ctx, b, step, b.start)
 			// Other metrics.
@@ -127,7 +129,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 			b.recordNinjaLogs(ctx, step)
 			b.recordCloudMonitoringActionMetrics(ctx, step, retErr)
 			b.stats.update(ctx, &step.metrics, step.cmd.Pure)
-			b.finalizeTrace(ctx, tc, step)
+			b.finalizeTrace(ctx, tc, spans, step)
 			b.outputFailureSummary(ctx, step, retErr)
 			b.outputFailedCommands(ctx, step, retErr)
 		}

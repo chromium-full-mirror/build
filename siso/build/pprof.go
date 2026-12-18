@@ -53,11 +53,10 @@ func (tp *tracePprof) Close(ctx context.Context) error {
 	return w.Close()
 }
 
-func (tp *tracePprof) Add(ctx context.Context, tc *trace.Context) {
+func (tp *tracePprof) Add(ctx context.Context, spans []trace.SpanData) {
 	if tp.fname == "" {
 		return
 	}
-	spans := tc.Spans()
 	if len(spans) == 0 {
 		return
 	}

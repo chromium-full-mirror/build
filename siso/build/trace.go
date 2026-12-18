@@ -286,8 +286,7 @@ func flowEnds(events []trace.Event) (src, dst flowPoint, ok bool) {
 	return src, dst, true
 }
 
-func (b *Builder) traceEvents(ctx context.Context, tc *trace.Context, step *Step) []trace.Event {
-	spans := tc.Spans()
+func (b *Builder) traceEvents(ctx context.Context, spans []trace.SpanData, step *Step) []trace.Event {
 	if len(spans) == 0 {
 		return nil
 	}
@@ -536,10 +535,10 @@ func (t *TraceStat) Avg() time.Duration {
 	return t.Total / time.Duration(int64(t.N))
 }
 
-func (s *traceStats) update(tc *trace.Context) {
+func (s *traceStats) update(spans []trace.SpanData) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, span := range tc.Spans() {
+	for _, span := range spans {
 		ts, ok := s.s[span.Name]
 		if !ok {
 			ts = &TraceStat{Name: span.Name}
