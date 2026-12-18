@@ -8,7 +8,9 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc"
@@ -220,4 +222,63 @@ func TestServiceConfigRetries(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestServiceConfigRetryThrottling checks that gRPC stops retrying on a
+// connection whose calls keep failing, and retries again once enough calls
+// have succeeded. retryThrottling in service_config.json gives each
+// connection maxTokens tokens: a failed attempt takes one, a successful call
+// returns tokenRatio, and gRPC retries only while more than half are left.
+func TestServiceConfigRetryThrottling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var down atomic.Bool
+		cache := &flakyServer{reply: func(int) error {
+			if down.Load() {
+				return status.Error(codes.Unavailable, "backend unavailable")
+			}
+			return nil
+		}}
+		conn := dialWithServiceConfig(t, cache)
+		attempts := func() int {
+			t.Helper()
+			wantCode := codes.OK
+			if down.Load() {
+				wantCode = codes.Unavailable
+			}
+			before := cache.count()
+			// UpdateActionResult keeps its gRPC retry policy;
+			// Client.lookup retries GetActionResult itself.
+			err := updateActionResult(t.Context(), conn)
+			if got := status.Code(err); got != wantCode {
+				t.Fatalf("UpdateActionResult code = %v, want %v (err: %v)", got, wantCode, err)
+			}
+			return cache.count() - before
+		}
+
+		down.Store(true)
+		// 10 failing 5-attempt calls take the 100 tokens down to 50.
+		for i := range 10 {
+			if got, want := attempts(), 5; got != want {
+				t.Errorf("attempts of failing call %d = %d, want %d", i, got, want)
+			}
+		}
+		for i := range 3 {
+			if got, want := attempts(), 1; got != want {
+				t.Errorf("attempts of failing call %d after the tokens ran out = %d, want %d", i, got, want)
+			}
+		}
+
+		down.Store(false)
+		// 1000 successes fill even an empty bucket: 1000 * 0.1 = 100.
+		for i := range 1000 {
+			if got, want := attempts(), 1; got != want {
+				t.Fatalf("attempts of successful call %d = %d, want %d", i, got, want)
+			}
+		}
+
+		down.Store(true)
+		if got, want := attempts(), 5; got != want {
+			t.Errorf("attempts of a failing call after the refill = %d, want %d", got, want)
+		}
+	})
 }

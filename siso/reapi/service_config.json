@@ -24,10 +24,6 @@
           "UNAVAILABLE",
           "UNKNOWN"
         ]
-      },
-      "retryThrottling": {
-        "maxTokens": 10,
-        "tokenRatio": 0.1
       }
     },
     {
@@ -71,11 +67,11 @@
           "UNAVAILABLE",
           "UNKNOWN"
         ]
-      },
-      "retryThrottling": {
-        "maxTokens": 10,
-        "tokenRatio": 0.1
       }
     }
-  ]
+  ],
+  "retryThrottling": {
+    "maxTokens": 100,
+    "tokenRatio": 0.1
+  }
 }
