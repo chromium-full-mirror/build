@@ -367,6 +367,48 @@ build target1: __rule ../../source1 foo.stamp foo.a
 	}
 }
 
+// TestExpandedInputs_shared_edge_inputs checks that the inputs of an
+// earlier input's edge are not added again by a later accumulate or
+// replace step.
+func TestExpandedInputs_shared_edge_inputs(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	writeTestFiles(t, dir, "src/w.h", "src/x.h", "src/y.h", "out/Default/a.o", "out/Default/m.a", "out/Default/z.stamp")
+	g, state := newTestGraph(t, dir, `rule cc
+  command = cc
+rule archive
+  command = ar
+rule stamp
+  command = touch
+rule r
+  command = x
+build a.o: cc ../../src/x.h
+build m.a: archive ../../src/x.h ../../src/w.h
+build z.stamp: stamp ../../src/x.h ../../src/y.h
+build out: r a.o m.a z.stamp
+`)
+	sc := &StepConfig{
+		Rules: []*StepRule{
+			{Name: "cc", ActionName: "cc"},
+			{Name: "archive", ActionName: "archive", Accumulate: true},
+			{Name: "stamp", ActionName: "stamp", Replace: true},
+			{Name: "r", ActionName: "r"},
+		},
+	}
+	if err := sc.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.globals.stepConfig = sc
+	for _, target := range []string{"a.o", "m.a", "z.stamp"} {
+		newTestStepDef(t, g, state, target)
+	}
+	s := newTestStepDef(t, g, state, "out")
+	want := []path.Path{"out/Default/a.o", "out/Default/m.a", "src/w.h", "src/y.h"}
+	if diff := cmp.Diff(want, s.ExpandedInputs(ctx)); diff != "" {
+		t.Errorf("ExpandedInputs; diff -want +got:\n%s", diff)
+	}
+}
+
 func TestExpandedInputs_solibs(t *testing.T) {
 	ctx := t.Context()
 	state := ninjautil.NewState()

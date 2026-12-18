@@ -1423,6 +1423,9 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 	inputs = globals.expandInputs(ctx, inputs)
 	var newInputs []path.Path
 	changed := false
+	// unmarked are edges whose inputs are not in seen yet, which only
+	// matters when seen is read again.
+	var unmarked []*ninjautil.Edge
 	for i := 0; i < len(inputs); i++ {
 		inpath := globals.path.MaybeToRelative(ctx, string(inputs[i]))
 		innode, ok := globals.nstate.LookupNodeByPath(inpath)
@@ -1444,6 +1447,17 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 			}
 			clog.Infof(ctx, "check edgeRule for %s inputs=%d solibs=%d replace=%t accumulate=%t", inputs[i], len(er.edge.Inputs()), solibs, er.replace, er.accumulate)
 		}
+		if !er.replace && !er.accumulate && er.solibs == "" {
+			newInputs = append(newInputs, inputs[i])
+			unmarked = append(unmarked, er.edge)
+			continue
+		}
+		for _, e := range unmarked {
+			for _, in := range e.Inputs() {
+				seen[globals.targetPath(in)] = true
+			}
+		}
+		unmarked = unmarked[:0]
 		var ins []path.Path
 		for _, in := range er.edge.Inputs() {
 			p := globals.targetPath(in)
