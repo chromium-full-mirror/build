@@ -2796,17 +2796,17 @@ func (hfs *HashFS) invalidateDirInputCache(fullpaths ...string) {
 // kicks off concurrent digest computation for regular files that
 // need it, and waits for all digests to finish before returning.
 // It also returns where each entry is stored, with intermediate
-// symlinks resolved.
+// symlinks resolved, relative to root unless absolute.
 func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs []path.Path) ([]*entry, []path.Path, error) {
 	ents := make([]*entry, 0, len(inputs))
 	names := make([]path.Path, 0, len(inputs))
 	batch := hfs.batchDigester()
 	for i := 0; i < len(inputs); i++ {
-		origFname := makeFullpath(root, inputs[i])
-		e, name, _, ok := hfs.directory.lookup(ctx, origFname)
+		input := inputs[i]
+		e, name, _, ok := hfs.dirLookup(ctx, root, input)
 		if ok {
 			if log.V(2) {
-				clog.Infof(ctx, "tree cache hit %s", origFname)
+				clog.Infof(ctx, "tree cache hit %s", makeFullpath(root, input))
 			}
 			ents = append(ents, e)
 			names = append(names, name)
@@ -2818,20 +2818,22 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 				ready := !e.d.IsZero()
 				e.mu.RUnlock()
 				if !ready {
-					batch.start(ctx, string(name), e)
+					batch.start(ctx, string(makeFullpath(root, name)), e)
 				}
 			}
 			continue
 		}
+		origFname := makeFullpath(root, input)
+		resolvedName := makeFullpath(root, name)
 		e = newLocalEntry()
-		e.init(ctx, string(name), hfs.getExecutables(), hfs.OS)
+		e.init(ctx, string(resolvedName), hfs.getExecutables(), hfs.OS)
 		if errors.Is(e.err, context.Canceled) {
 			return nil, nil, e.err
 		}
 		if log.V(1) {
-			clog.Infof(ctx, "tree new entry %s", name)
+			clog.Infof(ctx, "tree new entry %s", resolvedName)
 		}
-		ee, fname, err := hfs.storeProbeEntry(ctx, nil, origFname, name, name, e)
+		ee, fname, err := hfs.storeProbeEntry(ctx, nil, origFname, resolvedName, resolvedName, e)
 		if errors.Is(err, errDirEvicted) {
 			if cerr := ctx.Err(); cerr != nil {
 				return nil, nil, cerr
@@ -2867,7 +2869,8 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 // filtering entries with errors and resolving symlinks that escape root
 // if resolveEscapedSymlinks is true.
 // inputs are the original relative paths (used for merkletree entry names).
-// names are where ents are stored, with intermediate symlinks resolved.
+// names are where ents are stored, with intermediate symlinks resolved,
+// relative to root unless absolute.
 // Entries are appended to dst if it is not nil.
 func (hfs *HashFS) buildMerkletreeEntries(ctx context.Context, dst []merkletree.Entry, root string, inputs, names []path.Path, ents []*entry, resolveEscapedSymlinks bool) ([]merkletree.Entry, error) {
 	entries := dst
@@ -2898,7 +2901,7 @@ func (hfs *HashFS) buildMerkletreeEntries(ctx context.Context, dst []merkletree.
 			if escapesRoot(root, string(tname)) {
 				var ok bool
 				var err error
-				me, ok, err = hfs.resolveEscapingSymlink(ctx, names[i], e, me)
+				me, ok, err = hfs.resolveEscapingSymlink(ctx, makeFullpath(root, names[i]), e, me)
 				if err != nil {
 					return nil, err
 				}

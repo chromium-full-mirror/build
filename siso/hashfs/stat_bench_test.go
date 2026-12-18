@@ -8,12 +8,14 @@ import (
 	mathrand "math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi/merkletree"
 )
 
 // statBenchTree creates a Chromium-like tree of source files and generated
@@ -99,5 +101,34 @@ func BenchmarkStatTree(b *testing.B) {
 				}
 			}
 		})
+	})
+}
+
+// BenchmarkAppendEntriesTree measures AppendEntries of 2000 known inputs of
+// a Chromium-like tree, as builds collect the input tree of every action.
+func BenchmarkAppendEntriesTree(b *testing.B) {
+	ctx := b.Context()
+	root, order := statBenchTree(b)
+	inputs := slices.Compact(slices.Sorted(slices.Values(order[:3000])))[:2000]
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer hfs.Close(ctx)
+	if _, err := hfs.AppendEntries(ctx, nil, root, inputs); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		var ents []merkletree.Entry
+		for pb.Next() {
+			var err error
+			ents, err = hfs.AppendEntries(ctx, ents[:0], root, inputs)
+			if err != nil || len(ents) != len(inputs) {
+				b.Errorf("AppendEntries = %d entries, %v; want %d, nil", len(ents), err, len(inputs))
+				return
+			}
+		}
 	})
 }
