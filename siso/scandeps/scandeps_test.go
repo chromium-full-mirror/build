@@ -113,12 +113,6 @@ func TestScanDeps(t *testing.T) {
 		},
 	}
 
-	hashFS, err := hashfs.New(ctx, hashfs.Option{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	scanDeps := New(ctx, hashFS, Options{InputDeps: inputDeps})
-
 	req := Request{
 		Sources: []path.Path{
 			"apps/apps.cc",
@@ -132,11 +126,6 @@ func TestScanDeps(t *testing.T) {
 		Sysroots: []path.Path{
 			"build/linux/debian_bullseye_amd64-sysroot",
 		},
-	}
-
-	got, err := scanDeps.Scan(ctx, dir, req)
-	if err != nil {
-		t.Errorf("scandeps()=%v, %v; want nil err", got, err)
 	}
 
 	want := []path.Path{
@@ -154,8 +143,282 @@ func TestScanDeps(t *testing.T) {
 		"third_party/glog/src/glog/export.h",
 		"third_party/glog/src/glog/logging.h",
 	}
+	// With a build dir, the first scan records a sentinel, the second promotes
+	// it to a shared search list, and the third hits the cached list.
+	for _, buildDir := range []string{"", filepath.Join(dir, "out/siso")} {
+		hashFS, err := hashfs.New(ctx, hashfs.Option{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hashFS.Close(ctx)
+		scanDeps := New(ctx, hashFS, Options{InputDeps: inputDeps, BuildDir: buildDir})
+		for i := range 3 {
+			got, err := scanDeps.Scan(ctx, dir, req)
+			if err != nil {
+				t.Errorf("build dir %q, scan %d: scandeps()=%v, %v; want nil err", buildDir, i, got, err)
+			}
+			if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b path.Path) bool { return a < b })); diff != "" {
+				t.Errorf("build dir %q, scan %d: scandeps diff -want +got:\n%s", buildDir, i, diff)
+			}
+		}
+	}
+}
+
+// TestScanDeps_SearchListSeesNewFiles checks that scans that share a
+// search list find headers written after the list was made: in the build
+// dir, and outside it.
+func TestScanDeps_SearchListSeesNewFiles(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+	for _, d := range []string{"src", "include", "out/siso/gen"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src/a.cc"), []byte("#include \"gen.h\"\n#include \"late.h\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{BuildDir: filepath.Join(dir, "out/siso")})
+	req := Request{
+		Sources: []path.Path{"src/a.cc"},
+		Dirs:    []path.Path{"out/siso/gen", "include"},
+	}
+	scan := func(want ...path.Path) {
+		t.Helper()
+		got, err := scanDeps.Scan(ctx, dir, req)
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		want = append([]path.Path{"include", "out/siso/gen", "src", "src/a.cc"}, want...)
+		if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b path.Path) bool { return a < b })); diff != "" {
+			t.Errorf("scandeps diff -want +got:\n%s", diff)
+		}
+	}
+	// Run two scans so the shared searchList is promoted and active before
+	// files are created.
+	scan()
+	scan()
+	if err := hashFS.WriteFile(ctx, dir, "out/siso/gen/gen.h", nil, false, time.Now(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	scan("out/siso/gen/gen.h")
+	if err := hashFS.WriteFile(ctx, dir, "include/late.h", nil, false, time.Now(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	scan("out/siso/gen/gen.h", "include/late.h")
+}
+
+// TestScanDeps_SearchListMultiWorkspaceRoot checks that searchList entries
+// are isolated per workspace root even when relative -I dirs are identical.
+func TestScanDeps_SearchListMultiWorkspaceRoot(t *testing.T) {
+	ctx := t.Context()
+	dir1 := tempDir(t)
+	dir2 := tempDir(t)
+	writeFiles(t, dir1, map[string]string{
+		"src/a.cc":        "#include \"only1.h\"\n#include \"only2.h\"\n",
+		"include/only1.h": "",
+	})
+	writeFiles(t, dir2, map[string]string{
+		"src/a.cc":        "#include \"only1.h\"\n#include \"only2.h\"\n",
+		"include/only2.h": "",
+	})
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{BuildDir: filepath.Join(dir1, "out/siso")})
+	req := Request{
+		Sources: []path.Path{"src/a.cc"},
+		Dirs:    []path.Path{"include"},
+	}
+
+	want1 := []path.Path{"include", "include/only1.h", "src", "src/a.cc"}
+	for i := range 2 {
+		got1, err := scanDeps.Scan(ctx, dir1, req)
+		if err != nil {
+			t.Fatalf("Scan(dir1) #%d: %v", i, err)
+		}
+		if diff := cmp.Diff(want1, got1, cmpopts.SortSlices(func(a, b path.Path) bool { return a < b })); diff != "" {
+			t.Errorf("dir1 #%d diff -want +got:\n%s", i, diff)
+		}
+	}
+	if n := len(scanDeps.fs.searchLists.entries); n != 1 {
+		t.Fatalf("after 2 scans of dir1: searchLists.entries=%d; want 1", n)
+	}
+
+	want2 := []path.Path{"include", "include/only2.h", "src", "src/a.cc"}
+	for i := range 2 {
+		got2, err := scanDeps.Scan(ctx, dir2, req)
+		if err != nil {
+			t.Fatalf("Scan(dir2) #%d: %v", i, err)
+		}
+		if diff := cmp.Diff(want2, got2, cmpopts.SortSlices(func(a, b path.Path) bool { return a < b })); diff != "" {
+			t.Errorf("dir2 #%d diff -want +got:\n%s", i, diff)
+		}
+	}
+	if n := len(scanDeps.fs.searchLists.entries); n != 2 {
+		t.Fatalf("after 2 scans of dir2: searchLists.entries=%d; want 2", n)
+	}
+
+	got1, err := scanDeps.Scan(ctx, dir1, req)
+	if err != nil {
+		t.Fatalf("Scan(dir1) after dir2: %v", err)
+	}
+	if diff := cmp.Diff(want1, got1, cmpopts.SortSlices(func(a, b path.Path) bool { return a < b })); diff != "" {
+		t.Errorf("dir1 after dir2 diff -want +got:\n%s", diff)
+	}
+}
+
+// TestScanDeps_SearchListCanceledReadDir checks that a scan whose context
+// is canceled during ReadDir does not publish a poisoned searchList that
+// hides headers from subsequent healthy scans.
+func TestScanDeps_SearchListCanceledReadDir(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+	writeFiles(t, dir, map[string]string{
+		"src/a.cc":    "#include \"h.h\"\n",
+		"include/h.h": "",
+	})
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{BuildDir: filepath.Join(dir, "out/siso")})
+
+	// Warm src/a.cc before canceling so only the -I dir ReadDir is canceled.
+	if _, err := scanDeps.Scan(ctx, dir, Request{Sources: []path.Path{"src/a.cc"}}); err != nil {
+		t.Fatalf("warmup Scan: %v", err)
+	}
+
+	// Install an in-flight dircache for include so a canceled scan hits
+	// context.Canceled in ReadDir.
+	dc := &dircache{wait: make(chan struct{})}
+	scanDeps.fs.dircache.Store(path.JoinRoot(dir, "include"), dc)
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	req := Request{
+		Sources: []path.Path{"src/a.cc"},
+		Dirs:    []path.Path{"include"},
+	}
+	// Run two canceled scans to cross the two-scan admission threshold and
+	// verify neither entries nor seen hashes are populated.
+	for range 2 {
+		_, _ = scanDeps.Scan(cctx, dir, req)
+	}
+	if entries, seen := len(scanDeps.fs.searchLists.entries), len(scanDeps.fs.searchLists.seen); entries != 0 || seen != 0 {
+		t.Fatalf("after canceled scans: entries=%d seen=%d; want 0, 0", entries, seen)
+	}
+
+	// Finish populating the dircache and run two healthy scans to confirm
+	// the healthy searchList is promoted and finds h.h.
+	dc.initial = map[string]struct{}{"h.h": {}}
+	close(dc.wait)
+	dc.ready.Store(true)
+
+	want := []path.Path{"include", "include/h.h", "src", "src/a.cc"}
+	for i := range 2 {
+		got, err := scanDeps.Scan(ctx, dir, req)
+		if err != nil {
+			t.Fatalf("healthy Scan #%d: %v", i, err)
+		}
+		if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b path.Path) bool { return a < b })); diff != "" {
+			t.Errorf("healthy Scan #%d diff -want +got:\n%s", i, diff)
+		}
+	}
+}
+
+// TestScanDeps_SearchListConcurrentUpdate stresses concurrent Scan and
+// static-dir updates under -race and verifies that no stale searchList
+// remains cached after all updates finish.
+func TestScanDeps_SearchListConcurrentUpdate(t *testing.T) {
+	ctx := t.Context()
+	dir := tempDir(t)
+	const nFiles = 32
+	var src strings.Builder
+	for i := range nFiles {
+		fmt.Fprintf(&src, "#include \"h%d.h\"\n", i)
+	}
+	writeFiles(t, dir, map[string]string{
+		"src/a.cc": src.String(),
+	})
+	if err := os.MkdirAll(filepath.Join(dir, "include"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	hashFS, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hashFS.Close(ctx)
+	scanDeps := New(ctx, hashFS, Options{BuildDir: filepath.Join(dir, "out/siso")})
+	req := Request{
+		Sources: []path.Path{"src/a.cc"},
+		Dirs:    []path.Path{"include", "late_dir"},
+	}
+
+	// Prime searchList (two scans for promotion) while include is empty and
+	// late_dir does not exist.
+	for range 2 {
+		if _, err := scanDeps.Scan(ctx, dir, req); err != nil {
+			t.Fatalf("initial Scan: %v", err)
+		}
+	}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					if _, err := scanDeps.Scan(ctx, dir, req); err != nil {
+						t.Errorf("concurrent Scan: %v", err)
+						return
+					}
+				}
+			}
+		})
+	}
+
+	if err := hashFS.Mkdir(ctx, dir, "late_dir", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for i := range nFiles {
+		subdir := "include"
+		if i%2 == 1 {
+			subdir = "late_dir"
+		}
+		fname := path.FromClean(fmt.Sprintf("%s/h%d.h", subdir, i))
+		if err := hashFS.WriteFile(ctx, dir, fname, nil, false, time.Now(), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(done)
+	wg.Wait()
+
+	got, err := scanDeps.Scan(ctx, dir, req)
+	if err != nil {
+		t.Fatalf("final Scan: %v", err)
+	}
+	want := []path.Path{"include", "late_dir", "src", "src/a.cc"}
+	for i := range nFiles {
+		subdir := "include"
+		if i%2 == 1 {
+			subdir = "late_dir"
+		}
+		want = append(want, path.FromClean(fmt.Sprintf("%s/h%d.h", subdir, i)))
+	}
 	if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b path.Path) bool { return a < b })); diff != "" {
-		t.Errorf("scandeps diff -want +got:\n%s", diff)
+		t.Errorf("final Scan diff -want +got:\n%s", diff)
 	}
 }
 

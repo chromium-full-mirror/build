@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"hash/maphash"
 	"io/fs"
 	"path/filepath"
 	"runtime"
@@ -53,6 +54,15 @@ type fsview struct {
 	// rootFiles is the shared cache of scan results for workspaceRoot.
 	rootFiles *rootFiles
 
+	// list is the shared searchList of searchPaths, or nil if the scan
+	// checks every dir.
+	list *searchList
+
+	// readDirErr is whether any addDir in this scan hit a non-ErrNotExist
+	// ReadDir error (such as context cancellation), so the scan must not
+	// publish its dir snapshot into searchLists.
+	readDirErr bool
+
 	// read holds the dirs read for this scan, by the dirs' index in pt;
 	// nil if unread, skipped, missing, or failed.
 	read []*dircache
@@ -81,6 +91,8 @@ func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[stri
 	if fs != nil {
 		fv.rootFiles = fs.filesUnder(workspaceRoot)
 	}
+	fv.list = nil
+	fv.readDirErr = false
 	fv.inputDeps = inputDeps
 	fv.precomputedTrees = precomputedTrees
 	fv.pt.Reset()
@@ -147,6 +159,9 @@ func (fv *fsview) addDir(ctx context.Context, dir path.Path, searchPath searchPa
 		// dir may be added to dir stack, but not in searchPaths yet?
 		var added bool
 		fv.searchPaths, idx, added = fv.appendDir(fv.searchPaths, dir)
+		if added {
+			fv.list = nil
+		}
 		if added && bool(log.V(1)) {
 			clog.Infof(ctx, "add dir:%d %s", len(fv.searchPaths), dir)
 		}
@@ -169,6 +184,7 @@ func (fv *fsview) addDir(ctx context.Context, dir path.Path, searchPath searchPa
 	dc, err := fv.fs.ReadDir(ctx, fv.workspaceRoot, dir)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
+			fv.readDirErr = true
 			clog.Warningf(ctx, "failed in readdir %s: %v", dir, err)
 		}
 		return
@@ -209,6 +225,137 @@ func (fv *fsview) dirCache(idx uint32) *dircache {
 		return nil
 	}
 	return fv.read[idx]
+}
+
+// useSearchList looks up the shared searchList for searchPaths, recording a
+// lightweight sentinel on the first scan of a key and promoting it to a
+// *searchList on the second scan (up to maxSearchLists active entries per
+// staticGen generation). gen must be snapshotted from fs.staticGen before
+// addDir runs.
+func (fv *fsview) useSearchList(ctx context.Context, gen int64) {
+	if fv.fs == nil || fv.fs.buildPrefix == "" || len(fv.searchPaths) == 0 || fv.readDirErr || ctx.Err() != nil {
+		return
+	}
+	if fv.fs.staticGen.Load() != gen {
+		return
+	}
+
+	// When buildPrefix equals the workspace root (e.g. BaseDir is "." or ""),
+	// every local search path is inside the build dir and nothing is static.
+	if fv.fs.buildPrefix == fv.rootFiles.prefix {
+		allLocal := true
+		for _, d := range fv.searchPaths {
+			if d.path != "" && d.path != "." && (d.path.IsAbs() || !filepath.IsLocal(string(d.path))) {
+				allLocal = false
+				break
+			}
+		}
+		if allLocal {
+			return
+		}
+	}
+
+	// Build the cache key from the workspace prefix and NUL-separated -I dirs.
+	keyLen := len(fv.rootFiles.prefix) + 1
+	for _, d := range fv.searchPaths {
+		keyLen += len(d.path) + 1
+	}
+	var key strings.Builder
+	key.Grow(keyLen)
+	key.WriteString(fv.rootFiles.prefix)
+	key.WriteByte(0)
+	for _, d := range fv.searchPaths {
+		key.WriteString(string(d.path))
+		key.WriteByte(0)
+	}
+	keyStr := key.String()
+
+	c := &fv.fs.searchLists
+
+	// Fast path: return an already-active searchList under RLock, or bail out
+	// if this generation is stale or already at capacity.
+	c.mu.RLock()
+	if c.gen == gen {
+		if sl, ok := c.entries[keyStr]; ok {
+			c.mu.RUnlock()
+			fv.list = sl
+			return
+		}
+		if len(c.entries) >= maxSearchLists {
+			c.mu.RUnlock()
+			return
+		}
+	} else if c.gen > gen {
+		c.mu.RUnlock()
+		return
+	}
+	c.mu.RUnlock()
+
+	// Slow path: record a first-scan hash or promote a seen key to a
+	// *searchList under the write lock.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if fv.fs.staticGen.Load() != gen || c.gen > gen {
+		return
+	}
+	if c.gen < gen {
+		c.entries = nil
+		c.seen = nil
+		c.gen = gen
+	}
+	if sl, ok := c.entries[keyStr]; ok {
+		fv.list = sl
+		return
+	}
+	if len(c.entries) >= maxSearchLists {
+		return
+	}
+
+	// Skip caching when no search path is static (all build-dir or framework).
+	hasStatic := false
+	for _, d := range fv.searchPaths {
+		if fv.fs.isStatic(path.JoinRoot(fv.workspaceRoot, d.path)) && !strings.HasSuffix(string(d.path), ".framework/Headers") {
+			hasStatic = true
+			break
+		}
+	}
+	if !hasStatic {
+		return
+	}
+
+	keyHash := maphash.String(searchListHashSeed, keyStr)
+	if _, seen := c.seen[keyHash]; !seen {
+		if len(c.seen) < maxSearchListSeen {
+			if c.seen == nil {
+				c.seen = make(map[uint64]struct{})
+			}
+			c.seen[keyHash] = struct{}{}
+		}
+		return
+	}
+
+	sl := &searchList{
+		fs:   fv.fs,
+		gen:  gen,
+		dirs: make([]*dircache, len(fv.searchPaths)),
+	}
+	for i, d := range fv.searchPaths {
+		if !fv.fs.isStatic(path.JoinRoot(fv.workspaceRoot, d.path)) || strings.HasSuffix(string(d.path), ".framework/Headers") {
+			sl.dynamic = append(sl.dynamic, i)
+			continue
+		}
+		sl.dirs[i] = fv.dirCache(d.idx)
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*searchList)
+	}
+	c.entries[keyStr] = sl
+	delete(c.seen, keyHash)
+	if len(c.entries) >= maxSearchLists {
+		// Cache is full for this generation; drop remaining first-scan hashes.
+		c.seen = nil
+	}
+	fv.list = sl
 }
 
 func (fv *fsview) get(ctx context.Context, d dirRef, name string) (path.Path, *scanResult, error) {

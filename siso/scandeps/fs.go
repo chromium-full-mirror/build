@@ -43,6 +43,20 @@ type filesystem struct {
 	pathtab [4096]internShard // for pathname
 	seed    maphash.Seed
 
+	// buildPrefix is the build dir with a trailing slash, or "" if
+	// unknown. Dirs outside it are static: no step writes to them.
+	buildPrefix string
+
+	// staticGen counts changes that FS recorded affecting static dirs,
+	// which make cached search lists stale. Incremented after updatePath
+	// finishes mutating dircache and rootFiles so readers observing a new
+	// generation see all prior updates.
+	staticGen atomic.Int64
+
+	// searchLists caches a *searchList per (workspace root, -I dirs) key,
+	// joined by NUL bytes, for the current staticGen generation.
+	searchLists searchListCache
+
 	// headersDirs holds the directories with a ":headers" entry in
 	// InputDeps, so addDir looks up by dir instead of building
 	// dir+":headers" per call (~17M string allocs per cache-cold
@@ -96,6 +110,82 @@ func (dc *dircache) add(name string) bool {
 	return !loaded
 }
 
+const (
+	// maxSearchLists caps the number of active *searchList entries cached
+	// per staticGen generation.
+	maxSearchLists = 4096
+	// maxSearchListSeen caps the number of first-scan key hashes tracked per
+	// staticGen generation.
+	maxSearchListSeen = 16384
+)
+
+// searchListHashSeed hashes searchList keys for the first-scan admission set.
+var searchListHashSeed = maphash.MakeSeed()
+
+// searchListCache caches shared *searchList instances for the current
+// staticGen generation. Keys are recorded by 64-bit hash on their first scan
+// and promoted to a *searchList on their second scan, avoiding both full key
+// string retention and per-list readmap allocations for one-off -I lists.
+// Advancing staticGen clears all cached entries, and reaching maxSearchLists
+// drops the remaining seen hashes immediately.
+type searchListCache struct {
+	mu      sync.RWMutex
+	gen     int64
+	entries map[string]*searchList
+	seen    map[uint64]struct{}
+}
+
+// clearSearchLists drops cached search lists from generations older than gen.
+func (fsys *filesystem) clearSearchLists(gen int64) {
+	c := &fsys.searchLists
+	c.mu.Lock()
+	if c.gen < gen {
+		c.entries = nil
+		c.seen = nil
+		c.gen = gen
+	}
+	c.mu.Unlock()
+}
+
+// isStatic reports whether no step writes to fullpath, because it is
+// outside the build dir.
+func (fsys *filesystem) isStatic(fullpath path.Path) bool {
+	return fsys.buildPrefix != "" && !strings.HasPrefix(string(fullpath)+"/", fsys.buildPrefix)
+}
+
+// searchList is a list of -I dirs that scans share, with the positions of
+// the static dirs that have an include's first path element.
+type searchList struct {
+	fs  *filesystem
+	gen int64 // staticGen when the list was made
+	// dynamic holds the positions of the dirs that scans check every
+	// time: dirs in the build dir and framework dirs.
+	dynamic []int
+	dirs    []*dircache                // dircaches of the static dirs; nil if missing
+	hits    readmap.Map[string, []int] // first element -> []int, ascending positions
+}
+
+// hitsOf returns the positions of the static dirs that have top.
+func (sl *searchList) hitsOf(top string) []int {
+	if hits, ok := sl.hits.Load(top); ok {
+		return hits
+	}
+	var hits []int
+	for i, dc := range sl.dirs {
+		if dc == nil {
+			continue
+		}
+		if dc.has(top) {
+			hits = append(hits, i)
+		}
+	}
+	if sl.fs.staticGen.Load() != sl.gen {
+		return hits
+	}
+	actual, _ := sl.hits.LoadOrStore(strings.Clone(top), hits)
+	return actual
+}
+
 // update updates filesystem modification by fi.
 func (fsys *filesystem) update(ctx context.Context, fi *hashfs.FileInfo) {
 	fsys.updatePath(ctx, fi.Path(), fi.IsDir())
@@ -106,6 +196,7 @@ func (fsys *filesystem) updatePath(ctx context.Context, fname path.Path, isDir b
 	if log.V(1) {
 		clog.Infof(ctx, "update %s dir:%t", fname, isDir)
 	}
+	touchedStatic := fsys.isStatic(fname)
 	var dname path.Path
 	var base string
 	if !isDir {
@@ -129,6 +220,9 @@ func (fsys *filesystem) updatePath(ctx context.Context, fname path.Path, isDir b
 		default:
 			clog.Infof(ctx, "update race ReadDir&update %s", fname)
 			fsys.dircache.Delete(dname)
+			if fsys.isStatic(dname) {
+				touchedStatic = true
+			}
 			base = string(dname.Base())
 			dname = dname.Dir()
 			continue
@@ -137,21 +231,32 @@ func (fsys *filesystem) updatePath(ctx context.Context, fname path.Path, isDir b
 			// negative cache?
 			clog.Infof(ctx, "update clear negative cache %s %v", fname, dc.err)
 			fsys.dircache.Delete(dname)
+			if fsys.isStatic(dname) {
+				touchedStatic = true
+			}
 			base = string(dname.Base())
 			dname = dname.Dir()
 			continue
 		}
 		if base != "" {
-			dc.add(base)
+			if dc.add(base) && fsys.isStatic(dname) {
+				touchedStatic = true
+			}
 		}
 		base = string(dname.Base())
 		dname = dname.Dir()
 	}
 	for dname != "" && dname != "." && !strings.HasSuffix(string(dname), "/") {
 		if fsys.markDirExists(dname) {
-			return
+			break
 		}
 		dname = dname.Dir()
+	}
+	// Advance staticGen after all dircache, file, and dir updates are visible
+	// so any scan observing the new generation cannot cache stale dir entries,
+	// then drop older-generation search lists immediately.
+	if touchedStatic {
+		fsys.clearSearchLists(fsys.staticGen.Add(1))
 	}
 }
 

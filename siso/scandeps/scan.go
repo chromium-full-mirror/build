@@ -446,20 +446,35 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 				return incpath, nil
 			}
 		}
-		for i, d := range tail {
-			incpath, sr, ok := s.findIn(ctx, ns, d, name)
-			if !ok {
-				continue
-			}
-			s.pushInputsWithDir(ctx, incpath.Dir(), sr.includes...)
-			if ns.tried.Contains(d.idx) {
-				ns.next += i + 1
+		if len(tail) > 0 {
+			start := ns.next
+			if top := topElem(name); s.fsview.list != nil && top != ".." {
+				// Only the dynamic dirs and the static dirs that have top
+				// can have name.
+				hits, dyn := s.fsview.list.hitsOf(top), s.fsview.list.dynamic
+				for len(hits) > 0 || len(dyn) > 0 {
+					var p int
+					if len(dyn) == 0 || (len(hits) > 0 && hits[0] < dyn[0]) {
+						p, hits = hits[0], hits[1:]
+					} else {
+						p, dyn = dyn[0], dyn[1:]
+					}
+					if p < start {
+						continue
+					}
+					if incpath, ok := s.findInSearchPath(ctx, ns, name, p); ok {
+						return incpath, nil
+					}
+				}
 			} else {
-				ns.next += i
+				for p := start; p < len(s.fsview.searchPaths); p++ {
+					if incpath, ok := s.findInSearchPath(ctx, ns, name, p); ok {
+						return incpath, nil
+					}
+				}
 			}
-			return incpath, nil
+			ns.next = len(s.fsview.searchPaths)
 		}
-		ns.next = len(s.fsview.searchPaths)
 	}
 	if len(s.fsview.frameworkPaths) > 0 {
 		fwdir, base, found := strings.Cut(name, "/")
@@ -504,6 +519,24 @@ func (s *scanner) findInStack(ctx context.Context, ns *nameState, name string) (
 		ns.stackTried = max(ns.stackTried, s.dirstack[len(s.dirstack)-1].push)
 	}
 	return "", nil, false
+}
+
+// findInSearchPath looks for name in the -I dir at position p of the
+// search paths, and advances ns.next past p (or to p if d was removed
+// from ns.tried for macro re-scanning) when it finds name there.
+func (s *scanner) findInSearchPath(ctx context.Context, ns *nameState, name string, p int) (sisopath.Path, bool) {
+	d := s.fsview.searchPaths[p]
+	incpath, sr, ok := s.findIn(ctx, ns, d, name)
+	if !ok {
+		return "", false
+	}
+	s.pushInputsWithDir(ctx, incpath.Dir(), sr.includes...)
+	if ns.tried.Contains(d.idx) {
+		ns.next = p + 1
+	} else {
+		ns.next = p
+	}
+	return incpath, true
 }
 
 // findIn looks for fname in dir d, unless the scan looked for the name of

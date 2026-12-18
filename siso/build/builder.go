@@ -476,6 +476,12 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 	if len(resourceLimits) > 0 {
 		logger.Infof("limit localexec -> memory=%d,cpu=%d", localCap.MemoryBytes, localCap.CPU)
 	}
+	// Leave scanDeps BuildDir empty when BaseDir is the workspace root
+	// (e.g. "." or ""), since no workspace directory is outside the build dir.
+	var scanDepsBuildDir string
+	if opts.Path != nil && opts.Path.BaseDir != "" && opts.Path.BaseDir != "." {
+		scanDepsBuildDir = opts.Path.AbsBase()
+	}
 	b := &Builder{
 		jobID:     opts.JobID,
 		id:        opts.ID,
@@ -496,6 +502,7 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 			InputDeps:                    graph.InputDeps(ctx),
 			InputsRequiringClangScandeps: graph.InputsRequiringClangScandeps(ctx),
 			ClangMode:                    graph.ClangScandeps(ctx),
+			BuildDir:                     scanDepsBuildDir,
 		}),
 		localSema:          semaphore.NewResourceSemaphore("localexec", localCap),
 		resourcePools:      resourceLimits,

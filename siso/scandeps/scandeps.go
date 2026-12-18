@@ -81,6 +81,11 @@ type Options struct {
 	InputsRequiringClangScandeps []string
 
 	ClangMode string
+
+	// BuildDir is the absolute path of the dir that steps write their
+	// outputs to. Scans cache which of the other dirs have an include's
+	// first path element; with no BuildDir, they cache nothing.
+	BuildDir string
 }
 
 // New creates new ScanDeps.
@@ -106,6 +111,12 @@ func New(ctx context.Context, hashfs *hashfs.HashFS, opts Options) *ScanDeps {
 		}
 	}
 	s.fs.headersDirs = headersDirs
+	if opts.BuildDir != "" {
+		s.fs.buildPrefix = string(path.New(opts.BuildDir))
+		if !strings.HasSuffix(s.fs.buildPrefix, "/") {
+			s.fs.buildPrefix += "/"
+		}
+	}
 	hashfs.Notify(s.fs.update)
 	return s
 }
@@ -183,6 +194,7 @@ func (s *ScanDeps) Scan(ctx context.Context, workspaceRoot string, req Request) 
 	for _, s := range slices.Backward(req.Includes) {
 		scanner.addInclude(ctx, s)
 	}
+	gen := s.fs.staticGen.Load()
 	for _, dir := range req.Dirs {
 		if strings.HasSuffix(string(dir), ".hmap") && scanner.addHmap(ctx, dir) {
 			continue
@@ -195,6 +207,7 @@ func (s *ScanDeps) Scan(ctx context.Context, workspaceRoot string, req Request) 
 	for _, dir := range req.Frameworks {
 		scanner.addFrameworkDir(ctx, dir)
 	}
+	scanner.fsview.useSearchList(ctx, gen)
 
 	setupDur := time.Since(started)
 	if setupDur > 500*time.Millisecond {

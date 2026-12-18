@@ -214,6 +214,171 @@ func TestDirState(t *testing.T) {
 	}
 }
 
+// TestUseSearchListAbortsOnStaticGenChange checks that if a static dir
+// updates between snapshotting staticGen before addDir and calling
+// useSearchList, the stale snapshot is not published into searchLists.
+func TestUseSearchListAbortsOnStaticGenChange(t *testing.T) {
+	ctx := t.Context()
+	const root = "/work"
+	const dir path.Path = "include"
+
+	dcMissing := &dircache{wait: make(chan struct{}), err: fs.ErrNotExist}
+	close(dcMissing.wait)
+	dcMissing.ready.Store(true)
+
+	fsys := &filesystem{buildPrefix: "/work/out/siso/"}
+	fsys.dircache.Store(path.JoinRoot(root, dir), dcMissing)
+
+	fv1 := &fsview{
+		pt:      NewPathTable(),
+		visited: map[path.Path]bool{},
+		dirs:    map[path.Path]bool{},
+		files:   map[path.Path]*scanResult{},
+	}
+	fv1.reset(fsys, root, nil, nil)
+	gen1 := fsys.staticGen.Load()
+	fv1.addDir(ctx, dir, includeSearchPath)
+
+	// Simulate an update to the static dir before fv1 calls useSearchList.
+	fsys.updatePath(ctx, path.JoinRoot(root, "include/late.h"), false)
+	fv1.useSearchList(ctx, gen1)
+	if fv1.list != nil {
+		t.Fatalf("fv1.list = %v after staticGen advanced; want nil", fv1.list)
+	}
+
+	// Populate the dir and verify subsequent scans record a sentinel on the
+	// first scan, promote to a searchList on the second scan, and see late.h.
+	dcReady := &dircache{
+		wait:    make(chan struct{}),
+		initial: map[string]struct{}{"late.h": {}},
+	}
+	close(dcReady.wait)
+	dcReady.ready.Store(true)
+	fsys.dircache.Store(path.JoinRoot(root, dir), dcReady)
+
+	newFV := func() *fsview {
+		fv := &fsview{
+			pt:      NewPathTable(),
+			visited: map[path.Path]bool{},
+			dirs:    map[path.Path]bool{},
+			files:   map[path.Path]*scanResult{},
+		}
+		fv.reset(fsys, root, nil, nil)
+		return fv
+	}
+
+	gen2 := fsys.staticGen.Load()
+	fv2 := newFV()
+	fv2.addDir(ctx, dir, includeSearchPath)
+	fv2.useSearchList(ctx, gen2)
+	if fv2.list != nil {
+		t.Fatalf("first scan fv2.list = %v; want nil (seen hash only)", fv2.list)
+	}
+	if len(fsys.searchLists.entries) != 0 || len(fsys.searchLists.seen) != 1 {
+		t.Fatalf("after first scan: entries=%d seen=%d; want 0, 1", len(fsys.searchLists.entries), len(fsys.searchLists.seen))
+	}
+
+	fv3 := newFV()
+	fv3.addDir(ctx, dir, includeSearchPath)
+	fv3.useSearchList(ctx, gen2)
+	if fv3.list == nil {
+		t.Fatal("second scan fv3.list = nil; want non-nil searchList")
+	}
+	if len(fsys.searchLists.entries) != 1 || len(fsys.searchLists.seen) != 0 {
+		t.Fatalf("after second scan: entries=%d seen=%d; want 1, 0", len(fsys.searchLists.entries), len(fsys.searchLists.seen))
+	}
+	if hits := fv3.list.hitsOf("late.h"); !slices.Equal(hits, []int{0}) {
+		t.Errorf("hitsOf(late.h) = %v; want [0]", hits)
+	}
+
+	// Third scan reuses the same searchList pointer.
+	fv4 := newFV()
+	fv4.addDir(ctx, dir, includeSearchPath)
+	fv4.useSearchList(ctx, gen2)
+	if fv4.list != fv3.list {
+		t.Errorf("third scan fv4.list = %p; want %p", fv4.list, fv3.list)
+	}
+
+	// Advancing staticGen clears cached search lists immediately.
+	fsys.updatePath(ctx, path.JoinRoot(root, "include/another.h"), false)
+	if len(fsys.searchLists.entries) != 0 || len(fsys.searchLists.seen) != 0 {
+		t.Errorf("after staticGen rollover: entries=%d seen=%d; want 0, 0", len(fsys.searchLists.entries), len(fsys.searchLists.seen))
+	}
+}
+
+// TestUseSearchListSkipsAllDynamicAndRespectsCap verifies that degenerate
+// all-dynamic search paths (including BaseDir == "." where buildPrefix equals
+// the workspace root) are never cached, and that active lists stop at maxSearchLists.
+func TestUseSearchListSkipsAllDynamicAndRespectsCap(t *testing.T) {
+	ctx := t.Context()
+	const root = "/work"
+	makeDC := func() *dircache {
+		dc := &dircache{wait: make(chan struct{}), initial: map[string]struct{}{"a.h": {}}}
+		close(dc.wait)
+		dc.ready.Store(true)
+		return dc
+	}
+	newFV := func(fsys *filesystem) *fsview {
+		fv := &fsview{
+			pt:      NewPathTable(),
+			visited: map[path.Path]bool{},
+			dirs:    map[path.Path]bool{},
+			files:   map[path.Path]*scanResult{},
+		}
+		fv.reset(fsys, root, nil, nil)
+		return fv
+	}
+
+	// BuildDir == workspace root (Android/Soong BaseDir "."): skip without caching.
+	fsysRootBuild := &filesystem{buildPrefix: "/work/"}
+	fsysRootBuild.dircache.Store(path.JoinRoot(root, "inc"), makeDC())
+	for range 3 {
+		fv := newFV(fsysRootBuild)
+		fv.addDir(ctx, "inc", includeSearchPath)
+		fv.useSearchList(ctx, fsysRootBuild.staticGen.Load())
+		if fv.list != nil {
+			t.Fatalf("root buildDir: fv.list = %v; want nil", fv.list)
+		}
+	}
+	if len(fsysRootBuild.searchLists.entries) != 0 || len(fsysRootBuild.searchLists.seen) != 0 {
+		t.Errorf("root buildDir: cached entries=%d seen=%d; want 0, 0", len(fsysRootBuild.searchLists.entries), len(fsysRootBuild.searchLists.seen))
+	}
+
+	// All -I dirs under buildPrefix: skip without recording a seen hash.
+	fsysOutBuild := &filesystem{buildPrefix: "/work/out/siso/"}
+	fsysOutBuild.dircache.Store(path.JoinRoot(root, "out/siso/gen"), makeDC())
+	for range 3 {
+		fv := newFV(fsysOutBuild)
+		fv.addDir(ctx, "out/siso/gen", includeSearchPath)
+		fv.useSearchList(ctx, fsysOutBuild.staticGen.Load())
+		if fv.list != nil {
+			t.Fatalf("all-dynamic: fv.list = %v; want nil", fv.list)
+		}
+	}
+	if len(fsysOutBuild.searchLists.entries) != 0 || len(fsysOutBuild.searchLists.seen) != 0 {
+		t.Errorf("all-dynamic: cached entries=%d seen=%d; want 0, 0", len(fsysOutBuild.searchLists.entries), len(fsysOutBuild.searchLists.seen))
+	}
+
+	// Active cap: once entries reaches maxSearchLists, new keys are neither
+	// promoted nor added to seen.
+	fsysOutBuild.dircache.Store(path.JoinRoot(root, "inc"), makeDC())
+	fsysOutBuild.searchLists.entries = make(map[string]*searchList, maxSearchLists)
+	for i := range maxSearchLists {
+		fsysOutBuild.searchLists.entries[fmt.Sprintf("k%d", i)] = &searchList{}
+	}
+	for range 3 {
+		fv := newFV(fsysOutBuild)
+		fv.addDir(ctx, "inc", includeSearchPath)
+		fv.useSearchList(ctx, fsysOutBuild.staticGen.Load())
+		if fv.list != nil {
+			t.Fatalf("at cap: fv.list = %v; want nil", fv.list)
+		}
+	}
+	if len(fsysOutBuild.searchLists.entries) != maxSearchLists || len(fsysOutBuild.searchLists.seen) != 0 {
+		t.Errorf("at cap: entries=%d seen=%d; want %d, 0", len(fsysOutBuild.searchLists.entries), len(fsysOutBuild.searchLists.seen), maxSearchLists)
+	}
+}
+
 func TestDirEntsResetReusedCapacity(t *testing.T) {
 	ctx := t.Context()
 	const root = "/work"
