@@ -293,10 +293,10 @@ func (d *directory) lookupEntry(ctx context.Context, fname path.Path) (*entry, *
 	// A directory target is named with a trailing slash ("gen/"); path
 	// components never contain one, so it maps to the same entry as the
 	// bare name.
-	fname = normalizeTreePath(path.Path(strings.TrimRight(string(fname), "/")))
-	pe := pathElements{
-		origFname: fname,
+	if strings.HasSuffix(string(fname), "/") {
+		fname = path.Path(strings.TrimRight(string(fname), "/"))
 	}
+	fname = normalizeTreePath(fname)
 	full := string(fname)
 	s := full
 	for s != "" {
@@ -309,22 +309,30 @@ func (d *directory) lookupEntry(ctx context.Context, fname path.Path) (*entry, *
 			}
 			return e, d, "", true
 		}
-		pe.prefix = full[:len(full)-len(rest)-1]
-		if runtime.GOOS == "windows" && elem == "" && pe.prefix == "/" && isUNCRootPrefix(full) {
-			pe.prefix = "//"
-		}
 		s = rest
-		r := resolveNextDir(ctx, d, lookupNextDir, pe, elem, s)
-		if r.dir == nil {
-			if r.missing {
-				return missingEntry, nil, "", true
+		subdir, target, missing := lookupNextDir(d, elem)
+		switch {
+		case target != "":
+			prefix := full[:len(full)-len(rest)-1]
+			if runtime.GOOS == "windows" && elem == "" && prefix == "/" && isUNCRootPrefix(full) {
+				prefix = "//"
 			}
-			return nil, nil, path.Path(r.target), false
+			resolved := resolveSymlinkClean(prefix, target, s)
+			if log.V(1) {
+				clog.Infof(ctx, "resolve symlink -> %s", resolved)
+			}
+			return nil, nil, resolved, false
+		case subdir != nil:
+			d = subdir
+		case missing:
+			return missingEntry, nil, "", true
+		default:
+			logNotRecorded(ctx, elem, fname)
+			return nil, nil, "", false
 		}
-		d = r.dir
 	}
 	if log.V(1) {
-		clog.Infof(ctx, "lookup %s fname empty", pe.origFname)
+		clog.Infof(ctx, "lookup %s fname empty", fname)
 	}
 	return nil, nil, "", false
 }
@@ -784,42 +792,23 @@ type nextDirResult struct {
 	evicted     bool
 }
 
-// resolveNextDir resolves a dir named `elem` by calling `next`.
-func resolveNextDir(ctx context.Context, d *directory, next func(context.Context, *directory, pathElements, string) nextDirResult, pe pathElements, elem, rest string) nextDirResult {
-	r := next(ctx, d, pe, elem)
-	if r.evicted {
-		return r
-	}
-	if r.target != "" {
-		resolved := string(resolveSymlinkClean(pe.prefix, r.target, rest))
-		if log.V(1) {
-			clog.Infof(ctx, "resolve symlink -> %s", resolved)
-		}
-		return nextDirResult{target: resolved, createdDent: r.createdDent}
-	}
-	if r.dir != nil || r.missing {
-		return r
-	}
+func logNotRecorded(ctx context.Context, elem string, fname path.Path) {
 	if log.V(1) {
-		clog.Warningf(ctx, "resolve next %q not recorded yet for %q", elem, pe.origFname)
+		clog.Warningf(ctx, "resolve next %q not recorded yet for %q", elem, fname)
 	}
-	return nextDirResult{}
 }
 
-// next for lookup case.
-func lookupNextDir(ctx context.Context, d *directory, pe pathElements, elem string) nextDirResult {
+// lookupNextDir looks up the dir or symlink `elem` in d. It reports
+// whether d records `elem` as not found.
+func lookupNextDir(d *directory, elem string) (*directory, string, bool) {
 	dent, ok := d.child(elem)
 	if !ok || dent == nil {
-		return nextDirResult{}
+		return nil, "", false
 	}
-	err := dent.getErr()
-	if errors.Is(err, fs.ErrNotExist) {
-		return nextDirResult{missing: true}
+	if err := dent.getErr(); err != nil {
+		return nil, "", errors.Is(err, fs.ErrNotExist)
 	}
-	if err != nil {
-		return nextDirResult{}
-	}
-	return nextDirResult{dir: dent.getDir(), target: dent.target}
+	return dent.directory, dent.target, false
 }
 
 func verifyAndRecordPresent(subdir *directory, prefix string, opts storeOpts) bool {

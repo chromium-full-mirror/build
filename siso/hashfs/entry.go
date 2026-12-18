@@ -369,6 +369,12 @@ func (e *entry) getErr() error {
 	if e.src == nil {
 		return e.err
 	}
+	return e.srcErr()
+}
+
+// srcErr returns e.err of an entry with a src, whose digest computation
+// may set it at any time.
+func (e *entry) srcErr() error {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.err

@@ -2338,3 +2338,45 @@ func TestReadFile_RemoteUpdateUsesOpen(t *testing.T) {
 		t.Errorf("Open calls = %d; want 2", got)
 	}
 }
+
+// TestDirectoryLookupEntry checks what lookupEntry returns for each kind of
+// path element: hits, misses, missing and non-dir intermediates, symlinks
+// and a trailing slash.
+func TestDirectoryLookupEntry(t *testing.T) {
+	ctx := t.Context()
+	file := &entry{}
+	gone := &entry{err: fs.ErrNotExist}
+	sub := &directory{}
+	sub.loadOrStoreChild("f.h", file)
+	sub.loadOrStoreChild("file", file)
+	sub.loadOrStoreChild("gone", gone)
+	sub.loadOrStoreChild("rel", &entry{target: "b"})
+	sub.loadOrStoreChild("abs", &entry{target: "/x/y"})
+	dirEntry := &entry{directory: sub}
+	root := &directory{}
+	root.loadOrStoreChild("a", dirEntry)
+
+	for _, tc := range []struct {
+		fname    path.Path
+		want     *entry
+		wantDir  *directory
+		resolved path.Path
+		ok       bool
+	}{
+		{fname: "a/f.h", want: file, wantDir: sub, ok: true},
+		{fname: "a", want: dirEntry, wantDir: root, ok: true},
+		{fname: "a/", want: dirEntry, wantDir: root, ok: true},
+		{fname: "a/none.h", wantDir: sub},
+		{fname: "a/none/x.h"},
+		{fname: "a/gone/x.h", want: missingEntry, ok: true},
+		{fname: "a/file/x.h"},
+		{fname: "a/rel/x.h", resolved: "a/b/x.h"},
+		{fname: "a/abs/x.h", resolved: "/x/y/x.h"},
+		{fname: ""},
+	} {
+		e, dir, resolved, ok := root.lookupEntry(ctx, tc.fname)
+		if e != tc.want || dir != tc.wantDir || resolved != tc.resolved || ok != tc.ok {
+			t.Errorf("lookupEntry(%q) = %p, %p, %q, %t; want %p, %p, %q, %t", tc.fname, e, dir, resolved, ok, tc.want, tc.wantDir, tc.resolved, tc.ok)
+		}
+	}
+}
