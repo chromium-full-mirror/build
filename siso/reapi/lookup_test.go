@@ -71,12 +71,15 @@ func (s *lookupServer) intercept(ctx context.Context, req any, info *grpc.UnaryS
 	if err := s.answer(ctx, n); err != nil {
 		return nil, err
 	}
-	if info.FullMethod == rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName {
+	switch info.FullMethod {
+	case rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName:
 		resp := &rpb.FindMissingBlobsResponse{}
 		if s.missing {
 			resp.MissingBlobDigests = req.(*rpb.FindMissingBlobsRequest).GetBlobDigests()
 		}
 		return resp, nil
+	case rpb.ActionCache_ListActions_FullMethodName:
+		return &rpb.ListActionsResponse{}, nil
 	}
 	return &rpb.ActionResult{
 		OutputFiles: []*rpb.OutputFile{{Path: "out.o", Digest: digest.SHA256.Empty().Proto()}},
@@ -857,6 +860,101 @@ func TestMissing_LookupErrorNamesCASAddress(t *testing.T) {
 		_, err := client.Missing(t.Context(), []digest.Digest{data.Digest()})
 		if lerr, ok := errors.AsType[reapi.LookupError](err); !ok || lerr.Address != "casnet" {
 			t.Errorf("Missing error = %v, want a LookupError of casnet", err)
+		}
+	})
+}
+
+// listActions returns the error of ActionCacheMap.List, or nil.
+func listActions(ctx context.Context, client *reapi.Client) error {
+	for _, err := range client.ActionCacheMap().List(ctx, "lookup-key", 10) {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestListActions_Lookup(t *testing.T) {
+	const method = rpb.ActionCache_ListActions_FullMethodName
+	for _, tc := range []struct {
+		name   string
+		answer func(ctx context.Context, n int) error
+
+		// wantErr is a substring of the LookupError, or "" when the
+		// action cache answers.
+		wantErr                  string
+		minRequests, maxRequests int
+		maxDuration              time.Duration
+	}{
+		{
+			name:        "answers",
+			answer:      func(context.Context, int) error { return nil },
+			minRequests: 1,
+			maxRequests: 1,
+		},
+		{
+			name:        "hangs",
+			answer:      hang,
+			wantErr:     "the action cache at bufnet did not answer in 60s",
+			minRequests: 5,
+			maxRequests: 6,
+			maxDuration: 60 * time.Second,
+		},
+		{
+			name:        "unavailable",
+			answer:      unavailable,
+			wantErr:     "the action cache at bufnet did not answer in ",
+			minRequests: 11,
+			maxRequests: 11,
+			maxDuration: 60 * time.Second,
+		},
+		{
+			name: "answers_on_the_third_attempt",
+			answer: func(ctx context.Context, n int) error {
+				if n < 3 {
+					return unavailable(ctx, n)
+				}
+				return nil
+			},
+			minRequests: 3,
+			maxRequests: 3,
+			maxDuration: 2 * time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &lookupServer{answer: tc.answer}
+				client := newLookupClient(t, s)
+
+				start := time.Now()
+				err := listActions(t.Context(), client)
+				elapsed := time.Since(start)
+
+				if tc.wantErr != "" {
+					if _, ok := errors.AsType[reapi.LookupError](err); !ok || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Errorf("List error = %v, want a LookupError with %q", err, tc.wantErr)
+					}
+				} else if err != nil {
+					t.Errorf("List: %v", err)
+				}
+				if got := s.count(method); got < tc.minRequests || got > tc.maxRequests {
+					t.Errorf("the server got %d requests, want %d to %d", got, tc.minRequests, tc.maxRequests)
+				}
+				if elapsed > tc.maxDuration {
+					t.Errorf("List took %s, want at most %s", elapsed, tc.maxDuration)
+				}
+			})
+		})
+	}
+}
+
+func TestListActions_LookupErrorNamesCASAddress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &lookupServer{answer: unavailable}
+		client := newLookupClientWith(t, s, reapi.Option{Address: "bufnet", CASAddress: "casnet"})
+		err := listActions(t.Context(), client)
+		if lerr, ok := errors.AsType[reapi.LookupError](err); !ok || lerr.Address != "casnet" {
+			t.Errorf("List error = %v, want a LookupError of casnet", err)
 		}
 	})
 }

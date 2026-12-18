@@ -424,3 +424,30 @@ func TestRunStep_FindMissingBlobsWithoutAnswer(t *testing.T) {
 		}
 	})
 }
+
+// When ListActions gets no answer, a step with two-phase caching fails.
+// It must not proceed as if the action cache had no candidates.
+func TestTwoPhaseCachingLookup_ListActionsWithoutAnswer(t *testing.T) {
+	const listActionsMethod = rpb.ActionCache_ListActions_FullMethodName
+	synctest.Test(t, func(t *testing.T) {
+		lt := newCacheLookupTest(t, func(ctx context.Context, method string, n int) error {
+			if method != listActionsMethod {
+				return nil
+			}
+			return unavailableCache(ctx, n)
+		}, func(opts *Options) { opts.Limits.TwoPhaseCache = 1 })
+		lt.b.twoPhaseCaching = reapiTwoPhaseCaching{b: lt.b, actionCacheMap: lt.env.reclient.ActionCacheMap()}
+		step := newRacingTestStep(newShRacingCmd(lt.env, "true"), []string{"out/siso/out.txt"})
+
+		done, err := lt.b.twoPhaseCachingLookup(t.Context(), step)
+		if _, ok := errors.AsType[reapi.LookupError](err); !done || !ok {
+			t.Errorf("twoPhaseCachingLookup = %t, %v, want true and a LookupError", done, err)
+		}
+		if got, want := lt.calls.Methods(), []string{listActionsMethod}; !slices.Equal(got, want) {
+			t.Errorf("the server got requests for %v, want only %v", got, want)
+		}
+		if got := lt.calls.Count(listActionsMethod); got != 11 {
+			t.Errorf("the server got %d ListActions requests, want 11", got)
+		}
+	})
+}

@@ -37,36 +37,14 @@
           "method": "GetActionResult"
         },
         {
+          "service": "build.bazel.remote.execution.v2.ActionCache",
+          "method": "ListActions"
+        },
+        {
           "service": "build.bazel.remote.execution.v2.ContentAddressableStorage",
           "method": "FindMissingBlobs"
         }
       ]
-    },
-    {
-      "name": [
-        {
-          "service": "build.bazel.remote.execution.v2.ActionCache",
-          "method": "ListActions"
-        }
-      ],
-      "timeout": "10s",
-      "retryPolicy": {
-        "maxAttempts": 5,
-        "initialBackoff": "0.1s",
-        "maxBackoff": "1s",
-        "backoffMultiplier": 1.6,
-        "retryableStatusCodes": [
-          "ABORTED",
-          "INTERNAL",
-          "RESOURCE_EXHAUSTED",
-          "UNAVAILABLE",
-          "UNKNOWN"
-        ]
-      },
-      "retryThrottling": {
-        "maxTokens": 10,
-        "tokenRatio": 0.1
-      }
     },
     {
       "name": [

@@ -82,11 +82,16 @@ func (m ActionCacheMap) List(ctx context.Context, lookupKey string, max int) ite
 		// check many actions in two phase caching since it would take
 		// long time to check many actions.
 		// so no need to support paging here?
-		resp, err := client.ListActions(ctx, &rpb.ListActionsRequest{
-			InstanceName:   m.c.opt.Instance,
-			LookupKey:      lookupKey,
-			DigestFunction: m.c.digestFn.Value(),
-			PageSize:       int32(max),
+		var resp *rpb.ListActionsResponse
+		err := m.c.lookup(ctx, "action cache", func(ctx context.Context, _ int) error {
+			var err error
+			resp, err = client.ListActions(ctx, &rpb.ListActionsRequest{
+				InstanceName:   m.c.opt.Instance,
+				LookupKey:      lookupKey,
+				DigestFunction: m.c.digestFn.Value(),
+				PageSize:       int32(max),
+			})
+			return err
 		})
 		if err != nil {
 			yield(nil, err)

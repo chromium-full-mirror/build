@@ -51,8 +51,11 @@ func (f *flakyServer) intercept(_ context.Context, _ any, info *grpc.UnaryServer
 	if err := f.reply(n); err != nil {
 		return nil, err
 	}
-	if info.FullMethod == rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName {
+	switch info.FullMethod {
+	case rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName:
 		return &rpb.FindMissingBlobsResponse{}, nil
+	case rpb.ActionCache_ListActions_FullMethodName:
+		return &rpb.ListActionsResponse{}, nil
 	}
 	return &rpb.ActionResult{}, nil
 }
@@ -104,6 +107,11 @@ func updateActionResult(ctx context.Context, conn *grpc.ClientConn) error {
 
 func getActionResult(ctx context.Context, conn *grpc.ClientConn) error {
 	_, err := rpb.NewActionCacheClient(conn).GetActionResult(ctx, &rpb.GetActionResultRequest{})
+	return err
+}
+
+func listActions(ctx context.Context, conn *grpc.ClientConn) error {
+	_, err := rpb.NewActionCacheClient(conn).ListActions(ctx, &rpb.ListActionsRequest{})
 	return err
 }
 
@@ -175,10 +183,18 @@ func TestServiceConfigRetries(t *testing.T) {
 			wantCode:     codes.NotFound,
 		},
 		{
-			// Client.lookup retries GetActionResult and FindMissingBlobs
-			// itself. gRPC must not multiply those attempts.
+			// Client.lookup retries GetActionResult, ListActions and
+			// FindMissingBlobs itself. gRPC must not multiply those
+			// attempts.
 			name:         "GetActionResultUnavailable",
 			call:         getActionResult,
+			reply:        func(int) error { return status.Error(codes.Unavailable, "backend unavailable") },
+			wantAttempts: 1,
+			wantCode:     codes.Unavailable,
+		},
+		{
+			name:         "ListActionsUnavailable",
+			call:         listActions,
 			reply:        func(int) error { return status.Error(codes.Unavailable, "backend unavailable") },
 			wantAttempts: 1,
 			wantCode:     codes.Unavailable,
