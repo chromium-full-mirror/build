@@ -13,8 +13,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"go.chromium.org/build/siso/build"
-	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
 )
 
@@ -35,82 +33,6 @@ func TestStepConfigUpdateFilegroups_NilInputDeps(t *testing.T) {
 	}
 	if diff := cmp.Diff([]string{"includes/foo.h", "includes/bar.h"}, sc.InputDeps["includes:headers"]); diff != "" {
 		t.Errorf("InputDeps[\"includes:headers\"] diff -want +got:\n%s", diff)
-	}
-}
-
-func TestStepConfigExpandInputs(t *testing.T) {
-	ctx := t.Context()
-	tdir := t.TempDir()
-	err := os.MkdirAll(tdir, 0755)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, fname := range []string{
-		"out/Default/gen/out",
-		"out/Default/gen/libfoo.so",
-		"foo/bar",
-		"foo/baz",
-		"base/base.h",
-		"component/a/1",
-		"component/a/2",
-		"component/b",
-	} {
-		pathname := filepath.Join(tdir, fname)
-		err := os.MkdirAll(filepath.Dir(pathname), 0755)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = os.WriteFile(pathname, nil, 0644)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	p := build.NewPath(tdir, "out/Default")
-	hashFS, err := hashfs.New(ctx, hashfs.Option{})
-	if err != nil {
-		t.Fatalf("hashfs.New(...)=_, %v; want _, nil", err)
-	}
-	sc := StepConfig{
-		InputDeps: map[string][]string{
-			"./gen/out": {
-				"./gen/libfoo.so",
-			},
-			"foo/bar": {
-				"foo/baz",
-				"base/base.h",
-				"base/extra",
-			},
-			"component:component": {
-				"component/a:a",
-				"component/b",
-			},
-			"component/a:a": {
-				"component/a/1",
-				"component/a/2",
-			},
-		},
-	}
-
-	got := sc.ExpandInputs(ctx, p, hashFS, []path.Path{
-		"foo/bar",
-		"out/Default/gen/out",
-		"component:component",
-		"extra/file",
-	})
-
-	want := []path.Path{
-		"base/base.h",
-		"component/a/1",
-		"component/a/2",
-		"component/b",
-		"foo/bar",
-		"foo/baz",
-		"out/Default/gen/libfoo.so",
-		"out/Default/gen/out",
-	}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("sc.ExpandInputs(...); diff -want +got:\n%s", diff)
 	}
 }
 

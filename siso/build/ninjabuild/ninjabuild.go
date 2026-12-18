@@ -99,6 +99,10 @@ type globals struct {
 	// *ninjautil.Edge -> *phonyMemoEntry.
 	phonyMemo sync.Map
 
+	// inputDepsMemo memoizes input_deps expansions for expandInputs:
+	// config path -> *inputDepsEntry.
+	inputDepsMemo sync.Map
+
 	closures closureCache
 
 	// uncleanTargets are the target paths of the nodes whose path is
@@ -498,7 +502,7 @@ func (g *Graph) setShell(ctx context.Context) error {
 	}
 	g.globals.shellCmd = shellCmd
 	shellInputs := []path.Path{shellInput}
-	shellInputs = g.globals.stepConfig.ExpandInputs(ctx, g.globals.path, g.globals.hashFS, shellInputs)
+	shellInputs = g.globals.expandInputs(ctx, shellInputs)
 	if !slices.Contains(shellInputs, shellInput) {
 		shellInputs = append([]path.Path{shellInput}, shellInputs...)
 	}
@@ -596,6 +600,8 @@ func (g *Graph) reset(ctx context.Context) error {
 	// phony expansions and input closures refer to the old graph's edges.
 	g.globals.phonyMemo.Clear()
 	g.globals.closures.reset()
+	// input_deps and the files they list may have changed.
+	g.globals.inputDepsMemo.Clear()
 	g.globals.uncleanTargetsOnce = sync.Once{}
 	g.globals.uncleanTargets = nil
 	g.globals.dirOutputIdxOnce = sync.Once{}

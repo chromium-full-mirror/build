@@ -1051,7 +1051,7 @@ func (s *StepDef) ToolInputs(ctx context.Context) []path.Path {
 	for _, in := range s.rule.Inputs {
 		inputs = append(inputs, fromConfigPath(ctx, s.globals.path, in))
 	}
-	inputs = s.globals.stepConfig.ExpandInputs(ctx, s.globals.path, s.globals.hashFS, inputs)
+	inputs = s.globals.expandInputs(ctx, inputs)
 	inputs = s.addShellInputs(inputs, nil)
 	return inputs
 }
@@ -1420,7 +1420,7 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 		}
 	}
 
-	inputs = globals.stepConfig.ExpandInputs(ctx, globals.path, globals.hashFS, inputs)
+	inputs = globals.expandInputs(ctx, inputs)
 	var newInputs []path.Path
 	changed := false
 	for i := 0; i < len(inputs); i++ {

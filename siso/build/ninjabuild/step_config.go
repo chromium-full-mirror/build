@@ -14,12 +14,10 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 
 	log "github.com/golang/glog"
 
 	"go.chromium.org/build/siso/build"
-	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/clog"
 	sisopath "go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
@@ -565,65 +563,4 @@ loop:
 
 	clog.Infof(ctx, "miss actionName:%q out:%q args0:%q", actionName, outPath, args0)
 	return StepRule{}, false
-}
-
-type depPathPair struct{ dep, path string }
-
-// for log missing input only once per path or depPathPair.
-var knownMissingInputs sync.Map // {path or depPathPair} -> true
-
-// ExpandInputs expands inputs, and returns paths separated by slash.
-func (sc StepConfig) ExpandInputs(ctx context.Context, p *build.Path, hashFS *hashfs.HashFS, paths []sisopath.Path) []sisopath.Path {
-	seen := make(map[sisopath.Path]bool)
-	var expanded []sisopath.Path
-	for i := 0; i < len(paths); i++ {
-		pp := paths[i]
-		if seen[pp] {
-			continue
-		}
-		seen[pp] = true
-		if !strings.Contains(string(pp), ":") {
-			_, err := hashFS.Stat(ctx, p.WorkspaceRoot, pp)
-			if err != nil {
-				if _, loaded := knownMissingInputs.LoadOrStore(pp, true); !loaded {
-					// TODO(b/271783311): hard error for bad config
-					clog.Warningf(ctx, "missing inputs %s", pp)
-				}
-			} else {
-				expanded = append(expanded, pp)
-			}
-		}
-		configPath := toConfigPath(p, pp)
-		deps, ok := sc.InputDeps[configPath]
-		if ok {
-			if log.V(1) {
-				clog.Infof(ctx, "input-deps expand %s", configPath)
-			}
-			for _, dep := range deps {
-				depPath := fromConfigPath(ctx, p, dep)
-				if strings.Contains(string(depPath), ":") {
-					paths = append(paths, depPath)
-					continue
-				}
-				_, err := hashFS.Stat(ctx, p.WorkspaceRoot, depPath)
-				if err != nil {
-					if _, loaded := knownMissingInputs.LoadOrStore(depPathPair{dep, configPath}, true); !loaded {
-						clog.Warningf(ctx, "missing file in input-dep %s (from %s): %v", depPath, configPath, err)
-					}
-					continue
-				}
-				paths = append(paths, depPath)
-			}
-		}
-	}
-	slices.SortFunc(expanded, func(a, b sisopath.Path) int {
-		if a < b {
-			return -1
-		}
-		if a > b {
-			return 1
-		}
-		return 0
-	})
-	return expanded
 }
