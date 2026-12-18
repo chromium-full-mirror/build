@@ -7,6 +7,8 @@ package build
 import (
 	"context"
 	"errors"
+
+	"go.chromium.org/build/siso/reapi"
 )
 
 // failures manages number of failures.
@@ -23,9 +25,15 @@ func (f *failures) shouldFail(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
+	f.n++
+	if _, ok := errors.AsType[reapi.LookupError](err); ok {
+		// The cache or CAS is unresponsive, so stop the build and
+		// surface this error.
+		f.firstErr = err
+		return true
+	}
 	if f.firstErr == nil {
 		f.firstErr = err
 	}
-	f.n++
 	return f.n >= f.allowed
 }

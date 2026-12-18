@@ -179,6 +179,29 @@ func TestRemoteClaimFallbackIfAllowed(t *testing.T) {
 			},
 		},
 		{
+			name:               "CacheLookupFailed",
+			err:                cacheLookupError{err: status.Error(codes.Unavailable, "backend unavailable")},
+			maxFallbackAllowed: 10,
+			wantOk:             false,
+			checkErr: func(t *testing.T, err error) {
+				if !isLookupFailure(err) {
+					t.Errorf("got %v, expected the lookup failure", err)
+				}
+			},
+		},
+		{
+			// For example from FindMissingBlobs before Execute.
+			name:               "LookupWithoutAnswer",
+			err:                fmt.Errorf("find missing: %w", reapi.LookupError{Service: "CAS", Err: context.DeadlineExceeded}),
+			maxFallbackAllowed: 10,
+			wantOk:             false,
+			checkErr: func(t *testing.T, err error) {
+				if !isLookupFailure(err) {
+					t.Errorf("got %v, expected the lookup failure", err)
+				}
+			},
+		},
+		{
 			name:               "ErrNotRelocatable",
 			err:                errNotRelocatable,
 			maxFallbackAllowed: 10,

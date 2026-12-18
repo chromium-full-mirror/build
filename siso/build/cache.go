@@ -7,7 +7,6 @@ package build
 import (
 	"context"
 	"errors"
-	"fmt"
 	"runtime"
 	"time"
 
@@ -85,10 +84,10 @@ func (c *Cache) GetActionResult(ctx context.Context, cmd *execute.Cmd) error {
 	result, err := c.store.GetActionResult(rctx, d)
 	getSpan.Close(nil)
 	if err != nil {
-		if status.Code(err) != codes.NotFound {
-			return fmt.Errorf("action cache lookup failed: %w", err)
+		if isCacheMiss(err) || ctx.Err() != nil {
+			return err
 		}
-		return err
+		return cacheLookupError{err: err}
 	}
 	if log.V(1) {
 		clog.Infof(ctx, "cached result: %s", result)

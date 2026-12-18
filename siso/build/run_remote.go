@@ -56,6 +56,9 @@ func (b *Builder) remoteClaimFallbackIfAllowed(ctx context.Context, step *Step, 
 	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 		return false, err
 	}
+	if isLookupFailure(err) {
+		return false, err
+	}
 	if errors.Is(err, reapi.ErrBadPlatformContainerImage) {
 		return false, fmt.Errorf("remote-exec %s failed: %w", step.cmd.ActionDigest(), err)
 	}
@@ -215,6 +218,9 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 			}
 			clog.Infof(ctx, "check cache before fast local")
 			preprocErr = preprocCmd(ctx, b, step)
+			if isLookupFailure(preprocErr) {
+				return preprocErr
+			}
 			if step.cmd.Pure && len(step.cmd.Platform) > 0 && preprocErr == nil {
 				err := b.execRemoteCache(ctx, step)
 				if err == nil {
@@ -223,11 +229,14 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 				if ctx.Err() != nil {
 					return context.Cause(ctx)
 				}
+				logCacheCheckError(ctx, err)
+				if isLookupFailure(err) {
+					return err
+				}
 				if b.cacheLookupFailed(err) {
 					return b.fallbackLocal(ctx, step, err)
 				}
 				needCheckCache = false
-				logCacheCheckError(ctx, err)
 			}
 		}
 		if ctx.Err() != nil {
@@ -288,10 +297,13 @@ func (b *Builder) runRemoteStep(ctx context.Context, step *Step, cacheCheck bool
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
+		logCacheCheckError(ctx, err)
+		if isLookupFailure(err) {
+			return err
+		}
 		if b.cacheLookupFailed(err) {
 			return err
 		}
-		logCacheCheckError(ctx, err)
 	}
 	if ctx.Err() != nil {
 		return context.Cause(ctx)

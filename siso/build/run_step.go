@@ -279,6 +279,9 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 	if err != nil {
 		if ctx.Err() != nil {
 			err = fmt.Errorf("ctx err: %w: %w", ctx.Err(), err)
+		} else if b.repeatsLookupError(err) {
+			// The step that reports it ends the build.
+			err = fmt.Errorf("%w: %w", context.Canceled, err)
 		}
 		if step.metrics.IsRemote && len(step.droppedUnreachableGenerated) > 0 {
 			if _, ok := errors.AsType[execute.ExitError](err); ok {

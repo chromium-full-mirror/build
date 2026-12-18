@@ -69,35 +69,6 @@ func TestRunRemote_FailedCacheLookup(t *testing.T) {
 			wantExecutes: 1,
 		},
 		{
-			name:         "remote_falls_back_to_local",
-			lookupFails:  true,
-			wantFallback: true,
-		},
-		{
-			name:        "remote_without_fallback_fails",
-			lookupFails: true,
-			mod:         func(opts *Options) { opts.StrictRemote = true },
-			wantErr:     true,
-		},
-		{
-			name:         "fast_local_falls_back_to_local",
-			lookupFails:  true,
-			mod:          func(opts *Options) { opts.Limits.FastLocal = 1 },
-			wantFallback: true,
-		},
-		{
-			name:        "fast_local_without_fallback_fails",
-			lookupFails: true,
-			mod:         func(opts *Options) { opts.Limits.FastLocal = 1 },
-			noFallback:  true,
-			wantErr:     true,
-		},
-		{
-			name:        "remote_cache_only_runs_locally",
-			lookupFails: true,
-			mod:         func(opts *Options) { opts.REExecEnable = false },
-		},
-		{
 			name:            "skip_cache_lookup_executes_remotely",
 			lookupFails:     true,
 			skipCacheLookup: true,
@@ -184,60 +155,6 @@ func TestRunRemote_FailedCacheLookup(t *testing.T) {
 				t.Errorf("out.txt=%q; want %q", got, content)
 			}
 		})
-	}
-}
-
-// TestRunRacing_FailedCacheLookupStillRaces checks that racing builds keep
-// treating a failed lookup as a miss.
-func TestRunRacing_FailedCacheLookupStillRaces(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("test runs /bin/sh")
-	}
-	ctx := t.Context()
-	content := []byte("output content")
-	fakere := &reapitest.Fake{
-		ExecuteFunc: func(fakere *reapitest.Fake, action *rpb.Action) (*rpb.ActionResult, error) {
-			d, err := fakere.Put(t.Context(), content)
-			if err != nil {
-				return nil, err
-			}
-			return &rpb.ActionResult{
-				OutputFiles: []*rpb.OutputFile{{Path: "out.txt", Digest: d}},
-			}, nil
-		},
-	}
-	env := newRacingTestEnv(t, fakere, failLookups(nil))
-	cache, err := NewCache(ctx, CacheOptions{
-		Store:      env.reclient.CacheStore(),
-		EnableRead: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	b := env.newBuilder(t, func(opts *Options) {
-		opts.Cache = cache
-		opts.RECacheEnableRead = true
-	})
-	cmd := &execute.Cmd{
-		Args:          []string{"/bin/sh", "-c", "printf 'output content' > out.txt"},
-		Outputs:       []path.Path{"out.txt"},
-		WorkspaceRoot: env.dir,
-		HashFS:        env.hashFS,
-		Platform:      map[string]string{"container-image": "docker://ubuntu"},
-		Pure:          true,
-		CmdHash:       []byte("cmdhash"),
-	}
-	cmd.InitOutputs()
-	step := newRacingTestStep(cmd, []string{"out.txt"})
-
-	if err := b.runRacing(ctx, step); err != nil {
-		t.Fatalf("runRacing=%v; want nil err", err)
-	}
-	if !step.metrics.Racing {
-		t.Errorf("metrics.Racing=false; want true")
-	}
-	if step.metrics.Fallback {
-		t.Errorf("metrics.Fallback=true; want false")
 	}
 }
 
@@ -612,13 +529,13 @@ func TestRunRemote_TwoPhaseCacheFailedLookup(t *testing.T) {
 		wantTPCHit   bool
 	}{
 		{
-			name:       "fallback_stops_after_first_failed_candidate",
+			name:       "remote_fails_after_first_failed_candidate",
 			candidates: 2,
 			onGetAR: func(int32, digest.Digest) (*rpb.ActionResult, error, bool) {
 				return nil, status.Error(codes.DeadlineExceeded, "deadline exceeded"), true
 			},
-			wantLookups:  1,
-			wantFallback: true,
+			wantErr:     true,
+			wantLookups: 1,
 		},
 		{
 			name:       "strict_remote_fails_after_first_failed_candidate",
@@ -631,14 +548,14 @@ func TestRunRemote_TwoPhaseCacheFailedLookup(t *testing.T) {
 			wantLookups: 1,
 		},
 		{
-			name:       "fast_local_fallback_stops_after_first_failed_candidate",
+			name:       "fast_local_fails_after_first_failed_candidate",
 			candidates: 2,
 			mod:        func(opts *Options) { opts.Limits.FastLocal = 1 },
 			onGetAR: func(int32, digest.Digest) (*rpb.ActionResult, error, bool) {
 				return nil, status.Error(codes.DeadlineExceeded, "deadline exceeded"), true
 			},
-			wantLookups:  1,
-			wantFallback: true,
+			wantErr:     true,
+			wantLookups: 1,
 		},
 		{
 			name:       "first_candidate_not_found_hits_second",
@@ -777,8 +694,8 @@ printf 'out.txt:\n' > out.d
 			step := newRacingTestStep(cmd, []string{"out.txt"})
 			err = b.runRemote(ctx, step)
 			if tc.wantErr {
-				if _, ok := errors.AsType[TooManyFallbackError](err); !ok || !strings.Contains(err.Error(), "action cache lookup failed") {
-					t.Fatalf("runRemote=%v; want TooManyFallbackError for failed lookup", err)
+				if !isLookupFailure(err) {
+					t.Fatalf("runRemote=%v; want a lookup failure", err)
 				}
 			} else if err != nil {
 				t.Fatalf("runRemote=%v; want nil err", err)
@@ -810,7 +727,7 @@ printf 'out.txt:\n' > out.d
 }
 
 // TestRunRemote_TwoPhaseCacheFallbackWithoutTap checks that falling back to
-// execLocal after a 2PC lookup failure (with TwoPhaseCachingKey set but
+// execLocal after a 2PC post-hit failure (with TwoPhaseCachingKey set but
 // step.cmd.Tap false) does not clear step.cmd.Inputs or fall through to the
 // non-2PC allowCacheWrite branch.
 func TestRunRemote_TwoPhaseCacheFallbackWithoutTap(t *testing.T) {
@@ -822,21 +739,27 @@ func TestRunRemote_TwoPhaseCacheFallbackWithoutTap(t *testing.T) {
 
 	ctx := t.Context()
 	var updateCalls atomic.Int32
-	countUpdates := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		if method == rpb.ActionCache_UpdateActionResult_FullMethodName {
-			updateCalls.Add(1)
-		}
-		return invoker(ctx, method, req, reply, cc, opts...)
-	})
-	env := newRacingTestEnv(t, &reapitest.Fake{}, countUpdates)
-	store := &countingCacheStore{
-		CacheStore: env.reclient.CacheStore(),
-		onGetAR: func(int32, digest.Digest) (*rpb.ActionResult, error, bool) {
-			return nil, status.Error(codes.DeadlineExceeded, "deadline exceeded"), true
-		},
+	intercepts := []grpc.DialOption{
+		grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			switch method {
+			case rpb.ActionCache_UpdateActionResult_FullMethodName:
+				updateCalls.Add(1)
+			case rpb.ContentAddressableStorage_BatchReadBlobs_FullMethodName:
+				return status.Error(codes.DataLoss, "corrupt cas blob")
+			}
+			return invoker(ctx, method, req, reply, cc, opts...)
+		}),
+		grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			if method == "/google.bytestream.ByteStream/Read" {
+				return nil, status.Error(codes.DataLoss, "corrupt cas stream")
+			}
+			return streamer(ctx, desc, cc, method, opts...)
+		}),
 	}
+	fakere := &reapitest.Fake{}
+	env := newRacingTestEnv(t, fakere, intercepts...)
 	cache, err := NewCache(ctx, CacheOptions{
-		Store:      store,
+		Store:      env.reclient.CacheStore(),
 		EnableRead: true,
 	})
 	if err != nil {
@@ -892,6 +815,23 @@ printf 'out.txt:\n' > out.d
 	if _, err := env.reclient.UploadAll(ctx, ds); err != nil {
 		t.Fatal(err)
 	}
+	outD, err := fakere.Put(ctx, []byte("output content"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	depD, err := fakere.Put(ctx, []byte("out.txt:\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.reclient.UpdateActionResult(ctx, actionDigest, &rpb.ActionResult{
+		OutputFiles: []*rpb.OutputFile{
+			{Path: "out.txt", Digest: outD},
+			{Path: "out.d", Digest: depD},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	updateCalls.Store(0)
 	b.twoPhaseCaching = reapiTwoPhaseCaching{
 		b:              b,
 		actionCacheMap: fakeActionCacheMap{actions: []*rpb.Action{candidate}},

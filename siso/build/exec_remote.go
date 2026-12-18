@@ -7,6 +7,7 @@ package build
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -17,6 +18,7 @@ import (
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
+	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/retry"
 )
 
@@ -206,6 +208,39 @@ func (b *Builder) execRemote(ctx context.Context, step *Step) error {
 // indicate a cache miss.
 func isCacheMiss(err error) bool {
 	return status.Code(err) == codes.NotFound
+}
+
+// cacheLookupError wraps a cache lookup failure. Because it's unknown
+// whether a cached result exists, the step must not proceed.
+type cacheLookupError struct {
+	err error
+}
+
+func (e cacheLookupError) Error() string {
+	return fmt.Sprintf("cache lookup failed: %v", e.err)
+}
+
+func (e cacheLookupError) Unwrap() error {
+	return e.err
+}
+
+// isLookupFailure reports whether err is a cache or CAS lookup failure
+// (no response or a non-NotFound error). Such steps must fail rather than
+// fall through as a cache miss.
+func isLookupFailure(err error) bool {
+	if _, ok := errors.AsType[cacheLookupError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[reapi.LookupError](err)
+	return ok
+}
+
+// repeatsLookupError reports whether another step has already claimed
+// reporting of a reapi.LookupError. The first caller claims it and gets
+// false.
+func (b *Builder) repeatsLookupError(err error) bool {
+	_, ok := errors.AsType[reapi.LookupError](err)
+	return ok && b.lookupErrorReported.Swap(true)
 }
 
 // logCacheCheckError logs why execRemoteCache did not return a cached result.

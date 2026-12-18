@@ -1,0 +1,41 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+rule action
+  command = python3 ../../tools/action.py ${in} ${out}
+
+build gen/out1: action ../../foo.txt
+build gen/out2: action ../../foo.txt
+build gen/out3: action ../../foo.txt
+build gen/out4: action ../../foo.txt
+build gen/out5: action ../../foo.txt
+build gen/out6: action ../../foo.txt
+build gen/out7: action ../../foo.txt
+build gen/out8: action ../../foo.txt
+build gen/out9: action ../../foo.txt
+build gen/out10: action ../../foo.txt
+build gen/out11: action ../../foo.txt
+build gen/out12: action ../../foo.txt
+build gen/out13: action ../../foo.txt
+build gen/out14: action ../../foo.txt
+build gen/out15: action ../../foo.txt
+build gen/out16: action ../../foo.txt
+build gen/out17: action ../../foo.txt
+build gen/out18: action ../../foo.txt
+build gen/out19: action ../../foo.txt
+build gen/out20: action ../../foo.txt
+build gen/out21: action ../../foo.txt
+build gen/out22: action ../../foo.txt
+build gen/out23: action ../../foo.txt
+build gen/out24: action ../../foo.txt
+build gen/out25: action ../../foo.txt
+build gen/out26: action ../../foo.txt
+build gen/out27: action ../../foo.txt
+build gen/out28: action ../../foo.txt
+build gen/out29: action ../../foo.txt
+build gen/out30: action ../../foo.txt
+
+build all: phony gen/out1 gen/out2 gen/out3 gen/out4 gen/out5 gen/out6 gen/out7 gen/out8 gen/out9 gen/out10 gen/out11 gen/out12 gen/out13 gen/out14 gen/out15 gen/out16 gen/out17 gen/out18 gen/out19 gen/out20 gen/out21 gen/out22 gen/out23 gen/out24 gen/out25 gen/out26 gen/out27 gen/out28 gen/out29 gen/out30
+
+build build.ninja: phony

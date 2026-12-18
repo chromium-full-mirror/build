@@ -98,6 +98,9 @@ func (b *Builder) twoPhaseCachingLookup(ctx context.Context, step *Step) (ok boo
 		return true, fmt.Errorf("two phase cache unsupported: %w", err)
 	}
 	clog.Warningf(ctx, "two phase cache: %v", err)
+	if isLookupFailure(err) {
+		return true, err
+	}
 	return false, err
 }
 
@@ -268,6 +271,10 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 		}
 		step.cmd.Pure = true
 		err = rt.b.execRemoteCache(ctx, step)
+		if isLookupFailure(err) {
+			step.cmd = ocmd
+			return err
+		}
 		if err != nil {
 			step.cmd = ocmd
 			step.matchedInputs = 0

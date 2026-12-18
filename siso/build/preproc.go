@@ -35,6 +35,9 @@ func preprocCmd(ctx context.Context, b *Builder, step *Step) error {
 		ctx, span := trace.NewSpan(ctx, spanPreproc)
 		defer span.Close(nil)
 		err := depsCmd(ctx, b, step)
+		if isLookupFailure(err) {
+			return fmt.Errorf("failed to get %s deps: %w", step.cmd.Deps, err)
+		}
 		if err != nil {
 			// disable remote execution. b/289143861
 			step.cmd.Platform = nil

@@ -1087,6 +1087,9 @@ func isInfraError(err error) bool {
 	if errors.Is(err, reapi.ErrBadPlatformContainerImage) {
 		return true
 	}
+	if _, ok := errors.AsType[reapi.LookupError](err); ok {
+		return true
+	}
 	switch status.Code(err) {
 	case codes.Unauthenticated, codes.PermissionDenied:
 		return true

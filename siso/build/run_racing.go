@@ -49,6 +49,9 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 		}
 	}
 	preprocErr := preprocCmd(ctx, b, step)
+	if isLookupFailure(preprocErr) {
+		return preprocErr
+	}
 	if preprocErr != nil {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
@@ -60,12 +63,18 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 	dedupInputs(ctx, step.cmd)
 
 	// Check remote cache with full deps.
-	if b.cache != nil && b.reCacheEnableRead {
+	if b.cache != nil && b.reCacheEnableRead && !step.cmd.SkipCacheLookup {
 		err := b.execRemoteCache(ctx, step)
 		if err == nil {
 			return nil
 		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		logCacheCheckError(ctx, err)
+		if isLookupFailure(err) {
+			return err
+		}
 	}
 	if ctx.Err() != nil {
 		// The step can't run, and execRemoteCache leaves the inputs

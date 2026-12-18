@@ -333,6 +333,9 @@ type Builder struct {
 	UploadBuildNinjaFiles bool
 
 	failures failures
+	// lookupErrorReported is set when a step reports a reapi.LookupError,
+	// which ends the build.
+	lookupErrorReported atomic.Bool
 
 	// hasDeferredMissingDepsErrors tracks whether any step encountered missing
 	// dependency errors in "error" mode. Failure is deferred to the end of the build
@@ -964,9 +967,10 @@ loop:
 	for {
 		q := b.plan.q
 		ctx, done, err := b.stepSema.TryAcquire(ctx)
-		if err != nil {
-			// Every slot is taken, so wait for a step to finish.
-			// It frees its slot before it sends to errch.
+		if err != nil || b.lookupErrorReported.Load() {
+			// Every slot is taken, or a step is about to end the
+			// build, so wait for a step to finish. It frees its
+			// slot before it sends to errch.
 			q = nil
 		}
 
@@ -987,7 +991,8 @@ loop:
 				clog.Infof(ctx, "err from errch: %v", err)
 				shouldFail = b.failures.shouldFail(err)
 			}
-			hasReady := b.plan.hasReady()
+			// After a step reported a LookupError, no ready step starts.
+			hasReady := b.plan.hasReady() && !b.lookupErrorReported.Load()
 			// no inflight steps and no ready steps?
 			if !stuck {
 				stuck = inflight == 0 && !hasReady
