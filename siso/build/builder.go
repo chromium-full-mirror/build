@@ -283,6 +283,9 @@ type Builder struct {
 	// hashing. nil if DirTree is off.
 	dirTrees *execute.DirTreeState
 
+	// dirDigests caches directory digests shared across steps of this build.
+	dirDigests *merkletree.DirDigests
+
 	explainWriter        io.Writer
 	ninjaLogWriter       io.Writer
 	failureSummaryWriter io.Writer
@@ -483,6 +486,7 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 
 		path:         opts.Path,
 		hashFS:       opts.HashFS,
+		dirDigests:   merkletree.NewDirDigests(32 << 20),
 		start:        start,
 		graph:        graph,
 		stepSema:     semaphore.New("step", opts.Limits.Step),

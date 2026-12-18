@@ -187,6 +187,11 @@ type Cmd struct {
 	// HashFS is a hash fs that the cmd runs on.
 	HashFS *hashfs.HashFS
 
+	// DirDigests caches directory digests shared across steps of a build.
+	// When non-nil and ds is nil, inputRootDigest tries it before falling
+	// back to building a MerkleTree.
+	DirDigests *merkletree.DirDigests
+
 	// REAPI version
 	REAPIVersion reapi.Version
 
@@ -609,6 +614,12 @@ func (c *Cmd) inputRootDigest(ctx context.Context, ds *blob.Store) (digest.Diges
 	}
 	if c.RemoteChroot() {
 		ents, treeInputs = c.chrootDir(ctx, ents, treeInputs)
+	}
+
+	if c.DirDigests != nil && ds == nil && !log.V(2) {
+		if d, ok := c.DirDigests.TreeDigest(c.HashFS.DigestFunction(), treeInputs, ents); ok {
+			return d, nil
+		}
 	}
 
 	d, err := treeDigest(ctx, c.HashFS.DigestFunction(), treeInputs, ents, ds)

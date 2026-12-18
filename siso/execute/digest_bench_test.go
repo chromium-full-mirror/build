@@ -15,6 +15,7 @@ import (
 
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi/merkletree"
 )
 
 // newDigestTestCmd creates n input files (in a few directories, and one
@@ -63,6 +64,7 @@ func newDigestTestCmd(tb testing.TB, n int) *Cmd {
 		WorkDir:       "out/siso",
 		Pure:          true,
 		HashFS:        hashFS,
+		DirDigests:    merkletree.NewDirDigests(32 << 20),
 		Inputs:        inputs,
 		Outputs:       []path.Path{"out/siso/obj/x.o"},
 	}

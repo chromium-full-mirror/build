@@ -752,7 +752,8 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 
 		Pure: stepDef.Pure(),
 
-		HashFS: b.hashFS,
+		HashFS:     b.hashFS,
+		DirDigests: b.dirDigests,
 
 		REAPIVersion:    b.reapiclient.APIVersion(),
 		Platform:        stepDef.Platform(),
