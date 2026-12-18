@@ -143,18 +143,51 @@ func TestFilesystemUpdate(t *testing.T) {
 	}
 }
 
-// TestSetFileNegativeDoesNotWinOverRegular: setFile caches nil for not-found
+// TestSetFileNegativeDoesNotWinOverRegular: set caches nil for not-found
 // paths. A regular-file scan that adopts the shared pointer must not get a
 // previously-cached nil, which would nil-deref in scanFile.
 func TestSetFileNegativeDoesNotWinOverRegular(t *testing.T) {
 	fsys := &filesystem{}
 	const root, fname = "/work", "out/gen/header.h"
+	rf := fsys.filesUnder(root)
 	// A not-found / non-regular scan caches a negative entry first.
-	fsys.setFile(root, fname, nil)
+	rf.set(fname, nil)
 	// A later scan stats the file as regular and adopts the shared pointer.
-	got := fsys.setFile(root, fname, &scanResult{})
-	if got == nil {
-		t.Fatal("setFile returned nil after a negative entry was cached; scanFile would nil-deref on sr.mu.Lock()")
+	want := &scanResult{}
+	got := rf.set(fname, want)
+	if got != want {
+		t.Fatalf("set returned %p after a negative entry was cached; want %p", got, want)
+	}
+	// A subsequent negative entry must not overwrite the regular entry.
+	if got := rf.set(fname, nil); got != want {
+		t.Fatalf("set(nil) returned %p; want existing %p", got, want)
+	}
+}
+
+// TestUpdateForgetsFile checks that an update of a file's full path drops
+// the scan result cached for its path relative to the workspace root.
+func TestUpdateForgetsFile(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		root   string
+		update path.Path
+	}{
+		{root: "/work", update: "/work/out/gen/header.h"},
+		{root: "/work/", update: "/work/out/gen/header.h"},
+		{root: "/", update: "/out/gen/header.h"},
+		{root: "", update: "out/gen/header.h"},
+	} {
+		fsys := &filesystem{}
+		const fname = "out/gen/header.h"
+		fsys.filesUnder(tc.root).set(fname, &scanResult{})
+		fsys.filesUnder(tc.root).set("out/gen/other.h", &scanResult{})
+		fsys.updatePath(ctx, tc.update, false)
+		if _, ok := fsys.filesUnder(tc.root).get(fname); ok {
+			t.Errorf("root %q: get(%q) after update: found, want forgotten", tc.root, fname)
+		}
+		if _, ok := fsys.filesUnder(tc.root).get("out/gen/other.h"); !ok {
+			t.Errorf("root %q: get(%q) after another file's update: forgotten, want found", tc.root, "out/gen/other.h")
+		}
 	}
 }
 

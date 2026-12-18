@@ -17,6 +17,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/sync/readmap"
 	"go.chromium.org/build/siso/sync/shardmap"
 )
 
@@ -27,10 +28,8 @@ import (
 type filesystem struct {
 	hashfs *hashfs.HashFS
 
-	dirs shardmap.Map[path.Path, dirState] // full path of a dir -> whether it exists
-
-	// shard by basename to reduce lock contention
-	files sync.Map // basename -> files -> *scanresult
+	dirs  shardmap.Map[path.Path, dirState] // full path of a dir -> whether it exists
+	files sync.Map                          // workspace root -> *rootFiles
 
 	dircache sync.Map // dir -> base -> bool
 
@@ -99,21 +98,25 @@ func (dc *dircache) add(name string) bool {
 
 // update updates filesystem modification by fi.
 func (fsys *filesystem) update(ctx context.Context, fi *hashfs.FileInfo) {
+	fsys.updatePath(ctx, fi.Path(), fi.IsDir())
+}
+
+// updatePath updates cached state after fname is created or modified.
+func (fsys *filesystem) updatePath(ctx context.Context, fname path.Path, isDir bool) {
 	if log.V(1) {
-		clog.Infof(ctx, "update %s dir:%t", fi.Path(), fi.IsDir())
+		clog.Infof(ctx, "update %s dir:%t", fname, isDir)
 	}
 	var dname path.Path
 	var base string
-	if !fi.IsDir() {
-		fname := fi.Path()
+	if !isDir {
 		fsys.forgetFile(fname)
 		base = string(fname.Base())
 		dname = fname.Dir()
 	} else {
-		dname = fi.Path()
+		dname = fname
 	}
 	// fix dircache
-	for dname := dname; !strings.HasSuffix(string(dname), "/"); {
+	for dname := dname; dname != "" && dname != "." && !strings.HasSuffix(string(dname), "/"); {
 		v, ok := fsys.dircache.Load(dname)
 		if !ok {
 			base = string(dname.Base())
@@ -124,7 +127,7 @@ func (fsys *filesystem) update(ctx context.Context, fi *hashfs.FileInfo) {
 		select {
 		case <-dc.wait:
 		default:
-			clog.Infof(ctx, "update race ReadDir&update %s", fi.Path())
+			clog.Infof(ctx, "update race ReadDir&update %s", fname)
 			fsys.dircache.Delete(dname)
 			base = string(dname.Base())
 			dname = dname.Dir()
@@ -132,7 +135,7 @@ func (fsys *filesystem) update(ctx context.Context, fi *hashfs.FileInfo) {
 		}
 		if dc.err != nil {
 			// negative cache?
-			clog.Infof(ctx, "update clear negative cache %s %v", fi.Path(), dc.err)
+			clog.Infof(ctx, "update clear negative cache %s %v", fname, dc.err)
 			fsys.dircache.Delete(dname)
 			base = string(dname.Base())
 			dname = dname.Dir()
@@ -144,7 +147,7 @@ func (fsys *filesystem) update(ctx context.Context, fi *hashfs.FileInfo) {
 		base = string(dname.Base())
 		dname = dname.Dir()
 	}
-	for !strings.HasSuffix(string(dname), "/") {
+	for dname != "" && dname != "." && !strings.HasSuffix(string(dname), "/") {
 		if fsys.markDirExists(dname) {
 			return
 		}
@@ -152,13 +155,35 @@ func (fsys *filesystem) update(ctx context.Context, fi *hashfs.FileInfo) {
 	}
 }
 
-func (fsys *filesystem) forgetFile(fname path.Path) {
-	base := string(fname.Base())
-	v, ok := fsys.files.Load(base)
-	if ok {
-		m := v.(*sync.Map)
-		m.Delete(fname)
+// rootFiles holds the scan results of the files under one workspace root,
+// by their paths relative to it.
+type rootFiles struct {
+	prefix string                                     // the root with a trailing slash, as FS notifies paths
+	m      readmap.ShardedMap[path.Path, *scanResult] // relative path -> *scanResult; nil if not found
+}
+
+// filesUnder returns the shared scan result cache for workspaceRoot.
+func (fsys *filesystem) filesUnder(workspaceRoot string) *rootFiles {
+	if v, ok := fsys.files.Load(workspaceRoot); ok {
+		return v.(*rootFiles)
 	}
+	prefix := string(path.New(workspaceRoot))
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	v, _ := fsys.files.LoadOrStore(workspaceRoot, &rootFiles{prefix: prefix})
+	return v.(*rootFiles)
+}
+
+// forgetFile drops the scan result of fname, a full path.
+func (fsys *filesystem) forgetFile(fname path.Path) {
+	fsys.files.Range(func(_, v any) bool {
+		rf := v.(*rootFiles)
+		if rel, ok := strings.CutPrefix(string(fname), rf.prefix); ok {
+			rf.m.Delete(path.FromClean(rel))
+		}
+		return true
+	})
 }
 
 // dirState is whether a dir exists, as the filesystem knows.
@@ -309,44 +334,30 @@ func (fsys *filesystem) setDir(workspaceRoot string, dname path.Path, exist bool
 	fsys.dirs.Store(path.JoinRoot(workspaceRoot, dname), st)
 }
 
-func (fsys *filesystem) getFile(workspaceRoot string, fname path.Path) (*scanResult, bool) {
-	v, ok := fsys.files.Load(string(fname.Base()))
-	if !ok {
-		return nil, false
-	}
-	m := v.(*sync.Map)
-	v, ok = m.Load(path.JoinRoot(workspaceRoot, fname))
-	if !ok {
-		return nil, false
-	}
-	sr := v.(*scanResult)
-	return sr, true
+// get returns the scan result of fname, relative to the root.
+func (rf *rootFiles) get(fname path.Path) (*scanResult, bool) {
+	return rf.m.Load(fname)
 }
 
-// setFile caches sr for fname and returns the shared winner; racing callers
+// set caches sr for fname and returns the shared winner; racing callers
 // must adopt the return. sr == nil is a negative (not-found) entry: a real
 // *scanResult wins over nil and nil never overwrites one, so a regular-file
 // scan never adopts a nil and nil-derefs.
-func (fsys *filesystem) setFile(workspaceRoot string, fname path.Path, sr *scanResult) *scanResult {
-	v, _ := fsys.files.LoadOrStore(string(fname.Base()), new(sync.Map))
-	m := v.(*sync.Map)
-	key := path.JoinRoot(workspaceRoot, fname)
+func (rf *rootFiles) set(fname path.Path, sr *scanResult) *scanResult {
 	if sr == nil {
-		actual, _ := m.LoadOrStore(key, sr)
-		return actual.(*scanResult)
+		actual, _ := rf.m.LoadOrStore(fname, nil)
+		return actual
 	}
-	for {
-		actual, loaded := m.LoadOrStore(key, sr)
-		if !loaded {
-			return sr
-		}
-		if cur := actual.(*scanResult); cur != nil {
-			return cur
-		}
-		if m.CompareAndSwap(key, actual, sr) {
-			return sr
-		}
+	actual, loaded := rf.m.LoadOrStore(fname, sr)
+	if !loaded || actual != nil {
+		return actual
 	}
+	return rf.m.Update(fname, func(cur *scanResult, ok bool) (*scanResult, bool) {
+		if ok && cur != nil {
+			return cur, false
+		}
+		return sr, true
+	})
 }
 
 type hmapresult struct {

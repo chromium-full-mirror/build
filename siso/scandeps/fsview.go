@@ -50,6 +50,9 @@ type fsview struct {
 	dirs  map[path.Path]bool
 	files map[path.Path]*scanResult
 
+	// rootFiles is the shared cache of scan results for workspaceRoot.
+	rootFiles *rootFiles
+
 	// read holds the dirs read for this scan, by the dirs' index in pt;
 	// nil if unread, skipped, missing, or failed.
 	read []*dircache
@@ -74,6 +77,10 @@ type fsview struct {
 func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[string][]string, precomputedTrees []path.Path) {
 	fv.fs = fs
 	fv.workspaceRoot = workspaceRoot
+	fv.rootFiles = nil
+	if fs != nil {
+		fv.rootFiles = fs.filesUnder(workspaceRoot)
+	}
 	fv.inputDeps = inputDeps
 	fv.precomputedTrees = precomputedTrees
 	fv.pt.Reset()
@@ -437,7 +444,7 @@ func (fv *fsview) getFile(fname path.Path) (*scanResult, bool) {
 	if ok {
 		return sr, ok
 	}
-	sr, ok = fv.fs.getFile(fv.workspaceRoot, fname)
+	sr, ok = fv.rootFiles.get(fname)
 	if !ok {
 		return nil, false
 	}
@@ -445,10 +452,10 @@ func (fv *fsview) getFile(fname path.Path) (*scanResult, bool) {
 	return sr, true
 }
 
-// setFile delegates to filesystem.setFile and caches the shared winner;
+// setFile delegates to rootFiles.set and caches the shared winner;
 // callers must use the returned value.
 func (fv *fsview) setFile(fname path.Path, sr *scanResult) *scanResult {
-	actual := fv.fs.setFile(fv.workspaceRoot, fname, sr)
+	actual := fv.rootFiles.set(fname, sr)
 	fv.files[fname] = actual
 	return actual
 }
