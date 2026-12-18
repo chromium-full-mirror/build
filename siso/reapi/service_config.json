@@ -35,7 +35,11 @@
         {
           "service": "build.bazel.remote.execution.v2.ActionCache",
           "method": "GetActionResult"
-        },
+        }
+      ]
+    },
+    {
+      "name": [
         {
           "service": "build.bazel.remote.execution.v2.ActionCache",
           "method": "ListActions"

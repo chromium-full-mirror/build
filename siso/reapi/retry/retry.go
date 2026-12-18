@@ -7,6 +7,7 @@ package retry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"time"
@@ -17,12 +18,20 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 )
 
+// ErrTooManyRetries is returned by ExponentialBackoff.Next when retries
+// are exhausted, wrapping the last attempt's error.
+var ErrTooManyRetries = errors.New("too many retries")
+
 // ExponentialBackoff handles exponential backoff.
 type ExponentialBackoff struct {
 	MaxRetries int
 
 	// RetriableError overrides the default gRPC retriable error check.
 	RetriableError func(err error) bool
+
+	// RetryDeadlineExceeded also retries DeadlineExceeded, for calls
+	// whose attempts have a deadline of their own.
+	RetryDeadlineExceeded bool
 
 	started time.Time
 	retries int
@@ -60,6 +69,8 @@ func (b *ExponentialBackoff) retriableError(err error) bool {
 	}
 
 	switch st.Code() {
+	case codes.DeadlineExceeded:
+		return b.RetryDeadlineExceeded
 	case codes.Unknown:
 		// unknown grpc error should retry, but non grpc error should not.
 		return ok
@@ -117,7 +128,7 @@ func (b *ExponentialBackoff) Next(ctx context.Context, err error) (time.Duration
 	}
 
 	if b.retries >= maxRetries {
-		return 0, fmt.Errorf("too many retries %d %s: %w", b.retries, time.Since(b.started), err)
+		return 0, fmt.Errorf("%w %d %s: %w", ErrTooManyRetries, b.retries, time.Since(b.started), err)
 	}
 	b.retries++
 	backoff := float64(b.delay) * multiplier
@@ -134,8 +145,9 @@ func (b *ExponentialBackoff) Next(ctx context.Context, err error) (time.Duration
 // sequential or concurrent Do calls.
 func (b ExponentialBackoff) Do(ctx context.Context, f func() error) error {
 	backoff := ExponentialBackoff{
-		MaxRetries:     b.MaxRetries,
-		RetriableError: b.RetriableError,
+		MaxRetries:            b.MaxRetries,
+		RetriableError:        b.RetriableError,
+		RetryDeadlineExceeded: b.RetryDeadlineExceeded,
 	}
 	for {
 		err := f()

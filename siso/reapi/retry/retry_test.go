@@ -222,3 +222,34 @@ func TestRetriableCode(t *testing.T) {
 		}
 	}
 }
+
+func TestExponentialBackoff_DeadlineExceeded(t *testing.T) {
+	ctx := t.Context()
+	err := status.Error(codes.DeadlineExceeded, "deadline exceeded")
+
+	var b retry.ExponentialBackoff
+	if delay, _ := b.Next(ctx, err); delay != 0 {
+		t.Errorf("Next(DeadlineExceeded) = %s; want 0", delay)
+	}
+	b = retry.ExponentialBackoff{RetryDeadlineExceeded: true}
+	if delay, _ := b.Next(ctx, err); delay == 0 {
+		t.Errorf("Next(DeadlineExceeded) with RetryDeadlineExceeded = 0; want a delay")
+	}
+}
+
+func TestExponentialBackoff_TooManyRetries(t *testing.T) {
+	ctx := t.Context()
+	err := status.Error(codes.Unavailable, "unavailable")
+
+	b := retry.ExponentialBackoff{MaxRetries: 1}
+	if delay, _ := b.Next(ctx, err); delay == 0 {
+		t.Fatalf("first Next = 0; want a delay")
+	}
+	delay, nerr := b.Next(ctx, err)
+	if delay != 0 || !errors.Is(nerr, retry.ErrTooManyRetries) || status.Code(nerr) != codes.Unavailable {
+		t.Errorf("second Next = %s, %v; want 0 and ErrTooManyRetries that wraps the error", delay, nerr)
+	}
+	if _, nerr := b.Next(ctx, context.Canceled); errors.Is(nerr, retry.ErrTooManyRetries) {
+		t.Errorf("Next(Canceled) = %v; want the error itself", nerr)
+	}
+}

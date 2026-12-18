@@ -14,7 +14,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"os"
 	"path"
 	"runtime/debug"
@@ -894,57 +893,12 @@ func (c *Client) Proto(ctx context.Context, d digest.Digest, p proto.Message) er
 	return nil
 }
 
-// GetActionResultTimeout caps a single GetActionResult attempt.
+// GetActionResultTimeout caps the first attempt of GetActionResult.
 // 1.2s from chrome's p95 seems to be too short. b/540566219
-// Cancel-and-retry on a fresh stream beats waiting toward the 10s
-// service-config deadline.
-// Applied to attempt 0 only; retries run to the natural 10s deadline.
+// Cancel-and-retry on a fresh stream beats waiting toward the deadline
+// of the later attempts.
 // Set to 0 to disable.
 var GetActionResultTimeout = 2 * time.Second
-
-// getActionResultMaxDeadlineRetries caps how many times GetActionResult
-// retries after a full-deadline attempt ends in DeadlineExceeded.
-const getActionResultMaxDeadlineRetries = 2
-
-// getActionResultRetryBackoff returns the jittered backoff before deadline
-// retry attempt (1-based). Tests may override it.
-var getActionResultRetryBackoff = func(attempt int) time.Duration {
-	const baseDelay = 200 * time.Millisecond
-	const jitterRange = 0.4
-	delay := float64(baseDelay << (attempt - 1))
-	delay -= delay * jitterRange * rand.Float64()
-	return time.Duration(delay)
-}
-
-// keepFirstAttempt reports whether attempt 0 completed without being cut
-// off by our local timeout. The deadline can fire in the gap between the
-// call returning and this check, so it returns false only when our own
-// timeoutCause actually triggered DeadlineExceeded. Callers still retry
-// when keepFirstAttempt returns true on a backend DeadlineExceeded.
-func keepFirstAttempt(callCtx context.Context, timeoutCause, callErr error) bool {
-	cutByOurTimeout := errors.Is(context.Cause(callCtx), timeoutCause) &&
-		status.Code(callErr) == codes.DeadlineExceeded
-	return !cutByOurTimeout
-}
-
-// timeUntil returns the duration until t. Tests may override it to
-// deterministically model an elapsed deadline before ctx.Err() is updated.
-var timeUntil = time.Until
-
-// ctxErr returns ctx.Err(), or context.DeadlineExceeded when ctx's deadline
-// has already elapsed even if its timer callback has not yet updated ctx.Err().
-// This matches grpc-go's time.Until(dl) <= 0 check when encoding grpc-timeout,
-// avoiding a race where a server-side deadline response arrives before the
-// local context timer callback runs.
-func ctxErr(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if dl, ok := ctx.Deadline(); ok && timeUntil(dl) <= 0 {
-		return context.DeadlineExceeded
-	}
-	return nil
-}
 
 // ValidateActionResult checks whether the action result is valid.
 func ValidateActionResult(result *rpb.ActionResult) bool {
@@ -959,15 +913,6 @@ func ValidateActionResult(result *rpb.ActionResult) bool {
 		return false
 	}
 	return true
-}
-
-func (c *Client) recordActionResult(ctx context.Context, d digest.Digest, result *rpb.ActionResult, err error) {
-	c.m.OpsDone(err)
-	if err == nil && result != nil && result.ExitCode == 0 && ValidateActionResult(result) && c.opt.LocalCache != nil {
-		if werr := c.opt.LocalCache.SetActionResult(ctx, d, result); werr != nil {
-			clog.Warningf(ctx, "failed to write action result with digest %s to local cache: %v", d.String(), werr)
-		}
-	}
 }
 
 // GetActionResult gets the action result by the digest.
@@ -986,118 +931,48 @@ func (c *Client) GetActionResult(ctx context.Context, d digest.Digest) (*rpb.Act
 		ActionDigest:   d.Proto(),
 		DigestFunction: c.digestFn.Value(),
 	}
-	// Attempt 0 runs under a short deadline so a stalled lookup doesn't
-	// sit the full 10s service-config deadline. On DeadlineExceeded (from
-	// our timeout or the backend while ctx is still live), immediately run
-	// a full-deadline attempt and retry up to
-	// getActionResultMaxDeadlineRetries more times with jittered backoff.
-	// On Unauthenticated (e.g. a token expiring in flight between expiry
-	// and refresh), retry at most once with jittered backoff, matching
-	// retry.Do. Other retriable codes are already retried by the gRPC
-	// method config and returned as-is.
-	waitBackoff := func(backoff time.Duration) error {
-		if backoff <= 0 {
-			return ctxErr(ctx)
-		}
-		timer := time.NewTimer(backoff)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-		}
-		return ctxErr(ctx)
-	}
 	var result *rpb.ActionResult
-	var err error
-	watchdogFired := false
-	authRetried := false
-	if GetActionResultTimeout > 0 {
-		cause := status.Error(codes.Aborted, "GetActionResult first-byte timeout")
-		callCtx, cancel := context.WithTimeoutCause(ctx, GetActionResultTimeout, cause)
-		result, err = client.GetActionResult(callCtx, req)
-		// Decide before cancel() overwrites the deadline cause.
-		keep := keepFirstAttempt(callCtx, cause, err)
-		cancel()
-		clog.Infof(ctx, "GetActionResult keep=%t err=%v", keep, err)
-		switch {
-		case ctxErr(ctx) != nil:
-			c.recordActionResult(ctx, d, result, err)
-			return result, err
-		case !keep:
-			monitoring.RecordCancellation(ctx, "cache-check", "pre_first_byte")
-			watchdogFired = true
-		case status.Code(err) == codes.DeadlineExceeded:
-			monitoring.RecordCancellation(ctx, "cache-check", "pre_first_byte_deadline")
-			clog.Warningf(ctx, "GetActionResult attempt 0 hit backend deadline, retrying: %v", err)
-		case status.Code(err) == codes.Unauthenticated:
-			authRetried = true
-			backoff := getActionResultRetryBackoff(1)
-			clog.Warningf(ctx, "GetActionResult auth retry in %s after %v", backoff, err)
-			if cerr := waitBackoff(backoff); cerr != nil {
-				result = nil
-				err = status.FromContextError(cerr).Err()
-				c.recordActionResult(ctx, d, result, err)
-				return result, err
-			}
-		default:
-			c.recordActionResult(ctx, d, result, err)
-			return result, err
+	var firstCut bool
+	firstTimeoutCause := status.Error(codes.Aborted, "GetActionResult first-byte timeout")
+	err := c.lookup(ctx, "action cache", func(actx context.Context, n int) error {
+		useFirstTimeout := n == 1 && GetActionResultTimeout > 0
+		if useFirstTimeout {
+			var cancel context.CancelFunc
+			actx, cancel = context.WithTimeoutCause(actx, GetActionResultTimeout, firstTimeoutCause)
+			defer cancel()
 		}
-	}
-	deadlineRetries := 0
-	for {
 		start := time.Now()
-		result, err = client.GetActionResult(ctx, req)
-		if watchdogFired {
-			watchdogFired = false
-			if ctxErr(ctx) == nil {
+		var err error
+		result, err = client.GetActionResult(actx, req)
+		// Inspect context.Cause(actx) before defer cancel() runs.
+		if ctx.Err() == nil {
+			if n == 2 && firstCut {
 				monitoring.RecordRetryDuration(ctx, "cache-check", time.Since(start), err)
 			}
+			if status.Code(err) == codes.DeadlineExceeded {
+				switch {
+				case useFirstTimeout && errors.Is(context.Cause(actx), firstTimeoutCause):
+					monitoring.RecordCancellation(ctx, "cache-check", "pre_first_byte")
+					firstCut = true
+				case useFirstTimeout:
+					monitoring.RecordCancellation(ctx, "cache-check", "pre_first_byte_deadline")
+				default:
+					monitoring.RecordCancellation(ctx, "cache-check", "deadline")
+				}
+			}
 		}
-		if ctxErr(ctx) != nil {
-			break
-		}
-		switch status.Code(err) {
-		case codes.Unauthenticated:
-			if authRetried {
-				c.recordActionResult(ctx, d, result, err)
-				return result, err
-			}
-			authRetried = true
-			backoff := getActionResultRetryBackoff(1)
-			clog.Warningf(ctx, "GetActionResult auth retry in %s after %v", backoff, err)
-			if cerr := waitBackoff(backoff); cerr != nil {
-				result = nil
-				err = status.FromContextError(cerr).Err()
-				c.recordActionResult(ctx, d, result, err)
-				return result, err
-			}
-		case codes.DeadlineExceeded:
-			if deadlineRetries >= getActionResultMaxDeadlineRetries {
-				c.recordActionResult(ctx, d, result, err)
-				return result, err
-			}
-			deadlineRetries++
-			backoff := getActionResultRetryBackoff(deadlineRetries)
-			if backoff > 0 {
-				clog.Warningf(ctx, "GetActionResult retry %d/%d in %s after %v", deadlineRetries, getActionResultMaxDeadlineRetries, backoff, err)
-			} else {
-				clog.Warningf(ctx, "GetActionResult retry %d/%d after %v", deadlineRetries, getActionResultMaxDeadlineRetries, err)
-			}
-			if cerr := waitBackoff(backoff); cerr != nil {
-				result = nil
-				err = status.FromContextError(cerr).Err()
-				c.recordActionResult(ctx, d, result, err)
-				return result, err
-			}
-			monitoring.RecordCancellation(ctx, "cache-check", "deadline")
-		default:
-			c.recordActionResult(ctx, d, result, err)
-			return result, err
+		return err
+	})
+	c.m.OpsDone(err)
+	if err != nil {
+		return nil, err
+	}
+	if result != nil && result.ExitCode == 0 && ValidateActionResult(result) && c.opt.LocalCache != nil {
+		if werr := c.opt.LocalCache.SetActionResult(ctx, d, result); werr != nil {
+			clog.Warningf(ctx, "failed to write action result with digest %s to local cache: %v", d.String(), werr)
 		}
 	}
-	c.recordActionResult(ctx, d, result, err)
-	return result, err
+	return result, nil
 }
 
 // SetActionResult sets the action result in local cache if configured.
