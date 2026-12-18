@@ -3670,3 +3670,55 @@ func TestEntries_DirInputSymlinkRootRejected(t *testing.T) {
 		t.Errorf("Entries(out/gen/) = %v; want [out/gen/a.txt]", ents)
 	}
 }
+
+// TestFlush_CachedDirReplaced checks that Flush writes the output in a
+// directory that replaced one Stat had found, not an entry of the old one.
+func TestFlush_CachedDirReplaced(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatalf("hashfs.New=%v", err)
+	}
+	defer func() {
+		if err := hfs.Close(ctx); err != nil {
+			t.Errorf("hfs.Close=%v", err)
+		}
+	}()
+	setupFiles(t, dir, map[string]string{
+		"gen/d/out.txt": "old content",
+	})
+	for range 2 {
+		if _, err := hfs.Stat(ctx, dir, "gen/d/out.txt"); err != nil {
+			t.Fatalf("Stat(gen/d/out.txt)=%v", err)
+		}
+	}
+	if err := hfs.RemoveAll(ctx, dir, "gen/d"); err != nil {
+		t.Fatalf("RemoveAll(gen/d)=%v", err)
+	}
+	mtime := time.Date(2026, 11, 23, 1, 2, 3, 0, time.UTC)
+	outputs := []merkletree.Entry{{
+		Name: "gen/d/out.txt",
+		Data: blob.FromBytes(digest.SHA256, "gen/d/out.txt", []byte("new content")),
+	}}
+	if err := update(ctx, hfs, dir, outputs, mtime, []byte("cmdhash"), digest.Digest{}); err != nil {
+		t.Fatalf("update(...)=%v", err)
+	}
+	if err := hfs.Flush(ctx, dir, []path.Path{"gen/d/out.txt"}); err != nil {
+		t.Fatalf("Flush(gen/d/out.txt)=%v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "gen/d/out.txt"))
+	if err != nil {
+		t.Fatalf("ReadFile(gen/d/out.txt)=%v", err)
+	}
+	if string(got) != "new content" {
+		t.Errorf("gen/d/out.txt=%q; want %q", got, "new content")
+	}
+	fi, err := os.Lstat(filepath.Join(dir, "gen/d/out.txt"))
+	if err != nil {
+		t.Fatalf("Lstat(gen/d/out.txt)=%v", err)
+	}
+	if !fi.ModTime().Equal(mtime) {
+		t.Errorf("mtime=%v; want %v", fi.ModTime(), mtime)
+	}
+}

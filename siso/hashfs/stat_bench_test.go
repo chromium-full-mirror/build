@@ -132,3 +132,30 @@ func BenchmarkAppendEntriesTree(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkFlushTree measures Flush of 2000 inputs of a Chromium-like tree
+// that are on the local disk, as builds flush the inputs of every local
+// step.
+func BenchmarkFlushTree(b *testing.B) {
+	ctx := b.Context()
+	root, order := statBenchTree(b)
+	inputs := slices.Compact(slices.Sorted(slices.Values(order[:3000])))[:2000]
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer hfs.Close(ctx)
+	if _, err := hfs.AppendEntries(ctx, nil, root, inputs); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if err := hfs.Flush(ctx, root, inputs); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}

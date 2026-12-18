@@ -3514,6 +3514,54 @@ func isDirArtifact(file string) bool {
 	return strings.HasSuffix(file, "/")
 }
 
+// flushLocalReady restores the mtime of the entry e of root/fname, which
+// needs no download, if the entry changed it. It reports whether e is a
+// generated directory.
+func (hfs *HashFS) flushLocalReady(ctx context.Context, root string, fname path.Path, e *entry) (generatedDir bool, err error) {
+	if log.V(1) {
+		clog.Infof(ctx, "flush %s local ready", makeFullpath(root, fname))
+	}
+	absentDir := e.isAbsentOnDisk()
+	e.mu.Lock()
+	// TODO: support for abfs too if abfs provides trigger downloading.
+	// flush will be called when it will be used
+	// for local action.
+	// better for performance to trigger downloading
+	// when flush (in batch), rather than let them
+	// download on access (serially).
+	// it didn't work well with gitws. b/558938598
+
+	if !absentDir && e.mtimeUpdated && !e.isSymlink() {
+		// mtime was updated after entry sets mtime from the local disk.
+		// Don't update mtime for symlink,
+		// since os.Chtimes updates the mtime of target
+		// and it makes the target invalidated
+		// in .siso_fs_state since mtime doesn't match.
+		fullname := makeFullpath(root, fname)
+		err := hfs.OS.Chtimes(ctx, string(fullname), time.Time{}, e.mtime)
+		if errors.Is(err, fs.ErrNotExist) {
+			e.mu.Unlock()
+			return false, fmt.Errorf("flush %s local-ready: %w", fullname, err)
+		}
+		clog.Infof(ctx, "flush %s local ready mtime update: %v", fullname, err)
+		if err == nil {
+			e.mtimeUpdated = false
+		}
+	}
+	err = e.err
+	generatedDir = e.isDirectory() && len(e.cmdhash) > 0 && !absentDir
+	e.markReferenced()
+	e.mu.Unlock()
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotRegular) {
+		clog.Warningf(ctx, "flush %s local-ready: %v", makeFullpath(root, fname), err)
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("flush %s local-ready: %w", makeFullpath(root, fname), err)
+	}
+	return generatedDir, nil
+}
+
 // flushedDirEntry pairs a materialized directory with its entry so Flush can
 // restore the directory's mtime after all of its members are written.
 type flushedDirEntry struct {
@@ -3541,8 +3589,7 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 	eg, ctx := errgroup.WithContext(ctx)
 	var flushedDirs []flushedDirEntry
 	for _, file := range files {
-		fname := makeFullpath(workspaceRoot, file)
-		e, resolved, _, ok := hfs.directory.lookup(ctx, fname)
+		e, resolved, _, ok := hfs.dirLookup(ctx, workspaceRoot, file)
 		if !ok {
 			// If it doesn't exist in memory, just use local disk as is.
 			continue
@@ -3552,11 +3599,10 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 			if !need {
 				// need=false means file is already downloaded,
 				// or entry was constructed from local disk.
-				if log.V(1) {
-					clog.Infof(ctx, "flush %s local ready", fname)
-				}
 				if e.isAbsentOnDisk() && e.directory.hasPendingEntries() {
-					if err := ensureDirForFlush(ctx, osPathFromSlashPrefix(trimTrailingSlash(string(resolved))), hfs.OS); err != nil {
+					fname := makeFullpath(workspaceRoot, file)
+					resolvedFull := makeFullpath(workspaceRoot, resolved)
+					if err := ensureDirForFlush(ctx, osPathFromSlashPrefix(trimTrailingSlash(string(resolvedFull))), hfs.OS); err != nil {
 						cancel()
 						if werr := eg.Wait(); werr != nil {
 							clog.Warningf(ctx, "flush: drained pending flushes: %v", werr)
@@ -3564,61 +3610,30 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 						return fmt.Errorf("flush dir %s: %w", fname, err)
 					}
 					if e.directory.recordPresent() {
-						hfs.invalidateDirInputCachePair(fname, resolved)
+						hfs.invalidateDirInputCachePair(fname, resolvedFull)
 					}
-					hfs.clearAbsentAncestorsPair(fname, resolved)
+					hfs.clearAbsentAncestorsPair(fname, resolvedFull)
 				}
-				absentDir := e.isAbsentOnDisk()
-				e.mu.Lock()
-				// TODO: support for abfs too if abfs provides trigger downloading.
-				// flush will be called when it will be used
-				// for local action.
-				// better for performance to trigger downloading
-				// when flush (in batch), rather than let them
-				// download on access (serially).
-				// it didn't work well with gitws. b/558938598
-
-				if !absentDir && e.mtimeUpdated && !e.isSymlink() {
-					// mtime was updated after entry sets mtime from the local disk.
-					// Don't update mtime for symlink,
-					// since os.Chtimes updates the mtime of target
-					// and it makes the target invalidated
-					// in .siso_fs_state since mtime doesn't match.
-					err := hfs.OS.Chtimes(ctx, string(fname), time.Time{}, e.mtime)
-					if errors.Is(err, fs.ErrNotExist) {
-						e.mu.Unlock()
-						return fmt.Errorf("flush %s local-ready: %w", fname, err)
-					}
-					clog.Infof(ctx, "flush %s local ready mtime update: %v", fname, err)
-					if err == nil {
-						e.mtimeUpdated = false
-					}
-				}
-				err := e.err
-				generatedDir := e.isDirectory() && len(e.cmdhash) > 0
-				e.markReferenced()
-				e.mu.Unlock()
-				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotRegular) {
-					clog.Warningf(ctx, "flush %s local-ready: %v", fname, err)
-					continue
-				}
+				generatedDir, err := hfs.flushLocalReady(ctx, workspaceRoot, file, e)
 				if err != nil {
-					return fmt.Errorf("flush %s local-ready: %w", fname, err)
+					return err
 				}
-				if generatedDir && !absentDir {
+				if generatedDir {
 					// Members flushed below may still be written into this
 					// local-ready generated directory, re-bumping its on-disk
 					// mtime; record it for the mtime restore after eg.Wait. A
 					// source directory (no cmdhash) is left alone: rewriting
 					// its mtime would hide a user's mid-build change from
 					// updateDir.
-					flushedDirs = append(flushedDirs, flushedDirEntry{fname: string(fname), e: e})
+					flushedDirs = append(flushedDirs, flushedDirEntry{fname: string(makeFullpath(workspaceRoot, file)), e: e})
 				}
 				continue
 			}
 		case <-ctx.Done():
-			return fmt.Errorf("flush wait local-ready %s: %w", fname, context.Cause(ctx))
+			return fmt.Errorf("flush wait local-ready %s: %w", makeFullpath(workspaceRoot, file), context.Cause(ctx))
 		}
+		fname := makeFullpath(workspaceRoot, file)
+		resolved = makeFullpath(workspaceRoot, resolved)
 		hfs.digester.compute(ctx, string(fname), e)
 		ctx, done, err := acquireFlush(ctx, hfs.opt.FlushGate)
 		if err != nil {
