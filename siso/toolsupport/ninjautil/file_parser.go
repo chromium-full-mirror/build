@@ -67,8 +67,9 @@ func (fs *fileState) addSubninja(fname string, pos int) {
 
 // fileParser is a parser of a ninja manifest file.
 type fileParser struct {
-	state *State
-	scope *fileScope
+	state  *State
+	scope  *fileScope
+	values *valueTable
 
 	sema chan struct{}
 
@@ -281,10 +282,15 @@ func (p *fileParser) alloc(ctx context.Context) {
 		clog.Infof(ctx, "alloc rule=%d edge=%d pool=%d var=%d binding=%d", p.full.nrule, p.full.nbuild, p.full.npool, p.full.nvar, p.full.nrulevar)
 	}
 
+	if p.values == nil {
+		p.values = newValueTable()
+	}
+
 	for i := range p.chunks {
 		ch := &p.chunks[i]
 		ch.state = p.state
 		ch.scope = p.scope
+		ch.values = p.values
 		ch.nodemap = p.state.nodeMap.localNodeMap(ch.nbuild) // estimates # of nodes
 
 		ch.ruleArena = p.ruleArena.chunk(ch.nrule)

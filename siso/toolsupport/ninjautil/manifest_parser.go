@@ -27,8 +27,9 @@ func (e multipleRulesError) Error() string {
 // ManifestParser parses Ninja manifests. (i.e. .ninja files)
 type ManifestParser struct {
 	// Stores all information found while parsing the .ninja file.
-	state *State
-	scope *fileScope
+	state  *State
+	scope  *fileScope
+	values *valueTable
 
 	fsema chan struct{}
 	wd    string
@@ -57,7 +58,9 @@ func (p *ManifestParser) SetWd(wd string) {
 // released before Load returns, on success or failure.
 func (p *ManifestParser) Load(ctx context.Context, fname string) (retErr error) {
 	p.fsema = make(chan struct{}, loaderConcurrency)
+	p.values = newValueTable()
 	defer func() {
+		p.values = nil
 		if cerr := p.state.Close(); cerr != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("release manifest mmaps: %w", cerr))
 		}
@@ -112,10 +115,11 @@ func (p *ManifestParser) loadFiles(ctx context.Context, fname string) error {
 
 func (p *ManifestParser) loadFile(ctx context.Context, fname string, scope *fileScope) ([]subninja, error) {
 	fp := &fileParser{
-		scope: scope,
-		state: p.state,
-		sema:  p.fsema,
-		wd:    p.wd,
+		scope:  scope,
+		state:  p.state,
+		values: p.values,
+		sema:   p.fsema,
+		wd:     p.wd,
 	}
 	err := fp.parseFile(ctx, fname)
 	if err != nil {
@@ -127,15 +131,18 @@ func (p *ManifestParser) loadFile(ctx context.Context, fname string, scope *file
 // LoadSingle loads the Ninja manifest given an fname, but not loads subninjas.
 func (p *ManifestParser) LoadSingle(ctx context.Context, fname string) (retErr error) {
 	p.fsema = make(chan struct{}, loaderConcurrency)
+	p.values = newValueTable()
 	defer func() {
+		p.values = nil
 		if cerr := p.state.Close(); cerr != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("release manifest mmaps: %w", cerr))
 		}
 	}()
 	fp := &fileParser{
-		scope: p.scope,
-		state: p.state,
-		sema:  p.fsema,
+		scope:  p.scope,
+		state:  p.state,
+		values: p.values,
+		sema:   p.fsema,
 	}
 	if err := fp.parseFile(ctx, fname); err != nil {
 		return err

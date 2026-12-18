@@ -46,8 +46,9 @@ type chunk struct {
 
 	statements []statement
 
-	state *State
-	scope *fileScope
+	state  *State
+	scope  *fileScope
+	values *valueTable
 
 	pathsBuf []evalString
 
@@ -59,7 +60,6 @@ type chunk struct {
 	bindingArena arena[binding]
 	edgePathSlab slab[*Node]
 
-	freezeBytesArena bumpArena[byte]
 	buildBytesArena  bumpArena[byte]
 	freezeStmtsArena bumpArena[buildStmt]
 
@@ -103,7 +103,6 @@ func splitIntoChunks(ctx context.Context, buf []byte) []chunk {
 			buf:              buf,
 			start:            start,
 			end:              next,
-			freezeBytesArena: bumpArena[byte]{initialBlock: byteArenaInitialBlock, maxBlock: byteArenaMaxBlock},
 			buildBytesArena:  bumpArena[byte]{initialBlock: byteArenaInitialBlock, maxBlock: buildByteArenaMaxBlock},
 			freezeStmtsArena: bumpArena[buildStmt]{initialBlock: statementArenaInitialBlock, maxBlock: statementArenaMaxBlock},
 		})
@@ -634,8 +633,8 @@ func (ch *chunk) parseVarBinding(i int, env evalSetEnv) error {
 		return fmt.Errorf("line:%d invalid var value: %q: %w", lineno(ch.buf, st.s), val.v, err)
 	}
 	val.pos = st.pos
-	val.v = freezeBytes(&ch.freezeBytesArena, val.v)
-	env.setVar(freezeBytes(&ch.freezeBytesArena, name), val)
+	val.v = ch.values.intern(val.v)
+	env.setVar(ch.values.intern(name), val)
 	return nil
 }
 
@@ -703,7 +702,6 @@ func (a *bumpArena[T]) alloc(n int) []T {
 
 const (
 	byteArenaInitialBlock      = 256
-	byteArenaMaxBlock          = 64 * 1024
 	buildByteArenaMaxBlock     = 16 * 1024
 	statementArenaInitialBlock = 16
 	statementArenaMaxBlock     = 256
