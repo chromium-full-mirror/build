@@ -5,6 +5,7 @@
 package shutil
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -127,6 +128,26 @@ func TestSplit(t *testing.T) {
 				"CARGO_PKG_DESCRIPTION=levenshtein and Sørensen-Dice.",
 			},
 		},
+		{
+			cmdline: "",
+			want:    []string{""},
+		},
+		{
+			cmdline: "  \t ",
+			want:    []string{""},
+		},
+		{
+			cmdline: `"" foo`,
+			want:    []string{"", "foo"},
+		},
+		{
+			cmdline: `"/bin/bash" -c echo`,
+			want:    []string{"/bin/bash", "-c", "echo"},
+		},
+		{
+			cmdline: `/path/with\ space/clang++ -c foo.cc`,
+			want:    []string{"/path/with space/clang++", "-c", "foo.cc"},
+		},
 	} {
 		args, err := Split(tc.cmdline)
 		if err != nil {
@@ -149,5 +170,43 @@ func TestSplit_Error(t *testing.T) {
 		if err == nil {
 			t.Errorf("Split(%q)=%q, %v; want err", cmdline, args, err)
 		}
+	}
+}
+
+func BenchmarkSplit(b *testing.B) {
+	cases := []struct {
+		name    string
+		cmdline string
+	}{
+		{
+			name: "Compile",
+			cmdline: `../../third_party/llvm-build/Release+Asserts/bin/clang++ -MD -MF obj/base/base/file_path.o.d -DCR_CLANG_REVISION=\"llvmorg-22-init-1-g1234567-1\"` +
+				strings.Repeat(" -I../../third_party/abseil-cpp -DUSE_FEATURE=1 -Wno-unused-parameter", 100) +
+				" -c ../../base/files/file_path.cc -o obj/base/base/file_path.o",
+		},
+		{
+			name: "Unquoted",
+			cmdline: `../../third_party/llvm-build/Release+Asserts/bin/clang++ -MD -MF obj/base/base/file_path.o.d` +
+				strings.Repeat(" -I../../third_party/abseil-cpp -DUSE_FEATURE=1 -Wno-unused-parameter", 100) +
+				" -c ../../base/files/file_path.cc -o obj/base/base/file_path.o",
+		},
+		{
+			name:    "ShortUnquoted",
+			cmdline: "touch obj/base/foo.stamp",
+		},
+		{
+			name:    "QuotedSpaces",
+			cmdline: `python3 script.py "` + strings.Repeat("word ", 200) + `"`,
+		},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := Split(tc.cmdline); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

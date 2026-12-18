@@ -13,14 +13,19 @@ import (
 // Split splits a command line.
 // It would return error for complicated pipe line.
 func Split(cmdline string) ([]string, error) {
-	var args []string
-	buf := bytes.NewBuffer(make([]byte, 0, len(cmdline)))
-	sb := buf
+	cmdline = strings.TrimSpace(cmdline)
+	if cmdline == "" {
+		return []string{""}, nil
+	}
+	// Spaces and tabs give an upper bound on argument count.
+	args := make([]string, 0, strings.Count(cmdline, " ")+strings.Count(cmdline, "\t")+1)
+	// buf holds one argument at a time, allocated only when unquoting or unescaping.
+	var buf bytes.Buffer
+	var sb *bytes.Buffer
 	escaped := false
 	var qch byte // 0, '"', '\''
 	inspace := false
 	si := 0
-	cmdline = strings.TrimSpace(cmdline)
 	// Iterate over bytes rather than runes (`for i, ch := range cmdline`) so
 	// byte-escaped multi-byte UTF-8 sequences (e.g. \x5c\xc3\x5c\xb8 from GN)
 	// are unescaped as raw bytes instead of turning isolated high bytes into
@@ -51,7 +56,7 @@ func Split(cmdline string) ([]string, error) {
 		case '\\':
 			if sb == nil {
 				buf.Reset()
-				sb = buf
+				sb = &buf
 			}
 			if si < i {
 				sb.WriteString(cmdline[si:i])
@@ -63,7 +68,7 @@ func Split(cmdline string) ([]string, error) {
 		case '"', '\'':
 			if sb == nil {
 				buf.Reset()
-				sb = buf
+				sb = &buf
 			}
 			if si < i {
 				sb.WriteString(cmdline[si:i])
