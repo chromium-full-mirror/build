@@ -20,7 +20,7 @@ import (
 // and used to check step's re-validation with their hashes.
 // TODO: unify cmd hash and edge hash into one hash.
 type stepManifest struct {
-	// hash of cmdline and rspfileContent (and normalized env for local steps).
+	// hash of cmdline and rspfileContent (and normalized env for local steps, and sandbox config).
 	cmdHash []byte
 
 	// inputs of the step.
@@ -38,17 +38,45 @@ func (b *Builder) newStepManifest(ctx context.Context, stepDef StepDef) *stepMan
 	inputs := stepDef.TriggerInputs(ctx)
 	outputs := stepDef.Outputs(ctx)
 	var extra []string
-	if sandbox := stepDef.Sandbox(); len(sandbox) > 0 {
+	sandbox := stepDef.Sandbox()
+	if len(sandbox) > 0 {
 		extra = append(extra, "sandbox")
 	}
 	cmdHash := stepDef.CmdHash()
-	if len(b.envHash) > 0 && !stepDef.IsPhony() {
-		stepDef.EnsureRule(ctx)
-		isRemote := b.remoteExec != nil && stepDef.Pure() && len(stepDef.Platform()) > 0 && stepDef.Binding("pool") != "console"
-		if !isRemote {
+	if !stepDef.IsPhony() {
+		if len(b.envHash) > 0 {
+			stepDef.EnsureRule(ctx)
+			isRemote := b.remoteExec != nil && stepDef.Pure() && len(stepDef.Platform()) > 0 && stepDef.Binding("pool") != "console"
+			if !isRemote {
+				h := sha256.New()
+				h.Write(cmdHash)
+				h.Write(b.envHash)
+				cmdHash = h.Sum(nil)
+			}
+		}
+		backend := sandbox["backend"]
+		defaultReadableDirs := sandbox["default_readable_dirs"]
+		defaultReadableFiles := sandbox["default_readable_files"]
+		defaultWritableDirs := sandbox["default_writable_dirs"]
+		if backend != "" || defaultReadableDirs != "" || defaultReadableFiles != "" || defaultWritableDirs != "" {
+			var nStack [4]byte
+			n := nStack[:]
 			h := sha256.New()
+			binary.LittleEndian.PutUint32(n, uint32(len(cmdHash)))
+			h.Write(n)
 			h.Write(cmdHash)
-			h.Write(b.envHash)
+			binary.LittleEndian.PutUint32(n, uint32(len(backend)))
+			h.Write(n)
+			h.Write([]byte(backend))
+			binary.LittleEndian.PutUint32(n, uint32(len(defaultReadableDirs)))
+			h.Write(n)
+			h.Write([]byte(defaultReadableDirs))
+			binary.LittleEndian.PutUint32(n, uint32(len(defaultReadableFiles)))
+			h.Write(n)
+			h.Write([]byte(defaultReadableFiles))
+			binary.LittleEndian.PutUint32(n, uint32(len(defaultWritableDirs)))
+			h.Write(n)
+			h.Write([]byte(defaultWritableDirs))
 			cmdHash = h.Sum(nil)
 		}
 	}
