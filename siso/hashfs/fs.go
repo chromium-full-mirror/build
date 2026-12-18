@@ -546,14 +546,31 @@ func needPathClean(names ...string) bool {
 		if strings.Contains(name, "//") {
 			return true
 		}
-		i := strings.IndexByte(name, '.')
-		if i < 0 {
-			continue
-		}
-		name = name[i:]
-		if strings.HasPrefix(name, "./") || strings.HasPrefix(name, "../") {
+		if hasDotElement(name) {
 			return true
 		}
+	}
+	return false
+}
+
+// hasDotElement reports whether name contains a "." or ".." path element.
+func hasDotElement(name string) bool {
+	for pos := 0; pos < len(name); {
+		i := strings.IndexByte(name[pos:], '.')
+		if i < 0 {
+			return false
+		}
+		i += pos
+		if i == 0 || name[i-1] == '/' {
+			rest := name[i+1:]
+			if rest == "" || rest[0] == '/' {
+				return true
+			}
+			if rest[0] == '.' && (len(rest) == 1 || rest[1] == '/') {
+				return true
+			}
+		}
+		pos = i + 1
 	}
 	return false
 }
@@ -578,10 +595,22 @@ func (hfs *HashFS) dirLookup(ctx context.Context, root string, fname path.Path) 
 	}
 	e, resolvedRoot, _, ok := hfs.directory.lookup(ctx, path.Path(root))
 	if !ok {
+		if resolvedRoot != path.Path(root) {
+			return nil, path.JoinRoot(string(resolvedRoot), fname), nil, false
+		}
 		return nil, fname, nil, false
 	}
 	if !e.isDirectory() {
+		if e.isSymlink() {
+			return hfs.directory.lookup(ctx, path.JoinRoot(string(resolvedRoot), fname))
+		}
+		if resolvedRoot != path.Path(root) {
+			return nil, path.JoinRoot(string(resolvedRoot), fname), nil, false
+		}
 		return nil, fname, nil, false
+	}
+	if resolvedRoot != path.Path(root) {
+		return hfs.directory.lookup(ctx, path.JoinRoot(string(resolvedRoot), fname))
 	}
 	e, dir, resolved, ok := e.directory.lookupEntry(ctx, fname)
 	if ok {

@@ -752,3 +752,90 @@ func TestIsAtOrAboveAndRewriteRoot(t *testing.T) {
 		}
 	}
 }
+
+// TestNeedPathClean checks that needPathClean detects "." and ".." path
+// elements anywhere in a path, including after earlier dots and at the end.
+func TestNeedPathClean(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"", false},
+		{"a/b/foo.h", false},
+		{"dir.v1/sub.v2/foo.h", false},
+		{".hidden/..foo/bar./baz../...", false},
+		{".", true},
+		{"..", true},
+		{"./foo", true},
+		{"../foo", true},
+		{"a/.", true},
+		{"a/..", true},
+		{"a/b/.", true},
+		{"a/b/..", true},
+		{"dir.v1/../foo", true},
+		{"a.b/./c", true},
+		{"a.b/.", true},
+		{"a.b/..", true},
+		{"a//b", true},
+		{`a\b`, true},
+	} {
+		if got := needPathClean(tc.name); got != tc.want {
+			t.Errorf("needPathClean(%q) = %t; want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestDirLookup_SymlinkRootAndDotElements checks that dirLookup resolves a
+// symlinked workspace root and paths with dot elements after earlier dots.
+func TestDirLookup_SymlinkRootAndDotElements(t *testing.T) {
+	ctx := t.Context()
+	hfs := &HashFS{directory: &directory{isRoot: true}}
+
+	rootLink := &entry{mode: 0o644 | fs.ModeSymlink, target: "/real/ws"}
+	rootLink.initLocalReady(true)
+	putCachedEntry(t, hfs.directory, "/ws/link", rootLink)
+
+	fooEnt := &entry{mode: 0o644, size: 1}
+	fooEnt.initLocalReady(true)
+	putCachedEntry(t, hfs.directory, "/real/ws/foo", fooEnt)
+
+	cEnt := &entry{mode: 0o644, size: 2}
+	cEnt.initLocalReady(true)
+	putCachedEntry(t, hfs.directory, "/real/ws/a.b/c", cEnt)
+
+	subEnt := &entry{mode: 0o755 | fs.ModeDir, directory: &directory{}}
+	subEnt.initLocalReady(true)
+	putCachedEntry(t, hfs.directory, "/real/ws/sub", subEnt)
+
+	subFooEnt := &entry{mode: 0o644, size: 3}
+	subFooEnt.initLocalReady(true)
+	putCachedEntry(t, hfs.directory, "/real/ws/sub/foo", subFooEnt)
+
+	wsEnt, _, _, ok := hfs.directory.lookup(ctx, "/real/ws")
+	if !ok {
+		t.Fatal("lookup(/real/ws) failed")
+	}
+
+	for _, tc := range []struct {
+		root         string
+		fname        path.Path
+		wantEnt      *entry
+		wantResolved path.Path
+		wantOK       bool
+	}{
+		{"/ws/link", "foo", fooEnt, "/real/ws/foo", true},
+		{"/ws/link/sub", "foo", subFooEnt, "/real/ws/sub/foo", true},
+		{"/ws/link/sub", "missing", nil, "/real/ws/sub/missing", false},
+		{"/ws/link/unseen", "foo", nil, "/real/ws/unseen/foo", false},
+		{"/ws/link/foo", "bar", nil, "/real/ws/foo/bar", false},
+		{"/real/ws", "dir.v1/../foo", fooEnt, "/real/ws/foo", true},
+		{"/real/ws", "a.b/./c", cEnt, "/real/ws/a.b/c", true},
+		{"/real/ws", "sub/.", subEnt, "/real/ws/sub", true},
+		{"/real/ws", "sub/..", wsEnt, "/real/ws", true},
+	} {
+		gotEnt, gotResolved, _, ok := hfs.dirLookup(ctx, tc.root, tc.fname)
+		if ok != tc.wantOK || gotEnt != tc.wantEnt || gotResolved != tc.wantResolved {
+			t.Errorf("dirLookup(%q, %q) = (%p, %q, %t); want (%p, %q, %t)", tc.root, tc.fname, gotEnt, gotResolved, ok, tc.wantEnt, tc.wantResolved, tc.wantOK)
+		}
+	}
+}
