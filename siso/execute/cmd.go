@@ -7,6 +7,7 @@ package execute
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -679,6 +680,17 @@ func (c *Cmd) inputTree(ctx context.Context) (*[]merkletree.Entry, error) {
 	inputs = c.dropSubtreeInputs(inputs)
 	// Leave room for the working directory entry and rootEnts.
 	buf := getEntriesBuf(1 + len(inputs) + len(rootEnts))
+	if len(rootEnts) == 0 && len(c.RemoteInputs) == 0 {
+		ents, sorted, err := c.sortedEntries(ctx, *buf, inputs)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get entries for inputs in %s: %w", c.WorkspaceRoot, err)
+		}
+		if sorted {
+			*buf = ents
+			return buf, nil
+		}
+		clear(ents)
+	}
 	ents := append(*buf, merkletree.Entry{Name: c.WorkDir})
 	ents, err := c.HashFS.AppendEntries(ctx, ents, c.WorkspaceRoot, inputs)
 	if err != nil {
@@ -699,6 +711,119 @@ func (c *Cmd) inputTree(ctx context.Context) (*[]merkletree.Entry, error) {
 	sortEntriesByName(ents)
 	*buf = ents
 	return buf, nil
+}
+
+// sortedEntries appends the entries of the working directory and of
+// inputs to dst in name order, looking up the inputs in that order in a
+// single AppendEntries call. Equal inputs have the same entry. It returns
+// false if the working directory is an input, or if the files of a
+// directory input are out of order or have the same name as another
+// entry; sortEntriesByName has to decide their order then.
+func (c *Cmd) sortedEntries(ctx context.Context, dst []merkletree.Entry, inputs []path.Path) ([]merkletree.Entry, bool, error) {
+	buf := getPathsBuf(2 * len(inputs))
+	defer putPathsBuf(buf)
+	inputs, hasDirInput := sortPaths(*buf, inputs)
+	if _, found := slices.BinarySearch(inputs, c.WorkDir); found {
+		return dst, false, nil
+	}
+	ents, err := c.HashFS.AppendEntries(ctx, dst, c.WorkspaceRoot, inputs)
+	if err != nil {
+		return nil, false, err
+	}
+	if hasDirInput {
+		for i := 1; i < len(ents); i++ {
+			if ents[i-1].Name >= ents[i].Name {
+				return ents, false, nil
+			}
+		}
+	}
+	pos, found := slices.BinarySearchFunc(ents, c.WorkDir, func(e merkletree.Entry, target path.Path) int {
+		return cmp.Compare(e.Name, target)
+	})
+	if found {
+		return ents, false, nil
+	}
+	ents = slices.Insert(ents, pos, merkletree.Entry{Name: c.WorkDir})
+	return ents, true, nil
+}
+
+// isDirInput reports whether p is a directory input, which HashFS expands
+// to the files in the directory.
+func isDirInput(p path.Path) bool {
+	return strings.HasSuffix(string(p), "/")
+}
+
+// sortPaths returns paths sorted: paths itself if it is sorted, or else
+// a sorted copy in buf, which must have room for twice as many paths. It
+// also reports whether any path is a directory input.
+// Input lists are mostly one long sorted run, such as the results of
+// include scanning, and a few other paths, so sortPaths sorts the paths
+// outside the longest run and merges them into it.
+func sortPaths(buf, paths []path.Path) ([]path.Path, bool) {
+	start, end := 0, 0
+	hasDirInput := false
+	for i := 0; i < len(paths); {
+		if isDirInput(paths[i]) {
+			hasDirInput = true
+		}
+		j := i + 1
+		for j < len(paths) && paths[j-1] <= paths[j] {
+			if isDirInput(paths[j]) {
+				hasDirInput = true
+			}
+			j++
+		}
+		if j-i > end-start {
+			start, end = i, j
+		}
+		i = j
+	}
+	if end-start == len(paths) {
+		return paths, hasDirInput
+	}
+	run := paths[start:end]
+	rest := append(buf[len(paths):len(paths)], paths[:start]...)
+	rest = append(rest, paths[end:]...)
+	slices.Sort(rest)
+	sorted := buf[:0]
+	for len(run) > 0 && len(rest) > 0 {
+		if rest[0] < run[0] {
+			sorted = append(sorted, rest[0])
+			rest = rest[1:]
+			continue
+		}
+		sorted = append(sorted, run[0])
+		run = run[1:]
+	}
+	sorted = append(sorted, run...)
+	return append(sorted, rest...), hasDirInput
+}
+
+// pathsPool holds path buffers for sortedEntries.
+var pathsPool sync.Pool
+
+// maxPooledPaths is the capacity above which putPathsBuf drops a path
+// buffer rather than keep it in the pool.
+const maxPooledPaths = 1 << 17
+
+// getPathsBuf returns a path buffer with room for n paths.
+func getPathsBuf(n int) *[]path.Path {
+	if buf, ok := pathsPool.Get().(*[]path.Path); ok && cap(*buf) >= n {
+		*buf = (*buf)[:n]
+		return buf
+	}
+	paths := make([]path.Path, n)
+	return &paths
+}
+
+// putPathsBuf clears buf and returns it to the pool. buf must not be
+// used after that.
+func putPathsBuf(buf *[]path.Path) {
+	if cap(*buf) > maxPooledPaths {
+		return
+	}
+	clear(*buf)
+	pathsPool.Put(buf)
 }
 
 // entriesPools holds entry buffers for inputTree, one pool per power
