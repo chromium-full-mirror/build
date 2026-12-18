@@ -633,3 +633,88 @@ func TestExpandInputs(t *testing.T) {
 		})
 	}
 }
+
+func TestVisitedPaths(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir = filepath.ToSlash(dir)
+	hfs, err := New(ctx, Option{})
+	if err != nil {
+		t.Fatalf("New=%v", err)
+	}
+	defer func() {
+		err := hfs.Close(ctx)
+		if err != nil {
+			t.Errorf("hfs.Close=%v", err)
+		}
+	}()
+	if err := os.MkdirAll(filepath.Join(dir, "a/b"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a/b/c.h"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string][]string{
+		"a/b/c.h":   {"a/b/c.h"},
+		"a/./b/c.h": {"a/b/c.h"},
+		"missing.h": nil,
+	}
+	if runtime.GOOS != "windows" {
+		for symlink, target := range map[string]string{
+			"a/b/link.h":     "c.h",
+			"a/b/link2.h":    "link.h",
+			"a/b/out.h":      "../../../outside.h",
+			"a/link":         "b",
+			"a/b/dangling.h": "missing.h",
+		} {
+			if err := os.Symlink(target, filepath.Join(dir, symlink)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(filepath.Dir(dir), "outside.h"), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		cases["a/b/link.h"] = []string{"a/b/link.h", "a/b/c.h"}
+		cases["a/b/link2.h"] = []string{"a/b/link2.h", "a/b/link.h", "a/b/c.h"}
+		cases["a/b/out.h"] = []string{"a/b/out.h"}
+		cases["a/link/c.h"] = []string{"a/link/c.h"}
+		cases["a/b/dangling.h"] = []string{"a/b/dangling.h"}
+	}
+
+	fsys := hfs.FileSystem(ctx, dir)
+	for name, want := range cases {
+		fi, _ := fsys.Stat(name)
+		if diff := cmp.Diff(want, fsys.VisitedPaths(fi)); diff != "" {
+			t.Errorf("VisitedPaths(Stat(%q)) diff -want +got:\n%s", name, diff)
+		}
+	}
+
+	fi, err := fsys.Stat("a/b/c.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// AllocsPerRun also counts allocations of background hashfs digester
+	// goroutines, so take the minimum of a few attempts.
+	allocs := testing.AllocsPerRun(100, func() {
+		fsys.VisitedPaths(fi)
+	})
+	for i := 0; i < 10 && allocs > 1; i++ {
+		allocs = min(allocs, testing.AllocsPerRun(100, func() {
+			fsys.VisitedPaths(fi)
+		}))
+	}
+	if allocs > 1 {
+		t.Errorf("VisitedPaths(Stat(%q)) allocs=%v; want <= 1", "a/b/c.h", allocs)
+	}
+	osfi, err := os.Stat(filepath.Join(dir, "a/b/c.h"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fsys.VisitedPaths(osfi); got != nil {
+		t.Errorf("VisitedPaths(os.Stat(...))=%q; want nil", got)
+	}
+}

@@ -352,20 +352,36 @@ func (fsys FileSystem) Visited(fi fs.FileInfo) []FileInfo {
 // Note it may not include given path for Stat, if given path is symlink.
 // i.e. visited paths are symlink resolved paths for the given path.
 func (fsys FileSystem) VisitedPaths(fi fs.FileInfo) []string {
+	hfi, ok := fi.(FileInfo)
+	if !ok {
+		return nil
+	}
 	var visited []string
-	for _, fi := range fsys.Visited(fi) {
-		fname := string(fi.Path())
-		rel, err := filepath.Rel(fsys.dir, fname)
-		if err != nil {
-			continue
+	for _, fi := range hfi.fis {
+		if rel, ok := fsys.localPath(fi); ok {
+			visited = append(visited, rel)
 		}
-		if !filepath.IsLocal(rel) {
-			// outside of fsys root.
-			continue
+	}
+	if hfi.e != nil {
+		if rel, ok := fsys.localPath(hfi); ok {
+			visited = append(visited, rel)
 		}
-		visited = append(visited, filepath.ToSlash(rel))
 	}
 	return visited
+}
+
+// localPath returns the slash-separated path of fi relative to fsys's
+// root, or false if fi is outside of the root.
+func (fsys FileSystem) localPath(fi FileInfo) (string, bool) {
+	fname := string(fi.fname)
+	if fi.root == fsys.dir && fsys.dir != "" && filepath.IsLocal(fname) {
+		return string(path.New(fname)), true
+	}
+	rel, err := filepath.Rel(fsys.dir, string(fi.Path()))
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
 }
 
 // ExpandSymlinks expands all intermediate symlink dirs under fsys's root
