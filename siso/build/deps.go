@@ -126,7 +126,7 @@ func depsExpandInputs(ctx context.Context, b *Builder, step *Step) {
 // labels and paths that don't exist.
 func mergeExpandedInputs(ctx context.Context, b *Builder, cmdInputs, expanded []path.Path) []path.Path {
 	inputs := make([]path.Path, 0, len(cmdInputs)+len(expanded))
-	seen := make(map[path.Path]bool)
+	seen := make(map[path.Path]bool, len(cmdInputs)+len(expanded))
 	for _, in := range cmdInputs {
 		if seen[in] {
 			continue
