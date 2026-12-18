@@ -373,6 +373,82 @@ func TestCopyCanceledSymlink(t *testing.T) {
 	}
 }
 
+// TestDigestReadsDuringCompute checks that reads of an entry's digest
+// don't race with its computation, and that they take no lock once the
+// digest is published in metaState.
+func TestDigestReadsDuringCompute(t *testing.T) {
+	ctx := t.Context()
+	fix := setupBlockingInput(ctx, t)
+	computeErr := make(chan error, 1)
+	go func() {
+		computeErr <- fix.entry.compute(ctx, digest.SHA256, fix.fname)
+	}()
+	<-fix.started
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 1000 {
+				d, err := fix.entry.digestAndErr()
+				if err != nil || (!d.IsZero() && d != fix.want) {
+					t.Errorf("digestAndErr() = %v, %v; want zero or %v, nil", d, err, fix.want)
+					return
+				}
+			}
+		})
+	}
+	fix.release()
+	wg.Wait()
+	if err := <-computeErr; err != nil {
+		t.Fatalf("entry.compute(ctx, %q) error = %v, want nil", fix.fname, err)
+	}
+	if d, err := fix.entry.digestAndErr(); d != fix.want || err != nil {
+		t.Fatalf("digestAndErr() = %v, %v; want %v, nil", d, err, fix.want)
+	}
+
+	fix.entry.mu.Lock()
+	defer fix.entry.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fix.entry.digestAndErr()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Errorf("digestAndErr() of a set digest waits for the entry's lock")
+	}
+}
+
+// TestDigestComputeKeepsSetDigest checks that a digest computation that
+// fails after another one, such as ReadFile's, has set and published the
+// digest, changes neither the digest nor the error, as digestAndErr expects.
+func TestDigestComputeKeepsSetDigest(t *testing.T) {
+	ctx := t.Context()
+	fix := setupBlockingInput(ctx, t)
+	fix.entry.src.(*blockingLocalFileSource).openErr = errors.New("injected open error")
+	computeErr := make(chan error, 1)
+	go func() {
+		computeErr <- fix.entry.compute(ctx, digest.SHA256, fix.fname)
+	}()
+	<-fix.started
+
+	fix.entry.mu.Lock()
+	fix.entry.d = fix.want
+	fix.entry.publishFileReadyLocked()
+	fix.entry.mu.Unlock()
+	if d, err := fix.entry.digestAndErr(); d != fix.want || err != nil {
+		t.Fatalf("digestAndErr() = %v, %v; want %v, nil", d, err, fix.want)
+	}
+	fix.release()
+	if err := <-computeErr; err != nil {
+		t.Errorf("entry.compute(ctx, %q) error = %v, want nil", fix.fname, err)
+	}
+	if d, err := fix.entry.digestAndErr(); d != fix.want || err != nil {
+		t.Errorf("digestAndErr() = %v, %v; want %v, nil", d, err, fix.want)
+	}
+}
+
 type blockingInputFixture struct {
 	hfs     *HashFS
 	dir     string

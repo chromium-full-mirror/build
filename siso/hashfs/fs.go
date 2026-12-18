@@ -1112,9 +1112,7 @@ func (hfs *HashFS) readFile(ctx context.Context, root string, fname path.Path, p
 	if len(e.buf) > 0 {
 		return e.buf, noopRelease, nil
 	}
-	e.mu.RLock()
-	ed := e.d
-	e.mu.RUnlock()
+	ed := e.digest()
 	// If digest is known and the file is not flushed to disk, read from CAS.
 	// Otherwise, read from local disk, which will also compute the digest if unknown.
 	if !ed.IsZero() {
@@ -1195,10 +1193,7 @@ func (hfs *HashFS) readFile(ctx context.Context, root string, fname path.Path, p
 		if ctx.Err() == nil {
 			e.markReferenced()
 		}
-		e.mu.RLock()
-		needDigest := e.d.IsZero()
-		e.mu.RUnlock()
-		if needDigest {
+		if e.digest().IsZero() {
 			d := hfs.opt.DigestFunction.FromBytes(buf)
 			e.mu.Lock()
 			if e.err == nil && e.d.IsZero() {
@@ -2814,10 +2809,7 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 				if ctx.Err() == nil && e.src != nil {
 					e.markReferenced()
 				}
-				e.mu.RLock()
-				ready := !e.d.IsZero()
-				e.mu.RUnlock()
-				if !ready {
+				if e.digest().IsZero() {
 					batch.start(ctx, string(makeFullpath(root, name)), e)
 				}
 			}
@@ -2879,8 +2871,7 @@ func (hfs *HashFS) buildMerkletreeEntries(ctx context.Context, dst []merkletree.
 	}
 	for i, e := range ents {
 		fname := inputs[i]
-		d := e.digest()
-		err := e.getErr()
+		d, err := e.digestAndErr()
 		if err != nil || e.isAbsentDir() || (d.IsZero() && !e.isSymlink() && !e.isDirectory()) {
 			// TODO(b/435555841): hard fail instead
 			if e.entryErrLogged.CompareAndSwap(false, true) {

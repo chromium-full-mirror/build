@@ -330,13 +330,14 @@ func (e *entry) computeWith(ctx context.Context, fn digest.Function, fname strin
 		go func() {
 			data, err := localDigest(dctx, fn, src, fname)
 			e.mu.Lock()
-			if e.d.IsZero() {
-				if err != nil {
-					e.err = err
-				} else {
-					e.d = data.Digest()
-					e.publishFileReadyLocked()
-				}
+			switch {
+			case !e.d.IsZero():
+				// ReadFile has set it meanwhile.
+			case err != nil:
+				e.err = err
+			default:
+				e.d = data.Digest()
+				e.publishFileReadyLocked()
 			}
 			e.entryErrLogged.Store(false)
 			close(dch)
@@ -356,28 +357,50 @@ func (e *entry) computeWith(ctx context.Context, fn digest.Function, fname strin
 	return e.err
 }
 
-func (e *entry) digest() digest.Digest {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.d
-}
-
-// getErr returns e.err. Once e is stored, only a digest computation changes
-// it, and only for an entry with a src. This relies on src never changing
-// after e is stored.
-func (e *entry) getErr() error {
-	if e.src == nil {
-		return e.err
+func (e *entry) digest() (d digest.Digest) {
+	if e.metaState.Load() != 0 {
+		d = e.d
+	} else {
+		d, _ = e.digestAndErrSlow()
 	}
-	return e.srcErr()
+	return
 }
 
-// srcErr returns e.err of an entry with a src, whose digest computation
-// may set it at any time.
-func (e *entry) srcErr() error {
+// digestAndErr returns e.d and e.err. Once e is stored, only digest
+// computations change them, only for an entry with a src, and neither
+// after metaState becomes non-zero (which is only set when e.err == nil).
+// Steps share many inputs, so digestAndErr reads them without the lock
+// once published, which keeps the lock's cache line from bouncing
+// between CPUs.
+func (e *entry) digestAndErr() (d digest.Digest, err error) {
+	if e.metaState.Load() != 0 {
+		d = e.d
+	} else {
+		d, err = e.digestAndErrSlow()
+	}
+	return
+}
+
+// digestAndErrSlow returns e.d and e.err when metaState is 0 (either an
+// entry without a src such as a negative entry, or a regular file whose
+// digest has not yet been published).
+func (e *entry) digestAndErrSlow() (digest.Digest, error) {
+	if e.src == nil {
+		return e.d, e.err
+	}
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.err
+	d, err := e.d, e.err
+	e.mu.RUnlock()
+	return d, err
+}
+
+// getErr returns e.err. This relies on src never changing after e is
+// stored and metaState being non-zero only when e.err == nil.
+func (e *entry) getErr() (err error) {
+	if e.metaState.Load() == 0 {
+		_, err = e.digestAndErrSlow()
+	}
+	return
 }
 
 func (e *entry) setUnreferenced() {
