@@ -962,22 +962,18 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 
 loop:
 	for {
-		t := time.Now()
-		ctx, done, err := b.stepSema.WaitAcquire(ctx)
+		q := b.plan.q
+		ctx, done, err := b.stepSema.TryAcquire(ctx)
 		if err != nil {
-			clog.Warningf(ctx, "wait acquire: %v", err)
-			cancel()
-			return err
-		}
-		dur := time.Since(t)
-		if dur > 1*time.Millisecond {
-			clog.Infof(ctx, "step sema wait %s", dur)
+			// Every slot is taken, so wait for a step to finish.
+			// It frees its slot before it sends to errch.
+			q = nil
 		}
 
 		var step *Step
 		var ok bool
 		select {
-		case step, ok = <-b.plan.q:
+		case step, ok = <-q:
 			if !ok {
 				clog.Infof(ctx, "q is closed")
 				done(nil)
@@ -1009,7 +1005,9 @@ loop:
 			clog.Infof(ctx, "context done")
 			done(context.Cause(ctx))
 			cancel()
-			b.plan.dump(ctx, b.graph)
+			if q != nil {
+				b.plan.dump(ctx, b.graph)
+			}
 			return context.Cause(ctx)
 		}
 		b.plan.pushReady()

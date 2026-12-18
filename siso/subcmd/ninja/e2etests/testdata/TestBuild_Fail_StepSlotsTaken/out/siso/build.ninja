@@ -1,0 +1,19 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+rule action
+  command = cp ${in} ${out}
+
+build gen/out1: action ../../foo.txt
+build gen/out2: action ../../foo.txt
+build gen/out3: action ../../foo.txt
+build gen/out4: action ../../foo.txt
+build gen/out5: action ../../foo.txt
+build gen/out6: action ../../foo.txt
+build gen/out7: action ../../foo.txt
+build gen/out8: action ../../foo.txt
+
+build all: phony gen/out1 gen/out2 gen/out3 gen/out4 gen/out5 gen/out6 gen/out7 gen/out8
+
+build build.ninja: phony

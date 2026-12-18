@@ -6,9 +6,12 @@ package e2etests
 
 import (
 	"bytes"
+	"context"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -182,6 +185,70 @@ func TestBuild_Fail_Remote(t *testing.T) {
 		t.Errorf("ninja output_log=%q; want empty", outputLog.String())
 	}
 	outputLog.Reset()
+}
+
+// When a step fails while every step slot is taken, the build ends with
+// that failure. It does not wait for another step to finish first, and it
+// starts no other step.
+func TestBuild_Fail_StepSlotsTaken(t *testing.T) {
+	if !runInSubProcess(t) {
+		return
+	}
+	// The hang is timing-dependent, so run several iterations.
+	for range 5 {
+		failWithStepSlotsTaken(t)
+	}
+}
+
+func failWithStepSlotsTaken(t *testing.T) {
+	// Bound the test so a stuck build fails on ctx timeout instead of hanging.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	dir := tempDir(t)
+	setupFiles(t, dir, t.Name(), nil)
+
+	// The first Execute fails once every step slot runs an Execute, and
+	// the others hang.
+	slots := int32(build.UnitTestLimits(ctx).Step)
+	var executes atomic.Int32
+	slotsTaken := make(chan struct{})
+	hang := make(chan struct{})
+	var ds build.DataSource
+	ds.Client = reapitest.New(ctx, t, &reapitest.Fake{
+		ExecuteFunc: func(*reapitest.Fake, *rpb.Action) (*rpb.ActionResult, error) {
+			n := executes.Add(1)
+			if n == slots {
+				close(slotsTaken)
+			}
+			if n > 1 {
+				<-hang
+			}
+			select {
+			case <-slotsTaken:
+			case <-hang:
+			}
+			return &rpb.ActionResult{ExitCode: 1, StderrRaw: []byte("reapi error")}, nil
+		},
+	})
+	t.Cleanup(func() { close(hang) })
+	ds.Cache = ds.Client.CacheStore()
+	opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{DataSource: ds})
+	opt.REAPIClient = ds.Client
+
+	stats, err := ninjabuild.Run(ctx, graph, opt, nil, ninjabuild.RunNinjaOpts{})
+	cleanup()
+	if cerr := ds.Close(context.WithoutCancel(ctx)); cerr != nil {
+		t.Error(cerr)
+	}
+	if err == nil || ctx.Err() != nil {
+		t.Fatalf("build error = %v, context error = %v, want the build to fail before its context ends", err, ctx.Err())
+	}
+	if stats.Fail != 1 {
+		t.Errorf("stats.Fail = %d, want 1", stats.Fail)
+	}
+	if got := executes.Load(); got != slots {
+		t.Errorf("the server got %d Execute requests, want %d, one per step slot", got, slots)
+	}
 }
 
 func TestBuild_Fail_Signal(t *testing.T) {
