@@ -78,16 +78,34 @@ func (b *Builder) resolveSymlinkForInputDeps(ctx context.Context, dir, labelSuff
 	if err != nil {
 		return "", nil, fmt.Errorf("not in input_deps: stat err %s: %w", dir, err)
 	}
-	// check given dir and visited paths.
+	if files, ok := labelInputDeps(inputDeps, dir, labelSuffix); ok {
+		return dir, files, nil
+	}
 	// visited may be outside of workspace, which won't be returned
 	// by VisitedPath, so dir is always workspace relative path.
-	for _, dir := range append([]string{dir}, fsys.VisitedPaths(fi)...) {
-		files, ok := inputDeps[dir+labelSuffix]
-		if ok {
-			return dir, files, nil
+	for _, v := range fsys.VisitedPaths(fi) {
+		if v == dir {
+			continue
+		}
+		if files, ok := labelInputDeps(inputDeps, v, labelSuffix); ok {
+			return v, files, nil
 		}
 	}
-	return "", nil, fmt.Errorf("not in input_deps %s", dir)
+	return "", nil, errNotInInputDeps
+}
+
+// errNotInInputDeps is the error for a dir that has no input deps. It
+// doesn't name the dir, because most dirs have none and callers log
+// the dir with the error.
+var errNotInInputDeps = errors.New("not in input_deps")
+
+// labelInputDeps returns inputDeps[dir+labelSuffix], without building
+// the key in the heap for a short dir.
+func labelInputDeps(inputDeps map[string][]string, dir, labelSuffix string) ([]string, bool) {
+	var buf [256]byte
+	key := append(append(buf[:0], dir...), labelSuffix...)
+	files, ok := inputDeps[string(key)]
+	return files, ok
 }
 
 // treeInput returns the precomputed subtree of dir. A file under dir that

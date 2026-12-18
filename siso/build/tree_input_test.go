@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -974,5 +976,34 @@ func TestTreeInput_PropagatesRequestMetadata(t *testing.T) {
 	}
 	if !sawBatchUpdate {
 		t.Error("expected at least one BatchUpdateBlobs RPC")
+	}
+}
+
+func TestLabelInputDeps(t *testing.T) {
+	long := strings.Repeat("d/", 200) + "include"
+	inputDeps := map[string][]string{
+		"third_party/libc++/src/include:headers": {"third_party/libc++/src/include/vector"},
+		long + ":headers":                        {long + "/a.h"},
+	}
+	for _, tc := range []struct {
+		dir  string
+		want []string
+		ok   bool
+	}{
+		{dir: "third_party/libc++/src/include", want: []string{"third_party/libc++/src/include/vector"}, ok: true},
+		{dir: long, want: []string{long + "/a.h"}, ok: true},
+		{dir: "third_party/libc++/src"},
+		{dir: "third_party/libc++/src/include:headers"},
+	} {
+		got, ok := labelInputDeps(inputDeps, tc.dir, ":headers")
+		if ok != tc.ok || !slices.Equal(got, tc.want) {
+			t.Errorf("labelInputDeps(%q)=%q, %t; want %q, %t", tc.dir, got, ok, tc.want, tc.ok)
+		}
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		labelInputDeps(inputDeps, "third_party/libc++/src", ":headers")
+	})
+	if allocs != 0 {
+		t.Errorf("labelInputDeps allocs=%v; want 0", allocs)
 	}
 }
