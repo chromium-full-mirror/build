@@ -5,6 +5,7 @@
 package build
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -323,6 +326,55 @@ func TestCheckLocalOutputs_DirWalkErrorStoresDirtyErr(t *testing.T) {
 			}
 			if !errors.Is(ts.dirtyErr, fs.ErrNotExist) {
 				t.Errorf("b.targets.Load(%q).dirtyErr=%v; want %v (full state: %+v)", dirOut, ts.dirtyErr, fs.ErrNotExist, ts)
+			}
+		})
+	}
+}
+
+// TestPrepareLocalInputs checks that a local step keeps only the inputs
+// that exist, whether ensureExpanded has just set them or not.
+func TestPrepareLocalInputs(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	for _, f := range []string{"src/a.py", "src/b.py"} {
+		writeDiskFile(t, filepath.Join(dir, f), 0644)
+	}
+	hfs, err := hashfs.New(ctx, hashfs.Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hfs.Close(ctx) })
+	b := &Builder{
+		path:   NewPath(dir, "out/siso"),
+		hashFS: hfs,
+		graph:  fakeGraph{},
+	}
+	for _, tc := range []struct {
+		name   string
+		expand bool
+		want   []path.Path
+	}{
+		{name: "expanded", expand: true, want: []path.Path{"src/a.py", "src/b.py"}},
+		{name: "not_expanded", want: []path.Path{"src/a.py"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step := newRacingTestStep(&execute.Cmd{
+				Inputs:        []path.Path{"src/a.py", "src/gone.py"},
+				WorkspaceRoot: dir,
+				WorkDir:       "out/siso",
+				HashFS:        hfs,
+			}, nil)
+			step.def = fakeStepDef{
+				expandedInputs: func(context.Context) []path.Path {
+					return []path.Path{"src/b.py", "src/missing.py"}
+				},
+			}
+			expanded := tc.expand && ensureExpanded(ctx, b, step)
+			if err := b.prepareLocalInputs(ctx, step, expanded); err != nil {
+				t.Fatalf("prepareLocalInputs=%v", err)
+			}
+			if diff := cmp.Diff(tc.want, step.cmd.Inputs); diff != "" {
+				t.Errorf("inputs diff -want +got:\n%s", diff)
 			}
 		})
 	}

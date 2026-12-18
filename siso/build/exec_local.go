@@ -47,12 +47,12 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 			step.cmd.Tap = true
 		}
 	}
-	ensureExpanded(ctx, b, step)
+	expanded := ensureExpanded(ctx, b, step)
 	sandbox, sandboxOption := b.selectSandbox(ctx, step.def)
 	clog.Infof(ctx, "exec local %s sandbox:%s", step.cmd.Desc, sandbox)
 	prepareLocal := func(ctx context.Context) error {
 		step.setPhase(stepInput)
-		if err := b.prepareLocalInputs(ctx, step); err != nil && !experiments.Enabled("ignore-missing-local-inputs", "step %s missing inputs: %v", step, err) {
+		if err := b.prepareLocalInputs(ctx, step, expanded); err != nil && !experiments.Enabled("ignore-missing-local-inputs", "step %s missing inputs: %v", step, err) {
 			return err
 		}
 		if ctx.Err() != nil {
@@ -436,7 +436,10 @@ func (b *Builder) cacheWrite(ctx context.Context, step *Step) error {
 	return err
 }
 
-func (b *Builder) prepareLocalInputs(ctx context.Context, step *Step) error {
+// prepareLocalInputs flushes the inputs of the step to the local disk,
+// and removes the inputs that are missing. expanded tells that
+// depsExpandInputs has just removed the inputs missing in hashfs.
+func (b *Builder) prepareLocalInputs(ctx context.Context, step *Step, expanded bool) error {
 	ctx, span := trace.NewSpan(ctx, "prepare-local-inputs")
 	defer span.Close(nil)
 	inputs := step.cmd.AllInputs()
@@ -462,6 +465,9 @@ func (b *Builder) prepareLocalInputs(ctx context.Context, step *Step) error {
 		// because command may add/remove files that are not
 		// known in ninja build graph.
 		inputs = b.hashFS.ForgetMissings(ctx, step.cmd.WorkspaceRoot, step.cmd.Inputs)
+	} else if expanded && err == nil {
+		// a flush that succeeded removed no input from hashfs.
+		return nil
 	} else {
 		// if deps is not "msvc", just check against hashfs.
 		inputs = b.hashFS.Availables(ctx, step.cmd.WorkspaceRoot, step.cmd.Inputs)

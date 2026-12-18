@@ -212,7 +212,8 @@ func scanReachable(ctx context.Context, b *Builder, step *Step, workspaceRoot st
 	return scanned, nil
 }
 
-// ensureExpanded runs depsExpandInputs and dedupInputs once per step.
+// ensureExpanded runs depsExpandInputs and dedupInputs once per step,
+// and reports whether it ran them now.
 // preprocCmd calls it for steps other than deps=gcc/msvc. For
 // deps=gcc/msvc, depsCmd replaces the inputs and marks them expanded,
 // and the paths that read the unreplaced inputs call it on demand:
@@ -224,9 +225,9 @@ func scanReachable(ctx context.Context, b *Builder, step *Step, workspaceRoot st
 // If the step's inputs were prepared with DirTrees (prepareDirTrees), it drops
 // them and the action digest computed with them, and expands step.cmd.Inputs
 // like any other step.
-func ensureExpanded(ctx context.Context, b *Builder, step *Step) {
+func ensureExpanded(ctx context.Context, b *Builder, step *Step) bool {
 	if step.depsExpanded {
-		return
+		return false
 	}
 	step.depsExpanded = true
 	if step.dirTreeInputs != nil {
@@ -238,6 +239,7 @@ func ensureExpanded(ctx context.Context, b *Builder, step *Step) {
 	}
 	depsExpandInputs(ctx, b, step)
 	dedupInputs(ctx, step.cmd)
+	return true
 }
 
 // depsFixCmd checks the purity of the command by checking step inputs and deps.

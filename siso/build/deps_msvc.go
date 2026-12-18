@@ -333,9 +333,9 @@ func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []str
 }
 
 func (depsMSVC) scandepsByClang(ctx context.Context, b *Builder, step *Step) ([]string, error) {
-	ensureExpanded(ctx, b, step)
+	expanded := ensureExpanded(ctx, b, step)
 	cwd := b.path.AbsBase()
-	err := b.prepareLocalInputs(ctx, step)
+	err := b.prepareLocalInputs(ctx, step, expanded)
 	if err != nil {
 		return nil, fmt.Errorf("prepare for msvc deps: %w", err)
 	}
