@@ -95,6 +95,153 @@ func TestLimitForLocalMem(t *testing.T) {
 	}
 }
 
+func TestDefaultLimitsFor(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		numCPU       int
+		procs        int
+		wantStep     int
+		wantScanDeps int
+		wantLocal    int
+	}{
+		{
+			name:         "small_vm_8_cpus",
+			numCPU:       8,
+			procs:        8,
+			wantStep:     2048,
+			wantScanDeps: 16,
+			wantLocal:    8,
+		},
+		{
+			name:         "medium_16_cpus",
+			numCPU:       16,
+			procs:        16,
+			wantStep:     4096,
+			wantScanDeps: 32,
+			wantLocal:    16,
+		},
+		{
+			name:         "cap_boundary_32_cpus",
+			numCPU:       32,
+			procs:        32,
+			wantStep:     8192,
+			wantScanDeps: 64,
+			wantLocal:    32,
+		},
+		{
+			name:         "large_128_cpus_capped",
+			numCPU:       128,
+			procs:        128,
+			wantStep:     8192,
+			wantScanDeps: 256,
+			wantLocal:    128,
+		},
+		{
+			name:         "capped_gomaxprocs_on_384_cpus",
+			numCPU:       384,
+			procs:        128,
+			wantStep:     8192,
+			wantScanDeps: 256,
+			wantLocal:    384,
+		},
+		{
+			name:         "explicit_low_gomaxprocs_on_192_cpus",
+			numCPU:       192,
+			procs:        8,
+			wantStep:     2048,
+			wantScanDeps: 16,
+			wantLocal:    192,
+		},
+		{
+			name:         "explicit_high_gomaxprocs_clamped_to_numcpu",
+			numCPU:       8,
+			procs:        64,
+			wantStep:     2048,
+			wantScanDeps: 128,
+			wantLocal:    8,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := defaultLimitsFor(t.Context(), tc.numCPU, tc.procs)
+			if got.Step != tc.wantStep {
+				t.Errorf("Step = %d; want %d", got.Step, tc.wantStep)
+			}
+			if got.Preproc != tc.wantStep {
+				t.Errorf("Preproc = %d; want %d", got.Preproc, tc.wantStep)
+			}
+			if got.Cache != tc.wantStep {
+				t.Errorf("Cache = %d; want %d", got.Cache, tc.wantStep)
+			}
+			if got.TwoPhaseCache != tc.wantStep {
+				t.Errorf("TwoPhaseCache = %d; want %d", got.TwoPhaseCache, tc.wantStep)
+			}
+			if got.ScanDeps != tc.wantScanDeps {
+				t.Errorf("ScanDeps = %d; want %d", got.ScanDeps, tc.wantScanDeps)
+			}
+			if got.Local != tc.wantLocal {
+				t.Errorf("Local = %d; want %d", got.Local, tc.wantLocal)
+			}
+			if got.Remote != limitForRemote(tc.numCPU) {
+				t.Errorf("Remote = %d; want %d", got.Remote, limitForRemote(tc.numCPU))
+			}
+			if got.Thread != 0 {
+				t.Errorf("Thread = %d; want 0", got.Thread)
+			}
+		})
+	}
+}
+
+func TestApplyLimitsOverrides_RemoteRaisesStep(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		override         string
+		wantStep         int
+		wantRemote       int
+		wantStepExplicit bool
+	}{
+		{
+			name:       "remote_above_step_raises_step",
+			override:   "remote=12000",
+			wantStep:   12000,
+			wantRemote: 12000,
+		},
+		{
+			name:       "remote_below_step_keeps_step",
+			override:   "remote=512",
+			wantStep:   2048,
+			wantRemote: 512,
+		},
+		{
+			name:             "explicit_step_before_remote_preserved",
+			override:         "step=4000,remote=12000",
+			wantStep:         4000,
+			wantRemote:       12000,
+			wantStepExplicit: true,
+		},
+		{
+			name:             "explicit_step_after_remote_preserved",
+			override:         "remote=12000,step=4000",
+			wantStep:         4000,
+			wantRemote:       12000,
+			wantStepExplicit: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Limits{Step: 2048, Remote: 640}
+			applyLimitsOverrides(t.Context(), &got, tc.override)
+			if got.Step != tc.wantStep {
+				t.Errorf("Step = %d; want %d", got.Step, tc.wantStep)
+			}
+			if got.Remote != tc.wantRemote {
+				t.Errorf("Remote = %d; want %d", got.Remote, tc.wantRemote)
+			}
+			if got.StepExplicit != tc.wantStepExplicit {
+				t.Errorf("StepExplicit = %t; want %t", got.StepExplicit, tc.wantStepExplicit)
+			}
+		})
+	}
+}
+
 type resourceLimitsGraph struct {
 	fakeGraph
 	resourceLimits map[string]semaphore.Resources

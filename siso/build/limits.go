@@ -23,9 +23,11 @@ import (
 )
 
 const (
-	// limit # of concurrent steps at most 512 times of num cpus
-	// to protect from out of memory, or too many threads.
-	stepLimitFactor = 512
+	// limit # of concurrent steps at most 256 times of effective procs
+	// (capped at maxStepLimit) to bound live step memory and preserve
+	// priority scheduling without starving high-RTT remote pipelines.
+	stepLimitFactor = 256
+	maxStepLimit    = 8192
 
 	// limit # of concurrent scandeps steps at most 2 times of num cpus
 	// to protect from out of memory, reduce contention
@@ -39,10 +41,16 @@ const (
 // Limits specifies the resource limits used in siso build process.
 // zero limit means default.
 type Limits struct {
-	Step     int
-	Preproc  int
-	ScanDeps int
-	Local    int
+	// Step bounds the total number of in-flight steps, including remote
+	// executions, so default Step caps effective Remote concurrency when
+	// Remote > Step. Explicit --remote_jobs or SISO_LIMITS=remote overrides
+	// raise Step to at least Remote unless StepExplicit is true.
+	Step int
+	// StepExplicit reports whether Step was explicitly set via SISO_LIMITS=step.
+	StepExplicit bool
+	Preproc      int
+	ScanDeps     int
+	Local        int
 	// LocalMemBytes specifies the local execution memory budget in bytes.
 	// When LocalMemExplicit is false, it acts as an upper bound on a
 	// resource-aware pool's declared memory limit.
@@ -79,29 +87,7 @@ var (
 //	SISO_LIMITS=step=1024,local=8,remote=80
 func DefaultLimits(ctx context.Context) Limits {
 	limitOnce.Do(func() {
-		numCPU := runtimex.NumCPU()
-		stepLimit := limitForStep(numCPU)
-		defaultLimits = Limits{
-			Step:          stepLimit,
-			Preproc:       stepLimit,
-			ScanDeps:      scanDepsLimitFactor * runtime.GOMAXPROCS(0),
-			Local:         numCPU,
-			LocalMemBytes: limitForLocalMem(ctx),
-			FastLocal:     limitForFastLocal(numCPU),
-			// TODO(crbug.com/429473708): set reasonable default for StartLocal
-			Remote:        limitForRemote(numCPU),
-			REWrap:        limitForREWrapper(ctx, numCPU),
-			Cache:         stepLimitFactor * numCPU,
-			TwoPhaseCache: stepLimitFactor * numCPU,
-			Upload:        reapi.DefaultUploadLimit(),
-		}
-		// On many cores machine, it would hit default max thread limit = 10000.
-		// Usually, it would require 1/3 of stepLimit threads (cache miss case?).
-		// For safe, sets 1/2 of stepLimit for max threads. b/325565625
-		maxThreads := defaultLimits.Step / 2
-		if maxThreads > 10000 {
-			defaultLimits.Thread = maxThreads
-		}
+		defaultLimits = defaultLimitsFor(ctx, runtimex.NumCPU(), runtime.GOMAXPROCS(0))
 		overrides := os.Getenv("SISO_LIMITS")
 		if overrides != "" {
 			applyLimitsOverrides(ctx, &defaultLimits, overrides)
@@ -110,7 +96,28 @@ func DefaultLimits(ctx context.Context) Limits {
 	return defaultLimits
 }
 
+// defaultLimitsFor computes default semaphore limits from available host CPUs
+// (numCPU) and Go scheduler parallelism (procs).
+func defaultLimitsFor(ctx context.Context, numCPU, procs int) Limits {
+	stepLimit := limitForStep(min(numCPU, procs))
+	return Limits{
+		Step:          stepLimit,
+		Preproc:       stepLimit,
+		ScanDeps:      scanDepsLimitFactor * procs,
+		Local:         numCPU,
+		LocalMemBytes: limitForLocalMem(ctx),
+		FastLocal:     limitForFastLocal(numCPU),
+		// TODO(crbug.com/429473708): set reasonable default for StartLocal
+		Remote:        limitForRemote(numCPU),
+		REWrap:        limitForREWrapper(ctx, numCPU),
+		Cache:         stepLimit,
+		TwoPhaseCache: stepLimit,
+		Upload:        reapi.DefaultUploadLimit(),
+	}
+}
+
 func applyLimitsOverrides(ctx context.Context, limits *Limits, overrides string) {
+	remoteSet := false
 	for ov := range strings.SplitSeq(overrides, ",") {
 		ov = strings.TrimSpace(ov)
 		clog.Infof(ctx, "apply SISO_LIMITS=%s", ov)
@@ -138,6 +145,7 @@ func applyLimitsOverrides(ctx context.Context, limits *Limits, overrides string)
 		switch k {
 		case "step":
 			limits.Step = n
+			limits.StepExplicit = true
 		case "preproc":
 			limits.Preproc = n
 		case "scandeps":
@@ -150,6 +158,7 @@ func applyLimitsOverrides(ctx context.Context, limits *Limits, overrides string)
 			limits.StartLocal = n
 		case "remote":
 			limits.Remote = n
+			remoteSet = true
 		case "rewrap":
 			limits.REWrap = n
 		case "cache":
@@ -165,6 +174,9 @@ func applyLimitsOverrides(ctx context.Context, limits *Limits, overrides string)
 			continue
 		}
 		ui.Default.PrintLines(ui.SGR(ui.Yellow, fmt.Sprintf("use SISO_LIMITS=%s=%d\n", k, n)))
+	}
+	if remoteSet && !limits.StepExplicit && limits.Step < limits.Remote {
+		limits.Step = limits.Remote
 	}
 }
 
@@ -205,8 +217,10 @@ func limitForLocalMem(ctx context.Context) int64 {
 	return int64(mem)
 }
 
-func limitForStep(numCPU int) int {
-	return stepLimitFactor * numCPU
+// limitForStep returns the default concurrent step limit for effectiveProcs,
+// capped at maxStepLimit.
+func limitForStep(effectiveProcs int) int {
+	return min(stepLimitFactor*effectiveProcs, maxStepLimit)
 }
 
 func limitForRemote(numCPU int) int {

@@ -233,6 +233,9 @@ func (c *Command) computeLimits(ctx context.Context) build.Limits {
 	if c.remoteJobs > 0 {
 		limits.Remote = c.remoteJobs
 		limits.REWrap = c.remoteJobs
+		if !limits.StepExplicit && limits.Step < limits.Remote {
+			limits.Step = limits.Remote
+		}
 	}
 	if !c.fastLocal && (limits.FastLocal != 0 || limits.StartLocal != 0) && (limits.Remote > 0 || limits.REWrap > 0) {
 		needWarn := true

@@ -280,3 +280,53 @@ func TestDirSpecCacheBytesFlagDeprecatedNoOp(t *testing.T) {
 		}
 	}
 }
+
+// TestComputeLimits_RemoteJobs verifies that explicit --remote_jobs raises Step
+// to at least Remote unless SISO_LIMITS=step was explicitly configured.
+func TestComputeLimits_RemoteJobs(t *testing.T) {
+	ctx := t.Context()
+	orig := build.DefaultLimits(ctx)
+	t.Cleanup(func() { build.SetDefaultForTest(orig) })
+
+	for _, tc := range []struct {
+		name       string
+		base       build.Limits
+		remoteJobs int
+		wantStep   int
+		wantRemote int
+	}{
+		{
+			name:       "raises_step_above_default_cap",
+			base:       build.Limits{Step: 2048, Remote: 640},
+			remoteJobs: 12000,
+			wantStep:   12000,
+			wantRemote: 12000,
+		},
+		{
+			name:       "keeps_step_when_remote_jobs_lower",
+			base:       build.Limits{Step: 8192, Remote: 10240},
+			remoteJobs: 512,
+			wantStep:   8192,
+			wantRemote: 512,
+		},
+		{
+			name:       "respects_explicit_step",
+			base:       build.Limits{Step: 4000, StepExplicit: true, Remote: 640},
+			remoteJobs: 12000,
+			wantStep:   4000,
+			wantRemote: 12000,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			build.SetDefaultForTest(tc.base)
+			c := &Command{remoteJobs: tc.remoteJobs, fastLocal: true}
+			got := c.computeLimits(ctx)
+			if got.Step != tc.wantStep {
+				t.Errorf("Step = %d; want %d", got.Step, tc.wantStep)
+			}
+			if got.Remote != tc.wantRemote || got.REWrap != tc.wantRemote {
+				t.Errorf("Remote=%d, REWrap=%d; want %d", got.Remote, got.REWrap, tc.wantRemote)
+			}
+		})
+	}
+}
