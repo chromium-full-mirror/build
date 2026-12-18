@@ -256,6 +256,9 @@ func TestEntriesFromResult_DirOutput(t *testing.T) {
 		outfiles: map[path.Path]bool{
 			"out/Default/gendir": true,
 		},
+		outdirs: map[path.Path]bool{
+			"out/Default/gendir": true,
+		},
 		CmdHash: []byte("test-cmd-hash"),
 		actionResult: &rpb.ActionResult{
 			OutputFiles: []*rpb.OutputFile{
@@ -339,6 +342,9 @@ func TestEntriesFromResult_DirOutput_SubdirsHaveCmdHash(t *testing.T) {
 		outfiles: map[path.Path]bool{
 			"out/Default/gendir": true,
 		},
+		outdirs: map[path.Path]bool{
+			"out/Default/gendir": true,
+		},
 		CmdHash: []byte("test-cmd-hash"),
 		actionResult: &rpb.ActionResult{
 			OutputFiles: []*rpb.OutputFile{
@@ -394,6 +400,9 @@ func TestEntriesFromResult_DirOutput_SymlinkInside(t *testing.T) {
 		outfiles: map[path.Path]bool{
 			"out/Default/gendir": true,
 		},
+		outdirs: map[path.Path]bool{
+			"out/Default/gendir": true,
+		},
 		CmdHash: []byte("test-cmd-hash"),
 		actionResult: &rpb.ActionResult{
 			OutputSymlinks: []*rpb.OutputSymlink{
@@ -438,6 +447,9 @@ func TestIsOutputFile(t *testing.T) {
 			"out/Default/main.o": true,
 			"out/Default/gendir": true,
 		},
+		outdirs: map[path.Path]bool{
+			"out/Default/gendir": true,
+		},
 	}
 	for _, tc := range []struct {
 		name string
@@ -445,6 +457,7 @@ func TestIsOutputFile(t *testing.T) {
 		want bool
 	}{
 		{name: "exact_match", path: "out/Default/main.o", want: true},
+		{name: "file_under_file_output", path: "out/Default/main.o/nested", want: false},
 		{name: "dir_match", path: "out/Default/gendir", want: true},
 		{name: "file_under_dir", path: "out/Default/gendir/foo.txt", want: true},
 		{name: "nested_under_dir", path: "out/Default/gendir/sub/bar.txt", want: true},
@@ -469,6 +482,9 @@ func TestIsOutputFile(t *testing.T) {
 func TestIsOutputFile_ForwardSlashSemantics(t *testing.T) {
 	cmd := &Cmd{
 		outfiles: map[path.Path]bool{
+			"out/Default/gendir": true,
+		},
+		outdirs: map[path.Path]bool{
 			"out/Default/gendir": true,
 		},
 	}
@@ -584,6 +600,9 @@ func TestEntriesFromResult_DirOutput_AuxiliaryInnerFile(t *testing.T) {
 		OutputDirs:              []path.Path{"out/Default/gendir"},
 		AuxiliaryLogOutputFiles: []path.Path{"out/Default/gendir/info.json"},
 		outfiles: map[path.Path]bool{
+			"out/Default/gendir": true,
+		},
+		outdirs: map[path.Path]bool{
 			"out/Default/gendir": true,
 		},
 		CmdHash: []byte("test-cmd-hash"),
@@ -2386,6 +2405,719 @@ func TestCmdWorkingDirectory(t *testing.T) {
 			got := cmd.WorkingDirectory()
 			if got != tc.want {
 				t.Errorf("cmd.WorkingDirectory() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+type countingDataSource struct {
+	inner   hashfs.DataSource
+	fetches int
+}
+
+func (s *countingDataSource) Source(ctx context.Context, d digest.Digest, name string) blob.Source {
+	s.fetches++
+	return s.inner.Source(ctx, d, name)
+}
+
+func putTree(t *testing.T, ds *blob.Store, tree *rpb.Tree) digest.Digest {
+	t.Helper()
+	b, err := proto.Marshal(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	td := blob.FromBytes(digest.SHA256, "tree", b)
+	ds.Set(td)
+	return td.Digest()
+}
+
+type recordOutputsFixture struct {
+	ds       *blob.Store
+	fileData blob.Data
+	fd       *rpb.Digest
+	cmd      *Cmd
+	root     string
+	hfs      *hashfs.HashFS
+	cds      *countingDataSource
+}
+
+func newRecordOutputsFixture(t *testing.T, workDir path.Path) recordOutputsFixture {
+	t.Helper()
+	ctx := t.Context()
+	ds := blob.NewStore()
+	fileData := blob.FromBytes(digest.SHA256, "file", []byte("ok"))
+	ds.Set(fileData)
+	hfs, root := newHashFS(t)
+	// Seed a pre-existing output entry so rejection tests can verify
+	// HashFS.ForgetOutputs is never invoked.
+	if err := hfs.Update(ctx, root, []hashfs.UpdateEntry{{
+		Name:    "out/Default/foo.o",
+		Entry:   &merkletree.Entry{Name: "out/Default/foo.o", Data: fileData},
+		Mode:    0o644,
+		CmdHash: []byte("prev"),
+	}}); err != nil {
+		t.Fatalf("seed HashFS out/Default/foo.o: %v", err)
+	}
+	c := &Cmd{
+		WorkspaceRoot:           root,
+		WorkDir:                 workDir,
+		Outputs:                 []path.Path{"out/Default/foo.o"},
+		OutputDirs:              []path.Path{"out/Default/gendir"},
+		Depfile:                 "out/Default/foo.o.d",
+		AuxiliaryLogOutputFiles: []path.Path{"out/Default/debug.log"},
+		AuxiliaryLogOutputDirs:  []path.Path{"out/Default/aux_dir"},
+		CmdHash:                 []byte("cmd"),
+		HashFS:                  hfs,
+	}
+	c.InitOutputs()
+	c.SetActionDigest(digest.SHA256.FromBytes([]byte("action")))
+	return recordOutputsFixture{
+		ds:       ds,
+		fileData: fileData,
+		fd:       fileData.Digest().Proto(),
+		cmd:      c,
+		root:     root,
+		hfs:      hfs,
+		cds:      &countingDataSource{inner: storeDataSource{s: ds}},
+	}
+}
+
+func TestRecordOutputs_RequestedAndAuxiliary(t *testing.T) {
+	ctx := t.Context()
+	f := newRecordOutputsFixture(t, "out/Default")
+	goodTree := putTree(t, f.ds, &rpb.Tree{
+		Root: &rpb.Directory{
+			Files: []*rpb.FileNode{{Name: "a.txt", Digest: f.fd}},
+		},
+	})
+	badAuxTree := putTree(t, f.ds, &rpb.Tree{
+		Root: &rpb.Directory{
+			Files: []*rpb.FileNode{{Name: "../evil", Digest: f.fd}},
+		},
+	})
+	// Simulate fixForSplitDwarf / Starlark handler adding outputs after InitOutputs.
+	f.cmd.Outputs = append(f.cmd.Outputs, "out/Default/foo.dwo", "out/above.o", "out/Default/./gen.h")
+	f.cmd.SetActionResult(&rpb.ActionResult{
+		OutputFiles: []*rpb.OutputFile{
+			{Path: "foo.o", Digest: f.fd},
+			{Path: "foo.o.d", Digest: f.fd},
+			{Path: "foo.dwo", Digest: f.fd},
+			{Path: "../above.o", Digest: f.fd},
+			{Path: "gen.h", Digest: f.fd},
+			{Path: "debug.log", Digest: f.fd},
+		},
+		OutputDirectories: []*rpb.OutputDirectory{
+			{Path: "gendir", TreeDigest: goodTree.Proto()},
+			// Intentionally invalid tree to verify aux_dir is not expanded.
+			{Path: "aux_dir", TreeDigest: badAuxTree.Proto()},
+		},
+	}, false)
+	if err := f.cmd.RecordOutputs(ctx, f.cds, time.Now().Truncate(time.Second)); err != nil {
+		t.Fatalf("RecordOutputs: %v", err)
+	}
+	for _, want := range []struct {
+		p           path.Path
+		wantCmdHash bool
+	}{
+		{"out/Default/foo.o", true},
+		{"out/Default/gendir", true},
+		{"out/Default/gendir/a.txt", true},
+		{"out/Default/foo.o.d", false},
+		{"out/Default/foo.dwo", false},
+		{"out/above.o", false},
+		{"out/Default/gen.h", false},
+	} {
+		fi, err := f.hfs.Stat(ctx, f.root, want.p)
+		if err != nil {
+			t.Errorf("Stat(%q) = %v; want nil", want.p, err)
+			continue
+		}
+		if got := len(fi.CmdHash()) > 0; got != want.wantCmdHash {
+			t.Errorf("Stat(%q) hasCmdHash=%t; want %t", want.p, got, want.wantCmdHash)
+		}
+	}
+	for _, aux := range []path.Path{"out/Default/debug.log", "out/Default/aux_dir"} {
+		if _, err := f.hfs.Stat(ctx, f.root, aux); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Stat(%q) = %v; want ErrNotExist (auxiliary output must stay excluded)", aux, err)
+		}
+	}
+}
+
+func TestRecordOutputs_ExactMatchOutputDirForFileOutput(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().Truncate(time.Second)
+	f := newRecordOutputsFixture(t, "out/Default")
+	emptyTree := putTree(t, f.ds, &rpb.Tree{Root: &rpb.Directory{}})
+	subDir := &rpb.Directory{
+		Files: []*rpb.FileNode{{Name: "b.txt", Digest: f.fd}},
+	}
+	subDirData, err := blob.FromProtoMessage(digest.SHA256, subDir)
+	if err != nil {
+		t.Fatalf("FromProtoMessage(subDir): %v", err)
+	}
+	goodTree := putTree(t, f.ds, &rpb.Tree{
+		Root: &rpb.Directory{
+			Files:       []*rpb.FileNode{{Name: "a.txt", Digest: f.fd}},
+			Symlinks:    []*rpb.SymlinkNode{{Name: "link", Target: "a.txt"}},
+			Directories: []*rpb.DirectoryNode{{Name: "sub", Digest: subDirData.Digest().Proto()}},
+		},
+		Children: []*rpb.Directory{subDir},
+	})
+	f.cmd.Outputs = append(f.cmd.Outputs, "out/Default/empty_dir", "out/Default/appex")
+	f.cmd.InitOutputs()
+	// Also test an exact-match OutputDirectory added after InitOutputs (not in
+	// c.outfiles): the directory node keeps CmdHash so HashFS.Stat treats it as
+	// present without bytes, while its file descendants stay without CmdHash.
+	f.cmd.Outputs = append(f.cmd.Outputs, "out/Default/extra_appex")
+	f.cmd.SetActionResult(&rpb.ActionResult{
+		OutputFiles: []*rpb.OutputFile{{Path: "foo.o", Digest: f.fd}},
+		OutputDirectories: []*rpb.OutputDirectory{
+			{Path: "empty_dir", TreeDigest: emptyTree.Proto()},
+			{Path: "appex", TreeDigest: goodTree.Proto()},
+			{Path: "extra_appex", TreeDigest: goodTree.Proto()},
+		},
+	}, false)
+	if err := f.cmd.RecordOutputs(ctx, f.cds, now); err != nil {
+		t.Fatalf("RecordOutputs #1: %v", err)
+	}
+	if err := f.cmd.RecordOutputs(ctx, f.cds, now); err != nil {
+		t.Fatalf("RecordOutputs #2 (already expanded): %v", err)
+	}
+	for _, want := range []struct {
+		p           path.Path
+		wantCmdHash string
+	}{
+		{"out/Default/empty_dir", "cmd"},
+		{"out/Default/appex", "cmd"},
+		{"out/Default/appex/a.txt", "cmd"},
+		{"out/Default/appex/link", "cmd"},
+		{"out/Default/appex/sub", "cmd"},
+		{"out/Default/appex/sub/b.txt", "cmd"},
+		{"out/Default/extra_appex", "cmd"},
+		{"out/Default/extra_appex/a.txt", ""},
+	} {
+		fi, err := f.hfs.Stat(ctx, f.root, want.p)
+		if err != nil {
+			t.Errorf("Stat(%q) = %v; want nil", want.p, err)
+			continue
+		}
+		if got := string(fi.CmdHash()); got != want.wantCmdHash {
+			t.Errorf("Stat(%q) CmdHash = %q; want %q", want.p, got, want.wantCmdHash)
+		}
+	}
+}
+
+func TestRecordOutputs_OverlappingNonSlashBundleOutputs(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().Truncate(time.Second)
+	f := newRecordOutputsFixture(t, "out/Default")
+	subDir := &rpb.Directory{
+		Files:    []*rpb.FileNode{{Name: "b.txt", Digest: f.fd}},
+		Symlinks: []*rpb.SymlinkNode{{Name: "link", Target: "b.txt"}},
+	}
+	subDirData, err := blob.FromProtoMessage(digest.SHA256, subDir)
+	if err != nil {
+		t.Fatalf("FromProtoMessage(subDir): %v", err)
+	}
+	subTree := putTree(t, f.ds, &rpb.Tree{Root: subDir})
+	bundleTree := putTree(t, f.ds, &rpb.Tree{
+		Root: &rpb.Directory{
+			Files:       []*rpb.FileNode{{Name: "Info.plist", Digest: f.fd}},
+			Symlinks:    []*rpb.SymlinkNode{{Name: "Resources", Target: "Versions/Current/Resources"}},
+			Directories: []*rpb.DirectoryNode{{Name: "sub", Digest: subDirData.Digest().Proto()}},
+		},
+		Children: []*rpb.Directory{subDir},
+	})
+	f.cmd.Outputs = append(f.cmd.Outputs,
+		"out/Default/App.framework",
+		"out/Default/App.framework/sub",
+		"out/Default/App.framework/Info.plist",
+		"out/Default/App.framework/Resources",
+	)
+	f.cmd.InitOutputs()
+	f.cmd.SetActionResult(&rpb.ActionResult{
+		OutputFiles:    []*rpb.OutputFile{{Path: "App.framework/Info.plist", Digest: f.fd}},
+		OutputSymlinks: []*rpb.OutputSymlink{{Path: "App.framework/Resources", Target: "Versions/Current/Resources"}},
+		OutputDirectories: []*rpb.OutputDirectory{
+			{Path: "App.framework", TreeDigest: bundleTree.Proto()},
+			{Path: "App.framework/sub", TreeDigest: subTree.Proto()},
+		},
+	}, false)
+	if err := f.cmd.RecordOutputs(ctx, f.cds, now); err != nil {
+		t.Fatalf("RecordOutputs #1: %v", err)
+	}
+	if err := f.cmd.RecordOutputs(ctx, f.cds, now); err != nil {
+		t.Fatalf("RecordOutputs #2 (already expanded): %v", err)
+	}
+	for _, want := range []struct {
+		p      path.Path
+		target string
+	}{
+		{"out/Default/App.framework/Resources", "Versions/Current/Resources"},
+		{"out/Default/App.framework/sub/link", "b.txt"},
+	} {
+		fi, err := f.hfs.Stat(ctx, f.root, want.p)
+		if err != nil {
+			t.Errorf("Stat(%q) = %v; want nil", want.p, err)
+			continue
+		}
+		if got := fi.Target(); got != want.target {
+			t.Errorf("Stat(%q) Target = %q; want %q", want.p, got, want.target)
+		}
+	}
+}
+
+func TestRecordOutputs_DualPopulatedSymlinks(t *testing.T) {
+	ctx := t.Context()
+	f := newRecordOutputsFixture(t, "out/Default")
+	f.cmd.SetActionResult(&rpb.ActionResult{
+		OutputSymlinks: []*rpb.OutputSymlink{{Path: "foo.o", Target: "bar.o"}},
+		OutputFileSymlinks: []*rpb.OutputSymlink{ //nolint:staticcheck // testing v2.0 compatibility
+			{Path: "foo.o", Target: "bar.o"},
+		},
+	}, false)
+	if err := f.cmd.RecordOutputs(ctx, f.cds, time.Now().Truncate(time.Second)); err != nil {
+		t.Fatalf("RecordOutputs (dual-populated symlinks): %v", err)
+	}
+}
+
+func TestRecordOutputs_DeprecatedSymlinks(t *testing.T) {
+	ctx := t.Context()
+	f := newRecordOutputsFixture(t, "out/Default")
+	// Use a non-OutputDir declared output: declared OutputDirs must be real
+	// directories (symlinks are rejected with ErrOutputKindMismatch).
+	f.cmd.Outputs = append(f.cmd.Outputs, "out/Default/bundle")
+	f.cmd.InitOutputs()
+	f.cmd.SetActionResult(&rpb.ActionResult{
+		OutputFileSymlinks: []*rpb.OutputSymlink{ //nolint:staticcheck // testing v2.0 compatibility
+			{Path: "foo.o", Target: "bar.o"},
+		},
+		OutputDirectorySymlinks: []*rpb.OutputSymlink{ //nolint:staticcheck // testing v2.0 compatibility
+			{Path: "bundle", Target: "other"},
+		},
+	}, false)
+	if err := f.cmd.RecordOutputs(ctx, f.cds, time.Now().Truncate(time.Second)); err != nil {
+		t.Fatalf("RecordOutputs (deprecated symlinks): %v", err)
+	}
+}
+
+func TestRecordOutputs_RejectsDeclaredEscapingOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		workDir  path.Path
+		declared path.Path
+		raw      string
+	}{
+		{name: "parent_escape", workDir: "out/Default", declared: "../outside", raw: "../../../outside"},
+		{name: "workdir_dot", workDir: ".", declared: ".", raw: "."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newRecordOutputsFixture(t, tc.workDir)
+			f.cmd.Outputs = append(f.cmd.Outputs, tc.declared)
+			res := &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: tc.raw, Digest: f.fd}}}
+			f.cmd.SetActionResult(res, false)
+			if err := f.cmd.RecordOutputs(ctx, f.cds, time.Now().Truncate(time.Second)); err == nil {
+				t.Errorf("RecordOutputs(%v) = nil; want error (workDir=%q, declared=%q)", res, tc.workDir, tc.declared)
+			}
+			if f.cds.fetches != 0 {
+				t.Errorf("DataSource.Source called %d times for %q (workDir=%q); want 0", f.cds.fetches, tc.raw, tc.workDir)
+			}
+			if f.cmd.dirOutputsExpanded {
+				t.Errorf("dirOutputsExpanded = true after RecordOutputs(%v); want false", res)
+			}
+			if fi, err := f.hfs.Stat(ctx, f.root, "out/Default/foo.o"); err != nil {
+				t.Errorf("Stat(out/Default/foo.o) = %v; want pre-existing entry preserved", err)
+			} else if got := string(fi.CmdHash()); got != "prev" {
+				t.Errorf("out/Default/foo.o CmdHash = %q; want %q", got, "prev")
+			}
+		})
+	}
+}
+
+func TestRecordOutputs_RejectsInvalidOutputs(t *testing.T) {
+	ds := blob.NewStore()
+	fd := blob.FromBytes(digest.SHA256, "file", []byte("ok")).Digest().Proto()
+	otherFD := blob.FromBytes(digest.SHA256, "other", []byte("diff")).Digest().Proto()
+	emptyTree := putTree(t, ds, &rpb.Tree{Root: &rpb.Directory{}}).Proto()
+	goodTree := putTree(t, ds, &rpb.Tree{
+		Root: &rpb.Directory{
+			Files: []*rpb.FileNode{{Name: "a.txt", Digest: fd}},
+		},
+	}).Proto()
+
+	for _, tc := range []struct {
+		name    string
+		res     *rpb.ActionResult
+		wantErr error
+	}{
+		{
+			name: "unrequested_file",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "extra.o", Digest: fd}}},
+		},
+		{
+			name: "unrequested_file_nil_digest",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "extra.o"}}},
+		},
+		{
+			name: "unrequested_symlink",
+			res:  &rpb.ActionResult{OutputSymlinks: []*rpb.OutputSymlink{{Path: "evil", Target: "/etc/passwd"}}},
+		},
+		{
+			name: "unrequested_symlink_empty_target",
+			res:  &rpb.ActionResult{OutputSymlinks: []*rpb.OutputSymlink{{Path: "evil"}}},
+		},
+		{
+			name: "unrequested_deprecated_file_symlink",
+			res: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{{Path: "foo.o", Target: "bar.o"}},
+				OutputFileSymlinks: []*rpb.OutputSymlink{ //nolint:staticcheck // testing v2.0 validation
+					{Path: "evil", Target: "/etc/passwd"},
+				},
+			},
+		},
+		{
+			name: "unrequested_deprecated_dir_symlink",
+			res: &rpb.ActionResult{
+				OutputDirectorySymlinks: []*rpb.OutputSymlink{ //nolint:staticcheck // testing v2.0 validation
+					{Path: "evil_dir", Target: "/etc"},
+				},
+			},
+		},
+		{
+			name: "unrequested_dir_not_fetched",
+			res: &rpb.ActionResult{
+				OutputDirectories: []*rpb.OutputDirectory{{Path: "evil_dir", TreeDigest: goodTree}},
+			},
+		},
+		{
+			name: "valid_dir_not_fetched_when_file_unrequested",
+			res: &rpb.ActionResult{
+				OutputFiles:       []*rpb.OutputFile{{Path: "extra.o", Digest: fd}},
+				OutputDirectories: []*rpb.OutputDirectory{{Path: "gendir", TreeDigest: goodTree}},
+			},
+		},
+		{
+			name: "workspace_root_dot_escape",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "../..", Digest: fd}}},
+		},
+		{
+			name: "parent_escape",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "../../../outside", Digest: fd}}},
+		},
+		{
+			name: "leading_slash_matching_output_name",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "/foo.o", Digest: fd}}},
+		},
+		{
+			name: "absolute_path",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "/etc/passwd", Digest: fd}}},
+		},
+		{
+			name: "windows_drive_abs",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "C:/foo.o", Digest: fd}}},
+		},
+		{
+			name: "backslash_path",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: `gendir\a.txt`, Digest: fd}}},
+		},
+		{
+			name: "unclean_dot_slash",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "./foo.o", Digest: fd}}},
+		},
+		{
+			name: "unclean_inner_dotdot",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "a/../foo.o", Digest: fd}}},
+		},
+		{
+			name: "empty_path",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "", Digest: fd}}},
+		},
+		{
+			name: "file_nested_under_file_output",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "foo.o/passwd", Digest: fd}}},
+		},
+		{
+			name: "symlink_and_nested_file_under_file_output",
+			res: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{{Path: "foo.o", Target: "/etc"}},
+				OutputFiles:    []*rpb.OutputFile{{Path: "foo.o/passwd", Digest: fd}},
+			},
+		},
+		{
+			name: "symlink_and_dir_conflict_on_file_output",
+			res: &rpb.ActionResult{
+				OutputSymlinks:    []*rpb.OutputSymlink{{Path: "foo.o", Target: "/etc"}},
+				OutputDirectories: []*rpb.OutputDirectory{{Path: "foo.o", TreeDigest: emptyTree}},
+			},
+		},
+		{
+			name: "symlink_and_nested_file_under_dir_output",
+			res: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{{Path: "gendir", Target: "/etc"}},
+				OutputFiles:    []*rpb.OutputFile{{Path: "gendir/passwd", Digest: fd}},
+			},
+		},
+		{
+			name: "file_at_dir_output_root",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "gendir", Digest: fd}}},
+		},
+		{
+			name: "dir_at_depfile",
+			res:  &rpb.ActionResult{OutputDirectories: []*rpb.OutputDirectory{{Path: "foo.o.d", TreeDigest: emptyTree}}},
+		},
+		{
+			name: "file_under_aux_dir",
+			res:  &rpb.ActionResult{OutputFiles: []*rpb.OutputFile{{Path: "aux_dir/a.txt", Digest: fd}}},
+		},
+		{
+			name:    "duplicate_output_symlink_same_target",
+			wantErr: ErrOutputKindMismatch,
+			res: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{
+					{Path: "foo.o", Target: "bar.o"},
+					{Path: "foo.o", Target: "bar.o"},
+				},
+			},
+		},
+		{
+			name: "duplicate_output_dir_same_digest",
+			res: &rpb.ActionResult{
+				OutputDirectories: []*rpb.OutputDirectory{
+					{Path: "gendir", TreeDigest: emptyTree},
+					{Path: "gendir", TreeDigest: emptyTree},
+				},
+			},
+		},
+		{
+			name: "duplicate_output_dir_diff_digest",
+			res: &rpb.ActionResult{
+				OutputDirectories: []*rpb.OutputDirectory{
+					{Path: "gendir", TreeDigest: emptyTree},
+					{Path: "gendir", TreeDigest: goodTree},
+				},
+			},
+		},
+		{
+			name: "conflicting_duplicate_output_file_digest",
+			res: &rpb.ActionResult{
+				OutputFiles: []*rpb.OutputFile{
+					{Path: "foo.o", Digest: fd},
+					{Path: "foo.o", Digest: otherFD},
+				},
+			},
+		},
+		{
+			name: "conflicting_duplicate_output_file_executable",
+			res: &rpb.ActionResult{
+				OutputFiles: []*rpb.OutputFile{
+					{Path: "foo.o", Digest: fd, IsExecutable: false},
+					{Path: "foo.o", Digest: fd, IsExecutable: true},
+				},
+			},
+		},
+		{
+			name: "file_nested_under_file_in_dir_output",
+			res: &rpb.ActionResult{
+				OutputFiles: []*rpb.OutputFile{
+					{Path: "gendir/f", Digest: fd},
+					{Path: "gendir/f/child", Digest: fd},
+				},
+			},
+		},
+		{
+			name: "symlink_nested_under_file_in_dir_output",
+			res: &rpb.ActionResult{
+				OutputFiles:    []*rpb.OutputFile{{Path: "gendir/f", Digest: fd}},
+				OutputSymlinks: []*rpb.OutputSymlink{{Path: "gendir/f/link", Target: "x"}},
+			},
+		},
+		{
+			name: "dir_nested_under_file_in_dir_output",
+			res: &rpb.ActionResult{
+				OutputFiles:       []*rpb.OutputFile{{Path: "gendir/f", Digest: fd}},
+				OutputDirectories: []*rpb.OutputDirectory{{Path: "gendir/f/sub", TreeDigest: emptyTree}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newRecordOutputsFixture(t, "out/Default")
+			f.cmd.SetActionResult(tc.res, false)
+			if err := f.cmd.RecordOutputs(ctx, f.cds, time.Now().Truncate(time.Second)); err == nil {
+				t.Errorf("RecordOutputs(%v) = nil; want error", tc.res)
+			} else if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Errorf("RecordOutputs(%v) = %v; want %v", tc.res, err, tc.wantErr)
+			}
+			if f.cds.fetches != 0 {
+				t.Errorf("DataSource.Source called %d times for %v; want 0 before validation passes", f.cds.fetches, tc.res)
+			}
+			if f.cmd.dirOutputsExpanded {
+				t.Errorf("dirOutputsExpanded = true after RecordOutputs(%v); want false", tc.res)
+			}
+			if fi, err := f.hfs.Stat(ctx, f.root, "out/Default/foo.o"); err != nil {
+				t.Errorf("Stat(out/Default/foo.o) = %v; want pre-existing entry preserved", err)
+			} else if got := string(fi.CmdHash()); got != "prev" {
+				t.Errorf("out/Default/foo.o CmdHash = %q; want %q", got, "prev")
+			}
+		})
+	}
+}
+
+func TestRecordOutputs_RejectsInvalidExpandedTree(t *testing.T) {
+	otherFD := blob.FromBytes(digest.SHA256, "other", []byte("diff")).Digest().Proto()
+	for _, tc := range []struct {
+		name    string
+		tree    func(fd *rpb.Digest, subDigest *rpb.Digest, subDir *rpb.Directory) *rpb.Tree
+		files   []*rpb.OutputFile
+		syms    []*rpb.OutputSymlink
+		wantErr error
+	}{
+		{
+			name: "invalid_node_name",
+			tree: func(fd, _ *rpb.Digest, _ *rpb.Directory) *rpb.Tree {
+				return &rpb.Tree{
+					Root: &rpb.Directory{
+						Files: []*rpb.FileNode{{Name: "../evil", Digest: fd}},
+					},
+				}
+			},
+		},
+		{
+			name: "duplicate_symlink_and_dir",
+			tree: func(_, subDigest *rpb.Digest, subDir *rpb.Directory) *rpb.Tree {
+				return &rpb.Tree{
+					Root: &rpb.Directory{
+						Symlinks:    []*rpb.SymlinkNode{{Name: "sub", Target: "/etc"}},
+						Directories: []*rpb.DirectoryNode{{Name: "sub", Digest: subDigest}},
+					},
+					Children: []*rpb.Directory{subDir},
+				}
+			},
+		},
+		{
+			name: "collides_with_symlink",
+			tree: func(_, subDigest *rpb.Digest, subDir *rpb.Directory) *rpb.Tree {
+				return &rpb.Tree{
+					Root: &rpb.Directory{
+						Directories: []*rpb.DirectoryNode{{Name: "sub", Digest: subDigest}},
+					},
+					Children: []*rpb.Directory{subDir},
+				}
+			},
+			syms: []*rpb.OutputSymlink{{Path: "gendir/sub", Target: "/etc"}},
+		},
+		{
+			name: "conflicting_file_with_expanded_tree",
+			tree: func(fd, _ *rpb.Digest, _ *rpb.Directory) *rpb.Tree {
+				return &rpb.Tree{
+					Root: &rpb.Directory{
+						Files: []*rpb.FileNode{{Name: "a", Digest: fd}},
+					},
+				}
+			},
+			files: []*rpb.OutputFile{{Path: "gendir/a", Digest: otherFD}},
+		},
+		{
+			name: "conflicting_symlink_with_expanded_tree",
+			tree: func(_, _ *rpb.Digest, _ *rpb.Directory) *rpb.Tree {
+				return &rpb.Tree{
+					Root: &rpb.Directory{
+						Symlinks: []*rpb.SymlinkNode{{Name: "link", Target: "orig"}},
+					},
+				}
+			},
+			syms:    []*rpb.OutputSymlink{{Path: "gendir/link", Target: "other"}},
+			wantErr: ErrOutputKindMismatch,
+		},
+		{
+			name: "file_ancestor_of_expanded_tree",
+			tree: func(_, subDigest *rpb.Digest, subDir *rpb.Directory) *rpb.Tree {
+				return &rpb.Tree{
+					Root: &rpb.Directory{
+						Directories: []*rpb.DirectoryNode{{Name: "sub", Digest: subDigest}},
+					},
+					Children: []*rpb.Directory{subDir},
+				}
+			},
+			files: []*rpb.OutputFile{{Path: "gendir/sub", Digest: otherFD}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRecordOutputsFixture(t, "out/Default")
+			subDir := &rpb.Directory{Files: []*rpb.FileNode{{Name: "x", Digest: f.fd}}}
+			subDirData, err := blob.FromProtoMessage(digest.SHA256, subDir)
+			if err != nil {
+				t.Fatalf("FromProtoMessage(subDir): %v", err)
+			}
+			td := putTree(t, f.ds, tc.tree(f.fd, subDirData.Digest().Proto(), subDir))
+			ctx := t.Context()
+			res := &rpb.ActionResult{
+				OutputFiles:       tc.files,
+				OutputSymlinks:    tc.syms,
+				OutputDirectories: []*rpb.OutputDirectory{{Path: "gendir", TreeDigest: td.Proto()}},
+			}
+			f.cmd.SetActionResult(res, false)
+			if err := f.cmd.RecordOutputs(ctx, f.cds, time.Now().Truncate(time.Second)); err == nil {
+				t.Errorf("RecordOutputs(%v) = nil; want error", res)
+			} else if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Errorf("RecordOutputs(%v) = %v; want %v", res, err, tc.wantErr)
+			}
+			if f.cmd.dirOutputsExpanded {
+				t.Errorf("dirOutputsExpanded = true after RecordOutputs(%v); want false", res)
+			}
+			if fi, err := f.hfs.Stat(ctx, f.root, "out/Default/foo.o"); err != nil {
+				t.Errorf("Stat(out/Default/foo.o) = %v; want pre-existing entry preserved", err)
+			} else if got := string(fi.CmdHash()); got != "prev" {
+				t.Errorf("out/Default/foo.o CmdHash = %q; want %q", got, "prev")
+			}
+		})
+	}
+}
+
+func TestValidateActionResultConflicts_CaseInsensitive(t *testing.T) {
+	fd := digest.SHA256.FromBytes([]byte("x")).Proto()
+	td := digest.SHA256.FromBytes(nil).Proto()
+	for _, tc := range []struct {
+		name     string
+		expanded bool
+		files    []*rpb.OutputFile
+		syms     []*rpb.OutputSymlink
+		dirs     []*rpb.OutputDirectory
+	}{
+		{
+			name:  "file_under_case_colliding_file",
+			files: []*rpb.OutputFile{{Path: "gendir/F", Digest: fd}, {Path: "gendir/f/child", Digest: fd}},
+		},
+		{
+			name:  "case_colliding_file",
+			files: []*rpb.OutputFile{{Path: "gendir/foo", Digest: fd}, {Path: "gendir/FOO", Digest: fd}},
+		},
+		{
+			name: "case_colliding_symlink_pre_expansion",
+			syms: []*rpb.OutputSymlink{{Path: "gendir/link", Target: "a"}, {Path: "gendir/LINK", Target: "a"}},
+		},
+		{
+			name:     "case_colliding_symlink_post_expansion",
+			expanded: true,
+			syms:     []*rpb.OutputSymlink{{Path: "gendir/link", Target: "a"}, {Path: "gendir/LINK", Target: "a"}},
+		},
+		{
+			name: "case_colliding_dir_pre_expansion",
+			dirs: []*rpb.OutputDirectory{{Path: "gendir/sub", TreeDigest: td}, {Path: "gendir/SUB", TreeDigest: td}},
+		},
+		{
+			name:     "case_colliding_dir_post_expansion",
+			expanded: true,
+			dirs:     []*rpb.OutputDirectory{{Path: "gendir/sub", TreeDigest: td}, {Path: "gendir/SUB", TreeDigest: td}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateActionResultConflictsWithCase("out/Default", tc.files, tc.syms, tc.dirs, tc.expanded, true); !errors.Is(err, ErrOutputKindMismatch) {
+				t.Errorf("caseInsensitive=true err = %v; want %v", err, ErrOutputKindMismatch)
+			}
+			if err := validateActionResultConflictsWithCase("out/Default", tc.files, tc.syms, tc.dirs, tc.expanded, false); err != nil {
+				t.Errorf("caseInsensitive=false err = %v; want nil", err)
 			}
 		})
 	}

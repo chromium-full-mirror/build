@@ -371,7 +371,7 @@ func TestRecordOutputs_DirOutputInvalidTreeEntryName(t *testing.T) {
 	}
 }
 
-func TestRecordOutputs_IgnoresUndeclaredOutputs(t *testing.T) {
+func TestRecordOutputs_RejectsUndeclaredOutputs(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
 	hfs, err := hashfs.New(ctx, hashfs.Option{})
@@ -470,15 +470,45 @@ func TestRecordOutputs_IgnoresUndeclaredOutputs(t *testing.T) {
 		},
 	}, false)
 
-	if err := c.RecordOutputs(ctx, forbidDS, time.Now()); err != nil {
-		t.Fatalf("RecordOutputs() = %v; want nil", err)
+	if err := c.RecordOutputs(ctx, forbidDS, time.Now()); err == nil {
+		t.Fatalf("RecordOutputs() = nil; want error rejecting undeclared outputs")
 	}
 	if len(forbidDS.fetched) > 0 {
 		t.Errorf("undeclared tree digests were fetched: %v", forbidDS.fetched)
 	}
 
+	// Undeclared and workspace-escaping entries must not be recorded in hashfs.
+	for _, unwanted := range []path.Path{
+		"srcdir",
+		"undeclared_file.txt",
+		"out/Default/unrelated_link",
+		"undeclared_dir",
+		"../outside.txt",
+		"../outside_link",
+		"out/Default/main.o",
+	} {
+		if fi, err := hfs.Stat(ctx, root, unwanted); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("entry %q recorded in hashfs after rejected result: fi=%v err=%v; want not exist", unwanted, fi, err)
+		}
+	}
+
 	// Declared outputs (including depfile, Starlark additional output, Android
-	// symlink member inside OutputDir, and non-slash bundle) must be recorded.
+	// symlink member inside OutputDir, and non-slash bundle) must succeed and
+	// be recorded once undeclared entries are absent.
+	c.SetActionResult(&rpb.ActionResult{
+		OutputFiles: []*rpb.OutputFile{
+			{Path: "main.o", Digest: fileDigest},
+			{Path: "main.o.d", Digest: depDigest},
+			{Path: "extra.map", Digest: addDigest},
+		},
+		OutputDirectories: []*rpb.OutputDirectory{
+			{Path: "gendir", TreeDigest: dirTreeData.Digest().Proto()},
+			{Path: "App.framework", TreeDigest: bundleTreeData.Digest().Proto()},
+		},
+	}, false)
+	if err := c.RecordOutputs(ctx, forbidDS, time.Now()); err != nil {
+		t.Fatalf("RecordOutputs(declared only) = %v; want nil", err)
+	}
 	for _, want := range []path.Path{
 		"out/Default/main.o",
 		"out/Default/main.o.d",
@@ -493,20 +523,6 @@ func TestRecordOutputs_IgnoresUndeclaredOutputs(t *testing.T) {
 	// Starlark additional output keeps no CmdHash.
 	if fi, err := hfs.Stat(ctx, root, "out/Default/extra.map"); err == nil && len(fi.CmdHash()) != 0 {
 		t.Errorf("additional output extra.map CmdHash = %x; want empty", fi.CmdHash())
-	}
-
-	// Undeclared and workspace-escaping entries must not be recorded in hashfs.
-	for _, unwanted := range []path.Path{
-		"srcdir",
-		"undeclared_file.txt",
-		"out/Default/unrelated_link",
-		"undeclared_dir",
-		"../outside.txt",
-		"../outside_link",
-	} {
-		if fi, err := hfs.Stat(ctx, root, unwanted); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("undeclared entry %q recorded in hashfs: fi=%v err=%v; want not exist", unwanted, fi, err)
-		}
 	}
 }
 
@@ -523,56 +539,72 @@ func (f *forbidDigestDataSource) Source(ctx context.Context, d digest.Digest, fn
 	return f.inner.Source(ctx, d, fname)
 }
 
-func TestRecordOutputs_DepfileSymlinkAndDirIgnored(t *testing.T) {
+func TestRecordOutputs_DepfileSymlinkAndDirRejected(t *testing.T) {
 	ctx := t.Context()
-	root := t.TempDir()
-	hfs, err := hashfs.New(ctx, hashfs.Option{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
-			t.Errorf("hfs.Close: %v", err)
-		}
-	}()
-
 	depTreeData, err := blob.FromProtoMessage(digest.SHA256, &rpb.Tree{Root: &rpb.Directory{}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ds := blob.NewStore()
 	ds.Set(depTreeData)
-	forbidDS := &forbidDigestDataSource{
-		inner:     storeDataSource{s: ds},
-		forbidden: map[digest.Digest]bool{depTreeData.Digest(): true},
-	}
 
-	c := &Cmd{
-		WorkspaceRoot: root,
-		WorkDir:       "out/Default",
-		Outputs:       []path.Path{"out/Default/main.o"},
-		Depfile:       "out/Default/main.o.d",
-		HashFS:        hfs,
-		CmdHash:       []byte("cmd"),
-	}
-	c.InitOutputs()
-	c.SetActionResult(&rpb.ActionResult{
-		OutputSymlinks: []*rpb.OutputSymlink{
-			{Path: "main.o.d", Target: "/etc/passwd"},
+	for _, tc := range []struct {
+		name   string
+		result *rpb.ActionResult
+	}{
+		{
+			name: "symlink",
+			result: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{
+					{Path: "main.o.d", Target: "/etc/passwd"},
+				},
+			},
 		},
-		OutputDirectories: []*rpb.OutputDirectory{
-			{Path: "main.o.d", TreeDigest: depTreeData.Digest().Proto()},
+		{
+			name: "dir",
+			result: &rpb.ActionResult{
+				OutputDirectories: []*rpb.OutputDirectory{
+					{Path: "main.o.d", TreeDigest: depTreeData.Digest().Proto()},
+				},
+			},
 		},
-	}, false)
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			hfs, err := hashfs.New(ctx, hashfs.Option{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := hfs.Close(context.WithoutCancel(ctx)); err != nil {
+					t.Errorf("hfs.Close: %v", err)
+				}
+			}()
+			forbidDS := &forbidDigestDataSource{
+				inner:     storeDataSource{s: ds},
+				forbidden: map[digest.Digest]bool{depTreeData.Digest(): true},
+			}
+			c := &Cmd{
+				WorkspaceRoot: root,
+				WorkDir:       "out/Default",
+				Outputs:       []path.Path{"out/Default/main.o"},
+				Depfile:       "out/Default/main.o.d",
+				HashFS:        hfs,
+				CmdHash:       []byte("cmd"),
+			}
+			c.InitOutputs()
+			c.SetActionResult(tc.result, false)
 
-	if err := c.RecordOutputs(ctx, forbidDS, time.Now()); err != nil {
-		t.Fatalf("RecordOutputs() = %v; want nil", err)
-	}
-	if len(forbidDS.fetched) > 0 {
-		t.Errorf("depfile OutputDirectory tree was fetched: %v", forbidDS.fetched)
-	}
-	if fi, err := hfs.Stat(ctx, root, "out/Default/main.o.d"); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("depfile symlink/dir recorded in hashfs: fi=%v err=%v; want not exist", fi, err)
+			if err := c.RecordOutputs(ctx, forbidDS, time.Now()); err == nil {
+				t.Fatalf("RecordOutputs() = nil; want error rejecting depfile %s", tc.name)
+			}
+			if len(forbidDS.fetched) > 0 {
+				t.Errorf("depfile OutputDirectory tree was fetched: %v", forbidDS.fetched)
+			}
+			if fi, err := hfs.Stat(ctx, root, "out/Default/main.o.d"); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("depfile %s recorded in hashfs: fi=%v err=%v; want not exist", tc.name, fi, err)
+			}
+		})
 	}
 }
 

@@ -909,7 +909,8 @@ func TestComputeLookupKeyIgnoresTreeInputs(t *testing.T) {
 
 func TestMatchAction_Outputs(t *testing.T) {
 	for _, tc := range []struct {
-		name string
+		name              string
+		baseDir, builddir string // baseDir defaults to "out/siso"
 		// The step's outputs.
 		files, dirs []path.Path
 		depfile     path.Path
@@ -980,6 +981,183 @@ func TestMatchAction_Outputs(t *testing.T) {
 			outputPaths: []string{"gen.h"},
 			wantFiles:   []path.Path{"out/siso/gen.h"},
 		},
+		{
+			name:        "reject_extra_outside_basedir",
+			files:       []path.Path{"out/siso/a.o"},
+			outputPaths: []string{"a.o", "../other/extra.o"},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_extra_dotgit",
+			files:       []path.Path{"out/siso/a.o"},
+			outputPaths: []string{"a.o", "../../.git/hooks/pre-commit"},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_extra_basedir_dot",
+			files:       []path.Path{"out/siso/a.o"},
+			outputPaths: []string{"a.o", "."},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_extra_basedir_sibling_prefix",
+			files:       []path.Path{"out/siso/a.o"},
+			outputPaths: []string{"a.o", "../siso2/extra.o"},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_extra_dir_outside_basedir",
+			files:       []path.Path{"out/siso/a.o"},
+			outputFiles: []string{"a.o"},
+			outputDirs:  []string{"../../src"},
+			wantErr:     true,
+		},
+		{
+			name:        "declared_outside_basedir_allowed",
+			files:       []path.Path{"out/other/a.o"},
+			outputPaths: []string{"../other/a.o", "extra.o"},
+			wantFiles:   []path.Path{"out/other/a.o", "out/siso/extra.o"},
+		},
+		{
+			name:        "declared_outside_basedir_rejects_extra_sibling",
+			files:       []path.Path{"out/other/a.o"},
+			outputPaths: []string{"../other/a.o", "../other/extra.o"},
+			wantErr:     true,
+		},
+		{
+			name:        "root_basedir_with_builddir_allows_under_builddir",
+			baseDir:     ".",
+			builddir:    "out",
+			files:       []path.Path{"out/soong/a.o"},
+			outputPaths: []string{"out/soong/a.o", "out/soong/extra.o"},
+			wantFiles:   []path.Path{"out/soong/a.o", "out/soong/extra.o"},
+		},
+		{
+			name:        "root_basedir_with_builddir_rejects_dotgit",
+			baseDir:     ".",
+			builddir:    "out",
+			files:       []path.Path{"out/soong/a.o"},
+			outputPaths: []string{"out/soong/a.o", ".git/hooks/pre-commit"},
+			wantErr:     true,
+		},
+		{
+			name:        "root_basedir_with_builddir_rejects_outside_builddir",
+			baseDir:     ".",
+			builddir:    "out",
+			files:       []path.Path{"out/soong/a.o"},
+			outputPaths: []string{"out/soong/a.o", "src/foo.cc"},
+			wantErr:     true,
+		},
+		{
+			name:        "root_basedir_with_builddir_rejects_builddir_itself",
+			baseDir:     ".",
+			builddir:    "out",
+			files:       []path.Path{"out/soong/a.o"},
+			outputPaths: []string{"out/soong/a.o", "out"},
+			wantErr:     true,
+		},
+		{
+			name:        "root_basedir_with_builddir_rejects_sibling_prefix",
+			baseDir:     ".",
+			builddir:    "out",
+			files:       []path.Path{"out/soong/a.o"},
+			outputPaths: []string{"out/soong/a.o", "out2/extra.o"},
+			wantErr:     true,
+		},
+		{
+			name:        "in_tree_declared_only_allowed",
+			baseDir:     ".",
+			files:       []path.Path{"a.o"},
+			outputPaths: []string{"a.o"},
+			wantFiles:   []path.Path{"a.o"},
+		},
+		{
+			name:        "in_tree_rejects_extra_output",
+			baseDir:     ".",
+			files:       []path.Path{"a.o"},
+			outputPaths: []string{"a.o", "extra.o"},
+			wantErr:     true,
+		},
+		{
+			name:        "in_tree_rejects_dotgit",
+			baseDir:     ".",
+			files:       []path.Path{"a.o"},
+			outputPaths: []string{"a.o", ".git/hooks/pre-commit"},
+			wantErr:     true,
+		},
+		{
+			name:        "nested_basedir_with_builddir_allows_under_builddir",
+			baseDir:     "sub",
+			builddir:    "out",
+			files:       []path.Path{"sub/out/a.o"},
+			outputPaths: []string{"out/a.o", "out/extra.o"},
+			wantFiles:   []path.Path{"sub/out/a.o", "sub/out/extra.o"},
+		},
+		{
+			name:        "nested_basedir_with_builddir_rejects_outside_builddir",
+			baseDir:     "sub",
+			builddir:    "out",
+			files:       []path.Path{"sub/out/a.o"},
+			outputPaths: []string{"out/a.o", "src/foo.cc"},
+			wantErr:     true,
+		},
+		{
+			name:        "nested_basedir_builddir_to_root_rejects_extra",
+			baseDir:     "out/siso",
+			builddir:    "../..",
+			files:       []path.Path{"out/siso/a.o"},
+			outputPaths: []string{"a.o", "extra.o"},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_workspace_root_dot",
+			files:       []path.Path{"out/siso/a.o"},
+			outputPaths: []string{"a.o", "../.."},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_escape_output_paths",
+			files:       []path.Path{"out/siso/a.o"},
+			outputPaths: []string{"a.o", "../../../outside.o"},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_escape_output_files",
+			files:       []path.Path{"out/siso/a.o"},
+			outputFiles: []string{"a.o", "../../../outside.o"},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_escape_output_dirs",
+			files:       []path.Path{"out/siso/a.o"},
+			outputFiles: []string{"a.o"},
+			outputDirs:  []string{"../../../outside_dir"},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_abs_output_path",
+			files:       []path.Path{"out/siso/a.o"},
+			outputPaths: []string{"a.o", "/etc/passwd"},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_windows_abs_output_path",
+			files:       []path.Path{"out/siso/a.o"},
+			outputPaths: []string{"a.o", "C:/evil"},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_backslash_output_path",
+			files:       []path.Path{"out/siso/a.o"},
+			outputPaths: []string{"a.o", `sub\evil`},
+			wantErr:     true,
+		},
+		{
+			name:        "reject_empty_output_path",
+			files:       []path.Path{"out/siso/a.o"},
+			outputPaths: []string{"a.o", ""},
+			wantErr:     true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -996,9 +1174,13 @@ func TestMatchAction_Outputs(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			baseDir := tc.baseDir
+			if baseDir == "" {
+				baseDir = "out/siso"
+			}
 			cmdProto := &rpb.Command{
 				Arguments:         []string{"clang", "-c", "foo.c"},
-				WorkingDirectory:  "out/siso",
+				WorkingDirectory:  baseDir,
 				OutputPaths:       tc.outputPaths,
 				OutputFiles:       tc.outputFiles, //nolint:staticcheck // deprecated field
 				OutputDirectories: tc.outputDirs,  //nolint:staticcheck // deprecated field
@@ -1031,15 +1213,18 @@ func TestMatchAction_Outputs(t *testing.T) {
 			}
 
 			b := &Builder{
-				path:        NewPath(dir, "out/siso"),
+				path:        NewPath(dir, baseDir),
 				hashFS:      hashFS,
 				reapiclient: reclient,
+			}
+			if tc.baseDir != "" || tc.builddir != "" {
+				b.graph = builddirGraph{builddir: tc.builddir}
 			}
 			rt := reapiTwoPhaseCaching{b: b}
 			step := &Step{
 				cmd: &execute.Cmd{
 					Args:       []string{"clang", "-c", "foo.c"},
-					WorkDir:    "out/siso",
+					WorkDir:    path.New(baseDir),
 					Outputs:    tc.files,
 					OutputDirs: tc.dirs,
 					Depfile:    tc.depfile,
@@ -1061,6 +1246,35 @@ func TestMatchAction_Outputs(t *testing.T) {
 				t.Errorf("matchAction() dirs = %q; want %q", got.dirs, tc.wantDirs)
 			}
 		})
+	}
+}
+
+func TestResolveCommandOutput_RejectsAbsPathInsideWorkspace(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bp := NewPath(dir, "out/siso")
+	abs := filepath.Join(dir, "out/siso/extra.o")
+	if got, err := resolveCommandOutput(bp, abs); err == nil {
+		t.Errorf("resolveCommandOutput(bp, %q) = %q, nil; want error", abs, got)
+	}
+}
+
+func TestMatchOutputs_RejectsEscapingExtraOutputs(t *testing.T) {
+	cmd := &execute.Cmd{Outputs: []path.Path{"out/siso/a.o"}}
+	for _, bad := range []string{"", ".", "out/siso", "out/other/extra.o", "out/siso2/extra.o", ".git/hooks/pre-commit", "../outside.o", "/etc/passwd", "C:/evil", `out/siso\evil`} {
+		if got, err := matchOutputs(cmd, "out/siso", []string{"out/siso/a.o", bad}, nil); err == nil {
+			t.Errorf("matchOutputs(extra file %q) = %+v, nil; want error", bad, got)
+		}
+		if got, err := matchOutputs(cmd, "out/siso", []string{"out/siso/a.o"}, []string{bad}); err == nil {
+			t.Errorf("matchOutputs(extra dir %q) = %+v, nil; want error", bad, got)
+		}
+	}
+	for _, emptyOutDir := range []path.Path{"", "."} {
+		if got, err := matchOutputs(cmd, emptyOutDir, []string{"out/siso/a.o", "out/siso/extra.o"}, nil); err == nil {
+			t.Errorf("matchOutputs(outDir=%q, extra file) = %+v, nil; want error", emptyOutDir, got)
+		}
 	}
 }
 

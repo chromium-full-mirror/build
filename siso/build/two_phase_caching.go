@@ -336,18 +336,34 @@ func (rt reapiTwoPhaseCaching) matchActionInputs(ctx context.Context, step *Step
 			return nil, 0, nil, fmt.Errorf("environment_variables mismatch with %s", cmdDigest)
 		}
 
-		var cmdFiles, cmdDirs []string
-		for _, output := range cmd.GetOutputFiles() { //nolint:staticcheck // existing deprecation
-			cmdFiles = append(cmdFiles, rt.b.path.MaybeFromRelative(ctx, output))
+		appendResolved := func(dst, rawOutputs []string) ([]string, error) {
+			for _, output := range rawOutputs {
+				resolved, err := resolveCommandOutput(rt.b.path, output)
+				if err != nil {
+					return nil, err
+				}
+				dst = append(dst, resolved)
+			}
+			return dst, nil
 		}
-		for _, output := range cmd.GetOutputDirectories() { //nolint:staticcheck // existing deprecation
-			cmdDirs = append(cmdDirs, rt.b.path.MaybeFromRelative(ctx, output))
+		var cmdFiles, cmdDirs []string
+		if cmdFiles, err = appendResolved(cmdFiles, cmd.GetOutputFiles()); err != nil { //nolint:staticcheck // existing deprecation
+			return nil, 0, nil, fmt.Errorf("outputs mismatch with %s: %w", cmdDigest, err)
+		}
+		if cmdDirs, err = appendResolved(cmdDirs, cmd.GetOutputDirectories()); err != nil { //nolint:staticcheck // existing deprecation
+			return nil, 0, nil, fmt.Errorf("outputs mismatch with %s: %w", cmdDigest, err)
 		}
 		// output_paths doesn't tell files from directories.
-		for _, output := range cmd.GetOutputPaths() {
-			cmdFiles = append(cmdFiles, rt.b.path.MaybeFromRelative(ctx, output))
+		if cmdFiles, err = appendResolved(cmdFiles, cmd.GetOutputPaths()); err != nil {
+			return nil, 0, nil, fmt.Errorf("outputs mismatch with %s: %w", cmdDigest, err)
 		}
-		outputs, err = matchOutputs(step.cmd, cmdFiles, cmdDirs)
+		var outDir path.Path
+		if rt.b.graph != nil {
+			outDir, _ = rt.b.buildOutDir()
+		} else if base := path.New(rt.b.path.BaseDir); base != "." {
+			outDir = base
+		}
+		outputs, err = matchOutputs(step.cmd, outDir, cmdFiles, cmdDirs)
 		if err != nil {
 			return nil, 0, nil, fmt.Errorf("outputs mismatch with %s: %w", cmdDigest, err)
 		}
@@ -450,12 +466,38 @@ type matchedOutputs struct {
 	files, dirs []path.Path
 }
 
+// resolveCommandOutput resolves a cached Command output path relative to bp's
+// BaseDir and ensures it is a relative slash path strictly inside
+// WorkspaceRoot (rejecting empty paths, ".", backslashes, NUL bytes, absolute
+// paths, and ".." escapes).
+func resolveCommandOutput(bp *Path, raw string) (string, error) {
+	if raw == "" || strings.ContainsAny(raw, "\\\x00") || strings.HasPrefix(raw, "/") || path.Path(raw).IsAbs() || filepath.IsAbs(raw) {
+		return "", fmt.Errorf("invalid output path %q", raw)
+	}
+	rel, err := bp.FromRelative(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid output path %q: %w", raw, err)
+	}
+	p := path.New(rel)
+	if p == "" || p == "." || p.IsAbs() || !filepath.IsLocal(string(p)) {
+		return "", fmt.Errorf("output path %q escapes workspace", raw)
+	}
+	return string(p), nil
+}
+
 // matchOutputs returns the files and directories of cmd, in their order,
 // each followed by the cached Command's other outputs of that kind. An
 // output in cmdFiles that cmd declares as a directory stays a directory.
-// It compares cleaned paths, and fails if the cached Command lacks an
-// output or the depfile of cmd.
-func matchOutputs(cmd *execute.Cmd, cmdFiles, cmdDirs []string) (*matchedOutputs, error) {
+// It compares cleaned paths, fails if the cached Command lacks an output or
+// the depfile of cmd, and rejects extra outputs (not already declared by cmd)
+// that are empty, ".", absolute, contain backslashes/NUL, escape the workspace,
+// or do not lie strictly inside outDir (an empty or "." outDir disables extra
+// outputs, e.g. for in-tree builds with no separate output directory).
+func matchOutputs(cmd *execute.Cmd, outDir path.Path, cmdFiles, cmdDirs []string) (*matchedOutputs, error) {
+	outDir = path.New(string(outDir))
+	if outDir == "." || outDir.IsAbs() || !filepath.IsLocal(string(outDir)) {
+		outDir = ""
+	}
 	inCmd := make(map[path.Path]bool, len(cmdFiles)+len(cmdDirs))
 	for _, out := range slices.Concat(cmdFiles, cmdDirs) {
 		inCmd[path.New(out)] = true
@@ -471,15 +513,28 @@ func matchOutputs(cmd *execute.Cmd, cmdFiles, cmdDirs []string) (*matchedOutputs
 		}
 		seen[p] = true
 	}
-	appendNew := func(outputs []path.Path, cmdOutputs []string) []path.Path {
+	appendNew := func(outputs []path.Path, cmdOutputs []string) ([]path.Path, error) {
 		for _, out := range cmdOutputs {
-			p := path.New(out)
-			if !seen[p] {
-				seen[p] = true
-				outputs = append(outputs, p)
+			if out == "" || strings.ContainsAny(out, "\\\x00") {
+				return nil, fmt.Errorf("invalid output path %q", out)
 			}
+			p := path.New(out)
+			if seen[p] {
+				continue
+			}
+			if p == "" || p == "." || p.IsAbs() || !filepath.IsLocal(string(p)) {
+				return nil, fmt.Errorf("output path %q escapes workspace", out)
+			}
+			if outDir == "" {
+				return nil, fmt.Errorf("extra output path %q is not allowed without a separate output dir", out)
+			}
+			if p == outDir || !p.HasPrefix(outDir) {
+				return nil, fmt.Errorf("output path %q is outside output dir %q", out, outDir)
+			}
+			seen[p] = true
+			outputs = append(outputs, p)
 		}
-		return outputs
+		return outputs, nil
 	}
 	m := &matchedOutputs{}
 	for _, out := range cmd.Outputs {
@@ -488,8 +543,15 @@ func matchOutputs(cmd *execute.Cmd, cmdFiles, cmdDirs []string) (*matchedOutputs
 	for _, out := range cmd.OutputDirs {
 		m.dirs = append(m.dirs, path.New(string(out)))
 	}
-	m.files = appendNew(m.files, cmdFiles)
-	m.dirs = appendNew(m.dirs, cmdDirs)
+	var err error
+	m.files, err = appendNew(m.files, cmdFiles)
+	if err != nil {
+		return nil, err
+	}
+	m.dirs, err = appendNew(m.dirs, cmdDirs)
+	if err != nil {
+		return nil, err
+	}
 	return m, nil
 }
 

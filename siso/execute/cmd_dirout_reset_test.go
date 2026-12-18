@@ -79,6 +79,9 @@ func TestSetActionResult_ResetsDirOutputsExpanded(t *testing.T) {
 		outfiles: map[path.Path]bool{
 			"out/Default/gendir": true,
 		},
+		outdirs: map[path.Path]bool{
+			"out/Default/gendir": true,
+		},
 		CmdHash: []byte("cmdhash"),
 		HashFS:  hfs,
 	}
