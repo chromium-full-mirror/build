@@ -3409,6 +3409,12 @@ func (hfs *HashFS) NeedFlush(ctx context.Context, workspaceRoot string, fname pa
 // tree) is flushed as-is: its descendants stay in hashfs and are not written to
 // local disk, preserving build-without-the-bytes for those outputs.
 func (hfs *HashFS) expandFlushDirs(ctx context.Context, workspaceRoot string, files []string) []string {
+	if !slices.ContainsFunc(files, isDirArtifact) {
+		// the same files as below, without a map.
+		expanded := slices.Clone(files)
+		slices.Sort(expanded)
+		return slices.Compact(expanded)
+	}
 	var expanded []string
 	// Dedup: a duplicate path would block the Flush loop on an already-drained
 	// e.lready channel (and can trigger a redundant second flush).
@@ -3446,7 +3452,7 @@ func (hfs *HashFS) expandFlushDirs(ctx context.Context, workspaceRoot string, fi
 		}
 	}
 	for _, file := range files {
-		if !strings.HasSuffix(file, "/") {
+		if !isDirArtifact(file) {
 			// Not a declared directory artifact. Flush as-is, even if it happens
 			// to resolve to a directory on disk.
 			add(file)
@@ -3469,6 +3475,11 @@ func (hfs *HashFS) expandFlushDirs(ctx context.Context, workspaceRoot string, fi
 	// Returning expanded (not files) also dedups a caller's duplicate paths.
 	slices.Sort(expanded)
 	return expanded
+}
+
+// isDirArtifact reports whether file is a declared directory artifact.
+func isDirArtifact(file string) bool {
+	return strings.HasSuffix(file, "/")
 }
 
 // flushedDirEntry pairs a materialized directory with its entry so Flush can

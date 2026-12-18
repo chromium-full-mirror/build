@@ -7,6 +7,7 @@ package hashfs
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"go.chromium.org/build/siso/path"
@@ -106,4 +107,24 @@ func TestExpandFlushDirs_DedupsWithoutDirectory(t *testing.T) {
 			t.Errorf("expandFlushDirs dropped non-slash directory %q; result=%v", "legacy", got)
 		}
 	})
+}
+
+// TestExpandFlushDirs_SortsFiles checks that expandFlushDirs returns files
+// without directory artifacts sorted and without duplicates.
+func TestExpandFlushDirs_SortsFiles(t *testing.T) {
+	ctx := t.Context()
+	hfs, err := New(ctx, Option{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hfs.Close(ctx)
+	files := []string{"out/b.o", "src/a.h", "out/a.o", "src/a.h", "out/b.o"}
+	got := hfs.expandFlushDirs(ctx, t.TempDir(), files)
+	want := []string{"out/a.o", "out/b.o", "src/a.h"}
+	if !slices.Equal(got, want) {
+		t.Errorf("expandFlushDirs(%q)=%q; want %q", files, got, want)
+	}
+	if files[0] != "out/b.o" {
+		t.Errorf("expandFlushDirs changed its argument: %q", files)
+	}
 }
