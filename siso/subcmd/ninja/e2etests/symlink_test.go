@@ -364,3 +364,62 @@ func TestBuild_SymlinkGeneratedDangling(t *testing.T) {
 		t.Errorf("stats.Skipped=%d Total=%d %#v", stats.Skipped, stats.Total, stats)
 	}
 }
+
+// TestBuild_SymlinkGeneratedTarget checks that updating a generated symlink's
+// undeclared target leaves a downstream step skipped, matching AOSP Ninja's
+// OutputSymlinkSourceUpdate behavior.
+func TestBuild_SymlinkGeneratedTarget(t *testing.T) {
+	if !runInSubProcess(t) {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink not available on windows")
+		return
+	}
+	ctx := t.Context()
+	dir := tempDir(t)
+
+	runNinjaTest := func(t *testing.T) (build.Stats, error) {
+		t.Helper()
+		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfs.Option{
+			StateFile: ".siso_fs_state",
+		})
+		defer cleanup()
+		return ninjabuild.Run(ctx, graph, opt, nil, ninjabuild.RunNinjaOpts{})
+	}
+	setupFiles(t, dir, t.Name(), nil)
+
+	stats, err := runNinjaTest(t)
+	if err != nil {
+		t.Fatalf("ninja %v; want nil err", err)
+	}
+	if stats.Done != stats.Total {
+		t.Errorf("stats.Done=%d Total=%d %#v", stats.Done, stats.Total, stats)
+	}
+	buf, err := os.ReadFile(filepath.Join(dir, "out/siso/out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != "v1\n" {
+		t.Errorf("out/siso/out=%q; want %q", buf, "v1\n")
+	}
+
+	t.Logf("-- check confirm no-op after modifying generated symlink target")
+	modifyFile(t, dir, "source", func([]byte) []byte {
+		return []byte("v2\n")
+	})
+	stats, err = runNinjaTest(t)
+	if err != nil {
+		t.Fatalf("ninja %v; want nil err", err)
+	}
+	if stats.Skipped != stats.Total {
+		t.Errorf("stats.Skipped=%d Total=%d %#v", stats.Skipped, stats.Total, stats)
+	}
+	buf, err = os.ReadFile(filepath.Join(dir, "out/siso/out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != "v1\n" {
+		t.Errorf("out/siso/out=%q; want %q", buf, "v1\n")
+	}
+}

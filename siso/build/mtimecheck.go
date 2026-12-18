@@ -390,11 +390,8 @@ func inputState(ctx context.Context, b *Builder, in path.Path) (time.Time, bool,
 			changed = fi.IsChanged()
 		}
 		if len(fi.CmdHash()) > 0 {
-			// generated file.
-			// we don't resolve symlink.
-			// android platform uses dangling
-			// symlink for output, so ignore
-			// Stat error.
+			// Generated file: match AOSP Ninja's lstat semantics (don't follow
+			// symlinks) and ignore Stat errors for dangling Android outputs.
 			err = nil
 			break
 		}
