@@ -219,6 +219,7 @@ func TestInitLogWriters_Rollback(t *testing.T) {
 		failureSummaryFile: "siso_failed_summary",
 		failedCommandsFile: "siso_failed_commands.sh",
 		explainFile:        "siso_explain",
+		localexecLogFile:   "siso_localexec",
 		metricsJSON:        filepath.Join("nonexistent", "siso_metrics.json"),
 	}
 	buildPath := build.NewPath(dir, ".")
@@ -232,11 +233,17 @@ func TestInitLogWriters_Rollback(t *testing.T) {
 	if writers.explainWriter == nil {
 		t.Fatal("explainWriter=nil; want non-nil")
 	}
+	if writers.localexecLogWriter == nil {
+		t.Fatal("localexecLogWriter=nil; want non-nil")
+	}
 	if writers.failedCommandsWriter == nil {
 		t.Fatal("failedCommandsWriter=nil; want non-nil")
 	}
 	if _, err := io.WriteString(writers.explainWriter, "late\n"); !errors.Is(err, os.ErrClosed) {
 		t.Errorf("explainWriter after rollback=%v; want %v", err, os.ErrClosed)
+	}
+	if _, err := io.WriteString(writers.localexecLogWriter, "late\n"); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("localexecLogWriter after rollback=%v; want %v", err, os.ErrClosed)
 	}
 	if _, err := io.WriteString(writers.failedCommandsWriter, "late\n"); !errors.Is(err, os.ErrClosed) {
 		t.Errorf("failedCommandsWriter after rollback=%v; want %v", err, os.ErrClosed)

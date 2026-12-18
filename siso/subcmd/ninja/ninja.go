@@ -80,6 +80,12 @@ type Command struct {
 
 	// exitObserverStart overrides procwatch.StartExitObserver in tests.
 	exitObserverStart func(context.Context, procwatch.ExitObserverOptions) error
+
+	// initLogWritersHook, if non-nil, inspects initialized logWriters in tests.
+	initLogWritersHook func(logWriters)
+
+	// resultStoreSetup overrides setupResultStore in tests.
+	resultStoreSetup func(context.Context, string, *build.Path, resultstore.Properties, cred.Cred, *hashfs.HashFS, *reapi.Client) (*resultstore.Uploader, func(error), error)
 }
 
 func (*Command) Name() string {
@@ -479,6 +485,9 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 	if err != nil {
 		return stats, err
 	}
+	if c.initLogWritersHook != nil {
+		c.initLogWritersHook(logWriters)
+	}
 	// It mutates finalErr, hence passing over pointer.
 	defer done(&finalErr)
 
@@ -666,11 +675,21 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 	var resultstoreUploader *resultstore.Uploader
 	if c.enableResultstore {
 		var cleanup func(error)
-		resultstoreUploader, cleanup, err = c.setupResultStore(ctx, projectID, buildPath, properties, credential, hashFS, reapiClient)
+		setupRS := c.resultStoreSetup
+		if setupRS == nil {
+			setupRS = c.setupResultStore
+		}
+		resultstoreUploader, cleanup, err = setupRS(ctx, projectID, buildPath, properties, credential, hashFS, reapiClient)
 		if err != nil {
 			return stats, err
 		}
-		defer func() { cleanup(finalErr) }()
+		defer func() {
+			// Ensure manifest checking and metrics writing have finished
+			// before ResultStore reads and hashes siso_metrics.json.
+			_ = checkeg.Wait()
+			logWriters.closeMetrics(&finalErr)
+			cleanup(finalErr)
+		}()
 	}
 	bopts := c.initBuildOpts(ctx, projectID, buildPath, config, ds, hashFS, limits, tracer, traceExporter, logWriters, resultstoreUploader)
 
@@ -940,9 +959,11 @@ func (c *Command) saveFailedTargetsAndCommand(ctx context.Context, err error, ta
 		}
 		stepError, ok := errors.AsType[build.StepError](errBuild.Err)
 		if !ok {
-			rerr := os.Remove(c.logFilename(c.failedCommandsFile, ""))
-			if rerr != nil {
-				clog.Warningf(ctx, "failed to remove failed command file: %v", rerr)
+			if failedCommandsFile := c.logFilename(c.failedCommandsFile, ""); failedCommandsFile != "" {
+				rerr := os.Remove(failedCommandsFile)
+				if rerr != nil {
+					clog.Warningf(ctx, "failed to remove failed command file: %v", rerr)
+				}
 			}
 			return
 		}
@@ -955,9 +976,11 @@ func (c *Command) saveFailedTargetsAndCommand(ctx context.Context, err error, ta
 			return
 		}
 	} else {
-		rerr := os.Remove(c.logFilename(c.failedCommandsFile, ""))
-		if rerr != nil {
-			clog.Warningf(ctx, "failed to remove failed command file: %v", rerr)
+		if failedCommandsFile := c.logFilename(c.failedCommandsFile, ""); failedCommandsFile != "" {
+			rerr := os.Remove(failedCommandsFile)
+			if rerr != nil {
+				clog.Warningf(ctx, "failed to remove failed command file: %v", rerr)
+			}
 		}
 	}
 }

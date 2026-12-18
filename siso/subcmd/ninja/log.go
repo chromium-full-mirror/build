@@ -42,6 +42,15 @@ type logWriters struct {
 	explainWriter        io.Writer
 	localexecLogWriter   io.Writer
 	metricsJSONWriter    io.Writer
+	closeMetricsJSON     cleanupFunc
+}
+
+// closeMetrics drains and closes metricsJSONWriter once, so callers like
+// ResultStore cleanup can read siso_metrics.json before final log cleanup runs.
+func (w *logWriters) closeMetrics(errp *error) {
+	if w.closeMetricsJSON != nil {
+		w.closeMetricsJSON(errp)
+	}
 }
 
 // File name of siso result file.
@@ -111,20 +120,22 @@ func (c *Command) initLogWriters(ctx context.Context, buildPath *build.Path) (wr
 		return writers, nil, err
 	}
 	dones = append(dones, done)
-	newline := "\n"
-	if runtime.GOOS != "windows" {
-		if f, ok := writers.failedCommandsWriter.(*os.File); ok {
-			err = f.Chmod(0755)
-			if err != nil {
-				return writers, nil, err
+	if writers.failedCommandsWriter != nil {
+		newline := "\n"
+		if runtime.GOOS != "windows" {
+			if f, ok := writers.failedCommandsWriter.(*os.File); ok {
+				err = f.Chmod(0755)
+				if err != nil {
+					return writers, nil, err
+				}
 			}
+			fmt.Fprintf(writers.failedCommandsWriter, "#!/bin/sh\n")
+			fmt.Fprintf(writers.failedCommandsWriter, "set -ve\n")
+		} else {
+			newline = "\r\n"
 		}
-		fmt.Fprintf(writers.failedCommandsWriter, "#!/bin/sh\n")
-		fmt.Fprintf(writers.failedCommandsWriter, "set -ve\n")
-	} else {
-		newline = "\r\n"
+		fmt.Fprintf(writers.failedCommandsWriter, "cd %s%s", buildPath.AbsBase(), newline)
 	}
-	fmt.Fprintf(writers.failedCommandsWriter, "cd %s%s", buildPath.AbsBase(), newline)
 	writers.outputLogWriter, done, err = c.logWriter(ctx, c.outputLogFile)
 	if err != nil {
 		return writers, nil, err
@@ -144,17 +155,25 @@ func (c *Command) initLogWriters(ctx context.Context, buildPath *build.Path) (wr
 		}
 	}
 
-	writers.localexecLogWriter, done, err = c.logWriter(ctx, c.localexecLogFile)
+	writers.localexecLogWriter, done, err = c.asyncLogWriter(ctx, c.localexecLogFile)
 	if err != nil {
 		return writers, nil, err
 	}
 	dones = append(dones, done)
 
-	writers.metricsJSONWriter, done, err = c.logWriter(ctx, c.metricsJSON)
+	writers.metricsJSONWriter, done, err = c.asyncLogWriter(ctx, c.metricsJSON)
 	if err != nil {
 		return writers, nil, err
 	}
-	dones = append(dones, done)
+	var closeMetricsOnce sync.Once
+	metricsDone := done
+	closeMetrics := func(errp *error) {
+		closeMetricsOnce.Do(func() {
+			metricsDone(errp)
+		})
+	}
+	writers.closeMetricsJSON = closeMetrics
+	dones = append(dones, closeMetrics)
 
 	return writers, func(errp *error) {
 		for _, done := range slices.Backward(dones) {
