@@ -43,9 +43,38 @@ func Map(f *os.File) ([]byte, error) {
 	return data, nil
 }
 
-// Unmap releases a mapping returned by Read. A nil/empty slice is a no-op,
-// matching Read's empty-file return.
+// Unmap releases a mapping returned by Read or Map. A nil/empty slice is a
+// no-op, matching Read's empty-file return.
 func Unmap(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	return unix.Munmap(data)
+}
+
+// Alloc maps size bytes of zeroed, read-write anonymous memory outside the
+// Go heap, which Free returns to the OS. On Linux, mappings of at least 2 MiB
+// are backed by transparent huge pages where possible, so that many threads
+// writing to them don't fault in one 4 KiB page at a time. A size of 0
+// returns (nil, nil).
+func Alloc(size int) ([]byte, error) {
+	if size < 0 {
+		return nil, fmt.Errorf("mmapfile.Alloc: negative size %d", size)
+	}
+	if size == 0 {
+		return nil, nil
+	}
+	data, err := unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+	if err != nil {
+		return nil, fmt.Errorf("mmap %d bytes: %w", size, err)
+	}
+	adviseHugePages(data)
+	return data, nil
+}
+
+// Free releases memory returned by Alloc. Callers must pass the exact slice
+// returned by Alloc (not a sub-slice). A nil/empty slice is a no-op.
+func Free(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}

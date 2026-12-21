@@ -67,13 +67,40 @@ func bytePtr(addr uintptr) *byte {
 	return p
 }
 
-// Unmap releases a mapping returned by Read. A nil/empty slice is a no-op,
-// matching Read's empty-file return.
+// Unmap releases a mapping returned by Read or Map. A nil/empty slice is a
+// no-op, matching Read's empty-file return.
 func Unmap(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
 	return windows.UnmapViewOfFile(uintptr(unsafe.Pointer(&data[0])))
+}
+
+// Alloc returns size bytes of zeroed, read-write memory outside the Go
+// heap, which Free returns to the OS. It is private memory from
+// VirtualAlloc, which faults in far faster than a view of a pagefile-backed
+// section. A size of 0 returns (nil, nil).
+func Alloc(size int) ([]byte, error) {
+	if size < 0 {
+		return nil, fmt.Errorf("mmapfile.Alloc: negative size %d", size)
+	}
+	if size == 0 {
+		return nil, nil
+	}
+	addr, err := windows.VirtualAlloc(0, uintptr(size), windows.MEM_RESERVE|windows.MEM_COMMIT, windows.PAGE_READWRITE)
+	if err != nil {
+		return nil, fmt.Errorf("VirtualAlloc %d bytes: %w", size, err)
+	}
+	return unsafe.Slice(bytePtr(addr), size), nil
+}
+
+// Free releases memory returned by Alloc. Callers must pass the exact slice
+// returned by Alloc (not a sub-slice). A nil/empty slice is a no-op.
+func Free(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	return windows.VirtualFree(uintptr(unsafe.Pointer(&data[0])), 0, windows.MEM_RELEASE)
 }
 
 // Write truncates f to size bytes and maps it read-write. The caller

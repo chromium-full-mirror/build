@@ -6,5 +6,7 @@
 // a file. Read maps a file read-only; Write truncates and maps a file
 // read-write. Returned byte slices are backed by the page cache rather
 // than the Go heap, so the kernel can reclaim them on memory pressure and
-// callers avoid copying on read or buffering on write.
+// callers avoid copying on read or buffering on write. Alloc returns memory
+// outside the Go heap that, unlike a heap allocation, Free returns to the
+// OS at once.
 package mmapfile
