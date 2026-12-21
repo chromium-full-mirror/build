@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -33,6 +34,99 @@ var (
 	testSerial = flag.Bool("siso-test-serial", false, "execute the actual test sequentially in the current process")
 )
 
+// subProcessTimeouts splits the parent test's remaining budget so a hung child
+// hits its own -test.timeout first (dumping child goroutines and output), with
+// a follow-up hard kill and pipe WaitDelay that still finish before the parent
+// deadline.
+func subProcessTimeouts(rem time.Duration) (childTimeout, killTimeout, waitDelay time.Duration) {
+	margin := min(30*time.Second, rem/3)
+	childTimeout = max((rem - margin).Truncate(time.Millisecond), time.Millisecond)
+	killTimeout = max(rem-margin/3, childTimeout)
+	waitDelay = max(margin/6, time.Millisecond)
+	return childTimeout, killTimeout, waitDelay
+}
+
+// buildSubProcessArgs constructs the child test binary flags from parentArgs.
+// It drops -test.timeout from parentArgs and sets -test.timeout from
+// childTimeout (when positive) so the child times out before the parent.
+func buildSubProcessArgs(testName string, parentArgs []string, childTimeout time.Duration, mkdirAll func(string, fs.FileMode) error) ([]string, error) {
+	// -siso-test-serial is the recursion guard; it must precede any forwarded
+	// argument, because flag parsing stops at the first non-flag argument and
+	// an unparsed guard means infinite re-exec (fork bomb).
+	args := []string{"-test.run=^" + testName + "$", "-siso-test-serial"}
+	if childTimeout > 0 {
+		args = append(args, "-test.timeout="+childTimeout.String())
+	}
+	skipNext := false
+
+	// Selectively forward flags from the parent `go test` runner:
+	// 1. Keep safe flags (e.g., -test.v) to preserve expected user behavior.
+	// 2. Drop -test.timeout (handled above from t.Deadline) and multiplier
+	//    flags (e.g., -test.count) to prevent exponential executions.
+	// 3. Rewrite profiling/output flags (e.g., -test.cpuprofile) by appending
+	//    the test name so parallel subprocesses do not share one output file.
+	for i, arg := range parentArgs {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+
+		normArg := arg
+		if strings.HasPrefix(arg, "--test.") {
+			normArg = arg[1:]
+		}
+		if strings.HasPrefix(normArg, "-test.") {
+			if normArg == "-test.timeout" {
+				skipNext = true
+				continue
+			}
+			if strings.HasPrefix(normArg, "-test.timeout=") {
+				continue
+			}
+			if strings.HasPrefix(normArg, "-test.v=") || normArg == "-test.v" ||
+				strings.HasPrefix(normArg, "-test.short=") || normArg == "-test.short" ||
+				strings.HasPrefix(normArg, "-test.failfast=") || normArg == "-test.failfast" ||
+				strings.HasPrefix(normArg, "-test.paniconexit0=") || normArg == "-test.paniconexit0" {
+				args = append(args, normArg)
+			} else if strings.HasPrefix(normArg, "-test.cpuprofile") ||
+				strings.HasPrefix(normArg, "-test.memprofile") ||
+				strings.HasPrefix(normArg, "-test.mutexprofile") ||
+				strings.HasPrefix(normArg, "-test.blockprofile") ||
+				strings.HasPrefix(normArg, "-test.trace") ||
+				strings.HasPrefix(normArg, "-test.outputdir") {
+
+				// Handle both `-test.cpuprofile=cpu.prof` and `-test.cpuprofile cpu.prof`.
+				val := ""
+				key := normArg
+				hasEq := strings.Contains(normArg, "=")
+				if hasEq {
+					parts := strings.SplitN(normArg, "=", 2)
+					key = parts[0]
+					val = parts[1]
+				} else if i+1 < len(parentArgs) {
+					val = parentArgs[i+1]
+					skipNext = true
+				}
+
+				if val != "" {
+					newVal := val + "." + testName
+					if key == "-test.outputdir" {
+						if err := mkdirAll(newVal, 0755); err != nil {
+							return nil, fmt.Errorf("os.MkdirAll(%q): %w", newVal, err)
+						}
+					}
+					args = append(args, key+"="+newVal)
+				} else {
+					args = append(args, normArg)
+				}
+			}
+		} else {
+			args = append(args, arg)
+		}
+	}
+	return args, nil
+}
+
 // runInSubProcess runs the test in a separate process to allow safe chdir.
 // It returns true if the test should proceed (i.e., we are in the subprocess).
 // It returns false if we are in the parent process and should skip the actual test logic.
@@ -47,73 +141,37 @@ func runInSubProcess(t *testing.T) bool {
 		t.Fatalf("could not get executable: %v", err)
 	}
 
-	// -siso-test-serial is the recursion guard; it must precede any forwarded
-	// argument, because flag parsing stops at the first non-flag argument and
-	// an unparsed guard means infinite re-exec (fork bomb).
-	args := []string{"-test.run=^" + t.Name() + "$", "-siso-test-serial"}
-	skipNext := false
-
-	// We must selectively forward flags from the parent `go test` runner to the subprocess:
-	// 1. Keep safe flags (e.g., -test.v, -test.timeout) to preserve expected user behavior.
-	// 2. Drop multiplier flags (e.g., -test.count) to prevent exponential test executions.
-	// 3. Rewrite profiling/output flags (e.g., -test.cpuprofile) by appending the test name
-	//    so that parallel subprocesses do not concurrently write to and corrupt a single shared file.
-	for i, arg := range os.Args[1:] {
-		if skipNext {
-			skipNext = false
-			continue
+	// Derive child timeout and hard kill deadline from t.Deadline so a hung
+	// child dumps its own goroutines and exits before the parent times out.
+	ctx := t.Context()
+	var childTimeout, waitDelay time.Duration
+	if deadline, ok := t.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			t.Fatalf("parent test deadline already exceeded")
 		}
-
-		if strings.HasPrefix(arg, "-test.") {
-			if strings.HasPrefix(arg, "-test.v=") || arg == "-test.v" ||
-				strings.HasPrefix(arg, "-test.short=") || arg == "-test.short" ||
-				strings.HasPrefix(arg, "-test.failfast=") || arg == "-test.failfast" ||
-				strings.HasPrefix(arg, "-test.paniconexit0=") || arg == "-test.paniconexit0" ||
-				strings.HasPrefix(arg, "-test.timeout=") || arg == "-test.timeout" {
-				args = append(args, arg)
-			} else if strings.HasPrefix(arg, "-test.cpuprofile") ||
-				strings.HasPrefix(arg, "-test.memprofile") ||
-				strings.HasPrefix(arg, "-test.mutexprofile") ||
-				strings.HasPrefix(arg, "-test.blockprofile") ||
-				strings.HasPrefix(arg, "-test.trace") ||
-				strings.HasPrefix(arg, "-test.outputdir") {
-
-				// Handle both `-test.cpuprofile=cpu.prof` and `-test.cpuprofile cpu.prof`
-				val := ""
-				key := arg
-				hasEq := strings.Contains(arg, "=")
-				if hasEq {
-					parts := strings.SplitN(arg, "=", 2)
-					key = parts[0]
-					val = parts[1]
-				} else if i+1 < len(os.Args[1:]) {
-					val = os.Args[1:][i+1]
-					skipNext = true
-				}
-
-				if val != "" {
-					newVal := val + "." + t.Name()
-					if key == "-test.outputdir" {
-						if err := os.MkdirAll(newVal, 0755); err != nil {
-							t.Fatalf("os.MkdirAll(%q)=%v; want nil err", newVal, err)
-						}
-					}
-					args = append(args, key+"="+newVal)
-				} else {
-					args = append(args, arg)
-				}
-			}
-		} else {
-			args = append(args, arg)
-		}
+		var killTimeout time.Duration
+		childTimeout, killTimeout, waitDelay = subProcessTimeouts(rem)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, killTimeout)
+		defer cancel()
 	}
 
-	cmd := exec.CommandContext(t.Context(), exe, args...)
+	// Build filtered child flags and launch the isolated test process.
+	args, err := buildSubProcessArgs(t.Name(), os.Args[1:], childTimeout, os.MkdirAll)
+	if err != nil {
+		t.Fatalf("build subprocess args: %v", err)
+	}
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.WaitDelay = waitDelay
 	out, err := cmd.CombinedOutput()
 	if len(out) > 0 {
 		t.Logf("\n%s", out)
 	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			t.Fatalf("subprocess test failed: %v (ctx: %v)", err, ctxErr)
+		}
 		t.Fatalf("subprocess test failed: %v", err)
 	}
 	return false // Indicates parent should skip test logic
