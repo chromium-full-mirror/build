@@ -142,16 +142,25 @@ func (c *LocalCache) SetActionResult(ctx context.Context, d digest.Digest, ar *r
 	fname := c.actionCacheFilename(d)
 	_, err, _ = c.singleflight.Do(fname, func() (any, error) {
 		err := LocalCacheSemaphore.Do(ctx, func(ctx context.Context) error {
-			err := os.MkdirAll(filepath.Dir(fname), 0755)
+			dir := filepath.Dir(fname)
+			err := os.MkdirAll(dir, 0755)
 			c.m.OpsDone(err)
 			if err != nil {
 				return err
 			}
 			// Write to a temporary file first before renaming to perform an atomic
 			// write.
-			tmp := fname + ".siso_tmp"
-			err = os.WriteFile(tmp, b, 0644)
-			c.m.WriteDone(len(b), err)
+			f, err := os.CreateTemp(dir, filepath.Base(fname)+".*.siso_tmp")
+			if err != nil {
+				c.m.WriteDone(0, err)
+				return err
+			}
+			tmp := f.Name()
+			n, err := f.Write(b)
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+			c.m.WriteDone(n, err)
 			if err != nil {
 				c.m.OpsDone(os.Remove(tmp))
 				return err
@@ -334,19 +343,20 @@ func (c *LocalCache) SetContent(ctx context.Context, d digest.Digest, fname stri
 			if err == nil {
 				return nil
 			}
-			err = os.MkdirAll(filepath.Dir(cname), 0755)
+			dir := filepath.Dir(cname)
+			err = os.MkdirAll(dir, 0755)
 			c.m.OpsDone(err)
 			if err != nil {
 				return err
 			}
 			// Write to a temporary file first before renaming to perform an atomic
 			// write.
-			tmp := cname + ".siso_tmp"
-			w, err := os.Create(tmp)
+			w, err := os.CreateTemp(dir, filepath.Base(cname)+".*.siso_tmp")
 			if err != nil {
 				c.m.WriteDone(0, err)
 				return err
 			}
+			tmp := w.Name()
 			zw, err := zstd.NewWriter(w)
 			if err != nil {
 				c.m.WriteDone(0, err)
@@ -448,7 +458,7 @@ func (c *LocalCache) ContentSink(ctx context.Context, d digest.Digest, fname str
 	}
 	// Write to a temporary file first before renaming to perform an atomic
 	// write.
-	f, err := os.CreateTemp(filepath.Dir(cname), filepath.Base(cname))
+	f, err := os.CreateTemp(filepath.Dir(cname), filepath.Base(cname)+".*.siso_tmp")
 	c.m.OpsDone(err)
 	if err != nil {
 		return nil, err

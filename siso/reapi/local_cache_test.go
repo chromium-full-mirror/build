@@ -7,6 +7,7 @@ package reapi
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -239,5 +240,118 @@ func TestLocalActionCacheMap(t *testing.T) {
 	}
 	if !proto.Equal(actions[0], wantAction) {
 		t.Errorf("acm.List action = %v, want %v", actions[0], wantAction)
+	}
+}
+
+// TestLocalCacheUsesUniqueTempFiles verifies that SetActionResult, SetContent,
+// and ContentSink do not overwrite a pre-existing entry at <path>.siso_tmp and
+// store the expected cached entry.
+func TestLocalCacheUsesUniqueTempFiles(t *testing.T) {
+	ctx := t.Context()
+	wantAR := &rpb.ActionResult{StdoutRaw: []byte("out")}
+	wantBody := []byte("body")
+	d := makeDigest("body")
+	for _, tc := range []struct {
+		name      string
+		cachePath func(*LocalCache) string
+		write     func(*LocalCache) error
+		verify    func(*testing.T, *LocalCache)
+	}{
+		{
+			name: "action_result",
+			cachePath: func(cache *LocalCache) string {
+				return cache.actionCacheFilename(d)
+			},
+			write: func(cache *LocalCache) error {
+				return cache.SetActionResult(ctx, d, wantAR)
+			},
+			verify: func(t *testing.T, cache *LocalCache) {
+				t.Helper()
+				got, err := cache.GetActionResult(ctx, d)
+				if err != nil || !proto.Equal(got, wantAR) {
+					t.Errorf("GetActionResult = %v, %v; want %v, nil", got, err, wantAR)
+				}
+			},
+		},
+		{
+			name: "content",
+			cachePath: func(cache *LocalCache) string {
+				return cache.contentCacheFilename(d)
+			},
+			write: func(cache *LocalCache) error {
+				return cache.SetContent(ctx, d, "out", wantBody)
+			},
+			verify: func(t *testing.T, cache *LocalCache) {
+				t.Helper()
+				got, err := cache.GetContent(ctx, d, "out")
+				if err != nil || string(got) != string(wantBody) {
+					t.Errorf("GetContent = %q, %v; want %q, nil", got, err, wantBody)
+				}
+			},
+		},
+		{
+			name: "content_sink",
+			cachePath: func(cache *LocalCache) string {
+				return cache.contentCacheFilename(d)
+			},
+			write: func(cache *LocalCache) error {
+				w, err := cache.ContentSink(ctx, d, "out")
+				if err != nil {
+					return err
+				}
+				if _, err := w.Write(wantBody); err != nil {
+					_ = w.Close()
+					return err
+				}
+				return w.Close()
+			},
+			verify: func(t *testing.T, cache *LocalCache) {
+				t.Helper()
+				got, err := cache.GetContent(ctx, d, "out")
+				if err != nil || string(got) != string(wantBody) {
+					t.Errorf("GetContent = %q, %v; want %q, nil", got, err, wantBody)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache, err := NewLocalCache(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cachePath := tc.cachePath(cache)
+			if err := os.MkdirAll(filepath.Dir(cachePath), 0755); err != nil {
+				t.Fatal(err)
+			}
+			sentinel := cachePath + ".siso_tmp"
+			checkPath := sentinel
+			if runtime.GOOS == "windows" {
+				if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				checkPath = filepath.Join(t.TempDir(), "target")
+				if err := os.WriteFile(checkPath, []byte("keep"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(checkPath, sentinel); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tc.write(cache); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			tc.verify(t, cache)
+			if got, err := os.ReadFile(checkPath); err != nil || string(got) != "keep" {
+				t.Errorf("sentinel target = %q, %v; want %q", got, err, "keep")
+			}
+			entries, err := os.ReadDir(filepath.Dir(cachePath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 2 {
+				t.Errorf("dir entries = %d, want 2 (cached file and sentinel)", len(entries))
+			}
+		})
 	}
 }
