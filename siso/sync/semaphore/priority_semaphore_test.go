@@ -377,7 +377,7 @@ func TestPrioritized_ReleaseCancelInterleaving(t *testing.T) {
 	cancelWG.Wait()
 
 	if got := sema.NumServs(); got != 0 {
-		t.Errorf("NumServs() = %d; want 0", got)
+		t.Fatalf("NumServs() = %d; want 0", got)
 	}
 	if got := sema.NumWaits(); got != 0 {
 		t.Errorf("NumWaits() = %d; want 0", got)
