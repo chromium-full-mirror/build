@@ -150,7 +150,7 @@ func TestDecompressZstd(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := decompressZstd(t.Context(), tc.src)
+			got, err := decompressZstd(t.Context(), testZstdDecoder(t), tc.src)
 			if err != nil {
 				t.Fatalf("decompressZstd: %v", err)
 			}
@@ -183,7 +183,7 @@ func TestDecompressZstd_Errors(t *testing.T) {
 		{name: "trailing_garbage", src: append(bytes.Clone(frame), "build"...)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := decompressZstd(t.Context(), tc.src)
+			got, err := decompressZstd(t.Context(), testZstdDecoder(t), tc.src)
 			if err == nil {
 				t.Errorf("decompressZstd: got %d bytes; want error", len(got))
 			}
@@ -221,6 +221,9 @@ build app: link foo.o bar.o
 	if err := p.Load(ctx, "build.ninja"); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	if state.zstdDec != nil || len(state.mmaps) != 0 {
+		t.Errorf("after Load, decoder=%v mappings=%d; want both released", state.zstdDec, len(state.mmaps))
+	}
 	node, ok := state.LookupNodeByPath("app")
 	if !ok {
 		t.Fatal("missing app")
@@ -252,5 +255,43 @@ func TestParser_ZstdError(t *testing.T) {
 	err = p.Load(ctx, "build.ninja")
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("Load: %v; want %v", err, io.ErrUnexpectedEOF)
+	}
+}
+
+func testZstdDecoder(t *testing.T) *zstd.Decoder {
+	t.Helper()
+	dec, err := newZstdDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(dec.Close)
+	return dec
+}
+
+func TestState_ZstdDecoder(t *testing.T) {
+	s := NewState()
+	a, err := s.zstdDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.zstdDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a != b {
+		t.Error("zstdDecoder returned two decoders before Close; want one")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.zstdDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c == a {
+		t.Error("zstdDecoder returned the closed decoder after Close")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

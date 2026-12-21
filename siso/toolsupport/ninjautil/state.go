@@ -19,6 +19,7 @@ import (
 	"sync"
 
 	log "github.com/golang/glog"
+	"github.com/klauspost/compress/zstd"
 
 	"go.chromium.org/build/siso/mmapfile"
 	"go.chromium.org/build/siso/o11y/clog"
@@ -234,6 +235,9 @@ type State struct {
 	// because Edge.env.buf and binding evalStrings hold sub-slices into them.
 	mmaps [][]byte
 
+	zstdDecMu sync.Mutex
+	zstdDec   *zstd.Decoder
+
 	outEdgesOnce sync.Once
 	outEdgeIdx   []int
 	outEdges     []*Edge
@@ -253,6 +257,12 @@ func (s *State) addMmap(buf []byte) {
 // Load and LoadSingle release them automatically, so Close is normally a
 // no-op. Close is idempotent.
 func (s *State) Close() error {
+	s.zstdDecMu.Lock()
+	if s.zstdDec != nil {
+		s.zstdDec.Close()
+		s.zstdDec = nil
+	}
+	s.zstdDecMu.Unlock()
 	s.mu.Lock()
 	mmaps := s.mmaps
 	s.mmaps = nil

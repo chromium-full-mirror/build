@@ -13,7 +13,6 @@ import (
 	"math"
 	"runtime"
 	"runtime/trace"
-	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
@@ -44,13 +43,29 @@ func isZstd(buf []byte) bool {
 	return magic == zstdFrameMagic || magic&zstdSkippableMask == zstdSkippableMagic
 }
 
-// zstdDecoder decodes whole frames with DecodeAll, which is safe for
-// concurrent use.
-var zstdDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
+// newZstdDecoder returns a decoder for whole frames. Its DecodeAll is safe
+// for concurrent use, and it keeps state for each of GOMAXPROCS concurrent
+// calls until it's closed.
+func newZstdDecoder() (*zstd.Decoder, error) {
 	return zstd.NewReader(nil,
 		zstd.WithDecoderConcurrency(runtime.GOMAXPROCS(0)),
 		zstd.WithDecoderMaxWindow(zstdMaxWindow))
-})
+}
+
+// zstdDecoder returns the decoder for the state's compressed files, which
+// Close closes.
+func (s *State) zstdDecoder() (*zstd.Decoder, error) {
+	s.zstdDecMu.Lock()
+	defer s.zstdDecMu.Unlock()
+	if s.zstdDec == nil {
+		dec, err := newZstdDecoder()
+		if err != nil {
+			return nil, err
+		}
+		s.zstdDec = dec
+	}
+	return s.zstdDec, nil
+}
 
 // zstdFrame is a data frame of a zstd stream.
 type zstdFrame struct {
@@ -66,13 +81,9 @@ type zstdFrame struct {
 // decompressZstd decompresses the zstd frames in src. It decodes frames
 // that declare their decompressed size concurrently, straight into the
 // result.
-func decompressZstd(ctx context.Context, src []byte) ([]byte, error) {
+func decompressZstd(ctx context.Context, dec *zstd.Decoder, src []byte) ([]byte, error) {
 	defer trace.StartRegion(ctx, "ninja.decompress").End()
 	frames, err := splitZstdFrames(src)
-	if err != nil {
-		return nil, err
-	}
-	dec, err := zstdDecoder()
 	if err != nil {
 		return nil, err
 	}

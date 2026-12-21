@@ -155,8 +155,12 @@ func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error)
 	if _, err := io.ReadFull(f, src); err != nil {
 		return nil, fmt.Errorf("read %s: %w", fname, err)
 	}
+	dec, err := p.state.zstdDecoder()
+	if err != nil {
+		return nil, err
+	}
 	t := time.Now()
-	data, err := decompressZstd(ctx, src)
+	data, err := decompressZstd(ctx, dec, src)
 	if err != nil {
 		return nil, fmt.Errorf("decompress %s: %w", fname, err)
 	}
