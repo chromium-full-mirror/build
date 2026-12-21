@@ -78,6 +78,13 @@ type fileParser struct {
 	buf    []byte
 	full   chunk // for accumulated numbers from chunks
 	chunks []chunk
+	// frames is set when readFile left a compressed file to parseFrames.
+	frames []zstdFrame
+	// frame is set when the parser parses the text of a zstd frame, for
+	// the fileParser of the frame's file (see streamParser).
+	frame *frameParser
+	// posBase is the position of the first statement in the file's scope.
+	posBase int
 
 	fileState fileState
 
@@ -122,9 +129,10 @@ func (p *fileParser) parseFile(ctx context.Context, fname string) error {
 	return nil
 }
 
-// readFile maps fname into memory, or reads and decompresses it onto the Go
-// heap if it is zstd compressed. It registers a mapped slice on State, which
-// Load unmaps when it returns, so sub-slices of it must not outlive Load.
+// readFile maps a plain file into memory, splits a streamable zstd file into
+// p.frames for parseFrames, or decompresses other zstd files onto the Go
+// heap. Any mapped slice is registered on State and unmapped when Load
+// returns, so sub-slices of it must not outlive Load.
 func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error) {
 	defer trace.StartRegion(ctx, "ninja.read").End()
 	f, err := os.Open(fname)
@@ -160,7 +168,15 @@ func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error)
 		return nil, err
 	}
 	t := time.Now()
-	data, err := decompressZstd(ctx, dec, src)
+	frames, err := splitZstdFrames(src)
+	if err != nil {
+		return nil, fmt.Errorf("decompress %s: %w", fname, err)
+	}
+	if canStream(frames, p.scope.base) {
+		p.frames = frames
+		return nil, nil
+	}
+	data, err := decompressZstdFrames(ctx, dec, frames)
 	if err != nil {
 		return nil, fmt.Errorf("decompress %s: %w", fname, err)
 	}
@@ -173,6 +189,9 @@ func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error)
 // parseContent parses ninja file.
 func (p *fileParser) parseContent(ctx context.Context) error {
 	defer trace.StartRegion(ctx, "ninja.parse").End()
+	if p.frames != nil {
+		return p.parseFrames(ctx)
+	}
 	t := time.Now()
 	p.chunks = splitIntoChunks(ctx, p.buf)
 	if log.V(1) {
@@ -234,19 +253,29 @@ func (p *fileParser) parseContent(ctx context.Context) error {
 	return nil
 }
 
-// parseChunks parses chunks into statements and counts for allocs concurrently.
-func (p *fileParser) parseChunks(ctx context.Context) error {
-	defer trace.StartRegion(ctx, "ninja.parseChunks").End()
+// forEach calls fn for every i in [0, n) concurrently.
+func (p *fileParser) forEach(n int, fn func(i int) error) error {
+	if p.frame != nil {
+		return p.frame.forEach(n, fn)
+	}
 	var eg errgroup.Group
-	for i := range p.chunks {
+	for i := range n {
 		eg.Go(func() error {
 			p.sema <- struct{}{}
 			defer func() { <-p.sema }()
 
-			return p.chunks[i].parseChunk(ctx)
+			return fn(i)
 		})
 	}
 	return eg.Wait()
+}
+
+// parseChunks parses chunks into statements and counts for allocs concurrently.
+func (p *fileParser) parseChunks(ctx context.Context) error {
+	defer trace.StartRegion(ctx, "ninja.parseChunks").End()
+	return p.forEach(len(p.chunks), func(i int) error {
+		return p.chunks[i].parseChunk(ctx)
+	})
 }
 
 // alloc allocates arenas.
@@ -254,7 +283,7 @@ func (p *fileParser) alloc(ctx context.Context) {
 	defer trace.StartRegion(ctx, "ninja.alloc").End()
 	p.full.start = 0
 	p.full.end = len(p.buf)
-	pos := p.scope.base
+	pos := p.scope.base + p.posBase
 	for i := range p.chunks {
 		ch := &p.chunks[i]
 		p.full.nvar += ch.nvar
@@ -272,15 +301,22 @@ func (p *fileParser) alloc(ctx context.Context) {
 			pos++
 		}
 	}
-	p.scope.end = pos
+	// The frames of a compressed file share its scope, so parseFrames sets
+	// the file's end.
+	if p.frame == nil {
+		p.scope.end = pos
+	}
 
 	p.ruleArena.reserve(p.full.nrule)
 	p.edgeArena.reserve(p.full.nbuild)
 	p.poolArena.reserve(p.full.npool)
 	p.bindingArena.reserve(p.full.nrulevar)
 
-	p.scope.rules = newRuleMap(p.full.nrule)
-	p.scope.bindings = newShardBindings(p.full.nvar)
+	// The frames of a file share the scope that streamParser made.
+	if p.frame == nil {
+		p.scope.rules = newRuleMap(p.full.nrule)
+		p.scope.bindings = newShardBindings(p.full.nvar)
+	}
 
 	if log.V(1) {
 		clog.Infof(ctx, "alloc rule=%d edge=%d pool=%d var=%d binding=%d", p.full.nrule, p.full.nbuild, p.full.npool, p.full.nvar, p.full.nrulevar)
@@ -312,17 +348,9 @@ func (p *fileParser) alloc(ctx context.Context) {
 // setup prepares binding scopes (var, rule).
 func (p *fileParser) setup(ctx context.Context) error {
 	defer trace.StartRegion(ctx, "ninja.setup").End()
-	var eg errgroup.Group
-	for i := range p.chunks {
-		ch := &p.chunks[i]
-		eg.Go(func() error {
-			p.sema <- struct{}{}
-			defer func() { <-p.sema }()
-
-			return ch.setupInChunk(ctx)
-		})
-	}
-	return eg.Wait()
+	return p.forEach(len(p.chunks), func(i int) error {
+		return p.chunks[i].setupInChunk(ctx)
+	})
 }
 
 // setupPools evaluates pool statements after setup has populated all variable
@@ -344,17 +372,13 @@ func (p *fileParser) setupPools(ctx context.Context) error {
 // buildGraph parses build statements and rule bindings concurrently.
 func (p *fileParser) buildGraph(ctx context.Context) error {
 	defer trace.StartRegion(ctx, "ninja.buildGraph").End()
-	var eg errgroup.Group
-	for i := range p.chunks {
-		ch := &p.chunks[i]
-		eg.Go(func() error {
-			p.sema <- struct{}{}
-			defer func() { <-p.sema }()
-
-			return ch.buildGraphInChunk(ctx, &p.fileState)
-		})
+	fileState := &p.fileState
+	if p.frame != nil {
+		fileState = &p.frame.sp.p.fileState
 	}
-	return eg.Wait()
+	return p.forEach(len(p.chunks), func(i int) error {
+		return p.chunks[i].buildGraphInChunk(ctx, fileState)
+	})
 }
 
 // finalize finalizes a file parsing.

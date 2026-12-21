@@ -234,6 +234,14 @@ type State struct {
 	// mmaps pins file-backed byte slices alive for the lifetime of State,
 	// because Edge.env.buf and binding evalStrings hold sub-slices into them.
 	mmaps [][]byte
+	// allocs holds buffers from mmapfile.Alloc, which Close frees.
+	allocs [][]byte
+
+	// streamBufs and streamStatements are reused across frames and cleared
+	// by Close.
+	streamMu         sync.Mutex
+	streamBufs       [][]byte
+	streamStatements [][]statement
 
 	zstdDecMu sync.Mutex
 	zstdDec   *zstd.Decoder
@@ -253,6 +261,16 @@ func (s *State) addMmap(buf []byte) {
 	s.mmaps = append(s.mmaps, buf)
 }
 
+// addAlloc registers a buffer from mmapfile.Alloc for release on Close.
+func (s *State) addAlloc(buf []byte) {
+	if len(buf) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.allocs = append(s.allocs, buf)
+}
+
 // Close releases any mmap'd manifest buffers still registered on the state.
 // Load and LoadSingle release them automatically, so Close is normally a
 // no-op. Close is idempotent.
@@ -263,13 +281,22 @@ func (s *State) Close() error {
 		s.zstdDec = nil
 	}
 	s.zstdDecMu.Unlock()
+	s.streamMu.Lock()
+	s.streamBufs = nil
+	s.streamStatements = nil
+	s.streamMu.Unlock()
 	s.mu.Lock()
-	mmaps := s.mmaps
-	s.mmaps = nil
+	mmaps, allocs := s.mmaps, s.allocs
+	s.mmaps, s.allocs = nil, nil
 	s.mu.Unlock()
 	var errs []error
 	for _, buf := range mmaps {
 		if err := mmapfile.Unmap(buf); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, buf := range allocs {
+		if err := mmapfile.Free(buf); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -289,6 +316,35 @@ func NewState() *State {
 
 func (s *State) addPool(pool *Pool) {
 	s.pools.Store(pool.name, pool)
+}
+
+// edgePool returns the pool that the edge's bindings name, or the default
+// pool if they name none.
+func (s *State) edgePool(edge *Edge) (*Pool, bool) {
+	val, ok := edge.env.lookupVar([]byte("pool"))
+	pool, _, found := s.resolvePool(val.v, ok, edge.rule, edge.scope, edge.pos)
+	return pool, found
+}
+
+// resolvePool resolves an edge's pool from an optional build-level pool
+// binding, falling back to rule and file scope bindings. When ok is false,
+// name holds the unresolved pool name.
+func (s *State) resolvePool(poolName []byte, hasBuildPool bool, rule *rule, scope *fileScope, pos int) (pool *Pool, name []byte, ok bool) {
+	if !hasBuildPool {
+		poolKey := []byte("pool")
+		if val, found := rule.lookupVar(-1, poolKey); found {
+			poolName, hasBuildPool = val.v, true
+		} else if scope != nil {
+			if val, found := scope.lookupVar(pos, poolKey); found {
+				poolName, hasBuildPool = val.v, true
+			}
+		}
+	}
+	if !hasBuildPool || len(poolName) == 0 {
+		return defaultPool, nil, true
+	}
+	pool, ok = s.lookupPool(poolName)
+	return pool, poolName, ok
 }
 
 func (s *State) lookupPool(poolName []byte) (*Pool, bool) {

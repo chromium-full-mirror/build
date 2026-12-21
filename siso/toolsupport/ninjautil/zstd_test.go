@@ -6,6 +6,7 @@ package ninjautil
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -16,8 +17,18 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/klauspost/compress/zstd"
 )
+
+// decompressZstd decompresses the zstd frames in src.
+func decompressZstd(ctx context.Context, dec *zstd.Decoder, src []byte) ([]byte, error) {
+	frames, err := splitZstdFrames(src)
+	if err != nil {
+		return nil, err
+	}
+	return decompressZstdFrames(ctx, dec, frames)
+}
 
 // zstdEncodeAll compresses data as one frame that declares its size.
 func zstdEncodeAll(t *testing.T, data []byte, opts ...zstd.EOption) []byte {
@@ -255,6 +266,272 @@ func TestParser_ZstdError(t *testing.T) {
 	err = p.Load(ctx, "build.ninja")
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("Load: %v; want %v", err, io.ErrUnexpectedEOF)
+	}
+}
+
+// zstdFrames compresses data as independent frames of frameSize bytes,
+// regardless of statement boundaries.
+func zstdFrames(t *testing.T, data []byte, frameSize int) []byte {
+	t.Helper()
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	var out []byte
+	for len(data) > 0 {
+		n := min(frameSize, len(data))
+		out = enc.EncodeAll(data[:n], out)
+		data = data[n:]
+	}
+	return out
+}
+
+// zstdAlignedFrames compresses data as independent frames of about
+// frameSize bytes, cut only where a top-level statement starts.
+func zstdAlignedFrames(t *testing.T, data []byte, frameSize int) []byte {
+	t.Helper()
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	var out []byte
+	for start := 0; start < len(data); {
+		end := min(start+frameSize, len(data))
+		if end < len(data) {
+			end = nextChunk(data, end)
+		}
+		out = enc.EncodeAll(data[start:end], out)
+		start = end
+	}
+	return out
+}
+
+// dumpState returns a stable textual form of the parsed graph.
+func dumpState(state *State) string {
+	var sb strings.Builder
+	for _, e := range state.Edges() {
+		fmt.Fprintf(&sb, "build")
+		for _, n := range e.Outputs() {
+			fmt.Fprintf(&sb, " %s", n.Path())
+		}
+		fmt.Fprintf(&sb, ": %s", e.RuleName())
+		for _, n := range e.Inputs() {
+			fmt.Fprintf(&sb, " %s", n.Path())
+		}
+		fmt.Fprintf(&sb, "\n  command = %s\n", e.Binding("command"))
+	}
+	defaults, _ := state.DefaultNodes()
+	for _, n := range defaults {
+		fmt.Fprintf(&sb, "default %s\n", n.Path())
+	}
+	return sb.String()
+}
+
+func loadDump(t *testing.T, dir string) string {
+	t.Helper()
+	state := NewState()
+	p := NewManifestParser(state)
+	p.SetWd(dir)
+	if err := p.Load(t.Context(), "build.ninja"); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return dumpState(state)
+}
+
+// TestParser_ZstdFrameLayouts loads the same manifests in different zstd
+// frame layouts, with and without plain files mixed in through subninja,
+// and checks that the graph matches the plain one.
+func TestParser_ZstdFrameLayouts(t *testing.T) {
+	files := map[string]string{
+		"build.ninja": `
+cflags = -O2
+rule cc
+  command = cc $cflags -c $in -o $out
+# comment between rules
+rule link
+  command = ld $
+      -o $out $in
+rule stamp
+  command = touch $out
+build out/rules.stamp: stamp
+build out/a.o: cc a.cc
+build out/b.o: cc b.cc
+  # comment inside bindings
+  cflags = -O0
+
+build out/b2.o: cc b2.cc
+# comment before bindings
+  cflags = -O1
+subninja sub.ninja
+build out/prog: link out/a.o out/b.o out/b2.o out/c.o
+default out/prog
+# comment at EOF without newline`,
+		"sub.ninja": `
+cflags = -g
+build out/c.o: cc c.cc
+build out/sub.stamp: stamp out/c.o
+`,
+	}
+	plainDir := t.TempDir()
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(plainDir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := loadDump(t, plainDir)
+	if !strings.Contains(want, "out/c.o") {
+		t.Fatalf("plain manifest didn't load its subninja:\n%s", want)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		compress func(t *testing.T, data []byte) []byte
+	}{
+		{
+			name: "one_frame",
+			compress: func(t *testing.T, data []byte) []byte {
+				return zstdEncodeAll(t, data)
+			},
+		},
+		{
+			// Frame boundaries fall inside statements and `$\n` escapes.
+			name: "tiny_frames",
+			compress: func(t *testing.T, data []byte) []byte {
+				return zstdFrames(t, data, 7)
+			},
+		},
+		{
+			// Frames cut at statement boundaries.
+			name: "aligned_frames",
+			compress: func(t *testing.T, data []byte) []byte {
+				return zstdAlignedFrames(t, data, 1)
+			},
+		},
+		{
+			name: "skippable_frames",
+			compress: func(t *testing.T, data []byte) []byte {
+				return bytes.Join([][]byte{
+					zstdSkippable(0, []byte("leading")),
+					zstdFrames(t, data, 32),
+					zstdSkippable(14, []byte("seek table")),
+				}, nil)
+			},
+		},
+		{
+			name: "without_size",
+			compress: func(t *testing.T, data []byte) []byte {
+				return zstdEncodeStream(t, data)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, compressed := range []string{"build.ninja", "sub.ninja", "all"} {
+				t.Run(compressed, func(t *testing.T) {
+					dir := t.TempDir()
+					for name, content := range files {
+						data := []byte(content)
+						if compressed == "all" || compressed == name {
+							data = tc.compress(t, data)
+						}
+						if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if diff := cmp.Diff(want, loadDump(t, dir)); diff != "" {
+						t.Errorf("graph diff -want +got:\n%s", diff)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestParser_ZstdAlignedErrorLine checks that errors in frames cut at
+// statement boundaries report the line in the whole file.
+func TestParser_ZstdAlignedErrorLine(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("rule cc\n  command = cc\n")
+	for i := range 500 {
+		fmt.Fprintf(&sb, "build out/f%d.o: cc f%d.cc\n", i, i)
+	}
+	sb.WriteString("build out/bad.o: nosuchrule bad.cc\n")
+	src := []byte(sb.String())
+
+	loadErr := func(data []byte) string {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "build.ninja"), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+		p := NewManifestParser(NewState())
+		p.SetWd(dir)
+		err := p.Load(t.Context(), "build.ninja")
+		if err == nil {
+			t.Fatal("Load succeeded; want error")
+		}
+		return strings.ReplaceAll(err.Error(), dir, "DIR")
+	}
+	want := loadErr(src)
+	if !strings.Contains(want, "line:503") {
+		t.Fatalf("plain error %q doesn't have the expected line", want)
+	}
+	if got := loadErr(zstdAlignedFrames(t, src, 256)); got != want {
+		t.Errorf("error %q; want %q", got, want)
+	}
+}
+
+// TestParser_ZstdFrameEdgeCases loads manifests whose frames each hold a
+// fragment that can't be parsed on its own, and checks that the graph
+// matches the plain one.
+func TestParser_ZstdFrameEdgeCases(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		frames []string
+	}{
+		{
+			// The first frame ends in the middle of a statement.
+			name:   "keyword_split",
+			frames: []string{"build", " all: phony\n"},
+		},
+		{
+			// The first frame has no statements.
+			name:   "comment_frame",
+			frames: []string{"# generated file\n", "subninja rules.ninja\nbuild all: phony\n"},
+		},
+		{
+			name:   "blank_frame",
+			frames: []string{"\n\n", "subninja rules.ninja\nbuild all: phony\n"},
+		},
+		{
+			// The comment in the first frame continues into the second.
+			name:   "comment_split",
+			frames: []string{"# comment", "build ghost: phony\nbuild actual: phony\n"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plainDir := t.TempDir()
+			dir := t.TempDir()
+			var compressed []byte
+			for _, f := range tc.frames {
+				compressed = append(compressed, zstdEncodeAll(t, []byte(f))...)
+			}
+			for d, content := range map[string][]byte{
+				plainDir: []byte(strings.Join(tc.frames, "")),
+				dir:      compressed,
+			} {
+				if err := os.WriteFile(filepath.Join(d, "build.ninja"), content, 0644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(d, "rules.ninja"), nil, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := loadDump(t, plainDir)
+			if diff := cmp.Diff(want, loadDump(t, dir)); diff != "" {
+				t.Errorf("graph diff -want +got:\n%s", diff)
+			}
+		})
 	}
 }
 

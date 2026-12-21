@@ -6,15 +6,17 @@ package ninjautil
 
 import "bytes"
 
-// findNextLine returns offset of next logical line from buf[s:].
-// i.e. for `n := findNextLine(buf, s)`, buf[n:] will be next logical line,
+// findNextLine returns offset of next logical line from buf[s:], and the
+// number of newlines up to it.
+// i.e. for `n, _ := findNextLine(buf, s)`, buf[n:] will be next logical line,
 // or end of buf.
-func findNextLine(buf []byte, s int) int {
+func findNextLine(buf []byte, s int) (next, newlines int) {
 	for {
 		i := bytes.IndexByte(buf[s:], '\n')
 		if i < 0 { // each EOF?
-			return len(buf)
+			return len(buf), newlines
 		}
+		newlines++
 		if i > 1 {
 			if buf[s+i-2] == '$' && buf[s+i-1] == '\r' {
 				s = s + i + 1
@@ -27,7 +29,7 @@ func findNextLine(buf []byte, s int) int {
 				continue
 			}
 		}
-		return s + i + 1
+		return s + i + 1, newlines
 	}
 }
 

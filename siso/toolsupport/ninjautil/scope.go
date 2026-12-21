@@ -48,6 +48,11 @@ func (s *fileScope) lookupRule(ruleName []byte) (*rule, bool) {
 	if ok {
 		return r, true
 	}
+	return s.lookupOuterRule(ruleName)
+}
+
+// lookupOuterRule looks up rule by name in the scope's parents, if any.
+func (s *fileScope) lookupOuterRule(ruleName []byte) (*rule, bool) {
 	if s.parent != nil {
 		return s.parent.lookupRule(ruleName)
 	}

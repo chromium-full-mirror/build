@@ -181,10 +181,12 @@ depend on the rule that produces `gen/a.h`.
       file in parallel, so a file in one frame, as the `zstd` command
       writes it, decodes on one core. Writers of large files should split
       them into frames of a few MiB that record their content size, for
-      example with `split -C 16M`, `zstd` on each part and `cat`. Frames
-      without a content size, as `pzstd` or `zstd` reading a pipe write
-      them, made loading AOSP's files twice as slow and doubled the
-      memory use.
+      example with `split -C 4M`, `zstd` on each part and `cat`. Siso
+      parses frames whose decompressed size (or block-header upper bound,
+      when content size is omitted) is at most 32 MiB one by one and reuses
+      their buffers, so it never holds the decompressed file as a whole.
+      Larger frames, such as a single-frame stream from `zstd` reading a
+      pipe, are still decompressed as a whole.
 
 ## Unsupported features
 

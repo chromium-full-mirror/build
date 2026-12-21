@@ -9,6 +9,7 @@ import (
 	"hash/maphash"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // binding is a binding for 'name = value'.
@@ -19,8 +20,16 @@ type binding struct {
 
 // bindingList is a list of bindings.
 type bindingList struct {
-	mu   sync.Mutex
-	list []binding
+	mu sync.Mutex
+	// list is replaced on every set, so that get needs no lock.
+	list atomic.Pointer[[]binding]
+}
+
+func (m *bindingList) load() []binding {
+	if p := m.list.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // shardBindings are sharded binding map for fast concurrent updates.
@@ -69,7 +78,7 @@ func (sb *shardBindings) get(pos int, key []byte) (evalString, bool) {
 	var found bool
 	// m.list is not ordered by pos, but need to find the largest
 	// value.pos less than given pos (i.e. shadowed bindings).
-	for _, e := range slices.Backward(m.list) {
+	for _, e := range slices.Backward(m.load()) {
 		if pos >= 0 && e.value.pos >= pos {
 			continue
 		}
@@ -101,10 +110,11 @@ func (sb *shardBindings) set(key []byte, value evalString) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.list = append(m.list, binding{
+	list := append(m.load(), binding{
 		name:  key,
 		value: value,
 	})
+	m.list.Store(&list)
 }
 
 // keys returns a list of keys in shardBindings.
@@ -116,7 +126,7 @@ func (sb *shardBindings) keys() []string {
 	for i := range sb.shards {
 		m := &sb.shards[i]
 		m.mu.Lock()
-		for _, b := range m.list {
+		for _, b := range m.load() {
 			keys = append(keys, string(b.name))
 		}
 		m.mu.Unlock()

@@ -69,8 +69,9 @@ func (s *State) zstdDecoder() (*zstd.Decoder, error) {
 
 // zstdFrame is a data frame of a zstd stream.
 type zstdFrame struct {
-	src  []byte // the frame, from magic number to checksum
-	size int    // decompressed size, or -1 if the frame doesn't declare it
+	src     []byte // the frame, from magic number to checksum
+	size    int    // decompressed size, or -1 if the frame doesn't declare it
+	maxSize int    // upper bound on decompressed size from block headers
 
 	// decoded is set for frames of unknown size, which are decoded to out
 	// before the others.
@@ -78,15 +79,20 @@ type zstdFrame struct {
 	out     []byte
 }
 
-// decompressZstd decompresses the zstd frames in src. It decodes frames
-// that declare their decompressed size concurrently, straight into the
-// result.
-func decompressZstd(ctx context.Context, dec *zstd.Decoder, src []byte) ([]byte, error) {
-	defer trace.StartRegion(ctx, "ninja.decompress").End()
-	frames, err := splitZstdFrames(src)
-	if err != nil {
-		return nil, err
+// bufSize returns the frame's declared size, or the upper bound on its
+// decompressed size from its block headers when the size is omitted.
+func (f *zstdFrame) bufSize() int {
+	if f.size >= 0 {
+		return f.size
 	}
+	return f.maxSize
+}
+
+// decompressZstdFrames decompresses frames, the frames of a zstd file. It
+// decodes frames that declare their decompressed size concurrently,
+// straight into the result.
+func decompressZstdFrames(ctx context.Context, dec *zstd.Decoder, frames []zstdFrame) ([]byte, error) {
+	defer trace.StartRegion(ctx, "ninja.decompress").End()
 
 	// Decode frames of unknown size first, to learn where the other
 	// frames go.
@@ -166,7 +172,11 @@ func splitZstdFrames(src []byte) ([]zstdFrame, error) {
 			off += n
 			continue
 		}
-		n, maxSize, err := zstdFrameLen(src, h.HeaderSize, h.HasCheckSum)
+		maxBlock := zstdMaxBlockSize
+		if !h.SingleSegment && h.WindowSize > 0 && h.WindowSize < zstdMaxBlockSize {
+			maxBlock = int(h.WindowSize)
+		}
+		n, maxSize, err := zstdFrameLen(src, h.HeaderSize, h.HasCheckSum, maxBlock)
 		if err != nil {
 			return nil, err
 		}
@@ -177,7 +187,7 @@ func splitZstdFrames(src []byte) ([]zstdFrame, error) {
 			}
 			size = int(h.FrameContentSize)
 		}
-		frames = append(frames, zstdFrame{src: src[:n], size: size})
+		frames = append(frames, zstdFrame{src: src[:n], size: size, maxSize: maxSize})
 		src = src[n:]
 		off += n
 	}
@@ -186,8 +196,9 @@ func splitZstdFrames(src []byte) ([]zstdFrame, error) {
 
 // zstdFrameLen walks the block headers of the data frame at the start of
 // src (RFC 8878, section 3.1.1.2). It returns the frame's length and the
-// most bytes its blocks can decompress to.
-func zstdFrameLen(src []byte, headerSize int, hasChecksum bool) (n, maxSize int, err error) {
+// most bytes its blocks can decompress to, capping each compressed block
+// at maxBlock (min(Window_Size, 128 KiB)).
+func zstdFrameLen(src []byte, headerSize int, hasChecksum bool, maxBlock int) (n, maxSize int, err error) {
 	n = headerSize
 	for {
 		if n+3 > len(src) {
@@ -206,7 +217,7 @@ func zstdFrameLen(src []byte, headerSize int, hasChecksum bool) (n, maxSize int,
 			maxSize += size
 		case 2: // compressed
 			n += size
-			maxSize += zstdMaxBlockSize
+			maxSize += maxBlock
 		default:
 			return 0, 0, fmt.Errorf("zstd reserved block type %d", blockType)
 		}
