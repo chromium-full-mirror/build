@@ -80,6 +80,9 @@ type OSFS struct {
 	cartFS          *cartfsutil.Client
 	abfs            *abfsutil.Client
 	beforeTempFile  func(ctx context.Context, dir string)
+
+	// reads tracks in-flight WriteDigestDataTemp downloads for the stall watchdogs.
+	reads firstbyte.Group
 }
 
 // Option is an option for osfs.
@@ -567,9 +570,10 @@ func firstByteTimeoutFromCtx(ctx context.Context) (time.Duration, bool) {
 	return d, ok
 }
 
-// WriteDigestDataTemp is like WriteTempFile, but streams src into the file,
-// removing any created file if the operation fails or ctx is canceled.
-func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, src blob.Source, perm fs.FileMode, timeout time.Duration) (string, error) {
+// WriteDigestDataTemp is like WriteTempFile, but streams src of size bytes into
+// the file, removing any created file on error or cancellation. It aborts a
+// stalled download unless peer downloads show it is sharing a full link.
+func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, src blob.Source, size int64, perm fs.FileMode, timeout time.Duration) (string, error) {
 	started := time.Now()
 	var n int64
 	var createdName string
@@ -580,12 +584,20 @@ func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, sr
 	// newDecoder's zstd probe -- don't affect the watchdog. Non-gRPC
 	// sources (local file, in-memory bytes) never fire but also never
 	// stall long enough to matter.
-	ctx, fbSig := firstbyte.WithSignal(ctx)
+	ctx, fbSig := ofs.reads.WithSignal(ctx)
 	// cancel() below cancels the derived ctx, not callerCtx, so
 	// callerCtx.Err() != nil means the caller canceled, not a watchdog.
 	callerCtx := ctx
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(context.Canceled)
+	// Both watchdogs can find the read stuck at the same moment.
+	var abortOnce sync.Once
+	abort := func(reason string, err error) {
+		abortOnce.Do(func() {
+			monitoring.RecordCancellation(ctx, "bytestream-read", reason)
+			cancel(err)
+		})
+	}
 
 	// Pre-first-byte watchdog only fires if the caller opted in via
 	// WithFirstByteTimeout. Default is no watchdog.
@@ -597,8 +609,21 @@ func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, sr
 			case <-ctx.Done():
 				return
 			case <-time.After(fbt):
-				monitoring.RecordCancellation(ctx, "bytestream-read", "pre_first_byte")
-				cancel(status.Errorf(codes.Aborted, "no first byte in %s: %s", fbt, time.Since(started)))
+			}
+			fired := func() bool {
+				select {
+				case <-fbSig.Fired():
+					return true
+				default:
+					return false
+				}
+			}
+			if waitStuck(ctx, fbSig, size, fbt, 0, fired, fbSig.Fired()) {
+				abort("pre_first_byte", status.Errorf(codes.Aborted, "no first byte in %s: %s", fbt, time.Since(started)))
+				return
+			}
+			if ctx.Err() == nil {
+				clog.Infof(ctx, "slow first byte of %s after %s: kept, the link is shared", src, time.Since(started))
 			}
 		}()
 	}
@@ -631,10 +656,12 @@ func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, sr
 				wait = timeout
 				continue
 			}
-			ops, bytes, dur := rd.stats()
-			if prevOps != ops && prevBytes != bytes {
-				prevOps = ops
-				prevBytes = bytes
+			progressed := func() bool {
+				ops, bytes, _ := rd.stats()
+				return prevOps != ops && prevBytes != bytes
+			}
+			if progressed() {
+				prevOps, prevBytes, _ = rd.stats()
 				wait = timeout
 				continue
 			}
@@ -644,9 +671,32 @@ func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, sr
 					continue
 				}
 			}
-			monitoring.RecordCancellation(ctx, "bytestream-read", "no_ops")
-			cancel(status.Errorf(codes.Aborted, "no ops in %s: ops=%d bytes=%d dur=%s %s", timeout, ops, bytes, dur, time.Since(started)))
-			return
+			stopWait := func() bool {
+				if progressed() {
+					return true
+				}
+				newGen, paused, _ := fbSig.PauseState()
+				return paused || newGen != curGen
+			}
+			if waitStuck(ctx, fbSig, size, timeout, timeout, stopWait, nil) {
+				ops, bytes, dur := rd.stats()
+				abort("no_ops", status.Errorf(codes.Aborted, "no ops in %s: ops=%d bytes=%d dur=%s %s", timeout, ops, bytes, dur, time.Since(started)))
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if newGen, paused, resumedAt := fbSig.PauseState(); paused || newGen != curGen {
+				prevOps, prevBytes, _ = rd.stats()
+				wait = timeout
+				if !paused && !resumedAt.IsZero() {
+					wait = max(timeout-time.Since(resumedAt), 0)
+				}
+				continue
+			}
+			clog.Infof(ctx, "slow progress of %s, silent for over %s: kept, the link is shared", src, timeout)
+			prevOps, prevBytes, _ = rd.stats()
+			wait = timeout
 		}
 	}()
 	err := func() error {

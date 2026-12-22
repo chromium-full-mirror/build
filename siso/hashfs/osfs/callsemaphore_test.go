@@ -57,14 +57,14 @@ func TestCallSemaphore(t *testing.T) {
 		{name: "Remove", call: func() error { return ofs.Remove(ctx, filepath.Join(dir, "renamed")) }, want: 1},
 		{name: "RemoveAll", call: func() error { return ofs.RemoveAll(ctx, filepath.Join(dir, "a")) }, want: 1},
 		{name: "WriteDigestDataTemp", call: func() error {
-			_, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", promptSource{body: body}, 0644, 10*time.Second)
+			_, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", promptSource{body: body}, int64(len(body)), 0644, 10*time.Second)
 			return err
 		}, want: 4}, // open, two writes, close
 		{name: "WriteDigestDataTempReadError", call: func() error {
 			errSrc := funcSource(func(context.Context) (io.ReadCloser, error) {
 				return io.NopCloser(iotest.ErrReader(errors.New("read failed"))), nil
 			})
-			if _, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", errSrc, 0644, 10*time.Second); err == nil {
+			if _, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", errSrc, 1, 0644, 10*time.Second); err == nil {
 				t.Fatal("WriteDigestDataTempReadError: got nil error")
 			}
 			return nil
@@ -125,7 +125,7 @@ func TestCallSemaphore_BeforeTempFileOutsideSlot(t *testing.T) {
 		t.Fatalf("WriteTempFile: %v", err)
 	}
 	before = CallSemaphore.NumRequests()
-	if _, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", promptSource{body: []byte("data")}, 0644, 10*time.Second); err != nil {
+	if _, err := ofs.WriteDigestDataTemp(ctx, dir, ".siso_tmp", promptSource{body: []byte("data")}, int64(len("data")), 0644, 10*time.Second); err != nil {
 		t.Fatalf("WriteDigestDataTemp: %v", err)
 	}
 	if calls != 2 {

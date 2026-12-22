@@ -13,6 +13,9 @@
 // ByteStream.Read this is still strictly better than user-space read
 // progress, which lags decoding further.
 //
+// A Group tracks in-flight RPCs across its Signals so callers can
+// compare an RPC's progress against its peers.
+//
 // Typical use:
 //
 //	ctx, sig := firstbyte.WithSignal(ctx)
@@ -31,6 +34,7 @@ package firstbyte
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/stats"
@@ -47,6 +51,128 @@ type Signal struct {
 	resumed   chan struct{} // closed when paused drops to 0; nil while unpaused
 	gen       uint64        // bumped on every pause/resume transition
 	resumedAt time.Time     // last time paused dropped to 0
+
+	group *Group
+	// open counts the Signal's RPCs in flight, and hadRPC is set when the
+	// first of them begins.
+	open   atomic.Int64
+	hadRPC atomic.Bool
+	// seen is group.share when this Signal's RPC began or last received data.
+	seen atomic.Uint64
+}
+
+// Group tracks in-flight RPCs across its Signals so watchdogs can compare a
+// silent RPC against its peers. Empty messages (length == 0) are ignored.
+type Group struct {
+	open    atomic.Int64
+	share   atomic.Uint64 // cumulative wire bytes per in-flight RPC, scaled by shareScale
+	largest atomic.Int64  // wire size of the largest non-empty message seen
+
+	startOnce sync.Once
+	start     time.Time    // when the Group's first RPC began
+	received  atomic.Int64 // ns since start of the last non-empty message
+	gaveUp    atomic.Int64 // ns since start of the last GiveUpSilent grant
+}
+
+// sinceStart returns the monotonic nanoseconds since the Group's first RPC.
+func (g *Group) sinceStart() int64 {
+	g.startOnce.Do(func() { g.start = time.Now() })
+	return int64(time.Since(g.start))
+}
+
+// shareScale preserves sub-byte increments when many RPCs are in flight.
+const shareScale = 1 << 16
+
+// WithSignal is like the package-level WithSignal, but associates the
+// returned Signal with g.
+func (g *Group) WithSignal(ctx context.Context) (context.Context, *Signal) {
+	sig := &Signal{fired: make(chan struct{}), group: g}
+	return context.WithValue(ctx, signalCtxKey{}, sig), sig
+}
+
+// Share returns the average wire bytes received per in-flight RPC in s's
+// Group since s began or last received data, whether no other Signal has an
+// RPC in flight, and whether s has started an RPC in a Group.
+func (s *Signal) Share() (bytes int64, alone, ok bool) {
+	g := s.group
+	if g == nil || !s.hadRPC.Load() {
+		return 0, false, false
+	}
+	// Hold s.mu so s's own began/ended cannot shift g.open relative to
+	// s.open between the two loads and falsely report alone.
+	s.mu.Lock()
+	alone = g.open.Load() <= s.open.Load()
+	s.mu.Unlock()
+	// Load seen before g.share; the reverse order could observe a newer
+	// seen than share and underflow.
+	seen := s.seen.Load()
+	return int64((g.share.Load() - seen) / shareScale), alone, true
+}
+
+// LargestMessage returns the wire size of the largest message received by
+// any RPC in s's Group.
+func (s *Signal) LargestMessage() int64 {
+	if s.group == nil {
+		return 0
+	}
+	return s.group.largest.Load()
+}
+
+// GiveUpSilent grants cancellation of s's RPC when the Group has received no
+// data for d, rate-limited to one grant per d across the Group. When ok is
+// false, retryIn is the earliest it may return true.
+func (s *Signal) GiveUpSilent(d time.Duration) (ok bool, retryIn time.Duration) {
+	g := s.group
+	if g == nil || s.open.Load() <= 0 {
+		return false, d
+	}
+	now := g.sinceStart()
+	gaveUp := g.gaveUp.Load()
+	if quiet := time.Duration(now - max(g.received.Load(), gaveUp)); quiet < d {
+		return false, d - quiet
+	}
+	return g.gaveUp.CompareAndSwap(gaveUp, now), d
+}
+
+func (s *Signal) began() {
+	g := s.group
+	if g == nil {
+		return
+	}
+	g.startOnce.Do(func() { g.start = time.Now() })
+	s.seen.Store(g.share.Load())
+	// Update g.open before s.open under s.mu so peer contributions to g.open
+	// are always >= 0 and Share observes a consistent s.open.
+	s.mu.Lock()
+	g.open.Add(1)
+	s.open.Add(1)
+	s.hadRPC.Store(true)
+	s.mu.Unlock()
+}
+
+func (s *Signal) received(length, wireLength int) {
+	if g := s.group; g != nil && length > 0 && wireLength > 0 {
+		g.received.Store(g.sinceStart())
+		for {
+			largest := g.largest.Load()
+			if int64(wireLength) <= largest || g.largest.CompareAndSwap(largest, int64(wireLength)) {
+				break
+			}
+		}
+		s.seen.Store(g.share.Add(uint64(wireLength) * shareScale / uint64(max(g.open.Load(), 1))))
+	}
+	s.signal()
+}
+
+func (s *Signal) ended() {
+	g := s.group
+	if g == nil {
+		return
+	}
+	s.mu.Lock()
+	s.open.Add(-1)
+	g.open.Add(-1)
+	s.mu.Unlock()
 }
 
 // Fired returns a channel that closes on the first observed InPayload.
@@ -82,6 +208,9 @@ func PauseWatchdog(ctx context.Context) func() {
 			s.gen++
 			if s.paused == 0 {
 				s.resumedAt = time.Now()
+				if s.group != nil {
+					s.seen.Store(s.group.share.Load())
+				}
 				close(s.resumed)
 				s.resumed = nil
 			}
@@ -139,7 +268,8 @@ func signalFromCtx(ctx context.Context) *Signal {
 }
 
 type rpcState struct {
-	sig *Signal
+	sig   *Signal
+	ended atomic.Bool
 }
 
 type rpcStateKey struct{}
@@ -153,18 +283,21 @@ func (handler) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context 
 	if sig == nil {
 		return ctx
 	}
+	sig.began()
 	return context.WithValue(ctx, rpcStateKey{}, &rpcState{sig: sig})
 }
 
 func (handler) HandleRPC(ctx context.Context, rs stats.RPCStats) {
-	if _, ok := rs.(*stats.InPayload); !ok {
-		return
+	switch rs := rs.(type) {
+	case *stats.InPayload:
+		if s, ok := ctx.Value(rpcStateKey{}).(*rpcState); ok {
+			s.sig.received(rs.Length, rs.WireLength)
+		}
+	case *stats.End:
+		if s, ok := ctx.Value(rpcStateKey{}).(*rpcState); ok && s.ended.CompareAndSwap(false, true) {
+			s.sig.ended()
+		}
 	}
-	s, ok := ctx.Value(rpcStateKey{}).(*rpcState)
-	if !ok {
-		return
-	}
-	s.sig.signal()
 }
 
 func (handler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {

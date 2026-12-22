@@ -1097,7 +1097,7 @@ func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, t
 		attempt++
 		start := time.Now()
 		var werr error
-		tmpname, werr = osfs.WriteDigestDataTemp(callCtx, dir, tmpSuffix, e.src, e.mode, timeout)
+		tmpname, werr = osfs.WriteDigestDataTemp(callCtx, dir, tmpSuffix, e.src, d.SizeBytes, e.mode, timeout)
 		if retryAfterWatchdog {
 			monitoring.RecordRetryDuration(ctx, "bytestream-read", time.Since(start), werr)
 		}
