@@ -16,7 +16,8 @@ import (
 // Clonefile copies src to dst by using cloneline.
 func (fs *OSFS) Clonefile(ctx context.Context, src, dst string) error {
 	started := time.Now()
-	err := unix.Clonefile(src, dst, unix.CLONE_NOFOLLOW)
+	var err error
+	CallSemaphore.Run(func() { err = unix.Clonefile(src, dst, unix.CLONE_NOFOLLOW) })
 	fs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, dst, dur, err)

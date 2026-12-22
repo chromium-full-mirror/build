@@ -39,9 +39,9 @@ import (
 	"go.chromium.org/build/siso/toolsupport/cartfsutil"
 )
 
-// LstatSemaphore is a semaphore to control concurrent lstat,
-// to protect from thread exhaustion. b/365856347
-var LstatSemaphore = semaphore.New("osfs-lstat", runtime.GOMAXPROCS(0)*4)
+// CallSemaphore is a semaphore to control concurrent file system calls,
+// because each blocked call holds a thread. b/365856347
+var CallSemaphore = semaphore.New("osfs-call", runtime.GOMAXPROCS(0)*4)
 
 // writeSem bounds concurrent buffered WriteFile syscalls in WriteDigestDataTemp on
 // Windows (b/506228368). On 64-128 vCPU Windows 11 hosts, hundreds of
@@ -105,7 +105,8 @@ type Option struct {
 
 	// BeforeTempFile, if non-nil, is called with the target directory
 	// immediately before WriteTempFile or WriteDigestDataTemp creates a
-	// temporary file in it (after validating inputs and opening src).
+	// temporary file in it (after validating inputs and opening src). It
+	// runs without holding CallSemaphore.
 	BeforeTempFile func(ctx context.Context, dir string)
 }
 
@@ -150,7 +151,8 @@ func logSlow(ctx context.Context, name string, dur time.Duration, err error) {
 // Chmod changes the mode of the named file to mode.
 func (ofs *OSFS) Chmod(ctx context.Context, name string, mode fs.FileMode) error {
 	started := time.Now()
-	err := os.Chmod(name, mode)
+	var err error
+	CallSemaphore.Run(func() { err = os.Chmod(name, mode) })
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, name, dur, err)
@@ -161,12 +163,14 @@ func (ofs *OSFS) Chmod(ctx context.Context, name string, mode fs.FileMode) error
 // Chtimes changes the access and modification times of the named file.
 func (ofs *OSFS) Chtimes(ctx context.Context, name string, atime, mtime time.Time) error {
 	started := time.Now()
-	if ofs.onCog {
-		// workaround for cog utimes bug. b/356987531
-		_, _ = os.Stat(name)
-	}
-
-	err := os.Chtimes(name, atime, mtime)
+	var err error
+	CallSemaphore.Run(func() {
+		if ofs.onCog {
+			// workaround for cog utimes bug. b/356987531
+			_, _ = os.Stat(name)
+		}
+		err = os.Chtimes(name, atime, mtime)
+	})
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, name, dur, err)
@@ -192,7 +196,7 @@ func (ofs *OSFS) FileSource(name string, size int64) FileSource {
 func (ofs *OSFS) Lstat(ctx context.Context, fname string) (fs.FileInfo, error) {
 	started := time.Now()
 	var fi fs.FileInfo
-	err := LstatSemaphore.Do(ctx, func(ctx context.Context) error {
+	err := CallSemaphore.Do(ctx, func(ctx context.Context) error {
 		var err error
 		fi, err = os.Lstat(fname)
 		return err
@@ -207,7 +211,8 @@ func (ofs *OSFS) Lstat(ctx context.Context, fname string) (fs.FileInfo, error) {
 // MkdirAll creates a directory named path, along with any necessary parents.
 func (ofs *OSFS) MkdirAll(ctx context.Context, dirname string, perm fs.FileMode) error {
 	started := time.Now()
-	err := os.MkdirAll(dirname, perm)
+	var err error
+	CallSemaphore.Run(func() { err = os.MkdirAll(dirname, perm) })
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, dirname, dur, err)
@@ -218,7 +223,9 @@ func (ofs *OSFS) MkdirAll(ctx context.Context, dirname string, perm fs.FileMode)
 // Readlink returns the destination of the named symbolic link.
 func (ofs *OSFS) Readlink(ctx context.Context, name string) (string, error) {
 	started := time.Now()
-	target, err := os.Readlink(name)
+	var target string
+	var err error
+	CallSemaphore.Run(func() { target, err = os.Readlink(name) })
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, name, dur, err)
@@ -229,7 +236,8 @@ func (ofs *OSFS) Readlink(ctx context.Context, name string) (string, error) {
 // Remove removes the named file or directory.
 func (ofs *OSFS) Remove(ctx context.Context, name string) error {
 	started := time.Now()
-	err := os.Remove(name)
+	var err error
+	CallSemaphore.Run(func() { err = os.Remove(name) })
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, name, dur, err)
@@ -240,7 +248,8 @@ func (ofs *OSFS) Remove(ctx context.Context, name string) error {
 // RemoveAll removes name and any children it contains.
 func (ofs *OSFS) RemoveAll(ctx context.Context, name string) error {
 	started := time.Now()
-	err := os.RemoveAll(name)
+	var err error
+	CallSemaphore.Run(func() { err = os.RemoveAll(name) })
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, name, dur, err)
@@ -251,7 +260,8 @@ func (ofs *OSFS) RemoveAll(ctx context.Context, name string) error {
 // Rename renames oldpath to newpath.
 func (ofs *OSFS) Rename(ctx context.Context, oldpath, newpath string) error {
 	started := time.Now()
-	err := rename(oldpath, newpath)
+	var err error
+	CallSemaphore.Run(func() { err = rename(oldpath, newpath) })
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, newpath, dur, err)
@@ -262,7 +272,8 @@ func (ofs *OSFS) Rename(ctx context.Context, oldpath, newpath string) error {
 // Symlink creates newname as a symbolic link to oldname.
 func (ofs *OSFS) Symlink(ctx context.Context, oldname, newname string) error {
 	started := time.Now()
-	err := os.Symlink(oldname, newname)
+	var err error
+	CallSemaphore.Run(func() { err = os.Symlink(oldname, newname) })
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, newname, dur, err)
@@ -278,7 +289,8 @@ func (ofs *OSFS) Symlink(ctx context.Context, oldname, newname string) error {
 // outside siso's control. https://github.com/golang/go/issues/22315
 func (ofs *OSFS) WriteFile(ctx context.Context, name string, data []byte, perm fs.FileMode) error {
 	started := time.Now()
-	err := os.WriteFile(name, data, perm)
+	var err error
+	CallSemaphore.Run(func() { err = os.WriteFile(name, data, perm) })
 	ofs.WriteDone(len(data), err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, name, dur, err)
@@ -292,7 +304,8 @@ func (ofs *OSFS) WriteFile(ctx context.Context, name string, data []byte, perm f
 // partially written file is removed.
 func (ofs *OSFS) CreateFile(ctx context.Context, name string, data []byte, perm fs.FileMode) error {
 	started := time.Now()
-	err := createFile(name, data, perm)
+	var err error
+	CallSemaphore.Run(func() { err = createFile(name, data, perm) })
 	ofs.WriteDone(len(data), err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, name, dur, err)
@@ -357,14 +370,26 @@ func IsTempFileName(name, suffix string) bool {
 	return ok && len(stem) == tempRandHexLen+1 && stem[0] == '.' && IsTempRandHex(stem[1:])
 }
 
-func (ofs *OSFS) createTempFile(ctx context.Context, dir, suffix string, perm fs.FileMode) (*os.File, error) {
+// prepareTempFile validates suffix and runs beforeTempFile outside
+// CallSemaphore so callbacks do not pin slots behind a lock or re-enter OSFS.
+func (ofs *OSFS) prepareTempFile(ctx context.Context, dir, suffix string) error {
 	if hasPathSeparator(suffix) {
-		return nil, &os.PathError{Op: "createtemp", Path: suffix, Err: errTempSuffixHasSeparator}
+		return &os.PathError{Op: "createtemp", Path: suffix, Err: errTempSuffixHasSeparator}
 	}
 	if ofs.beforeTempFile != nil {
 		ofs.beforeTempFile(ctx, dir)
 	}
-	return createTempFileWithRand(dir, suffix, perm, rand.Uint64)
+	return nil
+}
+
+func (ofs *OSFS) createTempFile(ctx context.Context, dir, suffix string, perm fs.FileMode) (*os.File, error) {
+	if err := ofs.prepareTempFile(ctx, dir, suffix); err != nil {
+		return nil, err
+	}
+	var f *os.File
+	var err error
+	CallSemaphore.Run(func() { f, err = createTempFileWithRand(dir, suffix, perm, rand.Uint64) })
+	return f, err
 }
 
 func createTempFileWithRand(dir, suffix string, perm fs.FileMode, nextRand func() uint64) (*os.File, error) {
@@ -405,14 +430,26 @@ func (ofs *OSFS) WriteTempFile(ctx context.Context, dir, suffix string, data []b
 }
 
 func (ofs *OSFS) writeTempFile(ctx context.Context, dir, suffix string, data []byte, perm fs.FileMode) (string, error) {
-	f, err := ofs.createTempFile(ctx, dir, suffix, perm)
-	if err != nil {
+	if err := ofs.prepareTempFile(ctx, dir, suffix); err != nil {
 		return "", err
 	}
-	if err := writeAndClose(f, data); err != nil {
-		return "", err
-	}
-	return f.Name(), nil
+	var name string
+	var err error
+	// Hold one CallSemaphore slot across open, write, close, and error cleanup
+	// to match WriteFile and CreateFile.
+	CallSemaphore.Run(func() {
+		f, ferr := createTempFileWithRand(dir, suffix, perm, rand.Uint64)
+		if ferr != nil {
+			err = ferr
+			return
+		}
+		if werr := writeAndClose(f, data); werr != nil {
+			err = werr
+			return
+		}
+		name = f.Name()
+	})
+	return name, err
 }
 
 type measuringReader struct {
@@ -488,11 +525,17 @@ func (w *measuringWriter) Write(buf []byte) (int, error) {
 		}
 		defer func() { <-sem }()
 	}
-	start := time.Now()
-	n, err := w.w.Write(buf)
+	var n int
+	var err error
+	var dur time.Duration
+	CallSemaphore.Run(func() {
+		start := time.Now()
+		n, err = w.w.Write(buf)
+		dur = time.Since(start)
+	})
 	w.ops++
 	w.bytes += int64(n)
-	w.dur += time.Since(start)
+	w.dur += dur
 	return n, err
 }
 
@@ -635,7 +678,8 @@ func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, sr
 		}
 		bufw.Reset(nil)
 		bufWriterPool.Put(bufw)
-		cerr := w.Close()
+		var cerr error
+		CallSemaphore.Run(func() { cerr = w.Close() })
 		if err == nil {
 			err = cerr
 		}
@@ -665,7 +709,7 @@ func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, sr
 	}
 	if err != nil {
 		if createdName != "" {
-			_ = os.Remove(createdName)
+			CallSemaphore.Run(func() { _ = os.Remove(createdName) })
 		}
 		return "", err
 	}

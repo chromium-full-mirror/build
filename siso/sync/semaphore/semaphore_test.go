@@ -7,9 +7,13 @@ package semaphore_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.chromium.org/build/siso/sync/semaphore"
@@ -305,4 +309,111 @@ func TestDo_timeout(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+func TestRun(t *testing.T) {
+	const capacity, callers = 3, 50
+	sema := semaphore.New(t.Name(), capacity)
+	var running, peak atomic.Int32
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Go(func() {
+			sema.Run(func() {
+				n := running.Add(1)
+				for {
+					p := peak.Load()
+					if n <= p || peak.CompareAndSwap(p, n) {
+						break
+					}
+				}
+				time.Sleep(time.Millisecond)
+				running.Add(-1)
+			})
+		})
+	}
+	wg.Wait()
+	if got := peak.Load(); got > capacity {
+		t.Errorf("%d calls ran at a time; want at most %d", got, capacity)
+	}
+	if got := peak.Load(); got < 2 {
+		t.Errorf("%d calls ran at a time; want them to share the semaphore", got)
+	}
+	if n := sema.NumRequests(); n != callers {
+		t.Errorf("NumRequests=%d; want %d", n, callers)
+	}
+	if n := sema.NumServs(); n != 0 {
+		t.Errorf("NumServs=%d; want 0", n)
+	}
+	if n := sema.NumWaits(); n != 0 {
+		t.Errorf("NumWaits=%d; want 0", n)
+	}
+}
+
+func TestRun_waitsForSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sema := semaphore.New(t.Name(), 1)
+		_, done, err := sema.WaitAcquire(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ran := make(chan struct{})
+		go sema.Run(func() { close(ran) })
+		synctest.Wait()
+		if n := sema.NumWaits(); n != 1 {
+			t.Errorf("NumWaits=%d; want 1", n)
+		}
+		select {
+		case <-ran:
+			t.Fatal("Run ran while the semaphore was held")
+		default:
+		}
+		done(nil)
+		<-ran
+	})
+}
+
+func TestRun_panic(t *testing.T) {
+	sema := semaphore.New(t.Name(), 1)
+	func() {
+		defer func() { _ = recover() }()
+		sema.Run(func() { panic("in a slot") })
+	}()
+	if n := sema.NumServs(); n != 0 {
+		t.Errorf("NumServs=%d after a panic; want 0", n)
+	}
+}
+
+// BenchmarkLstat compares one short file system call without a semaphore,
+// under Run and under Do, with 1, 8 and 32 callers per CPU.
+func BenchmarkLstat(b *testing.B) {
+	name := filepath.Join(b.TempDir(), "f")
+	if err := os.WriteFile(name, nil, 0644); err != nil {
+		b.Fatal(err)
+	}
+	ctx := b.Context()
+	sema := semaphore.New(b.Name(), 128)
+	for _, callers := range []int{1, 8, 32} {
+		for _, bm := range []struct {
+			name string
+			call func()
+		}{
+			{"none", func() { _, _ = os.Lstat(name) }},
+			{"Run", func() { sema.Run(func() { _, _ = os.Lstat(name) }) }},
+			{"Do", func() {
+				_ = sema.Do(ctx, func(context.Context) error {
+					_, err := os.Lstat(name)
+					return err
+				})
+			}},
+		} {
+			b.Run(bm.name+"/"+strconv.Itoa(callers), func(b *testing.B) {
+				b.SetParallelism(callers)
+				b.RunParallel(func(pb *testing.PB) {
+					for pb.Next() {
+						bm.call()
+					}
+				})
+			})
+		}
+	}
 }

@@ -166,6 +166,24 @@ func (s *Semaphore) Do(ctx context.Context, f func(ctx context.Context) error) (
 	return err
 }
 
+// Run runs f while holding a semaphore slot. It is meant for short,
+// frequent calls: unlike Do, it skips tracing and wait/serve timings,
+// recording only the request count. Because it takes no context, it
+// waits even if the caller is canceled.
+func (s *Semaphore) Run(f func()) {
+	var tid int
+	select {
+	case tid = <-s.ch:
+	default:
+		s.waits.Add(1)
+		tid = <-s.ch
+		s.waits.Add(-1)
+	}
+	s.reqs.Add(1)
+	defer func() { s.ch <- tid }()
+	f()
+}
+
 // Stat returns semaphore stat.
 func (s *Semaphore) Stat() Stat {
 	if s == nil {

@@ -678,7 +678,7 @@ func (b *Builder) SemaStats() []semaphore.Stat {
 		localexec.ForkSema.Stat(),
 		b.hashFS.ActiveFlushGate().Stat(),
 		b.localSema.Stat(),
-		osfs.LstatSemaphore.Stat(),
+		osfs.CallSemaphore.Stat(),
 	)
 	for _, name := range slices.Sorted(maps.Keys(b.poolSemas)) {
 		stats = append(stats, b.poolSemas[name].Stat())
@@ -912,7 +912,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		b.stepSema,
 		b.hashFS.ActiveFlushGate(),
 		hashfs.ForgetMissingsSemaphore,
-		osfs.LstatSemaphore,
+		osfs.CallSemaphore,
 		reapi.LocalCacheSemaphore,
 		reapi.FileSemaphore,
 		reapi.StreamDecoderSemaphore,
