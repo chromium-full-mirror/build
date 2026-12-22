@@ -3122,3 +3122,328 @@ func TestValidateActionResultConflicts_CaseInsensitive(t *testing.T) {
 		})
 	}
 }
+
+// TestRecordOutputs_DepfileAlsoAuxiliary verifies that listing a depfile as an
+// auxiliary output does not allow it to be recorded as a symlink or directory
+// unless it is also a declared output.
+func TestRecordOutputs_DepfileAlsoAuxiliary(t *testing.T) {
+	ds := blob.NewStore()
+	fd := blob.FromBytes(digest.SHA256, "dep", []byte("foo.o: foo.c")).Digest().Proto()
+	emptyTree := putTree(t, ds, &rpb.Tree{Root: &rpb.Directory{}}).Proto()
+
+	for _, tc := range []struct {
+		name        string
+		auxFiles    []path.Path
+		auxDirs     []path.Path
+		extraOutput path.Path
+		res         *rpb.ActionResult
+		wantErr     bool
+	}{
+		{
+			name:     "symlink_via_aux_files",
+			auxFiles: []path.Path{"out/Default/foo.o.d"},
+			res: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{{Path: "foo.o.d", Target: "bar.o"}},
+			},
+			wantErr: true,
+		},
+		{
+			name:    "symlink_via_aux_dirs",
+			auxDirs: []path.Path{"out/Default/foo.o.d"},
+			res: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{{Path: "foo.o.d", Target: "bar.o"}},
+			},
+			wantErr: true,
+		},
+		{
+			name:    "dir_via_aux_dirs",
+			auxDirs: []path.Path{"out/Default/foo.o.d"},
+			res: &rpb.ActionResult{
+				OutputDirectories: []*rpb.OutputDirectory{{Path: "foo.o.d", TreeDigest: emptyTree}},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "regular_file_via_aux_files",
+			auxFiles: []path.Path{"out/Default/foo.o.d"},
+			res: &rpb.ActionResult{
+				OutputFiles: []*rpb.OutputFile{{Path: "foo.o.d", Digest: fd}},
+			},
+		},
+		{
+			name:        "symlink_when_also_declared_output",
+			auxFiles:    []path.Path{"out/Default/foo.o.d"},
+			extraOutput: "out/Default/foo.o.d",
+			res: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{{Path: "foo.o.d", Target: "bar.o"}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newRecordOutputsFixture(t, "out/Default")
+			f.cmd.AuxiliaryLogOutputFiles = append(f.cmd.AuxiliaryLogOutputFiles, tc.auxFiles...)
+			f.cmd.AuxiliaryLogOutputDirs = append(f.cmd.AuxiliaryLogOutputDirs, tc.auxDirs...)
+			if tc.extraOutput != "" {
+				f.cmd.Outputs = append(f.cmd.Outputs, tc.extraOutput)
+				f.cmd.InitOutputs()
+			}
+			f.cmd.SetActionResult(tc.res, false)
+
+			err := f.cmd.RecordOutputs(ctx, f.cds, time.Now().Truncate(time.Second))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("RecordOutputs() = nil; want error")
+				}
+				if f.cds.fetches != 0 {
+					t.Errorf("DataSource.Source called %d times; want 0", f.cds.fetches)
+				}
+				if _, statErr := f.hfs.Stat(ctx, f.root, "out/Default/foo.o.d"); !errors.Is(statErr, fs.ErrNotExist) {
+					t.Errorf("Stat(out/Default/foo.o.d) = %v; want ErrNotExist", statErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RecordOutputs() = %v; want nil", err)
+			}
+			if _, statErr := f.hfs.Stat(ctx, f.root, "out/Default/foo.o.d"); statErr != nil {
+				t.Errorf("Stat(out/Default/foo.o.d) = %v; want nil", statErr)
+			}
+		})
+	}
+}
+
+// TestResolveResultOutputPath_WindowsRules verifies Windows colon and trailing
+// dot or space rejection, plus reserved-name exemption for auxiliary-only paths.
+func TestResolveResultOutputPath_WindowsRules(t *testing.T) {
+	stubIsLocal := func(p string) bool {
+		return p != "out/Default/aux.d" && filepath.IsLocal(p)
+	}
+	allowAux := func(p path.Path) bool {
+		return p == "out/Default/aux.d" || p == "out/Default/aux."
+	}
+	for _, tc := range []struct {
+		name          string
+		raw           string
+		isWindows     bool
+		allowReserved func(path.Path) bool
+		wantErr       bool
+	}{
+		{name: "trailing_dot_windows", raw: "foo.", isWindows: true, wantErr: true},
+		{name: "trailing_dot_posix", raw: "foo.", isWindows: false},
+		{name: "trailing_space_windows", raw: "foo ", isWindows: true, wantErr: true},
+		{name: "trailing_space_posix", raw: "foo ", isWindows: false},
+		{name: "interior_trailing_dot_windows", raw: "gendir/sub./evil", isWindows: true, wantErr: true},
+		{name: "interior_trailing_space_windows", raw: "gendir/sub /evil", isWindows: true, wantErr: true},
+		{name: "colon_windows", raw: "gendir/a:b", isWindows: true, wantErr: true},
+		{name: "drive_rel_windows", raw: "C:foo", isWindows: true, wantErr: true},
+		{name: "leading_dot_windows", raw: "gendir/.hidden", isWindows: true},
+		{name: "reserved_without_allow", raw: "aux.d", isWindows: true, wantErr: true},
+		{name: "reserved_with_allow", raw: "aux.d", isWindows: true, allowReserved: allowAux},
+		{name: "trailing_dot_with_allow_rejected", raw: "aux.", isWindows: true, allowReserved: allowAux, wantErr: true},
+		{name: "escape_dot_with_allow_rejected", raw: "../..", isWindows: true, allowReserved: func(path.Path) bool { return true }, wantErr: true},
+		{name: "escape_parent_with_allow_rejected", raw: "../../../outside", isWindows: true, allowReserved: func(path.Path) bool { return true }, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := resolveResultOutputPathForOS("out/Default", tc.raw, tc.isWindows, stubIsLocal, tc.allowReserved)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("resolveResultOutputPathForOS(%q, isWindows=%t) err = %v; wantErr=%t", tc.raw, tc.isWindows, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestValidateActionResultOutputs_WindowsReservedAuxAndSegments verifies
+// reserved Windows device names are skipped only for strictly auxiliary outputs
+// and trailing-dot segments under declared output dirs are rejected on Windows.
+func TestValidateActionResultOutputs_WindowsReservedAuxAndSegments(t *testing.T) {
+	fd := digest.SHA256.FromBytes([]byte("x")).Proto()
+	td := digest.SHA256.FromBytes(nil).Proto()
+	stubIsLocal := func(p string) bool {
+		switch p {
+		case "out/Default/aux.d", "out/Default/nul", "out/Default/gendir/aux.d", "out/Default/App.framework/aux.d":
+			return false
+		}
+		return filepath.IsLocal(p)
+	}
+	for _, tc := range []struct {
+		name      string
+		configure func(c *Cmd)
+		res       *rpb.ActionResult
+		wantErr   bool
+	}{
+		{
+			name: "aux_only_reserved_allowed",
+			configure: func(c *Cmd) {
+				c.AuxiliaryLogOutputFiles = []path.Path{"out/Default/aux.d"}
+				c.AuxiliaryLogOutputDirs = []path.Path{"out/Default/nul"}
+			},
+			res: &rpb.ActionResult{
+				OutputFiles:       []*rpb.OutputFile{{Path: "aux.d", Digest: fd}},
+				OutputDirectories: []*rpb.OutputDirectory{{Path: "nul", TreeDigest: td}},
+			},
+		},
+		{
+			name: "reserved_also_declared_output_rejected",
+			configure: func(c *Cmd) {
+				c.Outputs = append(c.Outputs, "out/Default/aux.d")
+				c.InitOutputs()
+				c.AuxiliaryLogOutputFiles = []path.Path{"out/Default/aux.d"}
+			},
+			res: &rpb.ActionResult{
+				OutputFiles: []*rpb.OutputFile{{Path: "aux.d", Digest: fd}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "reserved_also_depfile_rejected",
+			configure: func(c *Cmd) {
+				c.Depfile = "out/Default/aux.d"
+				c.AuxiliaryLogOutputFiles = []path.Path{"out/Default/aux.d"}
+			},
+			res: &rpb.ActionResult{
+				OutputFiles: []*rpb.OutputFile{{Path: "aux.d", Digest: fd}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "reserved_under_output_dir_rejected",
+			configure: func(c *Cmd) {
+				c.AuxiliaryLogOutputFiles = []path.Path{"out/Default/gendir/aux.d"}
+			},
+			res: &rpb.ActionResult{
+				OutputFiles: []*rpb.OutputFile{{Path: "gendir/aux.d", Digest: fd}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "reserved_under_legacy_dir_valued_output_rejected",
+			configure: func(c *Cmd) {
+				c.Outputs = append(c.Outputs, "out/Default/App.framework")
+				c.InitOutputs()
+				c.AuxiliaryLogOutputFiles = []path.Path{"out/Default/App.framework/aux.d"}
+			},
+			res: &rpb.ActionResult{
+				OutputDirectories: []*rpb.OutputDirectory{{Path: "App.framework", TreeDigest: td}},
+				OutputFiles:       []*rpb.OutputFile{{Path: "App.framework/aux.d", Digest: fd}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "trailing_dot_under_output_dir_rejected",
+			res: &rpb.ActionResult{
+				OutputSymlinks: []*rpb.OutputSymlink{{Path: "gendir/sub", Target: "x"}},
+				OutputFiles:    []*rpb.OutputFile{{Path: "gendir/sub./evil", Digest: fd}},
+			},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Cmd{
+				WorkDir:    "out/Default",
+				Outputs:    []path.Path{"out/Default/foo.o"},
+				OutputDirs: []path.Path{"out/Default/gendir"},
+			}
+			c.InitOutputs()
+			if tc.configure != nil {
+				tc.configure(c)
+			}
+			c.SetActionResult(tc.res, false)
+			err := c.validateActionResultOutputsForOS(true, true, stubIsLocal)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("validateActionResultOutputsForOS() err = %v; wantErr=%t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestRecordOutputs_ReservedAuxWithDirExpansion ensures a reserved-name
+// auxiliary output stays accepted across post-expansion conflict validation and
+// is omitted from HashFS.
+func TestRecordOutputs_ReservedAuxWithDirExpansion(t *testing.T) {
+	ctx := t.Context()
+	f := newRecordOutputsFixture(t, "out/Default")
+	goodTree := putTree(t, f.ds, &rpb.Tree{
+		Root: &rpb.Directory{
+			Files: []*rpb.FileNode{{Name: "a.txt", Digest: f.fd}},
+		},
+	})
+	f.cmd.AuxiliaryLogOutputFiles = append(f.cmd.AuxiliaryLogOutputFiles, "out/Default/aux.d")
+	f.cmd.AuxiliaryLogOutputDirs = append(f.cmd.AuxiliaryLogOutputDirs, "out/Default/nul")
+	f.cmd.SetActionResult(&rpb.ActionResult{
+		OutputFiles: []*rpb.OutputFile{
+			{Path: "foo.o", Digest: f.fd},
+			{Path: "aux.d", Digest: f.fd},
+		},
+		OutputDirectories: []*rpb.OutputDirectory{
+			{Path: "gendir", TreeDigest: goodTree.Proto()},
+			{Path: "nul", TreeDigest: goodTree.Proto()},
+		},
+	}, false)
+
+	if err := f.cmd.RecordOutputs(ctx, f.cds, time.Now().Truncate(time.Second)); err != nil {
+		t.Fatalf("RecordOutputs() = %v; want nil", err)
+	}
+	if _, err := f.hfs.Stat(ctx, f.root, "out/Default/gendir/a.txt"); err != nil {
+		t.Errorf("Stat(out/Default/gendir/a.txt) = %v; want nil", err)
+	}
+	for _, aux := range []path.Path{"out/Default/aux.d", "out/Default/nul"} {
+		if _, err := f.hfs.Stat(ctx, f.root, aux); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Stat(%q) = %v; want ErrNotExist", aux, err)
+		}
+	}
+}
+
+// TestValidateActionResultConflicts_CaseInsensitiveAllocs verifies the ancestor
+// walk reuses the lowercased map key instead of re-allocating per depth level.
+func TestValidateActionResultConflicts_CaseInsensitiveAllocs(t *testing.T) {
+	if testing.CoverMode() != "" {
+		t.Skip("coverage instrumentation alters allocation counts")
+	}
+	fd := digest.SHA256.FromBytes([]byte("x")).Proto()
+	shallow := []*rpb.OutputFile{
+		{Path: "a/f1", Digest: fd},
+		{Path: "a/f2", Digest: fd},
+	}
+	deep := []*rpb.OutputFile{
+		{Path: strings.Repeat("a/", 12) + "f1", Digest: fd},
+		{Path: strings.Repeat("a/", 12) + "f2", Digest: fd},
+	}
+	shallowAllocs := testing.AllocsPerRun(50, func() {
+		if err := validateActionResultConflictsWithCase("out/Default", shallow, nil, nil, false, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+	deepAllocs := testing.AllocsPerRun(50, func() {
+		if err := validateActionResultConflictsWithCase("out/Default", deep, nil, nil, false, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if deepAllocs != shallowAllocs {
+		t.Errorf("allocs grew with path depth: shallow=%v deep=%v", shallowAllocs, deepAllocs)
+	}
+}
+
+// TestValidateActionResultConflicts_UnicodeKelvinSignAncestor verifies that a
+// non-ASCII top-level segment folding to a drive-like prefix ("k:") on macOS
+// still detects a nested output traversing a symlink at that segment.
+func TestValidateActionResultConflicts_UnicodeKelvinSignAncestor(t *testing.T) {
+	fd := digest.SHA256.FromBytes([]byte("x")).Proto()
+	posixIsLocal := func(p string) bool {
+		return p != "" && p != "." && p != ".." && !strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "../")
+	}
+	err := validateActionResultConflictsForOS(
+		"",
+		[]*rpb.OutputFile{{Path: "\u212a:/evil", Digest: fd}},
+		[]*rpb.OutputSymlink{{Path: "\u212a:", Target: "outside"}},
+		nil,
+		false,
+		true,  // caseInsensitive (macOS)
+		false, // isWindows
+		posixIsLocal,
+		nil,
+	)
+	if !errors.Is(err, ErrOutputKindMismatch) {
+		t.Errorf("validateActionResultConflictsForOS() err = %v; want %v", err, ErrOutputKindMismatch)
+	}
+}
