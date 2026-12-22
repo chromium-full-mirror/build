@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"slices"
@@ -237,6 +238,11 @@ type State struct {
 	// allocs holds buffers from mmapfile.Alloc, which Close frees.
 	allocs [][]byte
 
+	// zstdBufs pools off-heap buffers for compressed Ninja files up to
+	// zstdBufPoolMax, keyed by allocation size, and is cleared by Close.
+	zstdBufMu sync.Mutex
+	zstdBufs  map[int][][]byte
+
 	// streamBufs and streamStatements are reused across frames and cleared
 	// by Close.
 	streamMu         sync.Mutex
@@ -271,6 +277,92 @@ func (s *State) addAlloc(buf []byte) {
 	s.allocs = append(s.allocs, buf)
 }
 
+// zstdBufMinSize is the smallest pooled off-heap buffer for compressed Ninja
+// files (64 KiB, matching Windows's VirtualAlloc granularity).
+const zstdBufMinSize = 64 << 10
+
+// zstdBufPoolMax is the largest compressed Ninja file size whose off-heap
+// buffer is pooled and reused across files. Larger files get a dedicated
+// mmapfile.Alloc that putZstdBuf frees as soon as parseFile finishes so they
+// do not stay resident through Load and nodeMap.freeze.
+var zstdBufPoolMax = 2 << 20
+
+// zstdBuf holds an off-heap buffer for reading a compressed Ninja file.
+// Callers must pass it back to State.putZstdBuf once parsing finishes.
+type zstdBuf struct {
+	data    []byte
+	backing []byte // exact slice from mmapfile.Alloc; nil for empty or heap fallback
+	pooled  bool   // true when backing is tracked in State.allocs and reusable
+}
+
+// zstdBufAllocSize rounds n up to a power-of-two size class for pooled
+// compressed Ninja buffers, at least zstdBufMinSize (clamped to zstdBufPoolMax).
+func zstdBufAllocSize(n int) int {
+	size := 1 << bits.Len(uint(n-1))
+	if minSize := min(zstdBufMinSize, zstdBufPoolMax); size < minSize {
+		size = minSize
+	}
+	if size > zstdBufPoolMax {
+		size = zstdBufPoolMax
+	}
+	return size
+}
+
+// getZstdBuf returns a buffer of n bytes outside the Go heap for a compressed
+// Ninja file. Buffers up to zstdBufPoolMax are pooled by size class, reused
+// across files, and freed by Close; larger files get a dedicated mapping that
+// putZstdBuf frees immediately when parseFile returns.
+func (s *State) getZstdBuf(ctx context.Context, n int) zstdBuf {
+	if n <= 0 {
+		return zstdBuf{}
+	}
+	if n > zstdBufPoolMax {
+		buf, err := mmapfile.Alloc(n)
+		if err != nil {
+			clog.Warningf(ctx, "failed to allocate %d bytes outside the heap, using the heap: %v", n, err)
+			return zstdBuf{data: make([]byte, n)}
+		}
+		return zstdBuf{data: buf, backing: buf}
+	}
+	allocSize := zstdBufAllocSize(n)
+	s.zstdBufMu.Lock()
+	if stack := s.zstdBufs[allocSize]; len(stack) > 0 {
+		backing := stack[len(stack)-1]
+		s.zstdBufs[allocSize] = stack[:len(stack)-1]
+		s.zstdBufMu.Unlock()
+		return zstdBuf{data: backing[:n:n], backing: backing, pooled: true}
+	}
+	s.zstdBufMu.Unlock()
+	backing, err := mmapfile.Alloc(allocSize)
+	if err != nil {
+		clog.Warningf(ctx, "failed to allocate %d bytes outside the heap, using the heap: %v", allocSize, err)
+		return zstdBuf{data: make([]byte, n)}
+	}
+	s.addAlloc(backing)
+	return zstdBuf{data: backing[:n:n], backing: backing, pooled: true}
+}
+
+// putZstdBuf releases a buffer returned by getZstdBuf. Pooled buffers return
+// to the pool for reuse; dedicated large buffers are freed back to the OS
+// immediately.
+func (s *State) putZstdBuf(ctx context.Context, zb zstdBuf) {
+	if len(zb.backing) == 0 {
+		return
+	}
+	if !zb.pooled {
+		if err := mmapfile.Free(zb.backing); err != nil {
+			clog.Warningf(ctx, "failed to free %d-byte zstd buffer: %v", len(zb.backing), err)
+		}
+		return
+	}
+	s.zstdBufMu.Lock()
+	if s.zstdBufs == nil {
+		s.zstdBufs = make(map[int][][]byte)
+	}
+	s.zstdBufs[len(zb.backing)] = append(s.zstdBufs[len(zb.backing)], zb.backing)
+	s.zstdBufMu.Unlock()
+}
+
 // Close releases any mmap'd manifest buffers still registered on the state.
 // Load and LoadSingle release them automatically, so Close is normally a
 // no-op. Close is idempotent.
@@ -285,6 +377,9 @@ func (s *State) Close() error {
 	s.streamBufs = nil
 	s.streamStatements = nil
 	s.streamMu.Unlock()
+	s.zstdBufMu.Lock()
+	s.zstdBufs = nil
+	s.zstdBufMu.Unlock()
 	s.mu.Lock()
 	mmaps, allocs := s.mmaps, s.allocs
 	s.mmaps, s.allocs = nil, nil

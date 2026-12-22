@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime/trace"
@@ -78,8 +79,10 @@ type fileParser struct {
 	buf    []byte
 	full   chunk // for accumulated numbers from chunks
 	chunks []chunk
-	// frames is set when readFile left a compressed file to parseFrames.
-	frames []zstdFrame
+	// frames and zstdBuf are set when readFile left a compressed file to
+	// parseFrames; parseFile releases zstdBuf when it returns.
+	frames  []zstdFrame
+	zstdBuf zstdBuf
 	// frame is set when the parser parses the text of a zstd frame, for
 	// the fileParser of the frame's file (see streamParser).
 	frame *frameParser
@@ -106,6 +109,11 @@ func (p *fileParser) parseFile(ctx context.Context, fname string) error {
 
 	p.fname = fname
 	p.fileState.filenames = append(p.fileState.filenames, fname)
+	defer func() {
+		p.frames = nil
+		p.state.putZstdBuf(ctx, p.zstdBuf)
+		p.zstdBuf = zstdBuf{}
+	}()
 
 	t := time.Now()
 	var err error
@@ -129,10 +137,12 @@ func (p *fileParser) parseFile(ctx context.Context, fname string) error {
 	return nil
 }
 
-// readFile maps a plain file into memory, splits a streamable zstd file into
-// p.frames for parseFrames, or decompresses other zstd files onto the Go
-// heap. Any mapped slice is registered on State and unmapped when Load
-// returns, so sub-slices of it must not outlive Load.
+// readFile maps a plain file into memory, or reads a zstd file into an
+// off-heap buffer from State.getZstdBuf and either hands it off via
+// p.frames/p.zstdBuf for parseFrames (released when parseFile returns) or
+// decompresses it onto the Go heap and releases the compressed buffer right
+// away. Mapped slices are released by State.Close when Load returns, so
+// sub-slices of them must not outlive Load.
 func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error) {
 	defer trace.StartRegion(ctx, "ninja.read").End()
 	f, err := os.Open(fname)
@@ -153,13 +163,22 @@ func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error)
 		p.state.addMmap(buf)
 		return buf, nil
 	}
-	// Compressed files are read, not mapped: unmapping each one right after
-	// decoding serializes the loaders.
+	// Compressed files are read into pooled or dedicated off-heap buffers
+	// rather than mapped: unmapping thousands of small subninja files would
+	// serialize the loaders.
 	fi, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	src := make([]byte, fi.Size())
+	size := fi.Size()
+	if size < 0 || size > math.MaxInt {
+		return nil, fmt.Errorf("read %s: file too large (%d bytes)", fname, size)
+	}
+	zb := p.state.getZstdBuf(ctx, int(size))
+	defer func() {
+		p.state.putZstdBuf(ctx, zb)
+	}()
+	src := zb.data
 	if _, err := io.ReadFull(f, src); err != nil {
 		return nil, fmt.Errorf("read %s: %w", fname, err)
 	}
@@ -174,6 +193,8 @@ func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error)
 	}
 	if canStream(frames, p.scope.base) {
 		p.frames = frames
+		p.zstdBuf = zb
+		zb = zstdBuf{}
 		return nil, nil
 	}
 	data, err := decompressZstdFrames(ctx, dec, frames)
