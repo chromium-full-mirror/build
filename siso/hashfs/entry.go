@@ -28,7 +28,6 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/path"
-	"go.chromium.org/build/siso/reapi/fetch"
 	"go.chromium.org/build/siso/reapi/retry"
 )
 
@@ -1076,8 +1075,6 @@ func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, t
 	}
 	dir := filepath.Dir(fname)
 	var tmpname string
-	ctx, cancel := fetch.ContextWithTimeout(ctx, d)
-	defer cancel()
 	// Skip the first-byte watchdog for local FileSource: no gRPC
 	// InPayload event can fire and a slow local copy would be falsely
 	// aborted. Otherwise cancel only attempt 0; retry attempts skip
