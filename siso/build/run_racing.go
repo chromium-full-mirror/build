@@ -47,6 +47,9 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 		if ok {
 			return err
 		}
+		if ce, ok := errors.AsType[twoPhaseCacheExecError](err); ok && b.cacheHitFailed(ce.err) {
+			return b.fallbackLocal(ctx, step, ce.err)
+		}
 	}
 	preprocErr := preprocCmd(ctx, b, step)
 	if isLookupFailure(preprocErr) {
@@ -74,6 +77,10 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 		logCacheCheckError(ctx, err)
 		if isLookupFailure(err) {
 			return err
+		}
+		if b.cacheHitFailed(err) {
+			// Execute would return the same result.
+			return b.fallbackLocal(ctx, step, err)
 		}
 	}
 	if ctx.Err() != nil {

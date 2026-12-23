@@ -170,11 +170,12 @@ func (b *Builder) allowFastLocal(step *Step) bool {
 	return true
 }
 
-// cacheLookupFailed reports whether err from execRemoteCache is a failed
-// lookup rather than a cache miss. Remote-cache-only builds treat both as
-// a miss.
-func (b *Builder) cacheLookupFailed(err error) bool {
-	return b.reExecEnable && status.Code(err) != codes.NotFound
+// cacheHitFailed reports whether a non-lookup error from execRemoteCache
+// means a cache hit had unusable outputs and Execute should be skipped
+// (since Execute would return the same cached result). Remote-cache-only
+// builds treat it as a miss and run locally.
+func (b *Builder) cacheHitFailed(err error) bool {
+	return b.reExecEnable && !isCacheMiss(err)
 }
 
 // runRemote runs step with using remote apis.
@@ -212,7 +213,7 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 				if ok {
 					return err
 				}
-				if ce, ok := errors.AsType[twoPhaseCacheExecError](err); ok && b.cacheLookupFailed(ce.err) {
+				if ce, ok := errors.AsType[twoPhaseCacheExecError](err); ok && b.cacheHitFailed(ce.err) {
 					return b.fallbackLocal(ctx, step, ce.err)
 				}
 			}
@@ -233,7 +234,8 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 				if isLookupFailure(err) {
 					return err
 				}
-				if b.cacheLookupFailed(err) {
+				if b.cacheHitFailed(err) {
+					// Execute would return the same result.
 					return b.fallbackLocal(ctx, step, err)
 				}
 				needCheckCache = false
@@ -260,7 +262,7 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 			if ok {
 				return err
 			}
-			if ce, ok := errors.AsType[twoPhaseCacheExecError](err); ok && b.cacheLookupFailed(ce.err) {
+			if ce, ok := errors.AsType[twoPhaseCacheExecError](err); ok && b.cacheHitFailed(ce.err) {
 				return b.fallbackLocal(ctx, step, ce.err)
 			}
 		}
@@ -301,7 +303,8 @@ func (b *Builder) runRemoteStep(ctx context.Context, step *Step, cacheCheck bool
 		if isLookupFailure(err) {
 			return err
 		}
-		if b.cacheLookupFailed(err) {
+		if b.cacheHitFailed(err) {
+			// Execute would return the same result.
 			return err
 		}
 	}

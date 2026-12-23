@@ -53,16 +53,24 @@ func answerLookups(f func(ctx context.Context, n int) error) func(context.Contex
 	}
 }
 
-// newCacheLookupTest must run in a synctest bubble. answer is the fake
-// server's reapitest.Calls.Answer, and mod adjusts the builder's options.
+// newCacheLookupTest returns a test whose fake server listens in memory,
+// so that it can run in a synctest bubble. answer is the server's
+// reapitest.Calls.Answer, and mod adjusts the builder's options.
 func newCacheLookupTest(t *testing.T, answer func(ctx context.Context, method string, n int) error, mod func(*Options)) *cacheLookupTest {
+	t.Helper()
+	return newCacheLookupTestWith(t, &reapitest.Fake{Bufconn: true}, answer, mod)
+}
+
+// newCacheLookupTestWith is like newCacheLookupTest, using the given fake
+// server. Tests outside a synctest bubble pass a TCP-backed fake, because
+// bufconn holds 1 MiB per direction until its goroutines exit (which may
+// outlive the test without a bubble).
+func newCacheLookupTestWith(t *testing.T, fake *reapitest.Fake, answer func(ctx context.Context, method string, n int) error, mod func(*Options)) *cacheLookupTest {
 	t.Helper()
 	ctx := t.Context()
 	calls := &reapitest.Calls{Answer: answer}
-	env := newRacingTestEnv(t, &reapitest.Fake{
-		Bufconn:       true,
-		ServerOptions: calls.ServerOptions(),
-	})
+	fake.ServerOptions = calls.ServerOptions()
+	env := newRacingTestEnv(t, fake)
 	cache, err := NewCache(ctx, CacheOptions{
 		Store:      env.reclient.CacheStore(),
 		EnableRead: true,
@@ -149,11 +157,13 @@ var cacheLookupStrategies = []struct {
 	mod  func(*Options)
 	// racing runs the step with runRacing.
 	racing bool
+	// cacheOnly is a build without remote execution.
+	cacheOnly bool
 }{
 	{name: "remote"},
 	{name: "fast_local", mod: func(opts *Options) { opts.Limits.FastLocal = 1 }},
 	{name: "racing", racing: true},
-	{name: "cache_only", mod: func(opts *Options) { opts.REExecEnable = false }},
+	{name: "cache_only", mod: func(opts *Options) { opts.REExecEnable = false }, cacheOnly: true},
 }
 
 // When the action cache gives no answer, the step fails with a message
@@ -450,4 +460,171 @@ func TestTwoPhaseCachingLookup_ListActionsWithoutAnswer(t *testing.T) {
 			t.Errorf("the server got %d ListActions requests, want 11", got)
 		}
 	})
+}
+
+// A cache hit whose outputs can't be downloaded is not a cache miss.
+// Execute would return the same result, so the step handles it like a
+// failed Execute output download: falling back to local execution if
+// allowed, and failing otherwise. A build without remote execution runs
+// the step locally, as after a miss.
+func TestRunStep_CacheHitWithoutOutputs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the step's command needs touch")
+	}
+	damagedBlobs := func(_ context.Context, method string, _ int) error {
+		if method != "/google.bytestream.ByteStream/Read" {
+			return nil
+		}
+		return status.Error(codes.DataLoss, "blob damaged")
+	}
+	const findMissingBlobsMethod = rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName
+	for _, strategy := range cacheLookupStrategies {
+		for _, strictRemote := range []bool{false, true} {
+			name := strategy.name + "_fallback"
+			if strictRemote {
+				name = strategy.name + "_strict_remote"
+			}
+			t.Run(name, func(t *testing.T) {
+				lt := newCacheLookupTestWith(t, &reapitest.Fake{}, damagedBlobs, func(opts *Options) {
+					if strategy.mod != nil {
+						strategy.mod(opts)
+					}
+					opts.StrictRemote = strictRemote
+				})
+				lt.b.racingEnabled = strategy.racing
+				lt.seedActionCache(t)
+				uploadChecks := lt.calls.Count(findMissingBlobsMethod)
+
+				step, err := lt.runStep(t)
+				_, statErr := os.Lstat(lt.outPath)
+				if strictRemote && !strategy.cacheOnly {
+					if _, ok := errors.AsType[TooManyFallbackError](err); !ok || !strings.Contains(err.Error(), "blob damaged") {
+						t.Errorf("runStep error = %v, want the error of the download", err)
+					}
+					if !errors.Is(statErr, os.ErrNotExist) {
+						t.Errorf("Lstat(%q) = %v, want no output", lt.outPath, statErr)
+					}
+				} else {
+					if err != nil {
+						t.Errorf("runStep: %v", err)
+					}
+					if got, want := step.metrics.Fallback, !strategy.cacheOnly; got != want {
+						t.Errorf("step.metrics.Fallback = %t, want %t", got, want)
+					}
+					if statErr != nil {
+						t.Errorf("Lstat(%q) = %v, want the output of the local run", lt.outPath, statErr)
+					}
+				}
+				if got := lt.calls.Count(rpb.Execution_Execute_FullMethodName); got != 0 {
+					t.Errorf("the server got %d Execute requests, want 0", got)
+				}
+				if got := lt.calls.Count(findMissingBlobsMethod); got != uploadChecks {
+					t.Errorf("the server got %d FindMissingBlobs requests for the step, want 0", got-uploadChecks)
+				}
+			})
+		}
+	}
+}
+
+type failedTwoPhaseCaching struct {
+	err error
+}
+
+func (failedTwoPhaseCaching) ComputeLookupKey(context.Context, *Step) (string, error) {
+	return "lookup-key", nil
+}
+
+func (f failedTwoPhaseCaching) Check(context.Context, string, *Step) error {
+	return f.err
+}
+
+func (failedTwoPhaseCaching) Add(context.Context, string, *Step) error {
+	return nil
+}
+
+// When two-phase caching gets a hit whose outputs cannot be used, runRacing
+// handles it via fallbackLocal immediately (mirroring runRemote) instead of
+// falling through to preprocCmd and a duplicate execRemoteCache lookup.
+func TestRunRacing_TwoPhaseCacheHitWithoutOutputs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the step's command needs touch")
+	}
+	SetExperimentForTest("two-phase-caching")
+	t.Cleanup(func() { SetExperimentForTest("") })
+
+	for _, tc := range []struct {
+		name         string
+		strictRemote bool
+		reExecEnable bool
+		wantFail     bool
+		wantFallback bool
+		wantLookups  int
+	}{
+		{
+			name:         "fallback",
+			reExecEnable: true,
+			wantFallback: true,
+		},
+		{
+			name:         "strict_remote",
+			strictRemote: true,
+			reExecEnable: true,
+			wantFail:     true,
+		},
+		{
+			name:         "cache_only",
+			reExecEnable: false,
+			wantLookups:  1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lt := newCacheLookupTestWith(t, &reapitest.Fake{}, nil, func(opts *Options) {
+				opts.Limits.TwoPhaseCache = 1
+				opts.Limits.ScanDeps = 1
+				opts.StrictRemote = tc.strictRemote
+				opts.REExecEnable = tc.reExecEnable
+			})
+			const runScript = `#!/bin/sh
+touch out.txt
+printf 'out.txt:\n' > out.d
+`
+			if err := os.WriteFile(filepath.Join(lt.env.dir, "run.sh"), []byte(runScript), 0755); err != nil {
+				t.Fatal(err)
+			}
+			lt.b.racingEnabled = true
+			lt.b.twoPhaseCaching = failedTwoPhaseCaching{
+				err: twoPhaseCacheExecError{err: status.Error(codes.DataLoss, "blob damaged")},
+			}
+			lt.stepDef.command = "/bin/sh ../../run.sh"
+			lt.stepDef.depfile = "out/siso/out.d"
+			lt.stepDef.bindings = map[string]string{"deps": "gcc"}
+
+			step, err := lt.runStep(t)
+			_, statErr := os.Lstat(lt.outPath)
+			if tc.wantFail {
+				if _, ok := errors.AsType[TooManyFallbackError](err); !ok || !strings.Contains(err.Error(), "blob damaged") {
+					t.Errorf("runStep error = %v, want TooManyFallbackError wrapping blob damaged", err)
+				}
+				if !errors.Is(statErr, os.ErrNotExist) {
+					t.Errorf("Lstat(%q) = %v, want no output", lt.outPath, statErr)
+				}
+			} else {
+				if err != nil {
+					t.Errorf("runStep: %v", err)
+				}
+				if got := step.metrics.Fallback; got != tc.wantFallback {
+					t.Errorf("step.metrics.Fallback = %t, want %t", got, tc.wantFallback)
+				}
+				if statErr != nil {
+					t.Errorf("Lstat(%q) = %v, want the output of the local run", lt.outPath, statErr)
+				}
+			}
+			if got := lt.calls.Count(getActionResultMethod); got != tc.wantLookups {
+				t.Errorf("GetActionResult calls = %d, want %d", got, tc.wantLookups)
+			}
+			if got := lt.calls.Count(rpb.Execution_Execute_FullMethodName); got != 0 {
+				t.Errorf("Execute calls = %d, want 0", got)
+			}
+		})
+	}
 }
