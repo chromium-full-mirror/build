@@ -245,14 +245,16 @@ func (p Path) HasPrefix(prefix Path) bool {
 	}
 	s := string(p)
 	pre := string(prefix)
-	if pre == "/" {
-		return len(s) > 0 && s[0] == '/' && !isUNCRoot(s)
-	}
-	if pre == "//" {
-		return isUNCRoot(s)
-	}
-	if isTrailingSlashRoot(pre) {
-		pre = pre[:len(pre)-1]
+	if pre[len(pre)-1] == '/' {
+		if pre == "/" {
+			return len(s) > 0 && s[0] == '/' && !isUNCRoot(s)
+		}
+		if pre == "//" {
+			return isUNCRoot(s)
+		}
+		if isTrailingSlashRoot(pre) {
+			pre = pre[:len(pre)-1]
+		}
 	}
 	if !strings.HasPrefix(s, pre) {
 		return false
@@ -274,11 +276,13 @@ func (p Path) TrimPrefix(prefix Path) Path {
 	}
 	s := string(p)
 	pre := string(prefix)
-	if pre == "/" || pre == "//" {
-		return Path(strings.TrimLeft(s[len(pre):], "/"))
-	}
-	if isTrailingSlashRoot(pre) {
-		pre = pre[:len(pre)-1]
+	if pre[len(pre)-1] == '/' {
+		if pre == "/" || pre == "//" {
+			return Path(strings.TrimLeft(s[len(pre):], "/"))
+		}
+		if isTrailingSlashRoot(pre) {
+			pre = pre[:len(pre)-1]
+		}
 	}
 	if len(s) == len(pre) {
 		return ""

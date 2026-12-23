@@ -411,6 +411,9 @@ func (e *entry) isUnreferenced() bool {
 }
 
 func (e *entry) markReferenced() bool {
+	if !e.unreferenced.Load() {
+		return false
+	}
 	return e.unreferenced.Swap(false)
 }
 

@@ -2799,14 +2799,15 @@ var expandDirInputsWalks atomic.Int64
 // invalidateDirInputCache drops cached directory-input expansions whose
 // directory overlaps any of the mutated full paths.
 func (hfs *HashFS) invalidateDirInputCache(fullpaths ...string) {
-	if !hfs.dirInputCached.Load() {
+	if !hfs.dirInputCached.Load() || len(fullpaths) == 0 {
 		return
 	}
 	hfs.dirInputCache.Range(func(k, _ any) bool {
 		dir := k.(string)
+		d := path.Path(dir)
 		for _, p := range fullpaths {
 			tp := path.Path(trimTrailingSlash(p))
-			if tp.HasPrefix(path.Path(dir)) || path.Path(dir).HasPrefix(tp) {
+			if tp.HasPrefix(d) || d.HasPrefix(tp) {
 				hfs.dirInputCache.Delete(dir)
 				break
 			}
@@ -2834,7 +2835,7 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 			ents = append(ents, e)
 			names = append(names, name)
 			if e.mode.IsRegular() {
-				if ctx.Err() == nil && e.src != nil {
+				if e.src != nil && e.isUnreferenced() && ctx.Err() == nil {
 					e.markReferenced()
 				}
 				if e.digest().IsZero() {

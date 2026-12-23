@@ -21,7 +21,10 @@ func isUNCRootPrefix(p string) bool {
 }
 
 func normalizeTreePath(fname path.Path) path.Path {
-	return normalizeTreePathForOS(fname, runtime.GOOS)
+	if len(fname) >= 2 && fname[:2] == "//" {
+		return normalizeTreePathForOS(fname, runtime.GOOS)
+	}
+	return fname
 }
 
 func normalizeTreePathForOS(fname path.Path, goos string) path.Path {
@@ -33,6 +36,9 @@ func normalizeTreePathForOS(fname path.Path, goos string) path.Path {
 }
 
 func trimTrailingSlash(p string) string {
+	if len(p) == 0 || p[len(p)-1] != '/' {
+		return p
+	}
 	return trimTrailingSlashForOS(p, runtime.GOOS)
 }
 
