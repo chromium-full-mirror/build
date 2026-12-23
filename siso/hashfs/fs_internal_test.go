@@ -2357,11 +2357,12 @@ func TestDirectoryLookupEntry(t *testing.T) {
 	root.loadOrStoreChild("a", dirEntry)
 
 	for _, tc := range []struct {
-		fname    path.Path
-		want     *entry
-		wantDir  *directory
-		resolved path.Path
-		ok       bool
+		fname     path.Path
+		want      *entry
+		wantDir   *directory
+		resolved  path.Path
+		rawTarget path.Path
+		ok        bool
 	}{
 		{fname: "a/f.h", want: file, wantDir: sub, ok: true},
 		{fname: "a", want: dirEntry, wantDir: root, ok: true},
@@ -2370,13 +2371,17 @@ func TestDirectoryLookupEntry(t *testing.T) {
 		{fname: "a/none/x.h"},
 		{fname: "a/gone/x.h", want: missingEntry, ok: true},
 		{fname: "a/file/x.h"},
-		{fname: "a/rel/x.h", resolved: "a/b/x.h"},
-		{fname: "a/abs/x.h", resolved: "/x/y/x.h"},
+		{fname: "a/rel/x.h", resolved: "a/b/x.h", rawTarget: "b"},
+		{fname: "a/abs/x.h", resolved: "/x/y/x.h", rawTarget: "/x/y"},
 		{fname: ""},
 	} {
-		e, dir, resolved, ok := root.lookupEntry(ctx, tc.fname)
+		e, dir, resolved, ok := root.lookupEntry(ctx, tc.fname, true)
 		if e != tc.want || dir != tc.wantDir || resolved != tc.resolved || ok != tc.ok {
-			t.Errorf("lookupEntry(%q) = %p, %p, %q, %t; want %p, %p, %q, %t", tc.fname, e, dir, resolved, ok, tc.want, tc.wantDir, tc.resolved, tc.ok)
+			t.Errorf("lookupEntry(%q, true) = %p, %p, %q, %t; want %p, %p, %q, %t", tc.fname, e, dir, resolved, ok, tc.want, tc.wantDir, tc.resolved, tc.ok)
+		}
+		e, dir, resolved, ok = root.lookupEntry(ctx, tc.fname, false)
+		if e != tc.want || dir != tc.wantDir || resolved != tc.rawTarget || ok != tc.ok {
+			t.Errorf("lookupEntry(%q, false) = %p, %p, %q, %t; want %p, %p, %q, %t", tc.fname, e, dir, resolved, ok, tc.want, tc.wantDir, tc.rawTarget, tc.ok)
 		}
 	}
 }

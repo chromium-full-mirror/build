@@ -18,7 +18,7 @@ import (
 	"go.chromium.org/build/siso/path"
 )
 
-func putCachedEntry(t *testing.T, root *directory, fname path.Path, e *entry) {
+func putCachedEntry(t testing.TB, root *directory, fname path.Path, e *entry) {
 	t.Helper()
 	d := root
 	s := strings.TrimRight(string(fname), "/")
@@ -355,6 +355,53 @@ func BenchmarkResolveSymlinkClean(b *testing.B) {
 				_ = resolveSymlinkCleanForOS(bc.prefix, bc.target, bc.rest, "linux")
 			}
 		})
+	}
+}
+
+// newDirLookupSymlinkFixture builds a HashFS with an intermediate relative
+// symlink and returns the target entry, relative path, and expected resolved
+// path for dirLookup tests and benchmarks.
+func newDirLookupSymlinkFixture(tb testing.TB) (*HashFS, *entry, path.Path, path.Path) {
+	tb.Helper()
+	hfs := &HashFS{directory: &directory{isRoot: true}}
+	link := &entry{mode: 0o644 | fs.ModeSymlink, target: "../../../../prebuilts/clang/linux-x86"}
+	link.initLocalReady(true)
+	putCachedEntry(tb, hfs.directory, "/ws/out/soong/.intermediates/a/b/link", link)
+	targetFile := &entry{mode: 0o644}
+	targetFile.initLocalReady(true)
+	const wantResolved = path.Path("/ws/out/prebuilts/clang/linux-x86/include/c++/v1/vector")
+	putCachedEntry(tb, hfs.directory, wantResolved, targetFile)
+	const rel = path.Path("out/soong/.intermediates/a/b/link/include/c++/v1/vector")
+	return hfs, targetFile, rel, wantResolved
+}
+
+func BenchmarkDirLookupSymlink(b *testing.B) {
+	ctx := b.Context()
+	hfs, targetFile, rel, wantResolved := newDirLookupSymlinkFixture(b)
+	got, resolved, _, ok := hfs.dirLookup(ctx, "/ws", rel)
+	if !ok || got != targetFile || resolved != wantResolved {
+		b.Fatalf("dirLookup = (%p, %q, %t), want (%p, %q, true)", got, resolved, ok, targetFile, wantResolved)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _, _, ok := hfs.dirLookup(ctx, "/ws", rel)
+		if !ok {
+			b.Fatal("dirLookup failed")
+		}
+	}
+}
+
+func TestDirLookup_SymlinkAllocs(t *testing.T) {
+	ctx := t.Context()
+	hfs, targetFile, rel, wantResolved := newDirLookupSymlinkFixture(t)
+	allocs := minAllocsPerRun(100, 2, func() {
+		got, resolved, _, ok := hfs.dirLookup(ctx, "/ws", rel)
+		if !ok || got != targetFile || resolved != wantResolved {
+			t.Fatalf("dirLookup = (%p, %q, %t), want (%p, %q, true)", got, resolved, ok, targetFile, wantResolved)
+		}
+	})
+	if allocs > 2 {
+		t.Errorf("dirLookup through symlink allocs = %v; want <= 2", allocs)
 	}
 }
 

@@ -633,7 +633,7 @@ func (hfs *HashFS) dirLookup(ctx context.Context, root string, fname path.Path) 
 	if resolvedRoot != path.Path(root) {
 		return hfs.directory.lookup(ctx, path.JoinRoot(string(resolvedRoot), fname))
 	}
-	e, dir, resolved, ok := e.directory.lookupEntry(ctx, fname)
+	e, dir, symlinkTarget, ok := e.directory.lookupEntry(ctx, fname, false)
 	// dirLookup already returned early above if root crossed a symlink, and
 	// lookupEntry returns no dir if it followed a symlink. A symlink may
 	// change its target without replacing a directory, so dirLookup caches
@@ -644,12 +644,12 @@ func (hfs *HashFS) dirLookup(ctx context.Context, root string, fname path.Path) 
 	if ok {
 		return e, fname, dir, true
 	}
-	if resolved != "" {
+	if symlinkTarget != "" {
 		base := string(resolvedRoot)
-		if base != "" && !strings.HasSuffix(base, "/") {
-			base += "/"
+		if base == "" || strings.HasSuffix(base, "/") {
+			return hfs.directory.lookup(ctx, path.Path(base+string(fname)))
 		}
-		return hfs.directory.lookup(ctx, path.Path(base+string(fname)))
+		return hfs.directory.lookup(ctx, path.Path(base+"/"+string(fname)))
 	}
 	return nil, fname, nil, false
 }

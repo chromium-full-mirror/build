@@ -265,7 +265,7 @@ func (d *directory) lookup(ctx context.Context, fname path.Path) (*entry, path.P
 	// expect d.isRoot == true
 	fname = normalizeTreePath(fname)
 	for range maxSymlinks {
-		e, dir, resolved, ok := d.lookupEntry(ctx, fname)
+		e, dir, resolved, ok := d.lookupEntry(ctx, fname, true)
 		if e != nil || dir != nil {
 			return e, fname, dir, ok
 		}
@@ -289,7 +289,10 @@ var missingEntry = func() *entry {
 	return e
 }()
 
-func (d *directory) lookupEntry(ctx context.Context, fname path.Path) (*entry, *directory, path.Path, bool) {
+// lookupEntry walks fname from d. On an intermediate symlink, it returns the
+// resolved path when resolveSymlinks is true, or the raw symlink target when
+// false (for callers that only need to detect a symlink hit).
+func (d *directory) lookupEntry(ctx context.Context, fname path.Path, resolveSymlinks bool) (*entry, *directory, path.Path, bool) {
 	// A directory target is named with a trailing slash ("gen/"); path
 	// components never contain one, so it maps to the same entry as the
 	// bare name.
@@ -313,6 +316,9 @@ func (d *directory) lookupEntry(ctx context.Context, fname path.Path) (*entry, *
 		subdir, target, missing := lookupNextDir(d, elem)
 		switch {
 		case target != "":
+			if !resolveSymlinks {
+				return nil, nil, path.Path(target), false
+			}
 			prefix := full[:len(full)-len(rest)-1]
 			if runtime.GOOS == "windows" && elem == "" && prefix == "/" && isUNCRootPrefix(full) {
 				prefix = "//"
