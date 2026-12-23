@@ -243,6 +243,17 @@ func TestTrimTrailingSlash(t *testing.T) {
 	}
 }
 
+// minAllocsPerRun retries testing.AllocsPerRun up to 10 times while it
+// exceeds limit, because background goroutines from earlier tests in this
+// package can add spurious allocations to a single measurement.
+func minAllocsPerRun(runs int, limit float64, f func()) float64 {
+	avg := testing.AllocsPerRun(runs, f)
+	for i := 0; i < 10 && avg > limit; i++ {
+		avg = min(avg, testing.AllocsPerRun(runs, f))
+	}
+	return avg
+}
+
 func TestResolveSymlinkClean(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -286,10 +297,62 @@ func TestResolveSymlinkClean(t *testing.T) {
 		{"rel_leading_dotdot_grow", "../a/link", "../../x", "f.txt", "linux", "../../x/f.txt"},
 		{"internal_dotdot", "a/link", "sub/../x", "f.txt", "linux", "a/x/f.txt"},
 		{"consecutive_slashes", "/a/link", "real///sub", "f.txt", "linux", "/a/real/sub/f.txt"},
+		{"unix_rel_simple", "/ws/out/soong/a/link", "real/sub", "include/foo.h", "linux", "/ws/out/soong/a/real/sub/include/foo.h"},
+		{"unix_rel_multi_dotdot", "/ws/out/soong/.intermediates/a/b/link", "../../../../prebuilts/clang", "include/stddef.h", "linux", "/ws/out/prebuilts/clang/include/stddef.h"},
+		{"unix_rel_trailing_slash", "/ws/a/link", "../real/", "f.txt", "linux", "/ws/real/f.txt"},
+		{"unix_rel_trailing_slash_empty_rest", "/ws/a/link", "../real/", "", "linux", "/ws/real"},
+		{"unix_rel_dot_prefix", "/ws/a/link", "./sub/dir", "f.txt", "linux", "/ws/a/sub/dir/f.txt"},
+		{"unix_rel_dot_only", "/ws/a/link", ".", "f.txt", "linux", "/ws/a/f.txt"},
+		{"unix_rel_dot_only_empty_rest", "/ws/a/link", ".", "", "linux", "/ws/a"},
+		{"unix_rel_to_root", "/a/link", "..", "", "linux", "/"},
+		{"unix_abs_with_rest", "/ws/a/link", "/prebuilts/clang/dir", "include/foo.h", "linux", "/prebuilts/clang/dir/include/foo.h"},
+		{"unix_abs_trailing_slash", "/ws/a/link", "/prebuilts/clang/dir/", "include/foo.h", "linux", "/prebuilts/clang/dir/include/foo.h"},
+		{"unix_prefix_with_dotdot", "/ws/x/../a/link", "../b", "f.txt", "linux", "/ws/b/f.txt"},
+		{"unix_rest_with_dotdot", "/ws/a/link", "real/sub", "../f.txt", "linux", "/ws/a/real/f.txt"},
+		{"unix_rel_bailout_internal_dotdot", "/ws/a/b/link", "../c/../d", "f.txt", "linux", "/ws/a/d/f.txt"},
+		{"unix_rel_bailout_double_slash", "/ws/a/b/link", "..//c", "f.txt", "linux", "/ws/a/c/f.txt"},
+		{"unix_prefix_trailing_slash", "/a/link/", "b", "f.txt", "linux", "/a/b/f.txt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := resolveSymlinkCleanForOS(tc.prefix, tc.target, tc.rest, tc.goos); got != tc.want {
 				t.Errorf("resolveSymlinkCleanForOS(%q, %q, %q, %q) = %q, want %q", tc.prefix, tc.target, tc.rest, tc.goos, got, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name      string
+		prefix    string
+		target    string
+		rest      string
+		goos      string
+		maxAllocs float64
+	}{
+		{"rel_simple", "/ws/out/soong/a/b/link", "real/sub", "include/foo.h", "linux", 1},
+		{"rel_dotdot", "/ws/out/soong/.intermediates/a/b/link", "../../../../prebuilts/clang/linux-x86", "include/c++/v1/vector", "linux", 1},
+		{"abs_target", "/ws/out/soong/.intermediates/a/b/link", "/ws/prebuilts/clang/linux-x86", "include/c++/v1/vector", "linux", 1},
+		{"to_root", "/a/link", "..", "", "linux", 0},
+	} {
+		if allocs := minAllocsPerRun(100, tc.maxAllocs, func() { _ = resolveSymlinkCleanForOS(tc.prefix, tc.target, tc.rest, tc.goos) }); allocs > tc.maxAllocs {
+			t.Errorf("resolveSymlinkCleanForOS(%s) allocs = %v; want <= %v", tc.name, allocs, tc.maxAllocs)
+		}
+	}
+}
+
+func BenchmarkResolveSymlinkClean(b *testing.B) {
+	for _, bc := range []struct {
+		name   string
+		prefix string
+		target string
+		rest   string
+	}{
+		{"rel_simple", "/ws/out/soong/a/b/link", "real/sub", "include/foo.h"},
+		{"rel_dotdot", "/ws/out/soong/.intermediates/a/b/link", "../../../../prebuilts/clang/linux-x86", "include/c++/v1/vector"},
+		{"abs_target", "/ws/out/soong/.intermediates/a/b/link", "/ws/prebuilts/clang/linux-x86", "include/c++/v1/vector"},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = resolveSymlinkCleanForOS(bc.prefix, bc.target, bc.rest, "linux")
 			}
 		})
 	}

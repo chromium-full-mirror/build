@@ -306,6 +306,76 @@ func resolveSymlinkClean(prefix, target, rest string) path.Path {
 	return resolveSymlinkCleanForOS(prefix, target, rest, runtime.GOOS)
 }
 
+// isCleanRelativeSlash reports whether s is empty or a clean relative
+// slash-separated path with no empty, ".", or ".." segments.
+func isCleanRelativeSlash(s string) bool {
+	if s == "" {
+		return true
+	}
+	if s[0] == '/' || s[len(s)-1] == '/' {
+		return false
+	}
+	for i := 0; i < len(s); {
+		end := strings.IndexByte(s[i:], '/')
+		var seg string
+		if end < 0 {
+			seg = s[i:]
+			i = len(s)
+		} else {
+			seg = s[i : i+end]
+			i += end + 1
+		}
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// trimLastSegment drops the last slash-separated segment from s.
+func trimLastSegment(s string) string {
+	if before, _, ok := strings.CutLast(s, "/"); ok {
+		return before
+	}
+	return ""
+}
+
+// joinRootSegments joins a non-empty root prefix with clean relative
+// slash-separated segments in at most one allocation.
+func joinRootSegments(root, base, target, rest string) path.Path {
+	n := len(root)
+	hasSlash := len(root) > 0 && root[len(root)-1] == '/'
+	needSep := !hasSlash
+	for _, part := range [...]string{base, target, rest} {
+		if part == "" {
+			continue
+		}
+		if needSep {
+			n++
+		}
+		n += len(part)
+		needSep = true
+	}
+	if n == len(root) {
+		return path.Path(root)
+	}
+	var b strings.Builder
+	b.Grow(n)
+	b.WriteString(root)
+	needSep = !hasSlash
+	for _, part := range [...]string{base, target, rest} {
+		if part == "" {
+			continue
+		}
+		if needSep {
+			b.WriteByte('/')
+		}
+		b.WriteString(part)
+		needSep = true
+	}
+	return path.Path(b.String())
+}
+
 func resolveSymlinkCleanForOS(prefix, target, rest, goos string) path.Path {
 	p, t, r := prefix, target, rest
 	if goos == "windows" {
@@ -322,6 +392,7 @@ func resolveSymlinkCleanForOS(prefix, target, rest, goos string) path.Path {
 		}
 	}
 	var baseRest string
+	prefixClean := true
 	if isAbs {
 		t = rem
 	} else {
@@ -331,11 +402,46 @@ func resolveSymlinkCleanForOS(prefix, target, rest, goos string) path.Path {
 			base := string(path.Path(strings.TrimRight(p, "/")).Dir())
 			return path.Path(stdpath.Join(base, t, r))
 		}
-		baseRest = stdpath.Dir(stdpath.Clean("/" + prefixRest))
+		if isCleanRelativeSlash(prefixRest) {
+			baseRest = trimLastSegment(prefixRest)
+		} else {
+			prefixClean = false
+			baseRest = stdpath.Dir(stdpath.Clean("/" + prefixRest))
+		}
+	}
+	if prefixClean {
+		tt := t
+		if len(tt) > 0 && tt[len(tt)-1] == '/' {
+			tt = strings.TrimRight(tt, "/")
+		}
+		tb := baseRest
+		for len(tt) > 0 {
+			switch {
+			case tt == ".":
+				tt = ""
+			case tt == "..":
+				tb = trimLastSegment(tb)
+				tt = ""
+			case strings.HasPrefix(tt, "./"):
+				tt = tt[2:]
+			case strings.HasPrefix(tt, "../"):
+				tb = trimLastSegment(tb)
+				tt = tt[3:]
+			default:
+				goto checkClean
+			}
+		}
+	checkClean:
+		if isCleanRelativeSlash(tt) && isCleanRelativeSlash(r) {
+			return joinRootSegments(root, tb, tt, r)
+		}
 	}
 	sub := stdpath.Join("/", baseRest, t, r)
 	if sub == "/" {
 		return path.Path(root)
+	}
+	if root == "/" {
+		return path.Path(sub)
 	}
 	if strings.HasSuffix(root, "/") {
 		return path.Path(root + sub[1:])
