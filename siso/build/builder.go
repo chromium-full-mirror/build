@@ -1416,12 +1416,17 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 	}
 
 	span.SetAttr("outputs", len(outputs))
+	var mustLocalDepfile sisopath.Path
 	if step.cmd.Depfile != "" {
 		switch step.cmd.Deps {
 		case "gcc", "msvc":
 			// for deps=gcc,msvc, ninja will record it in
 			// deps log and remove depfile.
 		default:
+			// Always flush non-depslog depfiles to disk even if
+			// output_local_strategy skips downloading, so incremental
+			// no-op checks can read them (b/355099718).
+			mustLocalDepfile = step.cmd.Depfile
 			// Clone first: outputs may share cmd.Outputs' backing array
 			// (spare capacity), so a bare append could corrupt it.
 			outputs = append(slices.Clone(outputs), step.cmd.Depfile)
@@ -1457,22 +1462,27 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 		local := localSeen[out]
 		var fullOut string
 		if !local {
-			fullOut = string(out)
-			if !filepath.IsAbs(fullOut) {
-				fullOut = filepath.Join(step.cmd.WorkspaceRoot, fullOut)
-			}
-			if b.hashFS.NeedFlush(ctx, step.cmd.WorkspaceRoot, out, false) {
+			if mustLocalDepfile != "" && out == mustLocalDepfile {
 				localOutputs = append(localOutputs, out)
 				local = true
 			} else {
-				// check if it already exists on local.
-				// if so, better to flush to the disk
-				// as other future step would access it locally.
-				_, err := b.hashFS.OS.Lstat(ctx, fullOut)
-				if err == nil {
-					clog.Infof(ctx, "output_local=false but local exists: %q", out)
+				fullOut = string(out)
+				if !filepath.IsAbs(fullOut) {
+					fullOut = filepath.Join(step.cmd.WorkspaceRoot, fullOut)
+				}
+				if b.hashFS.NeedFlush(ctx, step.cmd.WorkspaceRoot, out, false) {
 					localOutputs = append(localOutputs, out)
 					local = true
+				} else {
+					// check if it already exists on local.
+					// if so, better to flush to the disk
+					// as other future step would access it locally.
+					_, err := b.hashFS.OS.Lstat(ctx, fullOut)
+					if err == nil {
+						clog.Infof(ctx, "output_local=false but local exists: %q", out)
+						localOutputs = append(localOutputs, out)
+						local = true
+					}
 				}
 			}
 		}

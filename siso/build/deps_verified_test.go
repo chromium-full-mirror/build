@@ -587,18 +587,70 @@ func TestUpdateDeps_fastPathParity(t *testing.T) {
 	})
 
 	t.Run("depfile_without_deps", func(t *testing.T) {
-		s := newDepsTestSetup(t, "foo.o: ../../src/a.h gen/gen.h\n")
-		s.writeFile(t, "src/a.h")
-		s.writeFile(t, "out/siso/gen/gen.h")
-		s.step.cmd.Deps = ""
-		if err := s.b.updateDeps(t.Context(), s.step); err != nil {
+		ctx := t.Context()
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		hfs, err := hashfs.New(ctx, hashfs.Option{
+			OutputLocal: func(context.Context, string, bool) bool { return false },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { hfs.Close(context.WithoutCancel(ctx)) })
+		now := time.Now()
+		for _, f := range []struct {
+			rel     string
+			data    string
+			cmdhash []byte
+		}{
+			{"out/siso/foo.o", "obj", []byte("cmdhash")},
+			{"out/siso/foo.o.d", "foo.o: ../../src/a.h gen/gen.h\n", nil},
+			{"src/a.h", "src/a.h", nil},
+			{"out/siso/gen/gen.h", "out/siso/gen/gen.h", nil},
+		} {
+			if err := hfs.WriteFile(ctx, dir, path.New(f.rel), []byte(f.data), false, now, f.cmdhash, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b := &Builder{
+			path:   NewPath(dir, "out/siso"),
+			hashFS: hfs,
+		}
+		step := &Step{
+			def:         fakeStepDef{},
+			outputPaths: []string{"foo.o"},
+			cmd: &execute.Cmd{
+				WorkspaceRoot: dir,
+				Outputs:       []path.Path{"out/siso/foo.o"},
+				Depfile:       "out/siso/foo.o.d",
+			},
+		}
+		if err := b.updateDeps(ctx, step); err != nil {
 			t.Fatalf("updateDeps: %v", err)
 		}
-		if !s.step.cmd.Pure {
+		if !step.cmd.Pure {
 			t.Errorf("Pure=false; want true")
 		}
-		if s.step.depsChecked != nil || s.step.depsVerified != nil || s.step.depsAllVerified {
-			t.Errorf("depsChecked=%q depsVerified=%q depsAllVerified=%t; want cleared", s.step.depsChecked, s.step.depsVerified, s.step.depsAllVerified)
+		if step.depsChecked != nil || step.depsVerified != nil || step.depsAllVerified {
+			t.Errorf("depsChecked=%q depsVerified=%q depsAllVerified=%t; want cleared", step.depsChecked, step.depsVerified, step.depsAllVerified)
+		}
+		// checkDepfile must not synchronously flush the depfile to disk.
+		depDiskPath := filepath.Join(dir, "out/siso/foo.o.d")
+		if _, err := os.Stat(depDiskPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("after updateDeps: os.Stat(%s) = %v; want ErrNotExist", depDiskPath, err)
+		}
+		// outputs() must flush the non-depslog depfile even when OutputLocal returns false (b/355099718).
+		if err := b.outputs(ctx, step); err != nil {
+			t.Fatalf("outputs: %v", err)
+		}
+		if _, err := os.Stat(depDiskPath); err != nil {
+			t.Errorf("after outputs: os.Stat(%s) = %v; want nil", depDiskPath, err)
+		}
+		outDiskPath := filepath.Join(dir, "out/siso/foo.o")
+		if _, err := os.Stat(outDiskPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("after outputs (OutputLocal=false): os.Stat(%s) = %v; want ErrNotExist", outDiskPath, err)
 		}
 	})
 }

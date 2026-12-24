@@ -7,9 +7,13 @@ package hashfs
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 
 	"go.chromium.org/build/siso/resource"
+	"go.chromium.org/build/siso/sync/semaphore"
 )
 
 // TestAcquireFlushStaticFallback covers the nil-gate path: acquireFlush
@@ -63,4 +67,52 @@ func TestAcquireFlushCanceledContext(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAcquireFlushPriorityOrdering(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		sema := semaphore.NewPrioritized("test-flush-prio", 1)
+
+		_, release, err := acquireFlushWith(ctx, nil, sema)
+		if err != nil {
+			t.Fatalf("initial acquireFlushWith: %v", err)
+		}
+
+		order := make(chan string, 2)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_, done, err := acquireFlushWith(WithFlushPriority(ctx, 1), nil, sema)
+			if err != nil {
+				t.Errorf("low acquireFlushWith: %v", err)
+				return
+			}
+			order <- "low"
+			done(nil)
+		})
+		synctest.Wait()
+
+		wg.Go(func() {
+			_, done, err := acquireFlushWith(WithFlushPriority(ctx, 100), nil, sema)
+			if err != nil {
+				t.Errorf("high acquireFlushWith: %v", err)
+				return
+			}
+			order <- "high"
+			done(nil)
+		})
+		synctest.Wait()
+
+		release(nil)
+		wg.Wait()
+		close(order)
+
+		var got []string
+		for item := range order {
+			got = append(got, item)
+		}
+		if want := []string{"high", "low"}; !slices.Equal(got, want) {
+			t.Fatalf("flush order = %v; want %v", got, want)
+		}
+	})
 }

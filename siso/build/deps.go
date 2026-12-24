@@ -390,13 +390,18 @@ func checkDepsExist(ctx context.Context, b *Builder, depsIns []path.Path) error 
 }
 
 func checkDepfile(ctx context.Context, b *Builder, step *Step) error {
-	// need to write depfile on disk even if output_local_strategy skips downloading. b/355099718
-	err := b.hashFS.Flush(ctx, b.path.WorkspaceRoot, []path.Path{step.cmd.Depfile})
+	// Read directly from HashFS instead of flushing first; outputs() flushes
+	// non-depslog depfiles alongside the step's other outputs (b/355099718)
+	// so remote cache hits do not wait on FlushSemaphore twice in series.
+	buf, release, err := b.hashFS.ReadFilePooled(ctx, b.path.WorkspaceRoot, step.cmd.Depfile)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return DepsError{Err: fmt.Errorf("failed to parse depfile %q: %w", step.cmd.Depfile, err)}
+		}
 		return fmt.Errorf("failed to fetch depfile %q: %w", step.cmd.Depfile, err)
 	}
-	fsys := b.hashFS.FileSystem(ctx, b.path.WorkspaceRoot)
-	deps, err := makeutil.ParseDepsFile(ctx, fsys, string(step.cmd.Depfile))
+	deps, err := makeutil.ParseDeps(ctx, buf)
+	release()
 	if err != nil {
 		return DepsError{Err: fmt.Errorf("failed to parse depfile %q: %w", step.cmd.Depfile, err)}
 	}

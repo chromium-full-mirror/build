@@ -56,10 +56,29 @@ const maxSymlinks = 40
 // os.Lstat in ForgetMissings would create lots of thread. b/325565625
 var ForgetMissingsSemaphore = semaphore.New("fs-forget", runtime.GOMAXPROCS(0)*2)
 
-// FlushSemaphore is the static gate on concurrent flushes. It is the
-// default unless the adaptive-flush experiment installs an adaptive
-// Option.FlushGate (see ActiveFlushGate).
-var FlushSemaphore = semaphore.New("fs-flush", max(runtime.GOMAXPROCS(0)*8, 200))
+// FlushSemaphore is the static gate on concurrent flushes, prioritized by
+// step weight via WithFlushPriority. It is the default unless the
+// adaptive-flush experiment installs an adaptive Option.FlushGate
+// (see ActiveFlushGate).
+var FlushSemaphore = semaphore.NewPrioritized("fs-flush", max(runtime.GOMAXPROCS(0)*8, 200))
+
+type flushPriorityKey struct{}
+
+// WithFlushPriority returns a context carrying a flush priority weight for
+// FlushSemaphore (higher runs first when flush concurrency is saturated).
+func WithFlushPriority(ctx context.Context, weight int) context.Context {
+	if weight == 0 && flushPriority(ctx) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, flushPriorityKey{}, weight)
+}
+
+func flushPriority(ctx context.Context) int {
+	if w, ok := ctx.Value(flushPriorityKey{}).(int); ok {
+		return w
+	}
+	return 0
+}
 
 // FlushGater is the read-only behaviour shared by the static
 // FlushSemaphore and the adaptive resource.Network gate, used by the
@@ -93,13 +112,17 @@ func (hfs *HashFS) ActiveFlushGate() FlushGater {
 // resource.Network when installed, otherwise the static FlushSemaphore.
 // Both expose the same release(error) callback.
 func acquireFlush(ctx context.Context, gate *resource.Network) (context.Context, func(error), error) {
+	return acquireFlushWith(ctx, gate, FlushSemaphore)
+}
+
+func acquireFlushWith(ctx context.Context, gate *resource.Network, sema *semaphore.Prioritized) (context.Context, func(error), error) {
 	if ctx.Err() != nil {
 		return ctx, func(error) {}, context.Cause(ctx)
 	}
 	if gate != nil {
 		return gate.Acquire(ctx)
 	}
-	return FlushSemaphore.WaitAcquire(ctx)
+	return sema.WaitAcquire(ctx, flushPriority(ctx))
 }
 
 func isExecutable(fi fs.FileInfo, fname string, m map[path.Path]bool) bool {

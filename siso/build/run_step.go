@@ -21,6 +21,7 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/execute"
+	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
@@ -138,6 +139,8 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 		step.droppedUnreachableGenerated = nil
 		step.dirTreeInputs = nil
 	}(span)
+
+	ctx = hashfs.WithFlushPriority(ctx, step.weight)
 
 	stepManifest := b.newStepManifest(ctx, step.def)
 

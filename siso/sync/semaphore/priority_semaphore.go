@@ -27,20 +27,23 @@ const (
 // request represents a pending request in the priority queue.
 type request struct {
 	weight int
+	seq    uint64
 	ready  chan int
 	index  int // The index of the request in the heap.
 	state  atomic.Int32
 }
 
 // priorityQueue implements heap.Interface and holds requests.
-// For now, it's a placeholder.
 type priorityQueue []*request
 
 func (pq priorityQueue) Len() int { return len(pq) }
 
 func (pq priorityQueue) Less(i, j int) bool {
-	// Higher weight has higher priority.
-	return pq[i].weight > pq[j].weight
+	// Higher weight has higher priority; ties break FIFO.
+	if pq[i].weight != pq[j].weight {
+		return pq[i].weight > pq[j].weight
+	}
+	return pq[i].seq < pq[j].seq
 }
 
 func (pq priorityQueue) Swap(i, j int) {
@@ -73,6 +76,7 @@ type Prioritized struct {
 
 	mu       sync.Mutex
 	used     int
+	nextSeq  uint64
 	freeTIDs []int
 	pq       priorityQueue
 
@@ -132,8 +136,10 @@ func (s *Prioritized) WaitAcquire(ctx context.Context, weight int) (context.Cont
 	// Otherwise, wait in the priority queue.
 	// Buffer ready by 1 so privateRelease never blocks waiting for this
 	// goroutine to reach select.
+	s.nextSeq++
 	req := &request{
 		weight: weight,
+		seq:    s.nextSeq,
 		ready:  make(chan int, 1),
 	}
 	heap.Push(&s.pq, req)

@@ -484,6 +484,47 @@ func TestPrioritized_Stat(t *testing.T) {
 	})
 }
 
+func TestPrioritized_EqualWeightFIFO(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		sema := semaphore.NewPrioritized(t.Name(), 1)
+
+		_, done, err := sema.WaitAcquire(ctx, 0)
+		if err != nil {
+			t.Fatalf("initial WaitAcquire failed: %v", err)
+		}
+
+		const n = 5
+		order := make(chan int, n)
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				if err := sema.Do(ctx, 42, func(context.Context) error {
+					order <- i
+					return nil
+				}); err != nil {
+					t.Errorf("Do(%d) failed: %v", i, err)
+				}
+			})
+			synctest.Wait()
+		}
+
+		done(nil)
+		wg.Wait()
+		close(order)
+
+		var got []int
+		for id := range order {
+			got = append(got, id)
+		}
+		for i := range n {
+			if i >= len(got) || got[i] != i {
+				t.Fatalf("equal-weight order = %v; want [0 1 2 3 4]", got)
+			}
+		}
+	})
+}
+
 func sumBuckets(b [7]int) int {
 	var total int
 	for _, n := range b {
