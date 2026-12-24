@@ -987,6 +987,11 @@ func (g *Graph) EnvConfig(ctx context.Context) *build.EnvConfig {
 	return g.globals.stepConfig.Env
 }
 
+// SandboxConfig returns sandbox configuration for build steps.
+func (g *Graph) SandboxConfig(ctx context.Context) map[string]string {
+	return g.globals.stepConfig.Sandbox
+}
+
 // StepLimits returns a map of maximum number of concurrent steps by pool name
 // for legacy depth-only pools.
 func (g *Graph) StepLimits(ctx context.Context) map[string]int {

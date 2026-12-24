@@ -7,6 +7,7 @@ package build
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"strings"
@@ -379,37 +380,45 @@ func TestStepReadyToRunRecordsLastTwoInputs(t *testing.T) {
 
 func TestNewCmd_EnforceDepfileOnlyPromotesSalt(t *testing.T) {
 	ctx := t.Context()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
 	baseSalt := []byte("base")
+	localBaseSalt := []byte("local-base")
 	b := &Builder{
-		path:       NewPath(t.TempDir(), "out/siso"),
-		actionSalt: baseSalt,
+		path:            NewPath(t.TempDir(), "out/siso"),
+		actionSalt:      baseSalt,
+		localActionSalt: localBaseSalt,
 	}
 
 	tests := []struct {
-		name     string
-		sandbox  map[string]string
-		depfile  path.Path
-		wantSalt []byte
+		name        string
+		sandbox     map[string]string
+		depfile     path.Path
+		deps        string
+		wantEnforce bool
 	}{
 		{
-			name:     "no_sandbox_no_depfile",
-			wantSalt: baseSalt,
+			name: "no_sandbox_no_depfile",
 		},
 		{
-			name:     "no_sandbox_with_depfile",
-			depfile:  "out/siso/foo.d",
-			wantSalt: baseSalt,
+			name:    "no_sandbox_with_depfile",
+			depfile: "out/siso/foo.d",
 		},
 		{
-			name:     "sandboxed_no_depfile",
-			sandbox:  map[string]string{"backend": "landlock"},
-			wantSalt: baseSalt,
+			name:    "sandboxed_no_depfile",
+			sandbox: map[string]string{"backend": "landlock"},
 		},
 		{
-			name:     "sandboxed_with_depfile",
-			sandbox:  map[string]string{"backend": "landlock"},
-			depfile:  "out/siso/foo.d",
-			wantSalt: withEnforceDepfileOnlyPromotesSalt(baseSalt, true),
+			name:        "sandboxed_with_depfile",
+			sandbox:     map[string]string{"backend": "landlock"},
+			depfile:     "out/siso/foo.d",
+			wantEnforce: true,
+		},
+		{
+			name:        "sandboxed_with_msvc_deps",
+			sandbox:     map[string]string{"backend": "landlock"},
+			deps:        "msvc",
+			wantEnforce: true,
 		},
 		{
 			name: "sandboxed_disabled_with_depfile",
@@ -417,20 +426,44 @@ func TestNewCmd_EnforceDepfileOnlyPromotesSalt(t *testing.T) {
 				"backend":                       "landlock",
 				"enforce_depfile_only_promotes": "false",
 			},
-			depfile:  "out/siso/foo.d",
-			wantSalt: baseSalt,
+			depfile: "out/siso/foo.d",
+		},
+		{
+			name: "sandboxed_disabled_with_msvc_deps",
+			sandbox: map[string]string{
+				"backend":                       "landlock",
+				"enforce_depfile_only_promotes": "false",
+			},
+			deps: "msvc",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			var bindings map[string]string
+			if tc.deps != "" {
+				bindings = map[string]string{"deps": tc.deps}
+			}
 			stepDef := fakeStepDef{
-				sandbox: tc.sandbox,
-				depfile: tc.depfile,
+				sandbox:  tc.sandbox,
+				depfile:  tc.depfile,
+				bindings: bindings,
 			}
 			cmd := newCmd(ctx, b, stepDef, &stepManifest{})
-			if !bytes.Equal(cmd.ActionSalt, tc.wantSalt) {
-				t.Errorf("cmd.ActionSalt = %q, want %q", cmd.ActionSalt, tc.wantSalt)
+			wantSalt := withEnforceDepfileOnlyPromotesSalt(baseSalt, tc.wantEnforce)
+			if !bytes.Equal(cmd.ActionSalt, wantSalt) {
+				t.Errorf("newCmd cmd.ActionSalt = %q, want %q", cmd.ActionSalt, wantSalt)
+			}
+
+			// Pass a canceled context so runLocal updates ActionSalt and exits
+			// at the top of execLocal without running a local command.
+			step := &Step{def: stepDef, cmd: cmd}
+			if err := b.runLocal(canceledCtx, step); !errors.Is(err, context.Canceled) {
+				t.Fatalf("runLocal err = %v, want %v", err, context.Canceled)
+			}
+			wantLocalSalt := withEnforceDepfileOnlyPromotesSalt(localBaseSalt, tc.wantEnforce)
+			if !bytes.Equal(cmd.ActionSalt, wantLocalSalt) {
+				t.Errorf("runLocal cmd.ActionSalt = %q, want %q", cmd.ActionSalt, wantLocalSalt)
 			}
 		})
 	}

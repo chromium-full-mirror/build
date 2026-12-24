@@ -56,6 +56,8 @@ func (fakeGraph) ClangScandeps(ctx context.Context) string { return "" }
 
 func (fakeGraph) EnvConfig(ctx context.Context) *EnvConfig { return nil }
 
+func (fakeGraph) SandboxConfig(ctx context.Context) map[string]string { return nil }
+
 func (g fakeGraph) StepLimits(ctx context.Context) map[string]int {
 	return map[string]int{}
 }

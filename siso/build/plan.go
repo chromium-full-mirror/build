@@ -98,6 +98,10 @@ type Graph interface {
 	// EnvConfig returns environment configuration for build steps.
 	EnvConfig(context.Context) *EnvConfig
 
+	// SandboxConfig returns the build-wide sandbox configuration for build steps.
+	// Individual steps either inherit this config or disable sandboxing.
+	SandboxConfig(context.Context) map[string]string
+
 	// StepLimits returns a map of maximum number of concurrent
 	// steps by pool name for legacy depth-only pools.
 	StepLimits(context.Context) map[string]int

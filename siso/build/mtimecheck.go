@@ -136,7 +136,7 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 	} else if !bytes.Equal(edgehash, stepManifest.edgeHash) {
 		reasonLog := fmt.Sprintf("edgehash differ %q -> %q", base64.StdEncoding.EncodeToString(edgehash), base64.StdEncoding.EncodeToString(stepManifest.edgeHash))
 		reasonExplain := "edge changed"
-		if sandbox := stepDef.Sandbox(); len(sandbox) > 0 {
+		if b.stepSandboxed(stepDef) {
 			// we might just toggle sandboxing on?
 			edgehashNoSandbox := calculateEdgeHash(stepManifest.inputs, stepManifest.outputs, nil)
 			if bytes.Equal(edgehash, edgehashNoSandbox) {
@@ -145,8 +145,8 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 			}
 		} else {
 			// we might just toggle sandboxing off?
-			edgehashWithSandbox := calculateEdgeHash(stepManifest.inputs, stepManifest.outputs, []string{"sandbox"})
-			if bytes.Equal(edgehash, edgehashWithSandbox) {
+			if bytes.Equal(edgehash, calculateEdgeHash(stepManifest.inputs, stepManifest.outputs, edgeExtraSandbox)) ||
+				bytes.Equal(edgehash, calculateEdgeHash(stepManifest.inputs, stepManifest.outputs, edgeExtraSandboxEnforceDepfile)) {
 				reasonLog = "toggle sandbox off: " + reasonLog
 				reasonExplain = "toggle sandbox off"
 			}

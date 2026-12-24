@@ -321,6 +321,14 @@ type Builder struct {
 	// used to invalidate local steps on incremental builds when environment variables change.
 	envHash []byte
 
+	// sandboxHash is a hash of the build-wide sandbox configuration fields that affect
+	// sandboxed execution, or nil when no sandbox backend is configured.
+	sandboxHash []byte
+
+	// sandboxEnforceDepfile reports whether the build-wide sandbox configuration
+	// restricts depfiles to promoting declared inputs (affecting local and remote steps).
+	sandboxEnforceDepfile bool
+
 	clobber bool
 
 	fastExit bool
@@ -592,6 +600,9 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		b.envCacheKeyTrimPrefixes = envCfg.CacheKeyTrimPrefixes
 		b.envHash = calculateEnvHash(b.env, b.envCacheKeySubstitutions, b.envCacheKeyTrimPrefixes, b.envCacheKeyOmits)
 	}
+	sandboxCfg := graph.SandboxConfig(ctx)
+	b.sandboxHash = calculateSandboxHash(sandboxCfg, os.Getenv("SISO_NSJAIL_PUBLIC_DIRS"))
+	b.sandboxEnforceDepfile = enforceDepfileOnlyPromotes(sandboxCfg["backend"], sandboxCfg)
 	for _, t := range opts.LastFailureTargets {
 		b.lastFailureTargets[t] = struct{}{}
 	}

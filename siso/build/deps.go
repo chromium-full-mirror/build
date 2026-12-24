@@ -407,6 +407,12 @@ func checkDepfile(ctx context.Context, b *Builder, step *Step) error {
 	return nil
 }
 
+// hasEnforcedDeps reports whether a step collects deps checked by checkDeps,
+// either from a depfile or from MSVC /showIncludes output.
+func hasEnforcedDeps(depfile path.Path, deps string) bool {
+	return depfile != "" || deps == "msvc"
+}
+
 func enforceDepfileOnlyPromotes(sandbox string, sandboxOption map[string]string) bool {
 	switch sandbox {
 	case "nsjail", "landlock":

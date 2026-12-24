@@ -152,7 +152,10 @@ type StepDef interface {
 	// (pool=console, scandeps fallback).
 	IsRemoteRule() bool
 
-	// Sandbox returns properties for action sandboxing.
+	// Sandbox returns properties for action sandboxing. It must return either
+	// the build-wide Graph.SandboxConfig map or disable sandboxing (nil or
+	// empty "backend"), since Builder precomputes sandbox hashes from
+	// Graph.SandboxConfig.
 	Sandbox() map[string]string
 
 	// RecordDeps records deps.
@@ -723,6 +726,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 	}
 
 	depfile := stepDef.Depfile(ctx)
+	deps := stepDef.Binding("deps")
 	cmd := &execute.Cmd{
 		ID:                      stepDef.String(),
 		Desc:                    stepDescription(stepDef),
@@ -741,7 +745,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		EdgeHash:                stepManifest.edgeHash,
 		EdgeHashOutput:          stepManifest.edgeHashOutput,
 		UseSystemInput:          stepDef.Binding("use_system_input") != "",
-		Deps:                    stepDef.Binding("deps"),
+		Deps:                    deps,
 		Depfile:                 depfile,
 		AuxiliaryLogOutputFiles: stepDef.AuxiliaryLogOutputFiles(ctx),
 		AuxiliaryLogOutputDirs:  stepDef.AuxiliaryLogOutputDirs(ctx),
@@ -767,7 +771,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		SkipCacheLookup: !b.reCacheEnableRead,
 		Timeout:         stepTimeout(ctx, stepDef.Binding("timeout")),
 		ExecTimeout:     execTimeout(ctx, stepDef.Binding("exec_timeout")),
-		ActionSalt:      withEnforceDepfileOnlyPromotesSalt(b.actionSalt, depfile != "" && b.enforceDepfileOnlyPromotes(ctx, stepDef)),
+		ActionSalt:      withEnforceDepfileOnlyPromotesSalt(b.actionSalt, hasEnforcedDeps(depfile, deps) && b.enforceDepfileOnlyPromotes(ctx, stepDef)),
 	}
 	if _, ok := cmd.Platform["InputRootAbsolutePath"]; ok {
 		// non relocatable request. disable canonicalize dir.
