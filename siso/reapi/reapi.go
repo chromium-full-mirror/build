@@ -154,6 +154,12 @@ type Option struct {
 	// once (the "reapi-upload" semaphore). Zero means DefaultUploadLimit.
 	UploadLimit int
 
+	// LookupLimit caps concurrent action cache and CAS lookup RPCs
+	// (GetActionResult, ListActions, FindMissingBlobs) via the
+	// "reapi-lookup" semaphore. Zero derives a limit from ConnPool and
+	// whether casConn is shared with conn or casDataConn.
+	LookupLimit int
+
 	// MaxRetries is the maximum number of retries for retriable errors.
 	MaxRetries int
 
@@ -383,7 +389,8 @@ type Client struct {
 	// New/NewFromConn, closed by Close), so in-flight uploads are
 	// canceled when the build stops, not when an individual requester
 	// gives up.
-	uploader *uploader
+	uploader   *uploader
+	lookupSema *semaphore.Prioritized
 
 	zstdDecoderPool *sync.Pool
 
@@ -668,6 +675,10 @@ func NewFromConn(ctx context.Context, opt Option, cred cred.Cred, conn, casConn,
 		}
 		return nil, err
 	}
+	lookupLimit := opt.LookupLimit
+	if lookupLimit <= 0 {
+		lookupLimit = defaultLookupLimit(opt.ConnPool, casConn != nil && casConn == conn, casConn != nil && casConn == casDataConn)
+	}
 	c := &Client{
 		opt:             opt,
 		digestFn:        fn,
@@ -675,6 +686,7 @@ func NewFromConn(ctx context.Context, opt Option, cred cred.Cred, conn, casConn,
 		conn:            conn,
 		casConn:         casConn,
 		casDataConn:     casDataConn,
+		lookupSema:      semaphore.NewPrioritized("reapi-lookup", lookupLimit),
 		zstdDecoderPool: zstdDecoderPool,
 		m:               iometrics.New("reapi"),
 	}
@@ -858,6 +870,15 @@ func (c *Client) UploadSemaphore() *semaphore.Semaphore {
 		return nil
 	}
 	return c.uploader.sema
+}
+
+// LookupSemaphore returns the semaphore that bounds in-flight lookup
+// RPCs, for stats. It returns nil for a nil client.
+func (c *Client) LookupSemaphore() *semaphore.Prioritized {
+	if c == nil {
+		return nil
+	}
+	return c.lookupSema
 }
 
 // IOMetrics returns an IOMetrics of the client.

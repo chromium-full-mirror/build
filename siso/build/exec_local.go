@@ -410,7 +410,7 @@ func (b *Builder) cacheWrite(ctx context.Context, step *Step) error {
 		}
 
 		step.setPhase(phase.wait())
-		err = b.cacheSema.Do(ctx, func(ctx context.Context) error {
+		err = b.cacheSema.Do(ctx, step.weight, func(ctx context.Context) error {
 			step.setPhase(phase)
 			// Upload all collected output data, input data, and action itself
 			_, err = b.reapiclient.UploadAll(ctx, ds)

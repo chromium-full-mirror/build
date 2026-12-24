@@ -75,7 +75,7 @@ func (b *Builder) twoPhaseCachingLookup(ctx context.Context, step *Step) (ok boo
 	// TODO: canonicalize dir in matchInputRoot.
 	step.cmd.CanonicalizeDir = false
 
-	err = b.twoPhaseCachingSema.Do(ctx, func(ctx context.Context) error {
+	err = b.twoPhaseCachingSema.Do(ctx, step.weight, func(ctx context.Context) error {
 		lookupKey, err := b.twoPhaseCaching.ComputeLookupKey(ctx, step)
 		if err != nil {
 			return err

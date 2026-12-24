@@ -179,6 +179,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 		ActionMnemonic:          step.def.ActionName(),
 		TargetId:                step.outputPaths[0],
 	})
+	ctx = reapi.WithLookupPriority(ctx, step.weight)
 
 	if b.dryRun {
 		select {

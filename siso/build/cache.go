@@ -22,6 +22,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/iometrics"
 	"go.chromium.org/build/siso/o11y/trace"
+	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/sync/semaphore"
 )
 
@@ -36,7 +37,7 @@ type Cache struct {
 	store      cachestore.CacheStore
 	enableRead bool
 
-	sema *semaphore.Semaphore
+	sema *semaphore.Prioritized
 
 	m *iometrics.IOMetrics
 }
@@ -50,7 +51,7 @@ func NewCache(ctx context.Context, opts CacheOptions) (*Cache, error) {
 		store:      opts.Store,
 		enableRead: opts.EnableRead,
 		// TODO(b/274038010): cache-digest semaphore should share with execute/remotecache?
-		sema: semaphore.New("cache-digest", runtime.GOMAXPROCS(0)*10),
+		sema: semaphore.NewPrioritized("cache-digest", runtime.GOMAXPROCS(0)*10),
 		m:    iometrics.New("cache-content"),
 	}
 	if opts.Store == nil {
@@ -72,7 +73,7 @@ func (c *Cache) GetActionResult(ctx context.Context, cmd *execute.Cmd) error {
 	defer span.Close(nil)
 
 	var d digest.Digest
-	err := c.sema.Do(ctx, func(ctx context.Context) error {
+	err := c.sema.Do(ctx, reapi.LookupPriority(ctx), func(ctx context.Context) error {
 		var err error
 		d, err = cmd.Digest(ctx, nil)
 		return err

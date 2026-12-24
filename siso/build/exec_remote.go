@@ -268,7 +268,7 @@ func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error
 	}()
 	var runSpan *trace.Span
 	var start time.Time
-	err := b.cacheSema.Do(ctx, func(ctx context.Context) error {
+	err := b.cacheSema.Do(ctx, step.weight, func(ctx context.Context) error {
 		start = time.Now()
 		b.actionStartedSilent(step)
 		ctx, runSpan = trace.NewSpan(ctx, spanExecRemoteCacheCheck)

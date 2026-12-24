@@ -49,8 +49,9 @@ type uploadRequest struct {
 	// REAPI RequestMetadata with per-action fields such as ActionId and
 	// TargetId) and OpenTelemetry trace context. Other actions waiting on
 	// the same blobs via knownDigests may share this upload request.
-	md      metadata.MD
-	spanCtx oteltrace.SpanContext
+	md       metadata.MD
+	spanCtx  oteltrace.SpanContext
+	priority int
 }
 
 // wait waits for the request to finish, or ctx to be canceled.
@@ -121,11 +122,12 @@ func (u *uploader) submit(ctx context.Context, ds *blob.Store, newBlobs map[dige
 		md = reqMD.Copy()
 	}
 	req := &uploadRequest{
-		ds:      ds,
-		ops:     newBlobs,
-		done:    make(chan uploadResp, 1),
-		md:      md,
-		spanCtx: oteltrace.SpanContextFromContext(ctx),
+		ds:       ds,
+		ops:      newBlobs,
+		done:     make(chan uploadResp, 1),
+		md:       md,
+		spanCtx:  oteltrace.SpanContextFromContext(ctx),
+		priority: LookupPriority(ctx),
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -152,6 +154,7 @@ func (u *uploader) process(ctx context.Context, req *uploadRequest) {
 		clog.Errorf(ctx, "no metadata in uploadRequest")
 	}
 	ctx = setMetadata(ctx, req.md, req.spanCtx)
+	ctx = WithLookupPriority(ctx, req.priority)
 	ctx, span := trace.NewSpan(ctx, "upload-op")
 	defer span.Close(nil)
 	span.SetAttr("upload", len(req.ops))

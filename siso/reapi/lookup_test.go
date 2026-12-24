@@ -43,6 +43,9 @@ type lookupServer struct {
 	// nil for the method's normal answer. To simulate a hanging service,
 	// block until ctx is done.
 	answer func(ctx context.Context, n int) error
+	// onRequest, if non-nil, is called before answer with the gRPC method
+	// and request message.
+	onRequest func(method string, req any)
 	// missing makes FindMissingBlobs answer that it has none of the
 	// blobs.
 	missing bool
@@ -67,6 +70,9 @@ func (s *lookupServer) intercept(ctx context.Context, req any, info *grpc.UnaryS
 	s.mu.Unlock()
 	if info.FullMethod == rpb.ContentAddressableStorage_BatchUpdateBlobs_FullMethodName {
 		return &rpb.BatchUpdateBlobsResponse{}, nil
+	}
+	if s.onRequest != nil {
+		s.onRequest(info.FullMethod, req)
 	}
 	if err := s.answer(ctx, n); err != nil {
 		return nil, err
@@ -955,6 +961,291 @@ func TestListActions_LookupErrorNamesCASAddress(t *testing.T) {
 		err := listActions(t.Context(), client)
 		if lerr, ok := errors.AsType[reapi.LookupError](err); !ok || lerr.Address != "casnet" {
 			t.Errorf("List error = %v, want a LookupError of casnet", err)
+		}
+	})
+}
+
+type noopClientConn struct {
+	id int
+}
+
+func (*noopClientConn) Invoke(context.Context, string, any, any, ...grpc.CallOption) error {
+	return nil
+}
+
+func (*noopClientConn) NewStream(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
+	return nil, nil
+}
+
+func (*noopClientConn) Close() error { return nil }
+
+func TestLookupSemaphoreCapacity(t *testing.T) {
+	var nilClient *reapi.Client
+	if got := nilClient.LookupSemaphore(); got != nil {
+		t.Fatalf("(*Client)(nil).LookupSemaphore() = %v, want nil", got)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		opt        reapi.Option
+		sharedExec bool
+		sharedData bool
+		wantCap    int
+	}{
+		{
+			name:       "default_shared_exec",
+			opt:        reapi.Option{ConnPool: 25},
+			sharedExec: true,
+			sharedData: false,
+			wantCap:    1600,
+		},
+		{
+			name:       "dedicated_cas",
+			opt:        reapi.Option{ConnPool: 25},
+			sharedExec: false,
+			sharedData: false,
+			wantCap:    2000,
+		},
+		{
+			name:       "shared_exec_and_data",
+			opt:        reapi.Option{ConnPool: 25},
+			sharedExec: true,
+			sharedData: true,
+			wantCap:    800,
+		},
+		{
+			name:       "dedicated_cas_shared_data",
+			opt:        reapi.Option{ConnPool: 25},
+			sharedExec: false,
+			sharedData: true,
+			wantCap:    1200,
+		},
+		{
+			name:       "custom_conn_pool",
+			opt:        reapi.Option{ConnPool: 10},
+			sharedExec: true,
+			sharedData: false,
+			wantCap:    640,
+		},
+		{
+			name:       "zero_conn_pool_fallback",
+			opt:        reapi.Option{},
+			sharedExec: true,
+			sharedData: true,
+			wantCap:    32,
+		},
+		{
+			name:       "explicit_lookup_limit",
+			opt:        reapi.Option{ConnPool: 25, LookupLimit: 42},
+			sharedExec: true,
+			sharedData: false,
+			wantCap:    42,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &noopClientConn{id: 1}
+			casConn := conn
+			if !tc.sharedExec {
+				casConn = &noopClientConn{id: 2}
+			}
+			casDataConn := casConn
+			if !tc.sharedData {
+				casDataConn = &noopClientConn{id: 3}
+			}
+			client, err := reapi.NewFromConn(t.Context(), tc.opt, cred.Cred{}, conn, casConn, casDataConn)
+			if err != nil {
+				t.Fatalf("NewFromConn: %v", err)
+			}
+			t.Cleanup(func() { client.Close() })
+			if got := client.LookupSemaphore().Capacity(); got != tc.wantCap {
+				t.Errorf("LookupSemaphore().Capacity() = %d, want %d", got, tc.wantCap)
+			}
+		})
+	}
+}
+
+func TestGetActionResult_LookupQueueDoesNotConsumeTimeout(t *testing.T) {
+	const method = rpb.ActionCache_GetActionResult_FullMethodName
+	synctest.Test(t, func(t *testing.T) {
+		missingStarted := make(chan struct{})
+		var holdMissing sync.Once
+		s := &lookupServer{
+			onRequest: func(m string, _ any) {
+				if m == rpb.ContentAddressableStorage_FindMissingBlobs_FullMethodName {
+					close(missingStarted)
+				}
+			},
+			answer: func(ctx context.Context, _ int) error {
+				delay := 100 * time.Millisecond
+				holdMissing.Do(func() {
+					delay = 5 * time.Second
+				})
+				select {
+				case <-time.After(delay):
+					return nil
+				case <-ctx.Done():
+					return status.FromContextError(ctx.Err()).Err()
+				}
+			},
+		}
+		client := newLookupClientWith(t, s, reapi.Option{Address: "bufnet", LookupLimit: 1})
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			data := blob.FromBytes(digest.SHA256, "in", []byte("in"))
+			if _, err := client.Missing(t.Context(), []digest.Digest{data.Digest()}); err != nil {
+				t.Errorf("Missing: %v", err)
+			}
+		})
+		<-missingStarted
+		synctest.Wait()
+
+		start := time.Now()
+		res, err := client.GetActionResult(t.Context(), digest.SHA256.Empty())
+		elapsed := time.Since(start)
+		wg.Wait()
+
+		if err != nil {
+			t.Fatalf("GetActionResult: %v", err)
+		}
+		if len(res.GetOutputFiles()) != 1 {
+			t.Errorf("GetActionResult = %v, want server result", res)
+		}
+		if got := s.count(method); got != 1 {
+			t.Errorf("GetActionResult requests = %d, want 1 (queueing must not trigger 2s timeout retry)", got)
+		}
+		if elapsed != 5100*time.Millisecond {
+			t.Errorf("GetActionResult took %s, want 5.1s", elapsed)
+		}
+	})
+}
+
+func TestGetActionResult_LookupPriorityOrdering(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var gotHashes []string
+		s := &lookupServer{
+			onRequest: func(m string, req any) {
+				if m != rpb.ActionCache_GetActionResult_FullMethodName {
+					return
+				}
+				mu.Lock()
+				gotHashes = append(gotHashes, req.(*rpb.GetActionResultRequest).GetActionDigest().GetHash())
+				mu.Unlock()
+			},
+			answer: func(context.Context, int) error { return nil },
+		}
+		client := newLookupClientWith(t, s, reapi.Option{Address: "bufnet", LookupLimit: 1})
+
+		_, release, err := client.LookupSemaphore().WaitAcquire(t.Context(), 0)
+		if err != nil {
+			t.Fatalf("WaitAcquire: %v", err)
+		}
+
+		dLow := blob.FromBytes(digest.SHA256, "low", []byte("low")).Digest()
+		dHigh := blob.FromBytes(digest.SHA256, "high", []byte("high")).Digest()
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if _, err := client.GetActionResult(reapi.WithLookupPriority(t.Context(), 1), dLow); err != nil {
+				t.Errorf("low GetActionResult: %v", err)
+			}
+		})
+		synctest.Wait()
+
+		wg.Go(func() {
+			if _, err := client.GetActionResult(reapi.WithLookupPriority(t.Context(), 100), dHigh); err != nil {
+				t.Errorf("high GetActionResult: %v", err)
+			}
+		})
+		synctest.Wait()
+
+		release(nil)
+		wg.Wait()
+
+		want := []string{dHigh.Hash, dLow.Hash}
+		if !slices.Equal(gotHashes, want) {
+			t.Errorf("lookup arrival order = %v, want %v", gotHashes, want)
+		}
+	})
+}
+
+func TestLookup_BackoffReleasesSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempt1Done := make(chan struct{})
+		var failOnce sync.Once
+		s := &lookupServer{
+			answer: func(ctx context.Context, n int) error {
+				var err error
+				failOnce.Do(func() {
+					close(attempt1Done)
+					err = unavailable(ctx, n)
+				})
+				return err
+			},
+		}
+		client := newLookupClientWith(t, s, reapi.Option{Address: "bufnet", LookupLimit: 1})
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if _, err := client.GetActionResult(t.Context(), digest.SHA256.Empty()); err != nil {
+				t.Errorf("GetActionResult: %v", err)
+			}
+		})
+		<-attempt1Done
+		synctest.Wait()
+
+		// Call 1 is sleeping in backoff (>= 200 ms); Call 2 must acquire the
+		// released slot immediately rather than waiting for Call 1's retry.
+		start := time.Now()
+		data := blob.FromBytes(digest.SHA256, "in", []byte("in"))
+		if _, err := client.Missing(t.Context(), []digest.Digest{data.Digest()}); err != nil {
+			t.Fatalf("Missing during backoff: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Errorf("Missing during backoff took %s, want 0s", elapsed)
+		}
+		wg.Wait()
+	})
+}
+
+func TestLookup_RetryTimeoutWaitingForSlot(t *testing.T) {
+	const method = rpb.ActionCache_GetActionResult_FullMethodName
+	synctest.Test(t, func(t *testing.T) {
+		attempt1Done := make(chan struct{})
+		s := &lookupServer{
+			answer: func(ctx context.Context, n int) error {
+				if n == 1 {
+					close(attempt1Done)
+				}
+				return unavailable(ctx, n)
+			},
+		}
+		client := newLookupClientWith(t, s, reapi.Option{Address: "bufnet", LookupLimit: 1})
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := client.GetActionResult(t.Context(), digest.SHA256.Empty())
+			errCh <- err
+		}()
+		<-attempt1Done
+		synctest.Wait()
+
+		// Occupy the single lookup slot while call 1 is in backoff so its
+		// retry hits the 60 s lookupTimeout waiting for a slot.
+		_, release, err := client.LookupSemaphore().WaitAcquire(t.Context(), 0)
+		if err != nil {
+			t.Fatalf("WaitAcquire: %v", err)
+		}
+		defer release(nil)
+
+		err = <-errCh
+		lerr, ok := errors.AsType[reapi.LookupError](err)
+		if !ok {
+			t.Fatalf("GetActionResult error = %v, want LookupError", err)
+		}
+		if lerr.Attempts != 1 || s.count(method) != 1 {
+			t.Errorf("Attempts = %d, server requests = %d; want both 1", lerr.Attempts, s.count(method))
 		}
 	})
 }

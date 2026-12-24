@@ -489,7 +489,7 @@ func TestActionDirTrees(t *testing.T) {
 			hashFS:            hfs,
 			dirTrees:          execute.NewDirTreeState("out", false),
 			cache:             cache,
-			cacheSema:         semaphore.New("test-cache", 4),
+			cacheSema:         semaphore.NewPrioritized("test-cache", 4),
 			preprocSema:       semaphore.NewPrioritized("test-preproc", 4),
 			reCacheEnableRead: true,
 			remoteExec:        &remoteexec.RemoteExec{},
@@ -917,8 +917,8 @@ func TestActionDirTrees(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Test(t, func(t *testing.T) {
-			b.cache.sema = semaphore.New("test-cache-digest", 1)
-			_, release, err := b.cache.sema.WaitAcquire(t.Context())
+			b.cache.sema = semaphore.NewPrioritized("test-cache-digest", 1)
+			_, release, err := b.cache.sema.WaitAcquire(t.Context(), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1114,7 +1114,7 @@ func BenchmarkActionDirTrees(b *testing.B) {
 		hashFS:            hfs,
 		dirTrees:          execute.NewDirTreeState("out", false),
 		cache:             cache,
-		cacheSema:         semaphore.New("bench-cache", 1),
+		cacheSema:         semaphore.NewPrioritized("bench-cache", 1),
 		preprocSema:       semaphore.NewPrioritized("bench-preproc", 1),
 		reCacheEnableRead: true,
 		remoteExec:        &remoteexec.RemoteExec{},

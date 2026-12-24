@@ -13,6 +13,7 @@ import (
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/reapi"
 )
 
 type actionDirTreesStepDef interface {
@@ -185,5 +186,5 @@ func (b *Builder) digestSema(ctx context.Context, f func(context.Context) error)
 	if b.cache == nil || b.cache.sema == nil {
 		return f(ctx)
 	}
-	return b.cache.sema.Do(ctx, f)
+	return b.cache.sema.Do(ctx, reapi.LookupPriority(ctx), f)
 }

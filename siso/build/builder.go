@@ -272,11 +272,11 @@ type Builder struct {
 
 	locallyNeeded *LocallyNeededSet
 
-	cacheSema *semaphore.Semaphore
+	cacheSema *semaphore.Prioritized
 	cache     *Cache
 
 	// two phase caching
-	twoPhaseCachingSema *semaphore.Semaphore
+	twoPhaseCachingSema *semaphore.Prioritized
 	twoPhaseCaching     twoPhaseCaching
 
 	// dirTrees holds state and stats for persistent phony DirTree input-root
@@ -533,13 +533,13 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		reWorkerStat:       semaphore.Stat{Name: "re:worker"},
 
 		locallyNeeded: opts.LocallyNeeded,
-		cacheSema:     semaphore.New("cache", opts.Limits.Cache),
+		cacheSema:     semaphore.NewPrioritized("cache", opts.Limits.Cache),
 		cache:         opts.Cache,
 
 		// TODO(b/539291862): revisit limit configuration.
 		// This limit is needed to avoid too many concurrent gRPC
 		// calls (i.e. protect from gRPC stream saturation).
-		twoPhaseCachingSema:   semaphore.New("two-phase-cache", opts.Limits.TwoPhaseCache),
+		twoPhaseCachingSema:   semaphore.NewPrioritized("two-phase-cache", opts.Limits.TwoPhaseCache),
 		failureSummaryWriter:  opts.FailureSummaryWriter,
 		failedCommandsWriter:  opts.FailedCommandsWriter,
 		outputLogWriter:       opts.OutputLogWriter,
@@ -701,6 +701,7 @@ func (b *Builder) SemaStats() []semaphore.Stat {
 		reapi.FileSemaphore.Stat(),
 		reapi.StreamDecoderSemaphore.Stat(),
 		remoteexec.Semaphore.Stat(), // remoteexec-digest
+		b.reapiclient.LookupSemaphore().Stat(),
 		b.reapiclient.UploadSemaphore().Stat(),
 		b.rewrapSema.Stat(),
 		b.remoteSema.Stat(),
@@ -930,6 +931,9 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		gccutil.Semaphore,
 		msvcutil.Semaphore,
 		remoteexec.Semaphore,
+	}
+	if sema := b.reapiclient.LookupSemaphore(); sema != nil {
+		semas = append(semas, sema)
 	}
 	if sema := b.reapiclient.UploadSemaphore(); sema != nil {
 		semas = append(semas, sema)
