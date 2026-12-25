@@ -458,6 +458,12 @@ loop:
 			rule.OutputLocal = (outputLocalBinding == "true")
 		}
 
+		// Clone rule.Platform before mutating or returning it so concurrent
+		// lookups and callers never race on or contaminate the shared rule.
+		if len(rule.Platform) > 0 {
+			rule.Platform = maps.Clone(rule.Platform)
+		}
+
 		if rule.Remote {
 			if len(rule.Platform) == 0 {
 				rule.Platform = make(map[string]string)
@@ -507,11 +513,19 @@ loop:
 		}
 		rule.Outputs = outputs
 
-		for i := range rule.AuxiliaryLogOutputFiles {
-			rule.AuxiliaryLogOutputFiles[i] = string(fromConfigPath(ctx, bpath, rule.AuxiliaryLogOutputFiles[i]))
+		if len(rule.AuxiliaryLogOutputFiles) > 0 {
+			auxFiles := make([]string, len(rule.AuxiliaryLogOutputFiles))
+			for i, f := range rule.AuxiliaryLogOutputFiles {
+				auxFiles[i] = string(fromConfigPath(ctx, bpath, f))
+			}
+			rule.AuxiliaryLogOutputFiles = auxFiles
 		}
-		for i := range rule.AuxiliaryLogOutputDirs {
-			rule.AuxiliaryLogOutputDirs[i] = string(fromConfigPath(ctx, bpath, rule.AuxiliaryLogOutputDirs[i]))
+		if len(rule.AuxiliaryLogOutputDirs) > 0 {
+			auxDirs := make([]string, len(rule.AuxiliaryLogOutputDirs))
+			for i, d := range rule.AuxiliaryLogOutputDirs {
+				auxDirs[i] = string(fromConfigPath(ctx, bpath, d))
+			}
+			rule.AuxiliaryLogOutputDirs = auxDirs
 		}
 
 		if len(opt.Platform) > 0 {

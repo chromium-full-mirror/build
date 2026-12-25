@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -565,4 +566,138 @@ func TestStepConfigInit_Env(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStepConfigLookup_DoesNotMutateSharedRule(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	bpath := build.NewPath(dir, "out/siso")
+	if err := os.MkdirAll(filepath.Join(dir, "out/siso"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "out/siso/build.ninja"), []byte(`
+rule cxx
+  command = clang++ -c ${in} -o ${out}
+
+build obj/a.o: cxx ../../a.cc
+  remote_platform_ref = large
+build obj/b.o: cxx ../../b.cc
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	state := ninjautil.NewState()
+	p := ninjautil.NewManifestParser(state)
+	if err := p.Load(ctx, filepath.Join(dir, "out/siso/build.ninja")); err != nil {
+		t.Fatal(err)
+	}
+	edgeFor := func(target string) *ninjautil.Edge {
+		t.Helper()
+		node, ok := state.LookupNodeByPath(target)
+		if !ok {
+			t.Fatalf("%s not found", target)
+		}
+		edge, ok := node.InEdge()
+		if !ok {
+			t.Fatalf("no inEdge for %s", target)
+		}
+		return edge
+	}
+	edgeA := edgeFor("obj/a.o")
+	edgeB := edgeFor("obj/b.o")
+
+	origRule := &StepRule{
+		Name:                    "cxx",
+		ActionName:              "cxx",
+		Remote:                  true,
+		InputRootAbsolutePath:   true,
+		Platform:                map[string]string{"OSFamily": "Linux"},
+		AuxiliaryLogOutputFiles: []string{"./logs/out.log"},
+		AuxiliaryLogOutputDirs:  []string{"./logs/dir"},
+		OutputsMap: map[string]StepDeps{
+			"./obj/a.o": {
+				Platform: map[string]string{"machine-type": "n2-highmem-8"},
+			},
+		},
+	}
+	sc := StepConfig{
+		Platforms: map[string]map[string]string{
+			"default": {"container-image": "default-img"},
+			"large":   {"container-image": "large-img", "pool": "large"},
+		},
+		Rules: []*StepRule{origRule},
+	}
+	if err := sc.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sequential lookups across edges with different platform refs and
+	// OutputsMap overrides must not leak properties or mutate origRule.
+	ruleA, ok := sc.Lookup(ctx, bpath, edgeA)
+	if !ok {
+		t.Fatal("Lookup(obj/a.o) = false; want true")
+	}
+	ruleB, ok := sc.Lookup(ctx, bpath, edgeB)
+	if !ok {
+		t.Fatal("Lookup(obj/b.o) = false; want true")
+	}
+
+	wantPlatformA := map[string]string{
+		"OSFamily":              "Linux",
+		"container-image":       "large-img",
+		"pool":                  "large",
+		"InputRootAbsolutePath": dir,
+		"machine-type":          "n2-highmem-8",
+	}
+	if diff := cmp.Diff(wantPlatformA, ruleA.Platform); diff != "" {
+		t.Errorf("ruleA.Platform diff -want +got:\n%s", diff)
+	}
+	wantPlatformB := map[string]string{
+		"OSFamily":              "Linux",
+		"container-image":       "default-img",
+		"InputRootAbsolutePath": dir,
+	}
+	if diff := cmp.Diff(wantPlatformB, ruleB.Platform); diff != "" {
+		t.Errorf("ruleB.Platform diff -want +got:\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"out/siso/logs/out.log"}, ruleA.AuxiliaryLogOutputFiles); diff != "" {
+		t.Errorf("ruleA.AuxiliaryLogOutputFiles diff -want +got:\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"out/siso/logs/dir"}, ruleA.AuxiliaryLogOutputDirs); diff != "" {
+		t.Errorf("ruleA.AuxiliaryLogOutputDirs diff -want +got:\n%s", diff)
+	}
+	if diff := cmp.Diff(map[string]string{"OSFamily": "Linux"}, origRule.Platform); diff != "" {
+		t.Errorf("origRule.Platform mutated (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"./logs/out.log"}, origRule.AuxiliaryLogOutputFiles); diff != "" {
+		t.Errorf("origRule.AuxiliaryLogOutputFiles mutated (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"./logs/dir"}, origRule.AuxiliaryLogOutputDirs); diff != "" {
+		t.Errorf("origRule.AuxiliaryLogOutputDirs mutated (-want +got):\n%s", diff)
+	}
+
+	// Mutating a returned rule's Platform must not affect origRule or later lookups.
+	ruleB.Platform["dockerRuntime"] = "runsc"
+	if _, leaked := origRule.Platform["dockerRuntime"]; leaked {
+		t.Errorf("caller mutation leaked into origRule.Platform: %v", origRule.Platform)
+	}
+
+	// Concurrent lookups against the same shared rule must be race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 50 {
+				rA, ok := sc.Lookup(ctx, bpath, edgeA)
+				if !ok || rA.Platform["container-image"] != "large-img" || rA.Platform["machine-type"] != "n2-highmem-8" {
+					t.Errorf("concurrent Lookup(obj/a.o) = (%v, %t)", rA.Platform, ok)
+					return
+				}
+				rB, ok := sc.Lookup(ctx, bpath, edgeB)
+				if !ok || rB.Platform["container-image"] != "default-img" || rB.Platform["machine-type"] != "" {
+					t.Errorf("concurrent Lookup(obj/b.o) = (%v, %t)", rB.Platform, ok)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
