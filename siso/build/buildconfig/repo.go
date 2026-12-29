@@ -9,16 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 
-	log "github.com/golang/glog"
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 const (
@@ -44,7 +42,10 @@ type repoLoader struct {
 // A module may be `@<repo>//` prefix to select repository.
 func (r *repoLoader) Load(thread *starlark.Thread, module string) (starlark.StringDict, error) {
 	curname := thread.Local("modulename").(string)
-	log.V(1).Infof("load %s from %s", module, curname)
+	debug := slog.Default().Enabled(r.ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(r.ctx, slog.LevelDebug, "load module", slog.String("module", module), slog.String("from", curname))
+	}
 	var curModule string
 	if m, n, ok := strings.Cut(curname, "//"); ok {
 		curModule = m[1:]
@@ -76,7 +77,9 @@ func (r *repoLoader) Load(thread *starlark.Thread, module string) (starlark.Stri
 	if m, ok := r.cache[fullname]; ok {
 		return m, nil
 	}
-	log.V(1).Infof("module=%q fname=%q fullname=%q", moduleName, fname, fullname)
+	if debug {
+		slog.LogAttrs(r.ctx, slog.LevelDebug, "load module target", slog.String("module", moduleName), slog.String("file", fname), slog.String("fullname", fullname))
+	}
 	var buf []byte
 	var err error
 	if moduleName != "" {
@@ -90,7 +93,7 @@ func (r *repoLoader) Load(thread *starlark.Thread, module string) (starlark.Stri
 	}
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) && moduleName == configOverridesRepo {
-			clog.Warningf(r.ctx, "no @%s//%s: %v", configOverridesRepo, fname, err)
+			slog.WarnContext(r.ctx, "missing config override", "repo", configOverridesRepo, "file", fname, "err", err)
 			name := strings.TrimSuffix(fname, filepath.Ext(fname))
 			return starlark.StringDict(map[string]starlark.Value{
 				name: starlark.None,
@@ -101,7 +104,7 @@ func (r *repoLoader) Load(thread *starlark.Thread, module string) (starlark.Stri
 	t := &starlark.Thread{
 		Name: "module " + module + "(fullname: " + fullname + ")",
 		Print: func(thread *starlark.Thread, msg string) {
-			log.Infof("thread:%s %s", thread.Name, msg)
+			slog.InfoContext(r.ctx, msg, "thread", thread.Name)
 		},
 		Load: r.Load,
 	}

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io/fs"
 	"iter"
+	"log/slog"
 	"maps"
 	stdpath "path"
 	"path/filepath"
@@ -25,13 +26,10 @@ import (
 	"time"
 	"uuid"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/hashigo/digest"
 
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/toolsupport/cmdutil"
@@ -213,11 +211,12 @@ func (g *Graph) newStepDef(ctx context.Context, edge *ninjautil.Edge, next build
 			edge: edge,
 		}
 		globals := g.globals
+		v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 		for _, out := range edge.Outputs() {
 			globals.edgeRules[out.ID()].set(er)
-			if log.V(1) {
+			if v1 {
 				outPath := globals.targetPath(out)
-				clog.Infof(ctx, "add edgeRule for %s [newStepDef]", outPath)
+				slog.LogAttrs(ctx, slog.LevelDebug, "add edgeRule", slog.String("out", string(outPath)), slog.String("from", "newStepDef"))
 			}
 		}
 	}
@@ -243,15 +242,15 @@ func (s *StepDef) EnsureRule(ctx context.Context) {
 	if er == nil {
 		// *edgeRule was removed by er.ensure by other output of the edge?
 		outPath := s.globals.targetPath(outputs[0])
-		clog.Warningf(ctx, "edgeRule not found for %s: pure=%t", outPath, s.pure)
+		slog.WarnContext(ctx, "edgeRule not found", "out", outPath, "pure", s.pure)
 		return
 	}
 	var gotRule bool
 	gotRule, s.rule, s.pure = er.ensure(ctx, s.globals)
 	if !gotRule {
 		s.rule, s.pure = s.globals.stepConfig.Lookup(ctx, s.globals.path, s.edge)
-		if log.V(1) {
-			clog.Infof(ctx, "rule:%t", s.pure)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "ensure rule", slog.Bool("pure", s.pure))
 		}
 	}
 }
@@ -333,13 +332,15 @@ func (s *StepDef) Args(ctx context.Context) []string {
 		// -o FILE and -p PREFIX is not used?
 		err := flagSet.Parse(args[1:])
 		if err != nil {
-			clog.Warningf(ctx, "%s failed to parse ninja flags %q: %v", s, args, err)
+			slog.WarnContext(ctx, "failed to parse ninja flags", "step", s, "args", args, "err", err)
 			return args
 		}
 		if tool != "msvc" {
 			return args
 		}
-		log.V(1).Infof("%s envfile=%q", s, s.envfile)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "ninja msvc envfile", slog.String("step", s.String()), slog.String("envfile", s.envfile))
+		}
 		return flagSet.Args()
 	}
 	return args
@@ -552,7 +553,7 @@ func (s *StepDef) Inputs(ctx context.Context) []path.Path {
 	}
 	for p := range edgeSolibs(s.edge) {
 		if s.rule.Debug {
-			clog.Infof(ctx, "solib %s", p)
+			slog.InfoContext(ctx, "solib", "path", p)
 		}
 		pp := path.New(globals.path.MaybeFromRelative(ctx, p))
 		if seen[pp] {
@@ -565,7 +566,7 @@ func (s *StepDef) Inputs(ctx context.Context) []path.Path {
 	targets = append(targets, s.ToolInputs(ctx)...)
 	targets = s.addShellInputs(targets, seen)
 	if s.rule.Debug {
-		clog.Infof(ctx, "targets=%q", targets)
+		slog.InfoContext(ctx, "step inputs", "targets", targets)
 	}
 	return uniqueFiles(targets)
 }
@@ -897,8 +898,11 @@ func depInputs(ctx context.Context, s *StepDef) (iter.Seq[path.Path], error) {
 			return nil, fmt.Errorf("%w: failed to lookup deps log %s: %w", build.ErrMissingDeps, out, err)
 		}
 		state, err := s.globals.depsLog.CheckKey(ctx, s.globals.hashFS, s.globals.path, key)
-		if log.V(1) {
-			clog.Infof(ctx, "depslog %s: %s %d", out, state, len(deps))
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "depslog",
+				slog.String("out", out),
+				slog.String("state", state.String()),
+				slog.Int("deps", len(depIDs)))
 		}
 		switch state {
 		case DepsLogStale:
@@ -914,7 +918,7 @@ func depInputs(ctx context.Context, s *StepDef) (iter.Seq[path.Path], error) {
 				if depID < 0 || depID >= len(s.globals.depsPaths) {
 					in, err := s.globals.depsLog.Path(depID)
 					if err != nil {
-						clog.Warningf(ctx, "unexpected dep id=%d for %q: %v", depID, out, err)
+						slog.WarnContext(ctx, "unexpected dep id", "dep_id", depID, "out", out, "err", err)
 						continue
 					}
 					if !yield(s.globals.path.FromRelativePath(ctx, in)) {
@@ -926,7 +930,7 @@ func depInputs(ctx context.Context, s *StepDef) (iter.Seq[path.Path], error) {
 				if dp == nil {
 					in, err := s.globals.depsLog.Path(depID)
 					if err != nil {
-						clog.Warningf(ctx, "unexpected depid=%d for %q: %v", depID, out, err)
+						slog.WarnContext(ctx, "unexpected dep id", "dep_id", depID, "out", out, "err", err)
 						continue
 					}
 					dp = &depsPath{
@@ -965,8 +969,8 @@ func depInputs(ctx context.Context, s *StepDef) (iter.Seq[path.Path], error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: failed to load depfile %s: %w", build.ErrMissingDeps, df, err)
 		}
-		if log.V(1) {
-			clog.Infof(ctx, "depfile %s: %d", depfile, len(deps))
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "depfile", slog.String("depfile", depfile), slog.Int("deps", len(deps)))
 		}
 		return func(yield func(path.Path) bool) {
 			for _, in := range deps {
@@ -985,7 +989,7 @@ func depInputs(ctx context.Context, s *StepDef) (iter.Seq[path.Path], error) {
 func (s *StepDef) DepsBaseInputs(ctx context.Context, toolInputs []path.Path, includeOrderOnly bool) []path.Path {
 	// always use toolInputs.
 	if s.rule.Debug {
-		clog.Infof(ctx, "deps base tool inputs: %q order_only=%t", toolInputs, includeOrderOnly)
+		slog.InfoContext(ctx, "deps base tool inputs", "tool_inputs", toolInputs, "order_only", includeOrderOnly)
 	}
 	// TODO: per rule?
 	filter := s.globals.stepConfig.Scandeps.stepInputsFilter
@@ -1007,14 +1011,14 @@ func (s *StepDef) DepsBaseInputs(ctx context.Context, toolInputs []path.Path, in
 		if inEdge, ok := in.InEdge(); ok && inEdge.IsPhony() {
 			stepInputs = expandPhony(ctx, s.globals, visited, seen, p, inEdge, s.rule.Debug, nil, stepInputs)
 			if s.rule.Debug {
-				clog.Infof(ctx, "deps base input: expand phony %q", in)
+				slog.InfoContext(ctx, "deps base input: expand phony", "input", in)
 			}
 		} else {
 			if s.rule.Debug {
 				if !ok {
-					clog.Infof(ctx, "deps base inputs: ignore no inEdge %q", in)
+					slog.InfoContext(ctx, "deps base inputs: ignore no inEdge", "input", in)
 				} else {
-					clog.Infof(ctx, "deps base inputs: not phony %q", in)
+					slog.InfoContext(ctx, "deps base inputs: not phony", "input", in)
 				}
 			}
 		}
@@ -1030,12 +1034,12 @@ func (s *StepDef) DepsBaseInputs(ctx context.Context, toolInputs []path.Path, in
 		dedup[in] = true
 		if !filter(ctx, string(in), s.rule.Debug) {
 			if s.rule.Debug {
-				clog.Infof(ctx, "deps base inputs ignored: %s", in)
+				slog.InfoContext(ctx, "deps base inputs ignored", "input", in)
 			}
 			continue
 		}
 		if s.rule.Debug {
-			clog.Infof(ctx, "deps base inputs preserve %s", in)
+			slog.InfoContext(ctx, "deps base inputs preserve", "input", in)
 		}
 		inputs = append(inputs, in)
 	}
@@ -1058,23 +1062,24 @@ func (s *StepDef) ToolInputs(ctx context.Context) []path.Path {
 
 func fixInputs(ctx context.Context, stepDef *StepDef, inputs []path.Path, excludes []string) []path.Path {
 	if stepDef.rule.Debug {
-		clog.Infof(ctx, "fix inputs=%d excludes=%d", len(inputs), len(excludes))
+		slog.InfoContext(ctx, "fix inputs", "inputs", len(inputs), "excludes", len(excludes))
 	}
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	newInputs := make([]path.Path, 0, len(inputs))
 	for _, in := range inputs {
 		if stepDef.globals.phony[string(in)] {
 			_, err := stepDef.globals.hashFS.Stat(ctx, stepDef.globals.path.WorkspaceRoot, in)
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
-					if log.V(1) {
-						clog.Infof(ctx, "input %s is phony", in)
+					if v1 {
+						slog.LogAttrs(ctx, slog.LevelDebug, "input is phony", slog.String("input", string(in)))
 					}
 					continue
 				}
-				clog.Warningf(ctx, "input %s is phony: %v", in, err)
+				slog.WarnContext(ctx, "input is phony", "input", in, "err", err)
 				continue
 			}
-			clog.Infof(ctx, "input %s is phony, but exists", in)
+			slog.InfoContext(ctx, "input is phony, but exists", "input", in)
 		}
 		newInputs = append(newInputs, in)
 	}
@@ -1088,7 +1093,7 @@ func fixInputs(ctx context.Context, stepDef *StepDef, inputs []path.Path, exclud
 			if m(string(in)) {
 				rm[in] = true
 				if stepDef.rule.Debug {
-					clog.Infof(ctx, "fix exclude %s by %s", in, excludes[i])
+					slog.InfoContext(ctx, "fix exclude", "input", in, "exclude", excludes[i])
 				}
 			}
 		}
@@ -1104,7 +1109,7 @@ func fixInputs(ctx context.Context, stepDef *StepDef, inputs []path.Path, exclud
 		r = append(r, in)
 	}
 	if stepDef.rule.Debug {
-		clog.Infof(ctx, "fixed inputs=%d excludes=%d -> inputs=%d", len(inputs), len(excludes), len(r))
+		slog.InfoContext(ctx, "fixed inputs", "inputs", len(inputs), "excludes", len(excludes), "result", len(r))
 	}
 	return r
 }
@@ -1185,7 +1190,7 @@ func (s *StepDef) ExpandedCaseSensitives(ctx context.Context, inputs []path.Path
 	}
 	newLen := len(expanded)
 	if oldLen != newLen {
-		clog.Infof(ctx, "expand case-sensitive %d -> %d", oldLen, newLen)
+		slog.InfoContext(ctx, "expand case-sensitive", "before", oldLen, "after", newLen)
 	}
 	return expanded
 }
@@ -1196,7 +1201,7 @@ func (s *StepDef) expandLabels(ctx context.Context, inputs []path.Path) []path.P
 	defer span.Close(nil)
 
 	if s.rule.Debug {
-		clog.Infof(ctx, "expands labels")
+		slog.InfoContext(ctx, "expands labels")
 	}
 	var hasLabel bool
 	for _, input := range inputs {
@@ -1225,11 +1230,11 @@ func (s *StepDef) expandLabels(ctx context.Context, inputs []path.Path) []path.P
 		deps, ok := s.globals.stepConfig.InputDeps[cpath]
 		if !ok {
 			// TODO(b/266759797): make it hard error?
-			clog.Warningf(ctx, "unknown label %q", cpath)
+			slog.WarnContext(ctx, "unknown label", "label", cpath)
 			continue
 		}
 		if s.rule.Debug {
-			clog.Infof(ctx, "expand %s", cpath)
+			slog.InfoContext(ctx, "expand label", "label", cpath)
 		}
 		for _, dep := range deps {
 			inputs = append(inputs, fromConfigPath(ctx, p, dep))
@@ -1408,7 +1413,7 @@ func (s *StepDef) ExpandedDirTrees(ctx context.Context, dtc *execute.DirTreeStat
 // expandedInputs implements ExpandedInputs and ExpandedDirTrees.
 func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState) ([]path.Path, []execute.DirTreeInput) {
 	if s.rule.Debug {
-		clog.Infof(ctx, "expanded inputs")
+		slog.InfoContext(ctx, "expanded inputs")
 	}
 	// it takes too much memory in later build stages.
 	// keep Inputs as is, and expand them when calculating digest ?
@@ -1426,13 +1431,13 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 		if inEdge, ok := in.InEdge(); ok && inEdge.IsPhony() {
 			// replace later after indirect_inputs
 			if s.rule.Debug {
-				clog.Infof(ctx, "input from ninja(phony deferred): %s", p)
+				slog.InfoContext(ctx, "input from ninja (phony deferred)", "path", p)
 			}
 			phonyEdges = append(phonyEdges, inEdge)
 			continue
 		}
 		if s.rule.Debug {
-			clog.Infof(ctx, "input from ninja: %s", p)
+			slog.InfoContext(ctx, "input from ninja", "path", p)
 		}
 		inputs = append(inputs, p)
 	}
@@ -1442,7 +1447,7 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 			continue
 		}
 		if s.rule.Debug {
-			clog.Infof(ctx, "input from ninja solibs: %s", p)
+			slog.InfoContext(ctx, "input from ninja solibs", "path", p)
 		}
 		inputs = append(inputs, p)
 	}
@@ -1460,13 +1465,13 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 		}
 		seen[p] = true
 		if s.rule.Debug {
-			clog.Infof(ctx, "input from rule: %s", p)
+			slog.InfoContext(ctx, "input from rule", "path", p)
 		}
 		inputs = append(inputs, p)
 	}
 	if s.rule.IndirectInputs.enabled() {
 		if s.rule.Debug {
-			clog.Infof(ctx, "indirect inputs")
+			slog.InfoContext(ctx, "indirect inputs")
 		}
 		// need to use different seen, so that replaces/accumulates
 		// works even if indirect inputs see/ignore the inputs.
@@ -1535,7 +1540,12 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 			for range splitSolibs(er.solibs) {
 				solibs += 1
 			}
-			clog.Infof(ctx, "check edgeRule for %s inputs=%d solibs=%d replace=%t accumulate=%t", inputs[i], len(er.edge.Inputs()), solibs, er.replace, er.accumulate)
+			slog.InfoContext(ctx, "check edgeRule",
+				"input", inputs[i],
+				"inputs", len(er.edge.Inputs()),
+				"solibs", solibs,
+				"replace", er.replace,
+				"accumulate", er.accumulate)
 		}
 		if !er.replace && !er.accumulate && er.solibs == "" {
 			newInputs = append(newInputs, inputs[i])
@@ -1556,7 +1566,7 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 		}
 		if er.replace {
 			if s.rule.Debug {
-				clog.Infof(ctx, "replace %q -> %q", inputs[i], ins)
+				slog.InfoContext(ctx, "replace input", "input", inputs[i], "expanded", ins)
 			}
 			// some step may want to expand inputs by deps recursively.
 			// inputs=*.stamp
@@ -1580,7 +1590,7 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 			// solibsIns need to check recursively.
 			inputs = append(inputs, solibsIns...)
 			if s.rule.Debug {
-				clog.Infof(ctx, "solibs %q -> %q", inputs[i], solibsIns)
+				slog.InfoContext(ctx, "solibs input", "input", inputs[i], "solibs", solibsIns)
 			}
 			changed = true
 		}
@@ -1601,7 +1611,7 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 		}
 		inputs = append(inputs, ins...)
 		if s.rule.Debug {
-			clog.Infof(ctx, "accumulate %q -> %q", inputs[i], ins)
+			slog.InfoContext(ctx, "accumulate input", "input", inputs[i], "expanded", ins)
 		}
 		if !changed && len(ins) > 0 {
 			changed = true
@@ -1615,7 +1625,7 @@ func (s *StepDef) expandedInputs(ctx context.Context, dtc *execute.DirTreeState)
 		return result, trees
 	}
 	if s.rule.Debug {
-		clog.Infof(ctx, "expanded inputs -> %d", len(newInputsPaths))
+		slog.InfoContext(ctx, "expanded inputs done", "count", len(newInputsPaths))
 	}
 	return newInputsPaths, trees
 }
@@ -1664,7 +1674,7 @@ func replacePhony(ctx context.Context, globals *globals, visited map[*ninjautil.
 		}
 		seen[p] = true
 		if debug {
-			clog.Infof(ctx, "input from ninja(phony): %s -> %s", target, p)
+			slog.InfoContext(ctx, "input from ninja (phony)", "target", target, "path", p)
 		}
 		if inEdge, ok := in.InEdge(); ok && inEdge.IsPhony() {
 			inputs = replacePhony(ctx, globals, visited, seen, p, inEdge, debug, inputs)
@@ -1812,12 +1822,12 @@ func (s *StepDef) appendIndirectInputs(ctx context.Context, filter func(context.
 			}
 			if !filter(ctx, string(p), s.rule.Debug) {
 				if s.rule.Debug {
-					clog.Infof(ctx, "input from ninja indirect[output] ignored: %s: %s", edgeName, p)
+					slog.InfoContext(ctx, "input from ninja indirect output ignored", "edge", edgeName, "path", p)
 				}
 				continue
 			}
 			if s.rule.Debug {
-				clog.Infof(ctx, "input from ninja indirect[output] %s: %s", edgeName, p)
+				slog.InfoContext(ctx, "input from ninja indirect output", "edge", edgeName, "path", p)
 			}
 			inputs = append(inputs, p)
 		}
@@ -1834,12 +1844,12 @@ func (s *StepDef) appendIndirectInputs(ctx context.Context, filter func(context.
 		}
 		if !filter(ctx, string(p), s.rule.Debug) {
 			if s.rule.Debug {
-				clog.Infof(ctx, "input from ninja indirect[input] ignored: %s: %s", edgeName, p)
+				slog.InfoContext(ctx, "input from ninja indirect input ignored", "edge", edgeName, "path", p)
 			}
 			continue
 		}
 		if s.rule.Debug {
-			clog.Infof(ctx, "input from ninja indirect[input] %s: %s", edgeName, p)
+			slog.InfoContext(ctx, "input from ninja indirect input", "edge", edgeName, "path", p)
 		}
 		inputs = append(inputs, p)
 	}
@@ -1871,7 +1881,7 @@ func (s *StepDef) Handle(ctx context.Context, cmd *execute.Cmd) error {
 		// expand here if handler calls cmd.expand_inputs().
 		// if handler is not set, expand later by depsExpandInput in build/builder.go
 		inputs := s.ExpandedInputs(ctx)
-		clog.Infof(ctx, "cmd.expandedInputs %d", len(inputs))
+		slog.InfoContext(ctx, "cmd.expandedInputs", "count", len(inputs))
 		return path.Strings(inputs)
 	})
 	if err != nil {

@@ -10,14 +10,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
-
-	log "github.com/golang/glog"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // Filegroups is serialized filegoups information for cache.
@@ -74,25 +71,26 @@ func (g globSpec) Update(ctx context.Context, fsys fs.FS, fg filegroup) (filegro
 		root = "/"
 	}
 	if !fs.ValidPath(g.dir) {
-		clog.Warningf(ctx, "filegroup dir is outside of workspace %q. unable to use for remote execution", g.dir)
+		slog.WarnContext(ctx, "filegroup dir is outside of workspace; unable to use for remote execution", "dir", g.dir)
 		return fg, nil
 	}
 	fsys, err := fs.Sub(fsys, g.dir)
 	if err != nil {
-		clog.Warningf(ctx, "filegroup dir: %v", err)
+		slog.WarnContext(ctx, "filegroup dir", "err", err)
 		return filegroup{}, err
 	}
 	m := g.matcher()
 	var files []string
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	err = fs.WalkDir(fsys, ".", func(pathname string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if log.V(1) {
-				clog.Infof(ctx, "glob %s: %v", pathname, err)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "glob", slog.String("path", pathname), slog.Any("err", err))
 			}
 			return err
 		}
-		if log.V(1) {
-			clog.Infof(ctx, "glob %s dir=%t", pathname, d.IsDir())
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "glob", slog.String("path", pathname), slog.Bool("dir", d.IsDir()))
 		}
 		if d.IsDir() {
 			return err
@@ -106,7 +104,7 @@ func (g globSpec) Update(ctx context.Context, fsys fs.FS, fg filegroup) (filegro
 	sort.Strings(files)
 	fg.files = files
 	if err != nil {
-		clog.Warningf(ctx, "filegroup dir %q: %v", g.dir, err)
+		slog.WarnContext(ctx, "filegroup dir", "dir", g.dir, "err", err)
 	}
 	return fg, err
 }

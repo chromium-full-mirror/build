@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,12 +18,9 @@ import (
 	"syscall"
 	"time"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/execute/localexec"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 )
 
@@ -73,18 +71,19 @@ func (b *Builder) tapCanonicalizeCmd(ctx context.Context, cmd *execute.Cmd) erro
 			tmpdir, ok := strings.CutPrefix(env, "TMPDIR=")
 			if ok {
 				if !filepath.IsAbs(tmpdir) {
-					clog.Warningf(ctx, "ignore TMPDIR: not absolute path: %q", tmpdir)
+					slog.WarnContext(ctx, "ignore TMPDIR: not absolute path", "tmpdir", tmpdir)
 					continue
 				}
 				ignores[path.New(tmpdir)] = struct{}{}
 			}
 		}
 	}
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	shouldIgnore := func(op string, p path.Path) bool {
 		for ignore := range ignores {
 			if p.HasPrefix(ignore) {
-				if log.V(1) {
-					clog.Infof(ctx, "ignore %s %q in %q", op, p, ignore)
+				if v1 {
+					slog.LogAttrs(ctx, slog.LevelDebug, "tap ignore", slog.String("op", op), slog.String("path", string(p)), slog.String("ignore", string(ignore)))
 				}
 				return true
 			}
@@ -94,16 +93,16 @@ func (b *Builder) tapCanonicalizeCmd(ctx context.Context, cmd *execute.Cmd) erro
 	underOutputDir := func(p path.Path) bool {
 		for _, dir := range cmd.OutputDirs {
 			if p.HasPrefix(dir) {
-				if log.V(1) {
-					clog.Infof(ctx, "in dir %q under %q", p, dir)
+				if v1 {
+					slog.LogAttrs(ctx, slog.LevelDebug, "tap path in output dir", slog.String("path", string(p)), slog.String("dir", string(dir)))
 				}
 				return true
 			}
 		}
 		for _, dir := range cmd.AuxiliaryLogOutputDirs {
 			if p.HasPrefix(dir) {
-				if log.V(1) {
-					clog.Infof(ctx, "in dir %q under %q", p, dir)
+				if v1 {
+					slog.LogAttrs(ctx, slog.LevelDebug, "tap path in aux output dir", slog.String("path", string(p)), slog.String("dir", string(dir)))
 				}
 				return true
 			}
@@ -133,7 +132,7 @@ func (b *Builder) tapCanonicalizeCmd(ctx context.Context, cmd *execute.Cmd) erro
 		}
 		rel, err := filepath.Rel(b.path.WorkspaceRoot, output)
 		if err != nil {
-			clog.Warningf(ctx, "writes relpath %q: %v", output, err)
+			slog.WarnContext(ctx, "tap writes relpath", "path", output, "err", err)
 			nOutputsDiscarded++
 			continue
 		}
@@ -245,7 +244,7 @@ func (b *Builder) tapCanonicalizeCmd(ctx context.Context, cmd *execute.Cmd) erro
 		}
 		rel, err := filepath.Rel(b.path.WorkspaceRoot, del)
 		if err != nil {
-			clog.Warningf(ctx, "deletes relpath %q: %v", del, err)
+			slog.WarnContext(ctx, "deletes relpath", "path", del, "err", err)
 			continue
 		}
 		if !filepath.IsLocal(rel) || rel == "." {
@@ -261,7 +260,7 @@ func (b *Builder) tapCanonicalizeCmd(ctx context.Context, cmd *execute.Cmd) erro
 		delPaths = append(delPaths, relPath)
 	}
 	if len(delPaths) > 0 {
-		clog.Infof(ctx, "delete %q", delPaths)
+		slog.InfoContext(ctx, "delete", "paths", delPaths)
 		b.hashFS.ForgetAbsentFromLocal(ctx, b.path.WorkspaceRoot, delPaths)
 	}
 	if err := ctx.Err(); err != nil {
@@ -309,7 +308,7 @@ func (b *Builder) tapCanonicalizeCmd(ctx context.Context, cmd *execute.Cmd) erro
 		}
 		rel, err := filepath.Rel(b.path.WorkspaceRoot, input)
 		if err != nil {
-			clog.Warningf(ctx, "reads relpath %q: %v", input, err)
+			slog.WarnContext(ctx, "tap reads relpath", "path", input, "err", err)
 			nInputsDiscarded++
 			continue
 		}
@@ -401,7 +400,18 @@ func (b *Builder) tapCanonicalizeCmd(ctx context.Context, cmd *execute.Cmd) erro
 	clear(seen)
 
 	cmd.InitOutputs()
-	clog.Infof(ctx, "tap canonicalized detected=%d inputs=%d (discarded:%d) ->%d outputs=%d (indir:%d discarded:%d discovered:%d emptyDir:%d) ->%d ignored=%d", tapDetected, nInputs, nInputsDiscarded, len(cmd.Inputs), nOutputs, nOutputsInDir, nOutputsDiscarded, nOutputsDiscovered, len(emptyDirs), len(cmd.Outputs), ignored)
+	slog.InfoContext(ctx, "tap canonicalized",
+		"detected", tapDetected,
+		"inputs_before", nInputs,
+		"inputs_discarded", nInputsDiscarded,
+		"inputs_after", len(cmd.Inputs),
+		"outputs_before", nOutputs,
+		"outputs_in_dir", nOutputsInDir,
+		"outputs_discarded", nOutputsDiscarded,
+		"outputs_discovered", nOutputsDiscovered,
+		"empty_dirs", len(emptyDirs),
+		"outputs_after", len(cmd.Outputs),
+		"ignored", ignored)
 	if tapDetected == 0 {
 		return fmt.Errorf("tap detected=0: %s", tapData)
 	}

@@ -9,16 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
@@ -71,12 +69,12 @@ func (msvc depsMSVC) fixCmdInputs(ctx context.Context, b *Builder, cmd *execute.
 
 	var fixFn func(context.Context, []string) []string
 	if cmd.Platform["OSFamily"] != "Windows" {
-		clog.Infof(ctx, "expand case sensitive includes")
+		slog.InfoContext(ctx, "expand case sensitive includes")
 		fixFn = func(ctx context.Context, files []string) []string {
 			return expandCPPCaseSensitiveIncludes(ctx, b, files)
 		}
 	} else {
-		clog.Infof(ctx, "cmd platform=%q", cmd.Platform)
+		slog.InfoContext(ctx, "msvc cmd platform", "platform", cmd.Platform)
 		// filegroups may contain case sensitive filenames,
 		// but if we use it with OSFamily=Windows, need to
 		// deduplicate such case sensitive filenames.
@@ -96,7 +94,7 @@ func (msvc depsMSVC) fixCmdInputs(ctx context.Context, b *Builder, cmd *execute.
 		return nil, err
 	}
 	cmd.TreeInputs = append(cmd.TreeInputs, treeEntries...)
-	clog.Infof(ctx, "treeInputs=%v", cmd.TreeInputs)
+	slog.InfoContext(ctx, "msvc tree inputs", "tree_inputs", cmd.TreeInputs)
 	return inputs, nil
 }
 
@@ -142,7 +140,12 @@ func (depsMSVC) DepsAfterRun(ctx context.Context, b *Builder, step *Step) ([]str
 			deps = append(deps, arg)
 		}
 	}
-	clog.Infof(ctx, "deps-for-msvc stdout=%d stderr=%d -> deps=%d inputs=%d extra=%q", len(step.cmd.Stdout()), len(step.cmd.Stderr()), len(deps), step.numInputs(), filteredOutput)
+	slog.InfoContext(ctx, "deps-for-msvc",
+		"stdout", len(step.cmd.Stdout()),
+		"stderr", len(step.cmd.Stderr()),
+		"deps", len(deps),
+		"inputs", step.numInputs(),
+		"extra", string(filteredOutput))
 	return deps, nil
 }
 
@@ -167,7 +170,7 @@ func (msvc depsMSVC) DepsCmd(ctx context.Context, b *Builder, step *Step) ([]pat
 func (msvc depsMSVC) depsInputs(ctx context.Context, b *Builder, step *Step) ([]string, error) {
 	ins, err := msvc.scandeps(ctx, b, step)
 	if errors.Is(err, scandeps.ErrRequireClangScandeps) {
-		clog.Warningf(ctx, "use clang scandeps: %v", err)
+		slog.WarnContext(ctx, "use clang scandeps", "err", err)
 		step.metrics.ClangScandeps = true
 		ins, err = msvc.scandepsByClang(ctx, b, step)
 	}
@@ -208,20 +211,29 @@ func (depsMSVC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string,
 		if err != nil {
 			return err
 		}
-		if log.V(1) {
-			clog.Infof(ctx, "scandeps req=%#v", req)
+		v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
+		if v1 {
+			buf, berr := json.Marshal(req)
+			if berr != nil {
+				slog.LogAttrs(ctx, slog.LevelDebug, "scandeps req", slog.Any("marshal_err", berr))
+			} else {
+				slog.LogAttrs(ctx, slog.LevelDebug, "scandeps req", slog.String("req", string(buf)))
+			}
 		}
 		started := time.Now()
 		scanResults, err := scanReachable(ctx, b, step, b.path.WorkspaceRoot, req)
 		if err == nil {
 			ins = path.Strings(scanResults)
 		}
-		if log.V(1) {
-			clog.Infof(ctx, "scandeps %d %s: %v", len(ins), time.Since(started), err)
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "scandeps result",
+				slog.Int("inputs", len(ins)),
+				slog.Duration("elapsed", time.Since(started)),
+				slog.Any("err", err))
 		}
 		if err != nil {
 			buf, berr := json.Marshal(req)
-			clog.Warningf(ctx, "scandeps failed Request %s %v: %v", buf, berr, err)
+			slog.WarnContext(ctx, "scandeps failed", "req", string(buf), "marshal_err", berr, "err", err)
 			return err
 		}
 		ins = append(ins, params.Files...)
@@ -254,12 +266,12 @@ func fixCaseSensitiveIncludes(ctx context.Context, files []string) []string {
 	if len(files) == len(newFiles) {
 		return files
 	}
-	clog.Infof(ctx, "fix cs %d -> %d", len(files), len(newFiles))
+	slog.InfoContext(ctx, "fix case-sensitive includes", "before", len(files), "after", len(newFiles))
 	return slices.Clip(newFiles)
 }
 
 func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []string) []string {
-	clog.Infof(ctx, "expand cs %d", len(files))
+	slog.InfoContext(ctx, "expand case-sensitive includes", "files", len(files))
 	seen := make(map[string]bool)
 	includeNames := make(map[string]bool)
 	includePaths := make(map[string][]string)
@@ -270,9 +282,9 @@ func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []str
 		seen[f] = true
 		switch strings.ToLower(filepath.Ext(f)) {
 		case ".h", ".hxx", ".hpp", ".inc":
-			clog.Infof(ctx, "expand cs %s -> header", f)
+			slog.InfoContext(ctx, "expand cs header", "file", f)
 		default:
-			clog.Infof(ctx, "expand cs %s -> ignore", f)
+			slog.InfoContext(ctx, "expand cs ignore", "file", f)
 			continue
 		}
 
@@ -283,12 +295,12 @@ func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []str
 
 		buf, err := b.hashFS.ReadFile(ctx, b.path.WorkspaceRoot, path.New(f))
 		if err != nil {
-			clog.Warningf(ctx, "expand cs: failed to read %s: %v", f, err)
+			slog.WarnContext(ctx, "expand cs: failed to read file", "file", f, "err", err)
 			continue
 		}
 		includes, _, err := scandeps.CPPScan(ctx, f, buf)
 		if err != nil {
-			clog.Warningf(ctx, "expand cs: failed to scan %s: %v", f, err)
+			slog.WarnContext(ctx, "expand cs: failed to scan file", "file", f, "err", err)
 			continue
 		}
 		for _, inc := range includes {
@@ -305,7 +317,7 @@ func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []str
 		}
 	}
 	for inc := range includeNames {
-		clog.Infof(ctx, "expand cs for inc:%s", inc)
+		slog.InfoContext(ctx, "expand cs include", "inc", inc)
 		switch strings.Count(inc, "/") {
 		case 0, 1:
 			for _, dir := range includePaths[strings.ToLower(inc)] {
@@ -314,7 +326,7 @@ func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []str
 					continue
 				}
 				seen[f] = true
-				clog.Infof(ctx, "expand cs %s -> %s", inc, f)
+				slog.InfoContext(ctx, "expand cs match", "inc", inc, "file", f)
 				files = append(files, f)
 			}
 		default:
@@ -326,7 +338,7 @@ func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []str
 						continue
 					}
 					seen[f] = true
-					clog.Infof(ctx, "expand cs %s -> %s", inc, f)
+					slog.InfoContext(ctx, "expand cs match", "inc", inc, "file", f)
 					files = append(files, f)
 				}
 			}
@@ -353,7 +365,7 @@ func (depsMSVC) scandepsByClang(ctx context.Context, b *Builder, step *Step) ([]
 		inpath := b.path.MaybeFromRelative(ctx, in)
 		_, err := b.hashFS.Stat(ctx, b.path.WorkspaceRoot, path.New(inpath))
 		if err != nil {
-			clog.Warningf(ctx, "missing inputs? %s: %v", inpath, err)
+			slog.WarnContext(ctx, "missing input", "path", inpath, "err", err)
 			continue
 		}
 		inputs = append(inputs, inpath)

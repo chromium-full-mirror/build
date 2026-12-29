@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"path/filepath"
 	"regexp"
@@ -15,10 +16,7 @@ import (
 	"sort"
 	"strings"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/siso/build"
-	"go.chromium.org/build/siso/o11y/clog"
 	sisopath "go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
 )
@@ -329,7 +327,7 @@ func (sc *StepConfig) Init(ctx context.Context) error {
 		seen[rule.Name] = true
 		err := rule.Init()
 		if err != nil {
-			clog.Errorf(ctx, "Failed to init rule %q: %v", rule.Name, err)
+			slog.ErrorContext(ctx, "failed to init rule", "rule", rule.Name, "err", err)
 			return fmt.Errorf("failed to init rule %q: %w", rule.Name, err)
 		}
 		if rule.PlatformRef != "" {
@@ -407,8 +405,12 @@ func (sc StepConfig) Lookup(ctx context.Context, bpath *build.Path, edge *ninjau
 			// TODO(b/277532415): preserve quote of args0?
 		}
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "lookup action:%s out:%s args0:%s", actionName, outPath, args0)
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if v1 {
+		slog.LogAttrs(ctx, slog.LevelDebug, "lookup rule",
+			slog.String("action", actionName),
+			slog.String("out", string(outPath)),
+			slog.String("args0", args0))
 	}
 
 	remoteBinding := edge.Binding("remote_enabled")
@@ -487,8 +489,28 @@ loop:
 			}
 		}
 
-		if bool(log.V(1)) || rule.Debug {
-			clog.Infof(ctx, "hit %s actionName:%q out:%q args0:%q -> action_name:%q action_outs:%q command:%q inputs:%d+%d outputs:%d+%d output-local:%t platform:%v + %v replace:%t accumulate:%t", rule.Name, actionName, outConfig, args0, rule.ActionName, rule.ActionOuts, rule.CommandPrefix, len(rule.Inputs), len(opt.Inputs), len(rule.Outputs), len(opt.Outputs), rule.OutputLocal, rule.Platform, opt.Platform, rule.Replace, rule.Accumulate)
+		if v1 || rule.Debug {
+			lvl := slog.LevelDebug
+			if rule.Debug {
+				lvl = slog.LevelInfo
+			}
+			slog.LogAttrs(ctx, lvl, "hit rule",
+				slog.String("rule", rule.Name),
+				slog.String("action", actionName),
+				slog.String("out", outConfig),
+				slog.String("args0", args0),
+				slog.String("action_name", rule.ActionName),
+				slog.Any("action_outs", rule.ActionOuts),
+				slog.String("command_prefix", rule.CommandPrefix),
+				slog.Int("rule_inputs", len(rule.Inputs)),
+				slog.Int("opt_inputs", len(opt.Inputs)),
+				slog.Int("rule_outputs", len(rule.Outputs)),
+				slog.Int("opt_outputs", len(opt.Outputs)),
+				slog.Bool("output_local", rule.OutputLocal),
+				slog.Any("platform", rule.Platform),
+				slog.Any("opt_platform", opt.Platform),
+				slog.Bool("replace", rule.Replace),
+				slog.Bool("accumulate", rule.Accumulate))
 		}
 
 		inputs := make([]string, 0, len(rule.Inputs)+len(opt.Inputs))
@@ -541,7 +563,7 @@ loop:
 	// a matching rule or remote bindings runs locally (and its outputs are
 	// on local disk anyway), and creating a rule would make it pure.
 	if remoteBinding != "" || platformRefBinding != "" || timeoutBinding != "" {
-		clog.Infof(ctx, "miss, but configured in ninja: actionName:%q out:%q args0:%q", actionName, outPath, args0)
+		slog.InfoContext(ctx, "miss rule, configured in ninja", "action", actionName, "out", outPath, "args0", args0)
 		rule := StepRule{
 			Name: "ninja:" + actionName,
 		}
@@ -569,12 +591,27 @@ loop:
 				}
 			}
 		}
-		if bool(log.V(1)) || rule.Debug {
-			clog.Infof(ctx, "hit ninja properties %s actionName:%q out:%q args0:%q -> remote:%t timeout:%q output-local:%t platform:%v", rule.Name, actionName, outConfig, args0, rule.Remote, rule.Timeout, rule.OutputLocal, rule.Platform)
+		if v1 || rule.Debug {
+			lvl := slog.LevelDebug
+			if rule.Debug {
+				lvl = slog.LevelInfo
+			}
+			slog.LogAttrs(ctx, lvl, "hit ninja properties",
+				slog.String("rule", rule.Name),
+				slog.String("action", actionName),
+				slog.String("out", outConfig),
+				slog.String("args0", args0),
+				slog.Bool("remote", rule.Remote),
+				slog.String("timeout", rule.Timeout),
+				slog.Bool("output_local", rule.OutputLocal),
+				slog.Any("platform", rule.Platform))
 		}
 		return rule, true
 	}
 
-	clog.Infof(ctx, "miss actionName:%q out:%q args0:%q", actionName, outPath, args0)
+	slog.LogAttrs(ctx, slog.LevelInfo, "miss rule",
+		slog.String("action", actionName),
+		slog.String("out", string(outPath)),
+		slog.String("args0", args0))
 	return StepRule{}, false
 }

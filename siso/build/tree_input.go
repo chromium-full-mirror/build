@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -16,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	log "github.com/golang/glog"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -24,7 +24,6 @@ import (
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/merkletree"
@@ -44,7 +43,7 @@ func treeInputs(ctx context.Context, fn func(context.Context, string) (merkletre
 			defer wg.Done()
 			ti, err := fn(ctx, dir)
 			if err != nil {
-				clog.Warningf(ctx, "treeinput[precomputed] %s: %v", dir, err)
+				slog.WarnContext(ctx, "treeinput precomputed", "dir", dir, "err", err)
 				errs[i] = err
 				return
 			}
@@ -52,13 +51,14 @@ func treeInputs(ctx context.Context, fn func(context.Context, string) (merkletre
 		}()
 	}
 	i0 := len(precomputedDirs)
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for i, dir := range dirs {
 		go func() {
 			defer wg.Done()
 			ti, err := fn(ctx, dir)
 			if err != nil {
-				if log.V(1) {
-					clog.Infof(ctx, "treeinput[dir] %s: %v", dir, err)
+				if v1 {
+					slog.LogAttrs(ctx, slog.LevelDebug, "treeinput dir", slog.String("dir", dir), slog.Any("err", err))
 				}
 				errs[i0+i] = err
 				return
@@ -83,8 +83,8 @@ func (b *Builder) resolveSymlinkForInputDeps(ctx context.Context, dir, labelSuff
 	// Existence + visited-symlink chain only; StatIfExists skips the
 	// per-call dir mtime-refresh Lstat (~2.3M/build on chrome).
 	fi, err := fsys.StatIfExists(dir)
-	if log.V(1) {
-		clog.Infof(ctx, "input deps stat %q: %v", dir, err)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "input deps stat", slog.String("dir", dir), slog.Any("err", err))
 	}
 	if err != nil {
 		return "", nil, fmt.Errorf("not in input_deps: stat err %s: %w", dir, err)
@@ -129,8 +129,11 @@ func (b *Builder) treeInput(ctx context.Context, dir, labelSuffix string, fixFn 
 	if !filepath.IsLocal(dir) {
 		// only allowed for dockerChrootPath=. in platform container image
 		absdir := filepath.ToSlash(filepath.Join(b.path.WorkspaceRoot, dir))
-		if log.V(1) {
-			clog.Infof(ctx, "tree dir: %q %q -> %q", b.path.WorkspaceRoot, dir, absdir)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "tree dir",
+				slog.String("workspace_root", b.path.WorkspaceRoot),
+				slog.String("dir", dir),
+				slog.String("abs_dir", absdir))
 		}
 		dir = absdir
 	}
@@ -156,7 +159,7 @@ func (b *Builder) treeInput(ctx context.Context, dir, labelSuffix string, fixFn 
 		err = st.err
 	}
 	if err != nil {
-		clog.Warningf(ctx, "broken tree %s %s: %v", dir, st.d, err)
+		slog.WarnContext(ctx, "broken tree", "dir", dir, "digest", st.d, "err", err)
 		return merkletree.TreeEntry{}, err
 	}
 	return merkletree.TreeEntry{
@@ -265,7 +268,7 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 			// Non-canceled pre-upload errors (config/tree errors) and
 			// permanent foreground upload errors remain cached in b.trees.
 			if b.trees.CompareAndDelete(key, st) {
-				clog.Warningf(ctx, "evict subtree key=%s %q", key, dir)
+				slog.WarnContext(ctx, "evict subtree", "key", key, "dir", dir)
 			}
 		}
 	}()
@@ -292,13 +295,13 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 	if !filepath.IsAbs(rootDir) {
 		rootDir = filepath.Join(b.path.WorkspaceRoot, dir)
 	}
-	clog.Infof(ctx, "tree init root dir: %q (%q %q)", rootDir, b.path.WorkspaceRoot, dir)
+	slog.InfoContext(ctx, "tree init root dir", "root_dir", rootDir, "workspace_root", b.path.WorkspaceRoot, "dir", dir)
 	ents, err := b.hashFS.Entries(ctx, rootDir, path.Paths(inputs))
 	if err == nil && len(remote) > 0 {
 		err = execute.SubstituteRemoteInputs(ctx, b.hashFS, b.path.WorkspaceRoot, dirPath, ents, remote)
 	}
 	if err != nil {
-		clog.Warningf(ctx, "failed to get subtree entries %s: %v", dir, err)
+		slog.WarnContext(ctx, "failed to get subtree entries", "dir", dir, "err", err)
 		st.err = err
 		return
 	}
@@ -314,14 +317,14 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 	for _, ent := range ents {
 		err := mt.Set(ent)
 		if err != nil {
-			clog.Warningf(ctx, "failed to set %v: %v", ent, err)
+			slog.WarnContext(ctx, "failed to set tree entry", "entry", ent, "err", err)
 			st.err = err
 			return
 		}
 	}
 	st.d, err = mt.Build(ctx)
 	if err != nil {
-		clog.Warningf(ctx, "failed to build subtree %s: %v", dir, err)
+		slog.WarnContext(ctx, "failed to build subtree", "dir", dir, "err", err)
 		st.err = err
 		return
 	}
@@ -334,7 +337,7 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 	rootDS := blob.NewStore()
 	data, ok := ds.Get(st.d)
 	if !ok {
-		clog.Warningf(ctx, "no tree root digest in store? %s", st.d)
+		slog.WarnContext(ctx, "no tree root digest in store", "digest", st.d)
 		st.err = fmt.Errorf("no tree root digest in store")
 		return
 	}
@@ -344,9 +347,9 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 	if err != nil {
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
-			clog.Warningf(ctx, "subtree check is canceled %s %s: %v", dir, st.d, err)
+			slog.WarnContext(ctx, "subtree check is canceled", "dir", dir, "digest", st.d, "err", err)
 		} else {
-			clog.Warningf(ctx, "failed to check subtree data %s: %v", dir, err)
+			slog.WarnContext(ctx, "failed to check subtree data", "dir", dir, "err", err)
 		}
 		st.err = err
 		if !isPermanentUploadError(err) {
@@ -382,7 +385,7 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 			if err != nil {
 				return fmt.Errorf("upload subtree root %s: %w", dir, err)
 			}
-			clog.Infof(ctx, "upload subtree data %s %d+%d in %s", dir, n, m, time.Since(started))
+			slog.InfoContext(ctx, "upload subtree data", "dir", dir, "non_root", n, "root", m, "elapsed", time.Since(started))
 			return nil
 		})
 		if err != nil && ctx.Err() != nil {
@@ -391,16 +394,16 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 		return err
 	}
 	if len(missings) == 0 {
-		clog.Infof(ctx, "subtree data is ready %s %s", dir, st.d)
+		slog.InfoContext(ctx, "subtree data is ready", "dir", dir, "digest", st.d)
 		ready()
 		// make sure all data are uploaded in background.
 		if err := fullUpload(ctx); err != nil {
 			if ctx.Err() != nil {
-				clog.Warningf(ctx, "subtree is canceled %s %s: %v", dir, st.d, err)
+				slog.WarnContext(ctx, "subtree is canceled", "dir", dir, "digest", st.d, "err", err)
 				evict = true
 				return
 			}
-			clog.Warningf(ctx, "subtree is broken %s %s: %v", dir, st.d, err)
+			slog.WarnContext(ctx, "subtree is broken", "dir", dir, "digest", st.d, "err", err)
 			// On permanent upload errors, keep st cached (st.err == nil)
 			// rather than evicting (which would rebuild and fail repeatedly)
 			// or failing st (since the root digest is already in CAS, so the
@@ -410,15 +413,15 @@ func (st *subtree) init(ctx context.Context, b *Builder, key string, dir string,
 			}
 			return
 		}
-		clog.Infof(ctx, "subtree data confirmed %s %s", dir, st.d)
+		slog.InfoContext(ctx, "subtree data confirmed", "dir", dir, "digest", st.d)
 		return
 	}
-	clog.Infof(ctx, "need to upload subtree data %s", dir)
+	slog.InfoContext(ctx, "need to upload subtree data", "dir", dir)
 	if err := fullUpload(ctx); err != nil {
 		if ctx.Err() != nil {
-			clog.Warningf(ctx, "subtree upload is canceled %s %s: %v", dir, st.d, err)
+			slog.WarnContext(ctx, "subtree upload is canceled", "dir", dir, "digest", st.d, "err", err)
 		} else {
-			clog.Warningf(ctx, "failed to upload subtree %s %s: %v", dir, st.d, err)
+			slog.WarnContext(ctx, "failed to upload subtree", "dir", dir, "digest", st.d, "err", err)
 		}
 		st.err = err
 		if !isPermanentUploadError(err) {

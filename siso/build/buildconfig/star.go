@@ -5,10 +5,11 @@
 package buildconfig
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 
-	log "github.com/golang/glog"
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
 
@@ -40,7 +41,7 @@ const (
 )
 
 // packCmd packs cmd into Starlark struct.
-func packCmd(cmd *execute.Cmd, expandedInputs func() []string) (*starlarkstruct.Struct, error) {
+func packCmd(ctx context.Context, cmd *execute.Cmd, expandedInputs func() []string) (*starlarkstruct.Struct, error) {
 	envs, err := packEnvmap(cmd.Env)
 	if err != nil {
 		return nil, err
@@ -58,7 +59,9 @@ func packCmd(cmd *execute.Cmd, expandedInputs func() []string) (*starlarkstruct.
 		cmdFieldInputs:        packList(path.Strings(cmd.Inputs)),
 		cmdFieldToolInputs:    packList(path.Strings(cmd.ToolInputs)),
 		cmdFieldExpandedInputs: starlark.NewBuiltin(cmdFieldExpandedInputs, func(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-			log.V(1).Infof("cmd.expanded_inputs")
+			if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				slog.LogAttrs(ctx, slog.LevelDebug, "cmd.expanded_inputs")
+			}
 			return packList(expandedInputs()), nil
 		}),
 		cmdFieldRSPFileContent: starlark.Bytes(cmd.RSPFileContent),

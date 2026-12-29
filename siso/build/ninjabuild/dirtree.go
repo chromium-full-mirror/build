@@ -7,6 +7,7 @@ package ninjabuild
 import (
 	"context"
 	"errors"
+	"log/slog"
 	stdpath "path"
 	"path/filepath"
 	"slices"
@@ -15,7 +16,6 @@ import (
 	"sync/atomic"
 
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
@@ -464,7 +464,7 @@ func (g *globals) buildPhonyDirTree(ctx context.Context, dtc *execute.DirTreeSta
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil
 			}
-			clog.Warningf(ctx, "dirtree: entries for phony %s failed: %v", target, err)
+			slog.WarnContext(ctx, "dirtree: entries for phony failed", "target", target, "err", err)
 			return dirTreeUnusable
 		}
 		if ctx.Err() != nil {
@@ -484,7 +484,7 @@ func (g *globals) buildPhonyDirTree(ctx context.Context, dtc *execute.DirTreeSta
 		}
 		directNode, err := merkletree.BuildDirNode(ents)
 		if err != nil {
-			clog.Warningf(ctx, "dirtree: build node for phony %s failed: %v", target, err)
+			slog.WarnContext(ctx, "dirtree: build node for phony failed", "target", target, "err", err)
 			return dirTreeUnusable
 		}
 		if !directNode.IsEmpty() {
@@ -498,7 +498,7 @@ func (g *globals) buildPhonyDirTree(ctx context.Context, dtc *execute.DirTreeSta
 	} else if len(childNodes) > 1 {
 		var err error
 		if node, err = merkletree.MergeDirNodes(childNodes...); err != nil {
-			clog.Warningf(ctx, "dirtree: merge nodes for phony %s failed: %v", target, err)
+			slog.WarnContext(ctx, "dirtree: merge nodes for phony failed", "target", target, "err", err)
 			return dirTreeUnusable
 		}
 	}

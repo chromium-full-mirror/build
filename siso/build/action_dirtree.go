@@ -6,12 +6,12 @@ package build
 
 import (
 	"context"
+	"log/slog"
 	"os"
 
 	"go.chromium.org/build/hashigo/digest"
 
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
 )
@@ -36,7 +36,7 @@ func dirTreeDisabled(ctx context.Context) bool {
 	}
 	for _, name := range []string{"SISO_DISABLE_INPUT_GROUPS", "SISO_DISABLE_ACTION_INPUT_GROUPS"} {
 		if os.Getenv(name) != "" {
-			clog.Warningf(ctx, "%s is deprecated; disabling DirTree (use SISO_EXPERIMENTS=disable-dirtree or SISO_DISABLE_DIRTREE instead)", name)
+			slog.WarnContext(ctx, "deprecated env var; disabling DirTree (use SISO_EXPERIMENTS=disable-dirtree or SISO_DISABLE_DIRTREE instead)", "env", name)
 			return true
 		}
 	}
@@ -51,7 +51,7 @@ func dirTreeVerifyAll(ctx context.Context) bool {
 		return true
 	}
 	if os.Getenv("SISO_VERIFY_INPUT_GROUPS") != "" {
-		clog.Warningf(ctx, "SISO_VERIFY_INPUT_GROUPS is deprecated; verifying DirTree (use SISO_EXPERIMENTS=verify-dirtree or SISO_VERIFY_DIRTREE instead)")
+		slog.WarnContext(ctx, "SISO_VERIFY_INPUT_GROUPS is deprecated; verifying DirTree (use SISO_EXPERIMENTS=verify-dirtree or SISO_VERIFY_DIRTREE instead)")
 		return true
 	}
 	return false
@@ -93,12 +93,21 @@ func (b *Builder) prepareDirTrees(ctx context.Context, step *Step) bool {
 	}
 	inputs := mergeExpandedInputs(ctx, b, step.cmd.Inputs, own)
 	if len(trees) == 0 {
-		clog.Infof(ctx, "deps expands %d -> %d", len(step.cmd.Inputs), len(inputs))
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "deps expands",
+				slog.Int("before", len(step.cmd.Inputs)),
+				slog.Int("after", len(inputs)))
+		}
 		step.depsExpanded = true
 		step.cmd.Inputs = inputs
 		return true
 	}
-	clog.Infof(ctx, "deps expands %d -> %d and %d dirtrees", len(step.cmd.Inputs), len(inputs), len(trees))
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "deps expands",
+			slog.Int("before", len(step.cmd.Inputs)),
+			slog.Int("after", len(inputs)),
+			slog.Int("dirtrees", len(trees)))
+	}
 	step.dirTreeInputs = &dirTreeStepInputs{own: inputs, trees: trees}
 	b.dirTrees.CountActionStep()
 	return true
@@ -140,7 +149,7 @@ func (b *Builder) actionDigestWithDirTrees(ctx context.Context, step *Step) (err
 	if derr != nil || !ok || dtc.Broken() {
 		cmd.SetActionDigest(digest.Digest{})
 		if derr != nil {
-			clog.Warningf(ctx, "action digest with dirtree: %v", derr)
+			slog.WarnContext(ctx, "action digest with dirtree", "err", derr)
 		}
 		ensureExpanded(ctx, b, step)
 		return nil

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -20,10 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/sync/semaphore"
@@ -377,6 +375,8 @@ type scheduler struct {
 
 	enableTrace bool
 
+	debug bool
+
 	releaseUnscheduledBindings bool
 }
 
@@ -393,7 +393,7 @@ func schedule(ctx context.Context, sched *scheduler, graph Graph, args ...string
 	defer trace.Begin(ctx, "build.schedule").End()
 	targets, err := graph.Targets(ctx, args...)
 	started := time.Now()
-	clog.Infof(ctx, "schedule targets: %v [%d]: %v", targets, graph.NumTargets(), err)
+	slog.InfoContext(ctx, "schedule targets", "targets", targets, "num_targets", graph.NumTargets(), "err", err)
 	if err != nil {
 		if !experiments.Enabled("ignore-missing-targets", "") {
 			if len(args) <= 7 {
@@ -495,6 +495,7 @@ func (e cycleUnwindError) Error() string {
 // scheduleTarget schedules a build plan for target, which is required to next StepDef, from graph into sched.
 // It also returns validationQueue updated while scheduling.
 func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target Target, next StepDef, ignore bool, validationQueue []Target) ([]Target, error) {
+	v1 := sched.debug
 	targets := sched.plan.targets
 	scanState := targets[target].scan
 	var keepUnvisited bool
@@ -508,11 +509,11 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 			}
 			if ignore {
 				targets[target].scan = scanStateIgnored
-				clog.Infof(ctx, "scan state ignore target %s", targetPath(ctx, graph, target))
+				slog.InfoContext(ctx, "scan state ignore target", "target", targetPath(ctx, graph, target))
 				return
 			}
-			if log.V(1) {
-				clog.Infof(ctx, "scan state done target %s", targetPath(ctx, graph, target))
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "scan state done target", slog.String("target", string(targetPath(ctx, graph, target))))
 			}
 			targets[target].scan = scanStateDone
 		}()
@@ -525,7 +526,7 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 		if ignore {
 			return validationQueue, nil
 		}
-		clog.Infof(ctx, "need to scan ignored target %s", targetPath(ctx, graph, target))
+		slog.InfoContext(ctx, "need to scan ignored target", "target", targetPath(ctx, graph, target))
 		targets[target].scan = scanStateVisiting
 		defer func() {
 			targets[target].scan = scanStateDone
@@ -535,33 +536,36 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 		return validationQueue, nil
 	}
 	if targets[target].source {
-		if log.V(1) {
-			clog.Infof(ctx, "sched target already marked: %v", targetPath(ctx, graph, target))
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "sched target already marked", slog.String("target", string(targetPath(ctx, graph, target))))
 		}
 		return validationQueue, nil
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "schedule target %v state=%v ignore:%t", targetPath(ctx, graph, target), scanState, ignore)
+	if v1 {
+		slog.LogAttrs(ctx, slog.LevelDebug, "schedule target",
+			slog.String("target", string(targetPath(ctx, graph, target))),
+			slog.String("state", scanState.String()),
+			slog.Bool("ignore", ignore))
 	}
 	newEdge, err := graph.Edge(ctx, target, next)
 	switch {
 	case err == nil:
 		// need to schedule.
 	case errors.Is(err, ErrNoTarget):
-		if log.V(1) {
-			clog.Infof(ctx, "sched target not found? %v", targetPath(ctx, graph, target))
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "sched target not found", slog.String("target", string(targetPath(ctx, graph, target))))
 		}
 		return validationQueue, err
 	case errors.Is(err, ErrTargetIsSource):
-		if log.V(1) {
-			clog.Infof(ctx, "sched target is source? %v", targetPath(ctx, graph, target))
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "sched target is source", slog.String("target", string(targetPath(ctx, graph, target))))
 		}
 		return validationQueue, sched.mark(ctx, graph, target, next)
 	case errors.Is(err, ErrDuplicateStep):
 		if scanState == scanStateIgnored {
 			// need to check again.
 			// It was ignored, but now required to generate *.h
-			clog.Infof(ctx, "need to sched duplicate step for %s", targetPath(ctx, graph, target))
+			slog.InfoContext(ctx, "need to sched duplicate step", "target", targetPath(ctx, graph, target))
 			break
 		}
 		if newEdge != nil {
@@ -582,13 +586,13 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 					// (next == nil), skip it without marking it source or
 					// done so a later dependent target still schedules it.
 					if next != nil {
-						if log.V(1) {
-							clog.Infof(ctx, "need to sched duplicate phony for %s", targetPath(ctx, graph, target))
+						if v1 {
+							slog.LogAttrs(ctx, slog.LevelDebug, "need to sched duplicate phony", slog.String("target", string(targetPath(ctx, graph, target))))
 						}
 						break
 					}
-					if log.V(1) {
-						clog.Infof(ctx, "skip duplicate phony %v", targetPath(ctx, graph, target))
+					if v1 {
+						slog.LogAttrs(ctx, slog.LevelDebug, "skip duplicate phony", slog.String("target", string(targetPath(ctx, graph, target))))
 					}
 					keepUnvisited = true
 					return validationQueue, nil
@@ -598,14 +602,14 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 		}
 		// Otherwise, an earlier build, such as the manifest build,
 		// has built the target already.
-		if log.V(1) {
-			clog.Infof(ctx, "sched duplicate step for %v", targetPath(ctx, graph, target))
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "sched duplicate step", slog.String("target", string(targetPath(ctx, graph, target))))
 		}
 		targets[target].source = true
 		return validationQueue, nil
 	default:
-		if log.V(1) {
-			clog.Warningf(ctx, "sched error for %v: %v", target, err)
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "sched error", slog.Int("target", int(target)), slog.Any("err", err))
 		}
 		return validationQueue, err
 	}
@@ -619,8 +623,10 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 			switch targets[out].scan {
 			case scanStateNotVisited:
 				targets[out].scan = nextState
-				if log.V(1) {
-					clog.Infof(ctx, "scan state %v other target %s", nextState, targetPath(ctx, graph, out))
+				if v1 {
+					slog.LogAttrs(ctx, slog.LevelDebug, "scan state other target",
+						slog.String("state", nextState.String()),
+						slog.String("target", string(targetPath(ctx, graph, out))))
 				}
 			}
 		}
@@ -633,8 +639,11 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 	newStep := newEdge.StepDef
 	isPhonyOutput := newStep.Binding("phony_output") != ""
 	targets[target].phonyOutput = isPhonyOutput
-	if log.V(1) {
-		clog.Infof(ctx, "schedule %v inputs:%d outputs:%d", newStep, len(newEdge.Inputs), len(newEdge.Outputs))
+	if v1 {
+		slog.LogAttrs(ctx, slog.LevelDebug, "schedule step",
+			slog.String("step", newStep.String()),
+			slog.Int("inputs", len(newEdge.Inputs)),
+			slog.Int("outputs", len(newEdge.Outputs)))
 	}
 	sched.visited++
 	next = newStep
@@ -645,7 +654,7 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 	}
 
 	if ignore && sched.prepareHeaderOnly {
-		clog.Infof(ctx, "check outputs=%d for %s", len(newEdge.Outputs), targetPath(ctx, graph, target))
+		slog.InfoContext(ctx, "check outputs for header-only prepare", "outputs", len(newEdge.Outputs), "target", targetPath(ctx, graph, target))
 		// If this step generates header (even if build dependency
 		// doesn't explicitly depend on the header), don't ignore this.
 		// b/358693473
@@ -657,17 +666,22 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 			}
 			switch filepath.Ext(fname) {
 			case ".h", ".hxx", ".hpp", ".inc":
-				clog.Infof(ctx, "need to schedule for %s", fname)
+				slog.InfoContext(ctx, "need to schedule header", "file", fname)
 				ignore = false
 				break outCheck
 			}
-			if log.V(1) {
-				clog.Infof(ctx, "schedule %s ignore output=%s", targetPath(ctx, graph, target), fname)
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "schedule ignore output",
+					slog.String("target", string(targetPath(ctx, graph, target))),
+					slog.String("output", fname))
 			}
 		}
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "target=%s ignore=%t prepareHeaderOnly=%t", targetPath(ctx, graph, target), ignore, sched.prepareHeaderOnly)
+	if v1 {
+		slog.LogAttrs(ctx, slog.LevelDebug, "schedule target decision",
+			slog.String("target", string(targetPath(ctx, graph, target))),
+			slog.Bool("ignore", ignore),
+			slog.Bool("prepare_header_only", sched.prepareHeaderOnly))
 	}
 
 	// we might not need to use depfile's dependencies to construct
@@ -703,7 +717,7 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 				switch filepath.Ext(fname) {
 				case ".h", ".hxx", ".hpp", ".inc":
 				default:
-					clog.Infof(ctx, "may ignore schedule for %s", fname)
+					slog.InfoContext(ctx, "may ignore schedule", "file", fname)
 					inIgnore = true
 				}
 			}
@@ -756,11 +770,13 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 		}
 	}
 	if ignore {
-		clog.Infof(ctx, "sched: ignore target %s", targetPath(ctx, graph, target))
+		slog.InfoContext(ctx, "sched: ignore target", "target", targetPath(ctx, graph, target))
 		return validationQueue, nil
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "sched: add target %s: %s", targetPath(ctx, graph, target), newStep)
+	if v1 {
+		slog.LogAttrs(ctx, slog.LevelDebug, "sched: add target",
+			slog.String("target", string(targetPath(ctx, graph, target))),
+			slog.String("step", newStep.String()))
 	}
 	step.outputs = newEdge.Outputs
 	sched.addStep(ctx, step, graph, target)
@@ -771,16 +787,16 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 func newScheduler(ctx context.Context, opt schedulerOption) *scheduler {
 	var prepareHeaderOnly bool
 	if opt.Prepare {
-		clog.Infof(ctx, "schedule: prepare mode")
+		slog.InfoContext(ctx, "schedule: prepare mode")
 		if experiments.Enabled("prepare-header-only", "prepare header only") {
-			clog.Infof(ctx, "schedule: prepare header only mode")
+			slog.InfoContext(ctx, "schedule: prepare header only mode")
 			prepareHeaderOnly = true
 		}
 	}
 	if opt.EnableTrace {
-		clog.Infof(ctx, "schedule: enable trace")
+		slog.InfoContext(ctx, "schedule: enable trace")
 	}
-	clog.Infof(ctx, "schedule: new: targets=%d", opt.NumTargets)
+	slog.InfoContext(ctx, "schedule: new", "targets", opt.NumTargets)
 	var ready priorityQueue
 	heap.Init(&ready)
 	targets := make([]targetInfo, opt.NumTargets)
@@ -804,6 +820,7 @@ func newScheduler(ctx context.Context, opt schedulerOption) *scheduler {
 		prepare:                    opt.Prepare,
 		prepareHeaderOnly:          prepareHeaderOnly,
 		enableTrace:                opt.EnableTrace,
+		debug:                      slog.Default().Enabled(ctx, slog.LevelDebug),
 		releaseUnscheduledBindings: opt.ReleaseUnscheduledBindings,
 	}
 }
@@ -865,7 +882,7 @@ func (s *scheduler) classifyLocallyNeeded(ctx context.Context, graph Graph) {
 			// handles an already-absolute target path).
 			path, err := graph.TargetPath(ctx, o)
 			if err != nil {
-				clog.Warningf(ctx, "graph classify: TargetPath for output %v: %v", o, err)
+				slog.WarnContext(ctx, "graph classify: TargetPath failed", "output", o, "err", err)
 				continue
 			}
 			set.add(hashfs.MakeFullpath(root, path))
@@ -873,7 +890,7 @@ func (s *scheduler) classifyLocallyNeeded(ctx context.Context, graph Graph) {
 		reaches[step.idnum] = anyNeeded
 	}
 	set.Freeze()
-	clog.Infof(ctx, "schedule: locally-needed outputs %d of %d steps", len(set.m), s.total)
+	slog.InfoContext(ctx, "schedule: locally-needed outputs", "outputs", len(set.m), "steps", s.total)
 }
 
 // mark marks target (workspace relative) as source file.
@@ -914,6 +931,7 @@ func (s *scheduler) finish(ctx context.Context, started time.Time, graph Graph) 
 	defer s.plan.mu.Unlock()
 
 	// Propagate and accumulate weights in reverse topological order.
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for _, t := range slices.Backward(s.plan.targetsSorted) {
 		curTarget := &s.plan.targets[t]
 		// Downstream steps may consume any sibling output in edge.Outputs,
@@ -942,8 +960,8 @@ func (s *scheduler) finish(ctx context.Context, started time.Time, graph Graph) 
 		}
 		step := curTarget.step
 		if step != nil && step.ReadyToRun("", Target(0)) {
-			if log.V(1) {
-				clog.Infof(ctx, "step state: %s ready to run", step.String())
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "step state: ready to run", slog.String("step", step.String()))
 			}
 			s.plan.addReady(step)
 		}
@@ -978,7 +996,12 @@ func (s *scheduler) finish(ctx context.Context, started time.Time, graph Graph) 
 	npendings := s.plan.npendings
 	err := s.actionOutputDirs.wait()
 	d := time.Since(started)
-	clog.Infof(ctx, "schedule finish pending:%d+ready:%d (node:%d edge:%d) in %s", npendings, nready, ntargets, s.visited, d)
+	slog.InfoContext(ctx, "schedule finish",
+		"pending", npendings,
+		"ready", nready,
+		"nodes", ntargets,
+		"edges", s.visited,
+		"elapsed", d)
 	if d < ui.DurationThreshold {
 		return err
 	}
@@ -1030,14 +1053,14 @@ func (s *scheduler) addStep(ctx context.Context, step *Step, graph Graph, target
 			// the action can create its directory there.
 			if IsDirTarget(string(tp)) {
 				if err := s.hashFS.ClearStaleFileForDirOutput(ctx, s.path.WorkspaceRoot, DirTargetPath(string(tp))); err != nil {
-					clog.Warningf(ctx, "clear stale file for dir output %s: %v", tp, err)
+					slog.WarnContext(ctx, "clear stale file for dir output", "path", tp, "err", err)
 				}
 			}
 			s.actionOutputDirs.ensure(tp)
 		}
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "pending to run: %s (waits: %d)", step, step.NumWaits())
+	if s.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "pending to run", slog.String("step", step.String()), slog.Int("waits", step.NumWaits()))
 	}
 	s.plan.npendings++
 }
@@ -1101,16 +1124,17 @@ func (p *plan) completeStep(ctx context.Context, step *Step) {
 	defer p.mu.Unlock()
 
 	if p.closed {
-		clog.Infof(ctx, "build already finished. nothing triggers")
+		slog.InfoContext(ctx, "build already finished; nothing triggers")
 		return
 	}
 
 	// Unblock waiting steps and send them to the queue if they are ready.
 	npendings := p.npendings
 	nready := 0
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for _, out := range outs {
-		if log.V(1) {
-			clog.Infof(ctx, "done %v", out)
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "target done", slog.Int("target", int(out)))
 		}
 		for _, s := range p.waits[out] {
 			prevProcessed := step.String()
@@ -1119,9 +1143,11 @@ func (p *plan) completeStep(ctx context.Context, step *Step) {
 			}
 			if s.ReadyToRun(prevProcessed, out) {
 				nready++
-				if log.V(1) {
+				if v1 {
 					out0 := s.def.PrimaryOutput(ctx)
-					clog.Infof(ctx, "step state: %s ready to run %q", s.String(), out0)
+					slog.LogAttrs(ctx, slog.LevelDebug, "step state: ready to run",
+						slog.String("step", s.String()),
+						slog.String("output", string(out0)))
 				}
 				p.addReady(s)
 			}
@@ -1131,17 +1157,20 @@ func (p *plan) completeStep(ctx context.Context, step *Step) {
 		// the waits of the inputs it waits for, so drop all of them.
 		p.waits[out] = nil
 	}
-	if log.V(1) {
+	if v1 {
 		if nready > 0 {
-			clog.Infof(ctx, "trigger %d. pendings %d -> %d", nready, npendings, p.npendings)
+			slog.LogAttrs(ctx, slog.LevelDebug, "trigger steps",
+				slog.Int("ready", nready),
+				slog.Int("pendings_before", npendings),
+				slog.Int("pendings_after", p.npendings))
 		} else {
-			clog.Infof(ctx, "zero-trigger outs=%v", outs)
+			slog.LogAttrs(ctx, slog.LevelDebug, "zero-trigger", slog.Any("outs", outs))
 		}
 	}
 	p.pushReadyUnlocked()
 	if len(p.ready) == 0 && p.npendings == 0 && !p.closed {
 		p.closed = true
-		clog.Infof(ctx, "no step in pending. closing q")
+		slog.InfoContext(ctx, "no step in pending; closing q")
 		close(p.q)
 	}
 }
@@ -1149,8 +1178,7 @@ func (p *plan) completeStep(ctx context.Context, step *Step) {
 func (p *plan) dump(ctx context.Context, graph Graph) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	clog.Infof(ctx, "queue = %d pendings=%d", len(p.q), p.npendings)
-	clog.Infof(ctx, "closed=%t", p.closed)
+	slog.InfoContext(ctx, "plan state", "queue", len(p.q), "pendings", p.npendings, "closed", p.closed)
 	var steps []*Step
 	seen := make(map[*Step]bool)
 	waits := make(map[string]bool)
@@ -1161,14 +1189,14 @@ func (p *plan) dump(ctx context.Context, graph Graph) {
 		steps = append(steps, s)
 	}
 	waitTargets := 0
-	clog.Infof(ctx, "ready=%q", ready)
+	slog.InfoContext(ctx, "plan ready", "ready", ready)
 	for node, ws := range p.waits {
 		if len(ws) > 0 {
 			waitTargets++
 		}
 		path, err := graph.TargetPath(ctx, Target(node))
 		if err != nil {
-			clog.Warningf(ctx, "invalid node %v: %v", node, err)
+			slog.WarnContext(ctx, "invalid node", "node", node, "err", err)
 			continue
 		}
 		waits[path] = true
@@ -1184,7 +1212,7 @@ func (p *plan) dump(ctx context.Context, graph Graph) {
 		for _, o := range s.def.Outputs(ctx) {
 			os := string(o)
 			if !waits[os] {
-				clog.Infof(ctx, "step %s output:%s no trigger", s, o)
+				slog.InfoContext(ctx, "step output has no trigger", "step", s, "output", o)
 				continue
 			}
 			delete(waits, os)
@@ -1195,14 +1223,13 @@ func (p *plan) dump(ctx context.Context, graph Graph) {
 		outs = append(outs, out)
 	}
 	sort.Strings(outs)
-	clog.Infof(ctx, "waits=%d no-trigger=%d", waitTargets, len(outs))
-	clog.Infof(ctx, "no steps will trigger %q", outs)
+	slog.InfoContext(ctx, "plan waits", "waits", waitTargets, "no_trigger", len(outs), "outs", outs)
 }
 
 func suggestTargets(ctx context.Context, sched *scheduler, graph Graph, args ...string) []string {
 	rel, err := filepath.Rel(sched.path.AbsBase(), sched.path.WorkspaceRoot)
 	if err != nil {
-		clog.Warningf(ctx, "failed to get rel to workspace: %v", err)
+		slog.WarnContext(ctx, "failed to get rel to workspace", "err", err)
 		return nil
 	}
 	var suggests []string

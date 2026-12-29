@@ -148,6 +148,21 @@ func normalizeStepEntries(t *testing.T, entries []*loggingpb.LogEntry, ids map[s
 			continue
 		}
 		payload := e.GetTextPayload()
+		isDone := false
+		if jp := e.GetJsonPayload(); jp != nil {
+			fields := jp.GetFields()
+			msg := fields["message"].GetStringValue()
+			if msg == "done" {
+				isDone = true
+				errVal, hasErr := fields["err"]
+				if !hasErr {
+					t.Errorf("done JsonPayload for %s missing \"err\" field: %v", name, fields)
+				}
+				payload = fmt.Sprintf("done err=%v", errVal.AsInterface())
+			} else if payload == "" {
+				payload = msg
+			}
+		}
 
 		// Verify every entry for a step shares one valid trace and span ID,
 		// and distinct steps have distinct trace IDs.
@@ -167,7 +182,7 @@ func normalizeStepEntries(t *testing.T, entries []*loggingpb.LogEntry, ids map[s
 
 		// Keep only start entries, done lines, and siso.step end entries for exact diffing.
 		_, isStart := e.Labels["description"]
-		if !isStart && e.HttpRequest == nil && payload != "done err=<nil>" {
+		if !isStart && e.HttpRequest == nil && !isDone {
 			continue
 		}
 		var labels []string

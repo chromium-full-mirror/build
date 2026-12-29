@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"syscall"
 
 	"google.golang.org/grpc/codes"
@@ -16,7 +17,6 @@ import (
 	"go.chromium.org/build/hashigo/digest"
 
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/scandeps"
 )
@@ -50,7 +50,13 @@ func (b *Builder) remoteClaimFallbackIfAllowed(ctx context.Context, step *Step, 
 		if fallbackReported {
 			return
 		}
-		clog.Errorf(ctx, "%s: remote-exec %s failed, fallback to local: %q siso_config=%q, gn_target=%q: %v", category, step.cmd.ActionDigest(), output, step.def.RuleName(), step.def.Binding("gn_target"), err)
+		slog.ErrorContext(ctx, "remote-exec failed, fallback to local",
+			"category", category,
+			"digest", step.cmd.ActionDigest(),
+			"output", output,
+			"siso_config", step.def.RuleName(),
+			"gn_target", step.def.Binding("gn_target"),
+			"err", err)
 		fallbackReported = true
 	}
 	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
@@ -80,15 +86,15 @@ func (b *Builder) remoteClaimFallbackIfAllowed(ctx context.Context, step *Step, 
 		fallbackReport("fallback-on-deadline-exceeded")
 	}
 	if errors.Is(err, errNotRelocatable) {
-		clog.Errorf(ctx, "not relocatable: %v", err)
+		slog.ErrorContext(ctx, "not relocatable", "err", err)
 		return false, fmt.Errorf("remote-exec %s failed: %w", step.cmd.ActionDigest(), err)
 	}
 	if errors.Is(err, errNotInsideWorkspace) {
-		clog.Errorf(ctx, "not remote executable: %v\nUse `use_system_inputs` or put them inside workspace", err)
+		slog.ErrorContext(ctx, "not remote executable: use use_system_inputs or put them inside workspace", "err", err)
 		return false, fmt.Errorf("remote-exec %s failed: %w", step.cmd.ActionDigest(), err)
 	}
 	if _, ok := errors.AsType[DepsError](err); ok {
-		clog.Errorf(ctx, "deps error: %v", err)
+		slog.ErrorContext(ctx, "deps error", "err", err)
 		return false, fmt.Errorf("remote-exec %s failed: %w", step.cmd.ActionDigest(), err)
 	}
 	if eerr, ok := errors.AsType[execute.ExitError](err); ok {
@@ -201,7 +207,7 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 	if startLocal {
 		// no cacheCheck as startlocal for incremental build
 		// will build modified code, and not expect cache hit (?)
-		clog.Infof(ctx, "start local %s", step.cmd.Desc)
+		slog.InfoContext(ctx, "start local", "desc", step.cmd.Desc)
 		err := b.execLocal(ctx, step)
 		step.metrics.StartLocal = true
 		return err
@@ -217,7 +223,7 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 					return b.fallbackLocal(ctx, step, ce.err)
 				}
 			}
-			clog.Infof(ctx, "check cache before fast local")
+			slog.InfoContext(ctx, "check cache before fast local")
 			preprocErr = preprocCmd(ctx, b, step)
 			if isLookupFailure(preprocErr) {
 				return preprocErr
@@ -248,7 +254,7 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 			if ctx, done, err := b.fastLocalSema.TryAcquire(ctx); err == nil {
 				var err error
 				defer func() { done(err) }()
-				clog.Infof(ctx, "fast local %s", step.cmd.Desc)
+				slog.InfoContext(ctx, "fast local", "desc", step.cmd.Desc)
 				// TODO: detach remote for future cache hit.
 				err = b.execLocal(ctx, step)
 				step.metrics.FastLocal = true
@@ -281,7 +287,7 @@ func (b *Builder) runRemote(ctx context.Context, step *Step) error {
 	if ctx.Err() == nil && b.allowCacheWrite(step) && step.metrics.TwoPhaseCachingKey != "" {
 		err := b.twoPhaseCaching.Add(ctx, step.metrics.TwoPhaseCachingKey, step)
 		if err != nil {
-			clog.Warningf(ctx, "two phase caching: add %v", err)
+			slog.WarnContext(ctx, "two phase caching: add", "err", err)
 		}
 	}
 	return nil

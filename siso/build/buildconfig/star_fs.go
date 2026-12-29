@@ -9,8 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 
-	log "github.com/golang/glog"
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
 
@@ -138,10 +138,12 @@ func starFSSize(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tup
 
 // Starlark function `fs.canonpath(fname)` to canonicalize path from working directory relative path.
 func starFSCanonPath(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	log.V(1).Infof("fs.canonpath args=%s kwargs=%s", args, kwargs)
 	r, ok := fn.Receiver().(starFSReceiver)
 	if !ok {
 		return starlark.None, fmt.Errorf("unexpected receiver: %v", fn.Receiver())
+	}
+	if slog.Default().Enabled(r.ctx, slog.LevelDebug) {
+		slog.LogAttrs(r.ctx, slog.LevelDebug, "fs.canonpath", slog.Any("args", args), slog.Any("kwargs", kwargs))
 	}
 	var fname string
 	err := starlark.UnpackArgs("canonpath", args, kwargs, "fname", &fname)

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	stdpath "path"
 	"path/filepath"
@@ -19,11 +20,8 @@ import (
 	"strings"
 	"time"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/execute/localexec"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 )
@@ -83,7 +81,7 @@ func (f *fileTraceExecutor) Run(ctx context.Context, cmd *execute.Cmd) error {
 func (f *fileTraceExecutor) logLocalExec(ctx context.Context, step *Step, dur time.Duration) error {
 	err := f.checkTrace(ctx, step, dur)
 	if err != nil {
-		clog.Warningf(ctx, "failed to check trace %v", err)
+		slog.WarnContext(ctx, "failed to check trace", "err", err)
 	}
 	return err
 }
@@ -127,23 +125,35 @@ func (f *fileTraceExecutor) checkTrace(ctx context.Context, step *Step, dur time
 	}
 	inadds, indels, inplatforms, inerrs := filesDiff(ctx, b, allInputs, inouts, f.inputs, step.def.Binding("ignore_extra_input_pattern"))
 	outadds, outdels, outplatforms, outerrs := filesDiff(ctx, b, allOutputs, inouts, f.outputs, step.def.Binding("ignore_extra_output_pattern"))
-	clog.Infof(ctx, "check-trace inputs=%d+%d+%d=>%d+%d+%d outputs=%d+%d+%d=>%d+%d+%d",
-		len(allInputs), len(inouts), len(f.inputs),
-		len(inadds), len(indels), len(inplatforms),
-		len(allOutputs), len(inouts), len(f.outputs),
-		len(outadds), len(outdels), len(outplatforms))
+	slog.InfoContext(ctx, "check-trace",
+		"inputs", len(allInputs),
+		"inouts", len(inouts),
+		"traced_inputs", len(f.inputs),
+		"in_adds", len(inadds),
+		"in_dels", len(indels),
+		"in_platforms", len(inplatforms),
+		"outputs", len(allOutputs),
+		"traced_outputs", len(f.outputs),
+		"out_adds", len(outadds),
+		"out_dels", len(outdels),
+		"out_platforms", len(outplatforms))
 
 	if len(inerrs) > 0 {
-		clog.Warningf(ctx, "inerrs: %q", inerrs)
+		slog.WarnContext(ctx, "check-trace input errors", "inerrs", inerrs)
 	}
 	if len(outerrs) > 0 {
-		clog.Warningf(ctx, "outerrs: %q", outerrs)
+		slog.WarnContext(ctx, "check-trace output errors", "outerrs", outerrs)
 	}
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	if len(inadds) == 0 && len(indels) == 0 && len(inerrs) == 0 &&
 		len(outadds) == 0 && len(outdels) == 0 && len(outerrs) == 0 {
-		clog.Infof(ctx, "trace-diff pure")
-		//goanalyzer:ignore rawstring log format
-		log.V(1).Infof("trace-diff-platform %s\ninputs\n %s\noutputs\n %s", step, strings.Join(inplatforms, "\n "), strings.Join(outplatforms, "\n "))
+		slog.InfoContext(ctx, "trace-diff pure")
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "trace-diff-platform",
+				slog.String("step", step.String()),
+				slog.Any("inputs", inplatforms),
+				slog.Any("outputs", outplatforms))
+		}
 		var buf bytes.Buffer
 		fmt.Fprintf(&buf, `cmd: %s pure:%t/true restat:%t %s
 action: %s %s
@@ -163,11 +173,17 @@ inerr:%d outerr:%d
 
 	if len(inadds) == 0 && len(inerrs) == 0 &&
 		len(outadds) == 0 && len(outerrs) == 0 {
-		clog.Infof(ctx, "trace-diff can-be-pure")
-		//goanalyzer:ignore rawstring log format
-		log.V(1).Infof("%s trace-diff\ninputs\n-%s\noutputs\n-%s", step, strings.Join(indels, "\n-"), strings.Join(outdels, "\n-"))
-		//goanalyzer:ignore rawstring log format
-		log.V(1).Infof("%s trace-diff-platform\ninputs\n %s\noutputs\n %s", step, strings.Join(inplatforms, "\n "), strings.Join(outplatforms, "\n "))
+		slog.InfoContext(ctx, "trace-diff can-be-pure")
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "trace-diff",
+				slog.String("step", step.String()),
+				slog.Any("in_dels", indels),
+				slog.Any("out_dels", outdels))
+			slog.LogAttrs(ctx, slog.LevelDebug, "trace-diff-platform",
+				slog.String("step", step.String()),
+				slog.Any("inputs", inplatforms),
+				slog.Any("outputs", outplatforms))
+		}
 
 		var buf bytes.Buffer
 		fmt.Fprintf(&buf, `cmd: %s pure:%t/can-be-true restat:%t %s
@@ -189,17 +205,21 @@ outputs:
 		b.localexecLogWriter.Write(buf.Bytes())
 		return nil
 	}
-	clog.Infof(ctx, "trace-diff impure")
-	//goanalyzer:ignore rawstring log format
-	log.V(1).Infof("%s trace-diff\ninputs\n+%s\n-%s\n?%s\noutputs\n+%s\n-%s\n?%s", step,
-		strings.Join(inadds, "\n+"),
-		strings.Join(indels, "\n-"),
-		strings.Join(inerrs, "\n?"),
-		strings.Join(outadds, "\n+"),
-		strings.Join(outdels, "\n-"),
-		strings.Join(outerrs, "\n?"))
-	//goanalyzer:ignore rawstring log format
-	log.V(1).Infof("%s trace-diff-platform\ninputs\n %s\noutputs\n %s", step, strings.Join(inplatforms, "\n "), strings.Join(outplatforms, "\n "))
+	slog.InfoContext(ctx, "trace-diff impure")
+	if v1 {
+		slog.LogAttrs(ctx, slog.LevelDebug, "trace-diff",
+			slog.String("step", step.String()),
+			slog.Any("in_adds", inadds),
+			slog.Any("in_dels", indels),
+			slog.Any("in_errs", inerrs),
+			slog.Any("out_adds", outadds),
+			slog.Any("out_dels", outdels),
+			slog.Any("out_errs", outerrs))
+		slog.LogAttrs(ctx, slog.LevelDebug, "trace-diff-platform",
+			slog.String("step", step.String()),
+			slog.Any("inputs", inplatforms),
+			slog.Any("outputs", outplatforms))
+	}
 
 	ruleBuf := step.def.RuleFix(ctx, inadds, outadds)
 
@@ -234,7 +254,7 @@ allInputs:
 		strings.Join(allInputs, "\n "))
 	b.localexecLogWriter.Write(buf.Bytes())
 	if step.cmd.Pure {
-		clog.Warningf(ctx, "impure cmd deps=%q marked as pure", step.cmd.Deps)
+		slog.WarnContext(ctx, "impure cmd marked as pure", "deps", step.cmd.Deps)
 		return depsImpureCheck(step, command)
 	}
 	return nil
@@ -262,9 +282,10 @@ func filesDiff(ctx context.Context, b *Builder, x, opts, y []string, ignorePatte
 		var err error
 		ignoreRE, err = regexp.Compile(ignorePattern)
 		if err != nil {
-			clog.Warningf(ctx, "bad ignore pattern %q: %v", ignorePattern, err)
+			slog.WarnContext(ctx, "bad ignore pattern", "pattern", ignorePattern, "err", err)
 		}
 	}
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for _, pathname := range y {
 		if pathname == "" || pathname == "." {
 			continue
@@ -326,8 +347,8 @@ func filesDiff(ctx context.Context, b *Builder, x, opts, y []string, ignorePatte
 		}
 		fi, err := b.hashFS.Stat(ctx, b.path.WorkspaceRoot, path.New(relname))
 		if errors.Is(err, os.ErrNotExist) {
-			if log.V(1) {
-				clog.Infof(ctx, "%s: stat %v", name, err)
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "trace stat missing", slog.String("path", name), slog.Any("err", err))
 			}
 			continue
 		}

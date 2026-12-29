@@ -10,10 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"slices"
 	"time"
 
-	log "github.com/golang/glog"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -22,7 +22,6 @@ import (
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/execute/localexec"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/sync/semaphore"
@@ -49,7 +48,9 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 	}
 	expanded := ensureExpanded(ctx, b, step)
 	sandbox, sandboxOption := b.selectSandbox(ctx, step.def)
-	clog.Infof(ctx, "exec local %s sandbox:%s", step.cmd.Desc, sandbox)
+	slog.LogAttrs(ctx, slog.LevelInfo, "exec local",
+		slog.String("desc", step.cmd.Desc),
+		slog.String("sandbox", sandbox))
 	prepareLocal := func(ctx context.Context) error {
 		step.setPhase(stepInput)
 		if err := b.prepareLocalInputs(ctx, step, expanded); err != nil && !experiments.Enabled("ignore-missing-local-inputs", "step %s missing inputs: %v", step, err) {
@@ -115,7 +116,7 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		executor = nsjailExecutor
 		defer func() {
 			if retErr != nil {
-				clog.Warningf(ctx, "failed to run nsjail: %v", retErr)
+				slog.WarnContext(ctx, "failed to run nsjail", "err", retErr)
 				return
 			}
 			err := nsjailExecutor.Close()
@@ -163,7 +164,10 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 				return err
 			}
 		}
-		clog.Infof(ctx, "step state: %s", stateMessagePrefix+stateMessage)
+		if slog.Default().Enabled(ctx, slog.LevelInfo) {
+			slog.LogAttrs(ctx, slog.LevelInfo, "step state",
+				slog.String("state", stateMessagePrefix+stateMessage))
+		}
 		step.setPhase(phase)
 		if step.cmd.Console {
 			b.progress.startConsoleCmd(step.cmd)
@@ -252,20 +256,20 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 				err := b.tapCanonicalizeCmd(ctx, step.cmd)
 				if err != nil {
 					if !errors.Is(err, errNoTapData) {
-						clog.Errorf(ctx, "two phase caching: canonicalize cmd %v", err)
+						slog.ErrorContext(ctx, "two phase caching: canonicalize cmd", "err", err)
 					} else if b.reCacheEnableWrite {
-						clog.Warningf(ctx, "two phase caching: canonicalize cmd %v", err)
+						slog.WarnContext(ctx, "two phase caching: canonicalize cmd", "err", err)
 					}
 				} else if b.allowCacheWrite(step) {
 					err := b.cacheWrite(ctx, step)
 					if errors.Is(err, errNoCacheWrite) {
-						clog.Infof(ctx, "two phase cache: write ignored %q: %v", step.metrics.TwoPhaseCachingKey, err)
+						slog.InfoContext(ctx, "two phase cache: write ignored", "key", step.metrics.TwoPhaseCachingKey, "err", err)
 					} else if err != nil {
-						clog.Warningf(ctx, "two phase cache: write failed %q: %v", step.metrics.TwoPhaseCachingKey, err)
+						slog.WarnContext(ctx, "two phase cache: write failed", "key", step.metrics.TwoPhaseCachingKey, "err", err)
 					} else {
 						err := b.twoPhaseCaching.Add(ctx, step.metrics.TwoPhaseCachingKey, step)
 						if err != nil {
-							clog.Warningf(ctx, "two phase caching: add %v", err)
+							slog.WarnContext(ctx, "two phase caching: add", "err", err)
 						}
 					}
 				}
@@ -273,9 +277,9 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		} else if b.allowCacheWrite(step) {
 			err := b.cacheWrite(ctx, step)
 			if errors.Is(err, errNoCacheWrite) {
-				clog.Infof(ctx, "cache write ignored: %v", err)
+				slog.InfoContext(ctx, "cache write ignored", "err", err)
 			} else if err != nil {
-				clog.Warningf(ctx, "cache write failed: %v", err)
+				slog.WarnContext(ctx, "cache write failed", "err", err)
 			}
 		}
 	}
@@ -291,8 +295,8 @@ func (b *Builder) selectSandbox(ctx context.Context, stepDef StepDef) (string, m
 	}
 	enableTrace := experiments.Enabled("file-access-trace", "enable file access-trace")
 	if !enableTrace {
-		if log.V(1) {
-			clog.Warningf(ctx, "unable to use file-access-trace")
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "unable to use file-access-trace")
 		}
 		return "", nil
 	}
@@ -304,7 +308,7 @@ func (b *Builder) selectSandbox(ctx context.Context, stepDef StepDef) (string, m
 	// http://b/261655377 errorprone_plugin_tests: too slow under file-access-trace?
 	impure := stepDef.Binding("impure") == "true"
 	if impure {
-		clog.Warningf(ctx, "disable file-access-trace by impure")
+		slog.WarnContext(ctx, "disable file-access-trace by impure")
 		return "", nil
 	}
 	return "file-access-trace", nil
@@ -340,7 +344,7 @@ func (b *Builder) cacheWrite(ctx context.Context, step *Step) error {
 		defer span.Close(nil)
 		phase := stepCacheWrite
 		step.setPhase(phase)
-		clog.Infof(ctx, "step state: cache write started %s", step.cmd.Desc)
+		slog.InfoContext(ctx, "step state: cache write started", "desc", step.cmd.Desc)
 
 		// Action digests are lazily computed for local so they are not available at this point
 		cmd := step.cmd
@@ -349,7 +353,7 @@ func (b *Builder) cacheWrite(ctx context.Context, step *Step) error {
 		actionDigest, err := cmd.Digest(ctx, ds)
 
 		if err != nil {
-			clog.Warningf(ctx, "failed to compute digest for trusted local upload: %v", err)
+			slog.WarnContext(ctx, "failed to compute digest for trusted local upload", "err", err)
 			return err
 		}
 		step.metrics.Digest = actionDigest.String()
@@ -381,12 +385,13 @@ func (b *Builder) cacheWrite(ctx context.Context, step *Step) error {
 			ExecutionMetadata: metadata,
 		}
 
+		v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 		// Convert rawStdout to digest since RE spec v2 prohibits inlining
 		if len(result.GetStdoutRaw()) != 0 && result.GetStdoutDigest() == nil {
 			stdoutDigest := blob.FromBytes(b.hashFS.DigestFunction(), "stdout", result.GetStdoutRaw())
 			result.StdoutDigest = stdoutDigest.Digest().Proto()
-			if log.V(1) {
-				clog.Infof(ctx, "stdout digest %s", stdoutDigest.Digest())
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "stdout digest", slog.Any("digest", stdoutDigest.Digest()))
 			}
 			ds.Set(stdoutDigest)
 		}
@@ -396,8 +401,8 @@ func (b *Builder) cacheWrite(ctx context.Context, step *Step) error {
 		if len(result.GetStderrRaw()) != 0 && result.GetStderrDigest() == nil {
 			stderrDigest := blob.FromBytes(b.hashFS.DigestFunction(), "stderr", result.GetStderrRaw())
 			result.StderrDigest = stderrDigest.Digest().Proto()
-			if log.V(1) {
-				clog.Infof(ctx, "stderr digest %s", stderrDigest.Digest())
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "stderr digest", slog.Any("digest", stderrDigest.Digest()))
 			}
 			ds.Set(stderrDigest)
 		}
@@ -420,7 +425,7 @@ func (b *Builder) cacheWrite(ctx context.Context, step *Step) error {
 			// Now set the action result in RE
 			err := b.reapiclient.UpdateActionResult(ctx, actionDigest, result)
 			if err != nil {
-				clog.Warningf(ctx, "failed to write action result: %v\n%s", err, result)
+				slog.WarnContext(ctx, "failed to write action result", "err", err, "result", result)
 				return fmt.Errorf("update action result for %s: %w", actionDigest, err)
 			}
 			return nil
@@ -445,13 +450,13 @@ func (b *Builder) prepareLocalInputs(ctx context.Context, step *Step, expanded b
 	inputs := step.cmd.AllInputs()
 	span.SetAttr("inputs", len(inputs))
 	start := time.Now()
-	if log.V(1) {
-		clog.Infof(ctx, "prepare-local-inputs %d", len(inputs))
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "prepare-local-inputs", slog.Int("inputs", len(inputs)))
 	}
 	_, mspan := trace.NewSpan(ctx, spanMaterializeInputs)
 	err := b.hashFS.Flush(ctx, step.cmd.WorkspaceRoot, inputs)
 	mspan.Close(nil)
-	clog.Infof(ctx, "prepare-local-inputs %d %s: %v", len(inputs), time.Since(start), err)
+	slog.InfoContext(ctx, "prepare-local-inputs", "inputs", len(inputs), "elapsed", time.Since(start), "err", err)
 	if errors.Is(err, context.Canceled) {
 		return err
 	}
@@ -473,7 +478,7 @@ func (b *Builder) prepareLocalInputs(ctx context.Context, step *Step, expanded b
 		inputs = b.hashFS.Availables(ctx, step.cmd.WorkspaceRoot, step.cmd.Inputs)
 	}
 	if len(inputs) != len(step.cmd.Inputs) {
-		clog.Infof(ctx, "deps remove missing inputs %d -> %d", len(step.cmd.Inputs), len(inputs))
+		slog.InfoContext(ctx, "deps remove missing inputs", "before", len(step.cmd.Inputs), "after", len(inputs))
 		step.cmd.Inputs = inputs
 	}
 	return err
@@ -493,7 +498,7 @@ func (b *Builder) prepareLocalOutdirs(ctx context.Context, step *Step) error {
 			seen[outdir] = true
 			continue
 		}
-		clog.Infof(ctx, "prepare outdirs %s", outdir)
+		slog.InfoContext(ctx, "prepare outdir", "dir", outdir)
 		err := b.hashFS.Mkdir(ctx, b.path.WorkspaceRoot, outdir, nil, nil)
 		if err != nil {
 			return fmt.Errorf("prepare outdir %q: %w", outdir, err)
@@ -528,7 +533,7 @@ func (b *Builder) checkLocalOutputs(ctx context.Context, step *Step) error {
 		return nil
 	}
 	if step.def.Binding("phony_output") != "" {
-		clog.Infof(ctx, "phony_output. no check output files %q", step.cmd.Outputs)
+		slog.InfoContext(ctx, "phony_output: skip checking output files", "outputs", step.cmd.Outputs)
 		return nil
 	}
 
@@ -553,12 +558,12 @@ func (b *Builder) checkLocalOutputs(ctx context.Context, step *Step) error {
 			})
 			required := isRequiredOutput(out, defOutputs)
 			if !required {
-				clog.Warningf(ctx, "ignore missing outputs %s: %v", out, err)
+				slog.WarnContext(ctx, "ignore missing output", "output", out, "err", err)
 				continue
 			}
 			if experiments.Enabled("ignore-missing-outputs", "") {
 				b.hashFS.AddMissingOutput(ctx, step.cmd.WorkspaceRoot, out)
-				clog.Warningf(ctx, "ignore missing outputs %s: %v", out, err)
+				slog.WarnContext(ctx, "ignore missing output", "output", out, "err", err)
 				continue
 			}
 			return fmt.Errorf("missing local outputs %s: %w", out, err)
@@ -572,7 +577,7 @@ func (b *Builder) checkLocalOutputs(ctx context.Context, step *Step) error {
 			if isRequiredOutput(out, defOutputs) && !experiments.Enabled("ignore-missing-outputs", "") {
 				return fmt.Errorf("walk dir output %s: %w", out, walkErr)
 			}
-			clog.Warningf(ctx, "walk dir output %s: %v", out, walkErr)
+			slog.WarnContext(ctx, "walk dir output", "output", out, "err", walkErr)
 			continue
 		}
 		b.targets.Store(string(out), targetState{
@@ -613,7 +618,7 @@ command: %q %d
 		command, dur.Milliseconds())
 	_, err := b.localexecLogWriter.Write(buf.Bytes())
 	if err != nil {
-		clog.Warningf(ctx, "failed to log localexec: %v", err)
+		slog.WarnContext(ctx, "failed to log localexec", "err", err)
 	}
 	return nil
 }

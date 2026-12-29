@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -16,8 +17,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/admin"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 func NewStatuszServer(ctx context.Context, b *Builder, dir string) error {
@@ -39,7 +38,7 @@ func NewStatuszServer(ctx context.Context, b *Builder, dir string) error {
 		w.Header().Set("Content-Type", "application/json")
 		_, err = w.Write(buf)
 		if err != nil {
-			clog.Warningf(ctx, "failed to write response: %v", err)
+			slog.WarnContext(ctx, "failed to write active_steps response", "err", err)
 		}
 	}))
 
@@ -53,7 +52,7 @@ func NewStatuszServer(ctx context.Context, b *Builder, dir string) error {
 		w.Header().Set("Content-Type", "application/json")
 		_, err = w.Write(buf)
 		if err != nil {
-			clog.Warningf(ctx, "failed to write response: %v", err)
+			slog.WarnContext(ctx, "failed to write progress response", "err", err)
 		}
 	}))
 
@@ -76,28 +75,28 @@ func NewStatuszServer(ctx context.Context, b *Builder, dir string) error {
 	lc := net.ListenConfig{}
 	listener, err := lc.Listen(ctx, "tcp", "localhost:0")
 	if err != nil {
-		clog.Warningf(ctx, "listener error: %v", err)
+		slog.WarnContext(ctx, "statusz listener error", "err", err)
 		return err
 	}
 	defer func() {
 		err := listener.Close()
 		if err != nil {
-			clog.Warningf(ctx, "listener close error: %v", err)
+			slog.WarnContext(ctx, "statusz listener close error", "err", err)
 		}
 		adminCleanup()
 	}()
 
 	s.Addr = listener.Addr().String()
 	portFilename := filepath.Join(dir, ".siso_port")
-	clog.Infof(ctx, "%s=%s", portFilename, s.Addr)
+	slog.InfoContext(ctx, "statusz port", "file", portFilename, "addr", s.Addr)
 	err = os.WriteFile(portFilename, []byte(s.Addr), 0644)
 	if err != nil {
-		clog.Warningf(ctx, "failed to write %s: %v", portFilename, err)
+		slog.WarnContext(ctx, "failed to write statusz port file", "file", portFilename, "err", err)
 	}
 	defer func() {
 		err := os.Remove(portFilename)
 		if err != nil {
-			clog.Warningf(ctx, "failed to remove %s: %v", portFilename, err)
+			slog.WarnContext(ctx, "failed to remove statusz port file", "file", portFilename, "err", err)
 		}
 	}()
 
@@ -105,13 +104,13 @@ func NewStatuszServer(ctx context.Context, b *Builder, dir string) error {
 		<-ctx.Done()
 		err := s.Close()
 		if err != nil {
-			clog.Warningf(ctx, "http close error: %v", err)
+			slog.WarnContext(ctx, "statusz http close error", "err", err)
 		}
 	}()
 
 	err = s.Serve(listener)
 	if err != nil {
-		clog.Warningf(ctx, "http serve error: %v", err)
+		slog.WarnContext(ctx, "statusz http serve error", "err", err)
 	}
 	return nil
 }

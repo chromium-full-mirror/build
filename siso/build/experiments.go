@@ -6,12 +6,11 @@ package build
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
 	"sync"
-
-	log "github.com/golang/glog"
 
 	"go.chromium.org/build/siso/ui"
 )
@@ -112,7 +111,7 @@ func (e *Experiments) set(env string) {
 	e.m = make(map[string]*experimentFeature)
 	for v := range strings.SplitSeq(env, ",") {
 		if _, ok := knownExperiments[v]; !ok {
-			log.Warningf("unknown experiment %q. ignored", v)
+			slog.Warn("unknown experiment ignored", "experiment", v)
 			continue
 		}
 		e.m[v] = &experimentFeature{}

@@ -8,14 +8,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
 
-	log "github.com/golang/glog"
-
 	epb "go.chromium.org/build/siso/execute/proto"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	rbepb "go.chromium.org/build/siso/reapi/proto"
 )
@@ -373,8 +371,8 @@ func (m *StepMetric) done(ctx context.Context, b *Builder, step *Step, buildStar
 
 	result, cached := step.cmd.ActionResult()
 	m.Cached = cached
-	if log.V(1) {
-		clog.Infof(ctx, "cached=%t", cached)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "step metric done", slog.Bool("cached", cached))
 	}
 	md := result.GetExecutionMetadata()
 	if !m.Cached {

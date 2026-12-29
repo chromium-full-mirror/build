@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"os"
@@ -20,7 +21,6 @@ import (
 	"sync"
 	"time"
 
-	log "github.com/golang/glog"
 	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/hashigo/digest"
@@ -28,7 +28,6 @@ import (
 	"go.chromium.org/build/siso/build"
 	pb "go.chromium.org/build/siso/build/ninjabuild/proto"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
 )
@@ -118,16 +117,16 @@ func NewDepsLog(ctx context.Context, fname string) (*DepsLog, error) {
 	if err == nil {
 		err = d.recompactIfNeeded(ctx)
 		if err != nil {
-			clog.Warningf(ctx, "failed to recompact deps log: %v", err)
+			slog.WarnContext(ctx, "failed to recompact deps log", "err", err)
 			return nil, err
 		}
-		clog.Infof(ctx, "use new deps_log %s in %s", fname, time.Since(started))
+		slog.InfoContext(ctx, "use new deps_log", "file", fname, "elapsed", time.Since(started))
 		return &DepsLog{
 			fname:   fname,
 			depsLog: d,
 		}, nil
 	}
-	clog.Infof(ctx, "fallback to legacy deps_log: %v", err)
+	slog.InfoContext(ctx, "fallback to legacy deps_log", "err", err)
 	// TODO: use new deps log if it doesn't exist.
 
 	// fallback to ninja compat deps log.
@@ -138,11 +137,11 @@ func NewDepsLog(ctx context.Context, fname string) (*DepsLog, error) {
 	if legacy.NeedsRecompact() {
 		err = legacy.Recompact(ctx)
 		if err != nil {
-			clog.Warningf(ctx, "failed to recompact deps log: %v", err)
+			slog.WarnContext(ctx, "failed to recompact deps log", "err", err)
 			return nil, err
 		}
 	}
-	clog.Infof(ctx, "use legacy deps_log %s in %s", fname, time.Since(started))
+	slog.InfoContext(ctx, "use legacy deps_log", "file", fname, "elapsed", time.Since(started))
 	return &DepsLog{
 		fname:  fname,
 		legacy: legacy,
@@ -212,7 +211,7 @@ func (d *DepsLog) CheckKey(ctx context.Context, hashFS *hashfs.HashFS, bpath *bu
 		return checkDepsLogState(ctx, hashFS, bpath, key)
 	case d.legacy != nil:
 		if !key.Digest.IsZero() {
-			clog.Warningf(ctx, "deps key %q digest should be zero, but %s", key.Target, key.Digest)
+			slog.WarnContext(ctx, "deps key digest should be zero", "target", key.Target, "digest", key.Digest)
 		}
 		key.Digest = digest.Digest{}
 		return checkDepsLogState(ctx, hashFS, bpath, key)
@@ -349,39 +348,40 @@ func (d *depsLog) readDepsLog(ctx context.Context) error {
 	totalRecords := 0
 	uniqueRecords := 0
 	broken := false
+	v3 := slog.Default().Enabled(ctx, slog.LevelDebug-2)
 readLoop:
 	for {
 		offset, err = rd.Seek(0, io.SeekCurrent)
-		if log.V(3) {
-			clog.Infof(ctx, "offset=%d: %v", headerOffset+offset, err)
+		if v3 {
+			slog.LogAttrs(ctx, slog.LevelDebug-2, "deps_log seek", slog.Int64("offset", headerOffset+offset), slog.Any("err", err))
 		}
 		if err != nil {
-			clog.Warningf(ctx, "failed to get offset: %v", err)
+			slog.WarnContext(ctx, "failed to get offset", "err", err)
 			broken = true
 			break readLoop
 		}
-		n, err := d.readDepsRecord(ctx, rd, buf)
-		if log.V(3) {
-			clog.Infof(ctx, "read record at %d-> %d: %v", headerOffset+offset, n, err)
+		n, err := d.readDepsRecord(ctx, rd, buf, v3)
+		if v3 {
+			slog.LogAttrs(ctx, slog.LevelDebug-2, "read deps record", slog.Int64("offset", headerOffset+offset), slog.Int("size", n), slog.Any("err", err))
 		}
 		if errors.Is(err, io.EOF) {
 			break readLoop
 		}
 		if err != nil {
-			clog.Warningf(ctx, "failed to read record at %d: %v", headerOffset+offset, err)
+			slog.WarnContext(ctx, "failed to read record", "offset", headerOffset+offset, "err", err)
 			broken = true
 			break readLoop
 		}
 		m.Reset()
 		err = proto.Unmarshal(buf[:n], m)
 		if err != nil {
-			clog.Warningf(ctx, "failed to unmarshal record at %d: %v", headerOffset+offset, err)
+			slog.WarnContext(ctx, "failed to unmarshal record", "offset", headerOffset+offset, "err", err)
 			broken = true
 			break readLoop
 		}
 		for _, path := range m.Paths {
 			if path.Id != int64(len(d.paths)) {
-				clog.Warningf(ctx, "unexpected path id %d; want %d", path.Id, len(d.paths))
+				slog.WarnContext(ctx, "unexpected path id", "id", path.Id, "want", len(d.paths))
 				broken = true
 				break readLoop
 			}
@@ -391,14 +391,14 @@ readLoop:
 	depsRecordLoop:
 		for _, deps := range m.Deps {
 			if deps.OutId < 0 || deps.OutId >= int64(len(d.paths)) {
-				clog.Warningf(ctx, "bad path id=%d (d.paths=%d)", deps.OutId, len(d.paths))
+				slog.WarnContext(ctx, "bad path id", "id", deps.OutId, "paths", len(d.paths))
 				broken = true
 				continue
 			}
 			inputs := make([]int32, len(deps.InputIds))
 			for i, input := range deps.InputIds {
 				if input < 0 || input >= int64(len(d.paths)) || input > math.MaxInt32 {
-					clog.Warningf(ctx, "bad path id=%d (d.paths=%d)", input, len(d.paths))
+					slog.WarnContext(ctx, "bad path id", "id", input, "paths", len(d.paths))
 					broken = true
 					continue depsRecordLoop
 				}
@@ -413,7 +413,7 @@ readLoop:
 				inputs: inputs,
 			}
 			totalRecords++
-			if !d.update(ctx, deps.OutId, rec) {
+			if !d.update(ctx, deps.OutId, rec, v3) {
 				uniqueRecords++
 			}
 		}
@@ -428,7 +428,14 @@ readLoop:
 	const compactionRatio = 3
 	d.needsRecompact = broken || (totalRecords > minCompactionEntryCount && totalRecords > uniqueRecords*compactionRatio) || totalRecords == 0
 
-	clog.Infof(ctx, "siso deps %s => paths=%d, deps=%d total=%d unique=%d recompact=%t (broken:%t)", d.fname, len(d.paths), len(d.deps), totalRecords, uniqueRecords, d.needsRecompact, broken)
+	slog.InfoContext(ctx, "siso deps loaded",
+		"file", d.fname,
+		"paths", len(d.paths),
+		"deps", len(d.deps),
+		"total", totalRecords,
+		"unique", uniqueRecords,
+		"recompact", d.needsRecompact,
+		"broken", broken)
 	d.rPaths = d.paths
 	maps.Copy(d.rPathIdx, d.pathIdx)
 	d.rDeps = slices.Clone(d.deps)
@@ -438,8 +445,8 @@ readLoop:
 func (*depsLog) verifySignature(ctx context.Context, f io.Reader) error {
 	buf := make([]byte, len(depsLogFileSignature))
 	n, err := f.Read(buf)
-	if log.V(3) {
-		clog.Infof(ctx, "signature=%q: %d %v", buf, n, err)
+	if slog.Default().Enabled(ctx, slog.LevelDebug-2) {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "deps_log signature", slog.String("signature", string(buf)), slog.Int("n", n), slog.Any("err", err))
 	}
 	if err != nil || n != len(buf) {
 		return fmt.Errorf("failed to read file signature=%d: %w", n, err)
@@ -453,8 +460,8 @@ func (*depsLog) verifySignature(ctx context.Context, f io.Reader) error {
 func (*depsLog) verifyVersion(ctx context.Context, f io.Reader) error {
 	var ver int32
 	err := binary.Read(f, binary.LittleEndian, &ver)
-	if log.V(3) {
-		clog.Infof(ctx, "version=%d: %v", ver, err)
+	if slog.Default().Enabled(ctx, slog.LevelDebug-2) {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "deps_log version", slog.Int64("version", int64(ver)), slog.Any("err", err))
 	}
 	if err != nil {
 		return fmt.Errorf("failed to read version: %w", err)
@@ -465,11 +472,11 @@ func (*depsLog) verifyVersion(ctx context.Context, f io.Reader) error {
 	return nil
 }
 
-func (*depsLog) readDepsRecord(ctx context.Context, f io.Reader, buf []byte) (int, error) {
+func (*depsLog) readDepsRecord(ctx context.Context, f io.Reader, buf []byte, v3 bool) (int, error) {
 	var size int32
 	err := binary.Read(f, binary.LittleEndian, &size)
-	if log.V(3) {
-		clog.Infof(ctx, "record size=%d: %v", size, err)
+	if v3 {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "deps_log record size", slog.Int64("size", int64(size)), slog.Any("err", err))
 	}
 	if err != nil {
 		return 0, fmt.Errorf("failed to read record size: %w", err)
@@ -507,7 +514,7 @@ func (d *depsLog) recompactIfNeeded(ctx context.Context) error {
 	if !d.needsRecompact {
 		return nil
 	}
-	clog.Infof(ctx, ".siso_deps recompact")
+	slog.InfoContext(ctx, ".siso_deps recompact")
 	err := d.Close()
 	if err != nil {
 		return fmt.Errorf("failed to close before recompact: %w", err)
@@ -573,22 +580,22 @@ func createNewDepsLogFile(ctx context.Context, fname string) {
 	os.Remove(fname)
 	f, err := os.Create(fname)
 	if err != nil {
-		clog.Warningf(ctx, "failed to create new deps log %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to create new deps log", "file", fname, "err", err)
 		return
 	}
 	_, err = f.Write([]byte(depsLogFileSignature))
 	if err != nil {
-		clog.Warningf(ctx, "failed to set file signature in %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to set file signature", "file", fname, "err", err)
 	}
 	err = binary.Write(f, binary.LittleEndian, int32(depsLogCurrentVersion))
 	if err != nil {
-		clog.Warningf(ctx, "failed to set version in %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to set version", "file", fname, "err", err)
 	}
 	err = f.Close()
 	if err != nil {
-		clog.Warningf(ctx, "failed to close %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to close deps log", "file", fname, "err", err)
 	}
-	clog.Infof(ctx, "created new deps log file: %s", fname)
+	slog.InfoContext(ctx, "created new deps log file", "file", fname)
 }
 
 func (d *depsLog) openForWrite() error {
@@ -597,14 +604,14 @@ func (d *depsLog) openForWrite() error {
 	return err
 }
 
-func (d *depsLog) update(ctx context.Context, outID int64, rec *depsRecord) bool {
+func (d *depsLog) update(ctx context.Context, outID int64, rec *depsRecord, v3 bool) bool {
 	existed := int(outID) < len(d.deps)
 	if !existed {
 		newLen := int(outID) + 1
 		d.deps = slices.Grow(d.deps, newLen-len(d.deps))[:newLen]
 	}
-	if log.V(3) {
-		clog.Infof(ctx, "update deps out=%d deps=%v", outID, rec)
+	if v3 {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "update deps", slog.Int64("out", outID), slog.Any("deps", rec))
 	}
 	d.deps[outID] = rec
 	return existed
@@ -644,7 +651,7 @@ func (d *depsLog) RetrieveIDs(ctx context.Context, output string) ([]int32, Deps
 		return nil, key, fmt.Errorf("no path entry for %s %d: %w", output, i, ErrNoDepsLog)
 	}
 	if d.rPaths[i] != output {
-		clog.Errorf(ctx, "inconsistent paths %s -> %d -> %s", output, i, d.rPaths[i])
+		slog.ErrorContext(ctx, "inconsistent paths in deps log", "output", output, "index", i, "path", d.rPaths[i])
 		return nil, key, errors.New("inconsistent path in deps log")
 	}
 	if i >= len(d.rDeps) {
@@ -781,11 +788,12 @@ func (d *depsLog) Record(ctx context.Context, key DepsLogKey, deps []string) (bo
 		OutSizeBytes: key.Digest.SizeBytes,
 		InputIds:     inputs,
 	})
+	v3 := slog.Default().Enabled(ctx, slog.LevelDebug-2)
 	d.update(ctx, int64(i), &depsRecord{
 		mtime:  key.Mtime.UnixNano(),
 		digest: key.Digest,
 		inputs: depIDs,
-	})
+	}, v3)
 	sz := proto.Size(rec)
 	padding := depsRecordPadding(int32(sz))
 	buf := make([]byte, 4, 4+sz+padding)
@@ -805,8 +813,8 @@ func (d *depsLog) Record(ctx context.Context, key DepsLogKey, deps []string) (bo
 		return false, fmt.Errorf("record size is not 4 byte aligned? size=%d len(buf)=%d", sz, len(buf))
 	}
 	n, err := d.w.Write(buf)
-	if log.V(3) {
-		clog.Infof(ctx, "write record sz=%d -> %d -> %d, %v", sz, len(buf), n, err)
+	if v3 {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "write deps record", slog.Int("size", sz), slog.Int("buf_len", len(buf)), slog.Int("written", n), slog.Any("err", err))
 	}
 	if err != nil {
 		return false, err

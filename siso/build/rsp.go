@@ -9,14 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"time"
 
-	log "github.com/golang/glog"
-
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/ui"
@@ -30,8 +28,8 @@ func (b *Builder) setupRSP(ctx context.Context, step *Step) error {
 	ctx, span := trace.NewSpan(ctx, "setup-rsp")
 	defer span.Close(nil)
 	content := step.cmd.RSPFileContent
-	if log.V(1) {
-		clog.Infof(ctx, "create rsp %q=%q", rsp, content)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "create rsp", slog.String("rsp", rsp), slog.String("content", string(content)))
 	}
 	if experiments.Enabled("allow-unexpected-rsp-remove", "") {
 		// remove before write to make sure write content to the disk
@@ -40,11 +38,11 @@ func (b *Builder) setupRSP(ctx context.Context, step *Step) error {
 		_, herr := b.hashFS.Stat(ctx, step.cmd.WorkspaceRoot, path.New(rsp))
 		_, lerr := b.hashFS.OS.Lstat(ctx, filepath.Join(step.cmd.WorkspaceRoot, rsp))
 		if herr == nil && errors.Is(lerr, fs.ErrNotExist) {
-			clog.Warningf(ctx, "unexpected rsp remove detected %q", rsp)
+			slog.WarnContext(ctx, "unexpected rsp remove detected", "rsp", rsp)
 			b.hashFS.Forget(ctx, step.cmd.WorkspaceRoot, []path.Path{path.Path(rsp)})
 			_, herr := b.hashFS.Stat(ctx, step.cmd.WorkspaceRoot, path.New(rsp))
 			if !errors.Is(herr, fs.ErrNotExist) {
-				clog.Warningf(ctx, "forget, but hashfs detect %q? %v", rsp, herr)
+				slog.WarnContext(ctx, "forgot rsp but hashfs still detects it", "rsp", rsp, "err", herr)
 			}
 		}
 	}
@@ -66,7 +64,7 @@ func (b *Builder) teardownRSP(ctx context.Context, step *Step) {
 			// So we need to explicitly flush it to disk here to keep it.
 			err := b.hashFS.Flush(ctx, step.cmd.WorkspaceRoot, []path.Path{path.Path(rsp)})
 			if err != nil {
-				clog.Warningf(ctx, "failed to flush %s: %v", rsp, err)
+				slog.WarnContext(ctx, "failed to flush rsp", "rsp", rsp, "err", err)
 				if !errors.Is(err, context.Canceled) {
 					ui.Default.Warningf("failed to flush %s: %v\n", rsp, err)
 				}
@@ -86,16 +84,16 @@ func (b *Builder) teardownRSP(ctx context.Context, step *Step) {
 	if rsp == "" {
 		return
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "remove rsp %q", rsp)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "remove rsp", slog.String("rsp", rsp))
 	}
 	err := b.hashFS.Remove(ctx, step.cmd.WorkspaceRoot, path.New(rsp))
 	if err != nil {
-		clog.Warningf(ctx, "failed to remove %s: %v", rsp, err)
+		slog.WarnContext(ctx, "failed to remove rsp", "rsp", rsp, "err", err)
 	}
 	// remove local file if it is used on local?
 	err = os.Remove(filepath.Join(step.cmd.WorkspaceRoot, rsp))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		clog.Warningf(ctx, "failed to remove %s: %v", rsp, err)
+		slog.WarnContext(ctx, "failed to remove local rsp", "rsp", rsp, "err", err)
 	}
 }

@@ -6,10 +6,9 @@ package ninjabuild
 
 import (
 	"context"
+	"log/slog"
 	"path"
 	"strings"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // PathFilter specifies filter rules for action inputs.
@@ -55,7 +54,7 @@ func (pf *PathFilter) Filter(ctx context.Context, name string) func(context.Cont
 			ok, matched := f(ctx, p, debug)
 			if matched {
 				if debug {
-					clog.Infof(ctx, "%s match %q => %t", name, p, ok)
+					slog.InfoContext(ctx, "path filter match", "filter", name, "path", p, "included", ok)
 				}
 				return ok
 			}
@@ -77,7 +76,7 @@ func pathMatcher(ctx context.Context, name string, pats []string) []func(context
 			m = append(m, func(ctx context.Context, p string, debug bool) (bool, bool) {
 				ok := !negative
 				if debug {
-					clog.Infof(ctx, "%s %s any: %q => %t", name, op, p, ok)
+					slog.InfoContext(ctx, "path filter any", "filter", name, "op", op, "path", p, "included", ok)
 				}
 				return ok, ok != negative
 			})
@@ -93,7 +92,7 @@ func pathMatcher(ctx context.Context, name string, pats []string) []func(context
 					ok = !ok
 				}
 				if debug {
-					clog.Infof(ctx, "%s %s suffix %q: %q => %t", name, op, suffix, p, ok)
+					slog.InfoContext(ctx, "path filter suffix", "filter", name, "op", op, "suffix", suffix, "path", p, "included", ok)
 				}
 				return ok, ok != negative
 			})
@@ -107,7 +106,7 @@ func pathMatcher(ctx context.Context, name string, pats []string) []func(context
 			// to test pattern.
 			_, err := path.Match(pat, pat)
 			if err != nil {
-				clog.Warningf(ctx, "bad %s pattern %q: %v", name, pat, err)
+				slog.WarnContext(ctx, "bad path filter pattern", "filter", name, "pattern", pat, "err", err)
 				continue
 			}
 			ndir := strings.Count(pat, "/")
@@ -120,7 +119,7 @@ func pathMatcher(ctx context.Context, name string, pats []string) []func(context
 						ok = true
 					}
 					if debug {
-						clog.Infof(ctx, "%s %s prefix %q: %q => %t", name, op, pat, p, ok)
+						slog.InfoContext(ctx, "path filter prefix", "filter", name, "op", op, "pattern", pat, "path", p, "included", ok)
 					}
 					return ok, ok != negative
 				}
@@ -130,7 +129,7 @@ func pathMatcher(ctx context.Context, name string, pats []string) []func(context
 					ok = !ok
 				}
 				if debug {
-					clog.Infof(ctx, "%s %s prefix %q: %q => %t", name, op, pat, p, ok)
+					slog.InfoContext(ctx, "path filter prefix", "filter", name, "op", op, "pattern", pat, "path", p, "included", ok)
 				}
 				return ok, ok != negative
 			})
@@ -141,7 +140,7 @@ func pathMatcher(ctx context.Context, name string, pats []string) []func(context
 		// to test pattern.
 		_, err := path.Match(pat, pat)
 		if err != nil {
-			clog.Warningf(ctx, "bad %s pattern %q: %v", name, pat, err)
+			slog.WarnContext(ctx, "bad path filter pattern", "filter", name, "pattern", pat, "err", err)
 			continue
 		}
 		if strings.Count(pat, "/") == 0 {
@@ -153,7 +152,7 @@ func pathMatcher(ctx context.Context, name string, pats []string) []func(context
 					ok = !ok
 				}
 				if debug {
-					clog.Infof(ctx, "%s %s pattern(base) %q: %q => %t", name, op, pat, p, ok)
+					slog.InfoContext(ctx, "path filter base pattern", "filter", name, "op", op, "pattern", pat, "path", p, "included", ok)
 				}
 				return ok, ok != negative
 			})
@@ -165,7 +164,7 @@ func pathMatcher(ctx context.Context, name string, pats []string) []func(context
 				ok = !ok
 			}
 			if debug {
-				clog.Infof(ctx, "%s %s pattern %q: %q => %t", name, op, pat, p, ok)
+				slog.InfoContext(ctx, "path filter pattern", "filter", name, "op", op, "pattern", pat, "path", p, "included", ok)
 			}
 			return ok, ok != negative
 		})

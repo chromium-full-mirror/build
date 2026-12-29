@@ -7,11 +7,11 @@ package build
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 
 	"go.chromium.org/build/siso/build/metadata"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/pprof"
 	"go.chromium.org/build/siso/o11y/trace"
 )
@@ -40,7 +40,7 @@ func (tp *tracePprof) Close(ctx context.Context) error {
 	if tp.fname == "" {
 		return nil
 	}
-	clog.Infof(ctx, "pprof write to %s", tp.fname)
+	slog.InfoContext(ctx, "pprof write", "file", tp.fname)
 	w, err := os.Create(tp.fname)
 	if err != nil {
 		return err

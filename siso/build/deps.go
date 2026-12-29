@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -17,12 +18,9 @@ import (
 	"sync"
 	"time"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/hashigo/digest"
 
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/scandeps"
@@ -103,7 +101,7 @@ func depsExpandInputs(ctx context.Context, b *Builder, step *Step) {
 		if err == nil && len(params.Sources) > 0 {
 			expanded = step.def.DepsBaseInputs(ctx, step.cmd.ToolInputs, includeOrderOnly)
 		} else {
-			clog.Infof(ctx, "failed to extract scandeps param source=%d: %v", len(params.Sources), err)
+			slog.InfoContext(ctx, "failed to extract scandeps param", "sources", len(params.Sources), "err", err)
 			expanded = step.def.ExpandedInputs(ctx)
 		}
 	case "msvc":
@@ -111,14 +109,14 @@ func depsExpandInputs(ctx context.Context, b *Builder, step *Step) {
 		if err == nil && len(params.Sources) > 0 {
 			expanded = step.def.DepsBaseInputs(ctx, step.cmd.ToolInputs, includeOrderOnly)
 		} else {
-			clog.Infof(ctx, "failed to extract scandeps param source=%d: %v", len(params.Sources), err)
+			slog.InfoContext(ctx, "failed to extract scandeps param", "sources", len(params.Sources), "err", err)
 			expanded = step.def.ExpandedInputs(ctx)
 		}
 	default:
 		expanded = step.def.ExpandedInputs(ctx)
 	}
 	inputs := mergeExpandedInputs(ctx, b, step.cmd.Inputs, expanded)
-	clog.Infof(ctx, "deps expands %d -> %d", oldlen, len(inputs))
+	slog.InfoContext(ctx, "deps expands", "before", oldlen, "after", len(inputs))
 	step.cmd.Inputs = inputs
 }
 
@@ -145,7 +143,7 @@ func mergeExpandedInputs(ctx context.Context, b *Builder, cmdInputs, expanded []
 			}
 		}
 		if _, err := b.hashFS.Stat(ctx, b.path.WorkspaceRoot, in); err != nil {
-			clog.Warningf(ctx, "deps stat error %s: %v", in, err)
+			slog.WarnContext(ctx, "deps stat error", "input", in, "err", err)
 			continue
 		}
 		inputs = append(inputs, in)
@@ -156,7 +154,7 @@ func mergeExpandedInputs(ctx context.Context, b *Builder, cmdInputs, expanded []
 		}
 		seen[in] = true
 		if _, err := b.hashFS.Stat(ctx, b.path.WorkspaceRoot, in); err != nil {
-			clog.Warningf(ctx, "deps stat error %s: %v", in, err)
+			slog.WarnContext(ctx, "deps stat error", "input", in, "err", err)
 			continue
 		}
 		inputs = append(inputs, in)
@@ -205,7 +203,7 @@ func scanReachable(ctx context.Context, b *Builder, step *Step, workspaceRoot st
 		return nil, err
 	}
 	if len(missing) > 0 {
-		clog.Infof(ctx, "scandeps: %d generated files that no input leads to are missing", len(missing))
+		slog.InfoContext(ctx, "scandeps: generated files that no input leads to are missing", "count", len(missing))
 		slices.Sort(missing)
 		step.droppedUnreachableGenerated = missing
 	}
@@ -252,7 +250,7 @@ func depsFixCmd(ctx context.Context, b *Builder, step *Step, deps []path.Path, v
 	if len(depPaths) > 0 {
 		err := checkDepsExist(ctx, b, depPaths)
 		if err != nil {
-			clog.Warningf(ctx, "check deps exist: %v", err)
+			slog.WarnContext(ctx, "check deps exist", "err", err)
 			step.cmd.Pure = false
 			return
 		}
@@ -327,12 +325,12 @@ func depsCmd(ctx context.Context, b *Builder, step *Step) error {
 		depsIns, err := ds.DepsCmd(ctx, b, step)
 		depsInPaths := step.def.ExpandedCaseSensitives(ctx, depsIns)
 		inputs := uniquePathFiles(baseInputs, depsInPaths)
-		clog.Infof(ctx, "%s-deps %d %s: %v", step.cmd.Deps, len(inputs), time.Since(start), err)
+		slog.InfoContext(ctx, "deps", "type", step.cmd.Deps, "inputs", len(inputs), "elapsed", time.Since(start), "err", err)
 		if err != nil {
 			return err
 		}
-		if log.V(2) {
-			clog.Infof(ctx, "inputs: %q", inputs)
+		if slog.Default().Enabled(ctx, slog.LevelDebug-1) {
+			slog.LogAttrs(ctx, slog.LevelDebug-1, "deps inputs", slog.Any("inputs", inputs))
 		}
 		step.cmd.Inputs = inputs
 		step.depsExpanded = true
@@ -344,8 +342,8 @@ func depsCmd(ctx context.Context, b *Builder, step *Step) error {
 func depsAfterRun(ctx context.Context, b *Builder, step *Step) ([]string, error) {
 	ds, found := depsProcessors[step.cmd.Deps]
 	if !found {
-		if log.V(1) {
-			clog.Infof(ctx, "update deps; unexpected deps=%q", step.cmd.Deps)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "update deps: unexpected deps", slog.String("deps", step.cmd.Deps))
 		}
 		// deps= is not set, but depfile= is set.
 		if step.cmd.Depfile != "" {
@@ -759,7 +757,7 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 		// remote relocatableReq should not have absolute path dep.
 		if filepath.IsAbs(dep) {
 			if relocatableReq {
-				clog.Warningf(ctx, "check deps: abs path in deps %s: platform=%v", dep, platform)
+				slog.WarnContext(ctx, "check deps: abs path in deps", "dep", dep, "platform", platform)
 				if platform != nil {
 					return fmt.Errorf("absolute path in deps %q of %q: use input_root_absolute_path=true for %q (siso config: %s): %w", dep, step, step.cmd.PrimaryOutput, step.def.RuleName(), errNotRelocatable)
 				}
@@ -779,7 +777,7 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 			if err != nil {
 				return fmt.Errorf("failed to make dir relpath %q: %w", rel, err)
 			}
-			clog.Infof(ctx, "dep %q -> %q", dep, relDep)
+			slog.InfoContext(ctx, "relativized dep", "dep", dep, "rel", relDep)
 		}
 		// all dep (== inputs) should exist just after step ran.
 		input := path.New(b.path.MaybeFromRelative(ctx, relDep))
@@ -865,7 +863,7 @@ func checkMissingDeps(ctx context.Context, b *Builder, step *Step, inputs []path
 	if err == nil {
 		return nil
 	}
-	clog.Warningf(ctx, "%s", err)
+	slog.WarnContext(ctx, "missing deps", "err", err)
 
 	if known {
 		printStderr(step, fmt.Sprintf("missing deps warn: %s", err))

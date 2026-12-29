@@ -7,13 +7,13 @@ package build
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 )
 
@@ -60,7 +60,7 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 			return context.Cause(ctx)
 		}
 		// Can't determine inputs for remote - just run locally.
-		clog.Infof(ctx, "racing: preproc failed, local only: %v", preprocErr)
+		slog.InfoContext(ctx, "racing: preproc failed, local only", "err", preprocErr)
 		return b.execLocal(ctx, step)
 	}
 	dedupInputs(ctx, step.cmd)
@@ -168,7 +168,7 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 			// actions run with oom_score_adj=1000, so they are picked before
 			// siso). The remote racer is unaffected, so let it finish instead
 			// of failing the step. b/571235311
-			clog.Warningf(ctx, "racing: local killed (%v), waiting for remote", first.err)
+			slog.WarnContext(ctx, "racing: local killed, waiting for remote", "err", first.err)
 			second := <-ch
 			switch {
 			case second.resultType == raceRemote && second.err == nil:
@@ -200,7 +200,7 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 	switch winner.resultType {
 	case raceRemote:
 		step.metrics.RacingWinner = "remote"
-		clog.Infof(ctx, "racing: remote won")
+		slog.InfoContext(ctx, "racing: remote won")
 
 		if winner.err != nil {
 			// The remote goroutine already ran remoteClaimFallbackIfAllowed
@@ -234,7 +234,7 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 		if ctx.Err() == nil && b.allowCacheWrite(step) && step.metrics.TwoPhaseCachingKey != "" {
 			err := b.twoPhaseCaching.Add(ctx, step.metrics.TwoPhaseCachingKey, step)
 			if err != nil {
-				clog.Warningf(ctx, "two phase caching: add %v", err)
+				slog.WarnContext(ctx, "two phase caching: add", "err", err)
 			}
 		}
 		return nil
@@ -244,9 +244,9 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 		step.metrics.IsRemote = false
 		step.metrics.IsLocal = true
 		if step.metrics.Fallback {
-			clog.Infof(ctx, "racing: local fallback finished")
+			slog.InfoContext(ctx, "racing: local fallback finished")
 		} else {
-			clog.Infof(ctx, "racing: local won")
+			slog.InfoContext(ctx, "racing: local won")
 		}
 		// Copy stdout/stderr and action result even if it failed,
 		// so the caller can report the failure details.
@@ -270,7 +270,7 @@ func (b *Builder) runRacing(ctx context.Context, step *Step) error {
 
 	default:
 		// Both were canceled - parent context was canceled.
-		clog.Warningf(ctx, "racing: both sides canceled")
+		slog.WarnContext(ctx, "racing: both sides canceled")
 		return winner.err
 	}
 }

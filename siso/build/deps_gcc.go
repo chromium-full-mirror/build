@@ -9,16 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
@@ -105,7 +103,7 @@ func (depsGCC) fixForSplitDwarf(ctx context.Context, cmd *execute.Cmd) {
 			continue
 		}
 	}
-	clog.Infof(ctx, "add %s", dwo)
+	slog.InfoContext(ctx, "add dwo output", "dwo", dwo)
 	cmd.Outputs = uniquePathFiles(cmd.Outputs, []path.Path{path.New(dwo)})
 }
 
@@ -159,7 +157,7 @@ func (gcc depsGCC) DepsCmd(ctx context.Context, b *Builder, step *Step) ([]path.
 func (gcc depsGCC) depsInputs(ctx context.Context, b *Builder, step *Step) ([]string, error) {
 	ins, err := gcc.scandeps(ctx, b, step)
 	if errors.Is(err, scandeps.ErrRequireClangScandeps) {
-		clog.Warningf(ctx, "use clang scandeps: %v", err)
+		slog.WarnContext(ctx, "use clang scandeps", "err", err)
 		step.metrics.ClangScandeps = true
 		ins, err = gcc.scandepsByClang(ctx, b, step)
 	}
@@ -178,6 +176,11 @@ func (depsGCC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string, 
 	var noSources bool
 	err := b.scanDepsSema.Do(ctx, step.weight, func(ctx context.Context) error {
 		debug := step.def.Binding("debug") == "true"
+		v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
+		logLevel := slog.LevelDebug
+		if debug {
+			logLevel = slog.LevelInfo
+		}
 		ctx, span := b.scandepsStarted(ctx, step)
 		defer span.Close(nil)
 		params, err := gccutil.ExtractScanDepsParams(ctx, step.cmd.Args, step.cmd.Env, b.hashFS.FileSystem(ctx, filepath.Join(step.cmd.WorkspaceRoot, string(step.cmd.WorkDir))))
@@ -188,8 +191,8 @@ func (depsGCC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string, 
 			// If ExtractScanDepsParams doesn't return Sources, such action uses inputs from ninja build file directly, as the action doesn't need include scanning.
 			// e.g. clang modules, rust and etc.
 			noSources = true
-			if bool(log.V(1)) || debug {
-				clog.Infof(ctx, "no source extracted")
+			if v1 || debug {
+				slog.LogAttrs(ctx, logLevel, "no source extracted")
 			}
 			return nil
 		}
@@ -203,24 +206,27 @@ func (depsGCC) scandeps(ctx context.Context, b *Builder, step *Step) ([]string, 
 		if err != nil {
 			return err
 		}
-		if bool(log.V(1)) || debug {
+		if v1 || debug {
 			buf, berr := json.Marshal(req)
 			if berr != nil {
 				return berr
 			}
-			clog.Infof(ctx, "scandeps req=%s", buf)
+			slog.LogAttrs(ctx, logLevel, "scandeps req", slog.String("req", string(buf)))
 		}
 		started := time.Now()
 		scanResults, err := scanReachable(ctx, b, step, workspaceRoot, req)
 		if err == nil {
 			ins = path.Strings(scanResults)
 		}
-		if bool(log.V(1)) || debug {
-			clog.Infof(ctx, "scandeps %d %s: %v", len(ins), time.Since(started), err)
+		if v1 || debug {
+			slog.LogAttrs(ctx, logLevel, "scandeps result",
+				slog.Int("inputs", len(ins)),
+				slog.Duration("elapsed", time.Since(started)),
+				slog.Any("err", err))
 		}
 		if err != nil {
 			buf, berr := json.Marshal(req)
-			clog.Warningf(ctx, "scandeps failed Request %s %v: %v", buf, berr, err)
+			slog.WarnContext(ctx, "scandeps failed", "req", string(buf), "marshal_err", berr, "err", err)
 			return err
 		}
 		ins = append(ins, params.Files...)
@@ -268,7 +274,7 @@ func (gcc depsGCC) scandepsByClang(ctx context.Context, b *Builder, step *Step) 
 		inpath := b.path.MaybeFromRelative(ctx, in)
 		fi, err := b.hashFS.Stat(ctx, b.path.WorkspaceRoot, path.New(inpath))
 		if err != nil {
-			clog.Warningf(ctx, "missing inputs? %s: %v", inpath, err)
+			slog.WarnContext(ctx, "missing input", "path", inpath, "err", err)
 			continue
 		}
 		inputs = append(inputs, inpath)
@@ -376,7 +382,7 @@ func (depsGCC) DepsClean(ctx context.Context, b *Builder, step *Step, err error)
 		return
 	}
 	if err != nil {
-		clog.Warningf(ctx, "preserve depfile=%q: %v", step.cmd.Depfile, err)
+		slog.WarnContext(ctx, "preserve depfile", "depfile", step.cmd.Depfile, "err", err)
 		return
 	}
 	if !b.keepDepfile {

@@ -27,7 +27,7 @@ import (
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/merkletree"
@@ -913,7 +913,7 @@ func TestRunRacing_RemoteFailureWithLocalWin(t *testing.T) {
 	}
 }
 
-// waitForLocalKilledLog returns a context whose clog logger closes ch once
+// waitForLocalKilledLog returns a context whose sisolog writer closes ch once
 // runRacing logs "racing: local killed".
 func waitForLocalKilledLog(ctx context.Context) (context.Context, <-chan struct{}) {
 	ch := make(chan struct{})
@@ -924,7 +924,7 @@ func waitForLocalKilledLog(ctx context.Context) (context.Context, <-chan struct{
 		}
 		return len(p), nil
 	})
-	return clog.NewContext(ctx, clog.FromContext(ctx).WithWriter(w)), ch
+	return sisolog.WithWriter(ctx, w), ch
 }
 
 // remoteSucceedsAfter returns a fake remote execution that waits until ready

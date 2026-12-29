@@ -6,15 +6,13 @@ package ninjabuild
 
 import (
 	"context"
+	"log/slog"
 	stdpath "path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 
-	log "github.com/golang/glog"
-
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 )
 
@@ -42,7 +40,7 @@ func (g *globals) expandInputs(ctx context.Context, paths []path.Path) []path.Pa
 			if _, err := g.hashFS.Stat(ctx, g.path.WorkspaceRoot, p); err != nil {
 				if _, loaded := knownMissingInputs.LoadOrStore(p, true); !loaded {
 					// TODO(b/271783311): hard error for bad config
-					clog.Warningf(ctx, "missing inputs %s", p)
+					slog.WarnContext(ctx, "missing input", "path", p)
 				}
 			} else {
 				files = append(files, p)
@@ -102,6 +100,7 @@ func (g *globals) expandInputDeps(ctx context.Context, configPath string) ([]pat
 	seen := map[path.Path]bool{fromConfigPath(ctx, g.path, configPath): true}
 	var files []path.Path
 	queue := []string{configPath}
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for len(queue) > 0 {
 		cpath := queue[0]
 		queue = queue[1:]
@@ -109,8 +108,8 @@ func (g *globals) expandInputDeps(ctx context.Context, configPath string) ([]pat
 		if !ok {
 			continue
 		}
-		if log.V(1) {
-			clog.Infof(ctx, "input-deps expand %s", cpath)
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "input-deps expand", slog.String("path", cpath))
 		}
 		for _, dep := range deps {
 			depPath := fromConfigPath(ctx, g.path, dep)
@@ -125,7 +124,7 @@ func (g *globals) expandInputDeps(ctx context.Context, configPath string) ([]pat
 						stable = false
 					}
 					if _, loaded := knownMissingInputs.LoadOrStore(depPathPair{dep, cpath}, true); !loaded {
-						clog.Warningf(ctx, "missing file in input-dep %s (from %s): %v", depPath, cpath, err)
+						slog.WarnContext(ctx, "missing file in input-dep", "path", depPath, "from", cpath, "err", err)
 					}
 					continue
 				}

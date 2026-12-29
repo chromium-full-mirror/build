@@ -7,11 +7,11 @@ package build
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"runtime"
 	"strings"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/sync/shardmap"
 )
@@ -63,7 +63,7 @@ func (p *Path) InternPath(pp path.Path) path.Path {
 func (p *Path) MaybeFromRelative(ctx context.Context, s string) string {
 	pp, err := p.FromRelative(s)
 	if err != nil {
-		clog.Warningf(ctx, "Failed to get rel %s, %s: %v", p.WorkspaceRoot, s, err)
+		slog.WarnContext(ctx, "failed to get relative path", "root", p.WorkspaceRoot, "path", s, "err", err)
 		return s
 	}
 	return pp
@@ -147,7 +147,7 @@ func (p *Path) MaybeToRelative(ctx context.Context, s string) string {
 	}
 	rel, err := filepath.Rel(p.BaseDir, s)
 	if err != nil {
-		clog.Warningf(ctx, "Failed to get rel %s, %s: %v", p.BaseDir, s, err)
+		slog.WarnContext(ctx, "failed to get relative path", "base", p.BaseDir, "path", s, "err", err)
 		return s
 	}
 	// filepath.Rel returns OS-native separators; the contract here is

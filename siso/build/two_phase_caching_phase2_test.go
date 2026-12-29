@@ -30,7 +30,7 @@ import (
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/merkletree"
@@ -730,7 +730,7 @@ func TestMatchInputRootPhase2_VerifyAndBroken(t *testing.T) {
 			t.Fatalf("stale unsampled=(%d, %v) broken=%t", n, err, dtc.Broken())
 		}
 		var logBuf bytes.Buffer
-		lctx := clog.NewContext(ctx, clog.FromContext(ctx).WithWriter(&logBuf))
+		lctx := sisolog.WithWriter(ctx, &logBuf)
 		if _, err := walk(lctx, sBody, sD); err == nil {
 			t.Fatal("stale sampled succeeded; want error")
 		}

@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/glog"
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -31,10 +30,6 @@ import (
 	"go.chromium.org/build/siso/reapi/merkletree"
 	"go.chromium.org/build/siso/reapi/reapitest"
 )
-
-func init() {
-	glog.Infof("create log file before setting TMPDIR")
-}
 
 func setTapResult(cmd *execute.Cmd, reads, writes, deletes []string) error {
 	tapData := &pb.TapResult{

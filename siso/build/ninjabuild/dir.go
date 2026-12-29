@@ -8,10 +8,9 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // DirFlag contains ninja directory flags.
@@ -68,23 +67,23 @@ func InitDir(ctx context.Context, f DirFlag) (startDir, workspaceRoot, outDir st
 	if err != nil {
 		return "", "", "", err
 	}
-	clog.Infof(ctx, "wd: %s", wd)
+	slog.InfoContext(ctx, "working dir", "wd", wd)
 	startDir = wd
 	workspaceRoot = startDir
 	err = os.Chdir(f.Dir)
 	if err != nil {
 		return "", "", "", err
 	}
-	clog.Infof(ctx, "change dir to %s", f.Dir)
+	slog.InfoContext(ctx, "change dir", "dir", f.Dir)
 	cwd, err := os.Getwd()
 	if err != nil {
 		return "", "", "", err
 	}
 	realCWD, err := filepath.EvalSymlinks(cwd)
 	if err != nil {
-		clog.Warningf(ctx, "failed to eval symlinks %q: %v", cwd, err)
+		slog.WarnContext(ctx, "failed to eval symlinks", "cwd", cwd, "err", err)
 	} else if cwd != realCWD {
-		clog.Infof(ctx, "cwd %s -> %s", cwd, realCWD)
+		slog.InfoContext(ctx, "resolved cwd symlink", "cwd", cwd, "real_cwd", realCWD)
 		cwd = realCWD
 	}
 	if !filepath.IsAbs(f.ConfigRepoDir) {

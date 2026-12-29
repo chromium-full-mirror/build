@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -16,7 +17,6 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/retry"
@@ -46,7 +46,7 @@ func (b *Builder) execRemoteExecute(ctx context.Context, step *Step) error {
 		// However, this will lose the opportunity to cache long actions.
 		timeout = step.cmd.Timeout * 4
 	}
-	clog.Infof(ctx, "exec remote execute %s", step.cmd.Desc)
+	slog.LogAttrs(ctx, slog.LevelInfo, "exec remote execute", slog.String("desc", step.cmd.Desc))
 	phase := stepRemoteRun
 	var reExecDur time.Duration
 	var backoff retry.ExponentialBackoff
@@ -67,7 +67,7 @@ func (b *Builder) execRemoteExecute(ctx context.Context, step *Step) error {
 			}
 			attemptStart = time.Now()
 			b.actionStartedTime(step, attemptStart)
-			clog.Infof(ctx, "step state: remote exec [%s]", phase)
+			slog.LogAttrs(ctx, slog.LevelInfo, "step state: remote exec", slog.String("phase", phase.String()))
 			phase = stepRetryRun
 			result, cached, err := b.remoteExec.Execute(ctx, step.cmd)
 			step.setPhase(stepOutput)
@@ -76,7 +76,7 @@ func (b *Builder) execRemoteExecute(ctx context.Context, step *Step) error {
 				b.updateREStat(result, err)
 			}
 			if err == nil && !validateRemoteActionResult(result) {
-				clog.Errorf(ctx, "no outputs in action result. retry without cache lookup. b/350360391")
+				slog.ErrorContext(ctx, "no outputs in action result; retry without cache lookup", "bug", "b/350360391")
 				res := cmdOutput(ctx, cmdOutputResultRETRY, step.cmd, b.reapiclient.Instance(), step.def.Binding("command"), step.def.RuleName(), err)
 				b.logOutput(res, false)
 				step.metrics.RemoteRetry++
@@ -89,7 +89,7 @@ func (b *Builder) execRemoteExecute(ctx context.Context, step *Step) error {
 					b.updateREStat(result, err)
 				}
 				if err == nil && !validateRemoteActionResult(result) {
-					clog.Errorf(ctx, "no outputs in action result again. b/350360391")
+					slog.ErrorContext(ctx, "no outputs in action result again", "bug", "b/350360391")
 				}
 			}
 			if cached {
@@ -107,7 +107,7 @@ func (b *Builder) execRemoteExecute(ctx context.Context, step *Step) error {
 					elapsed := time.Since(attemptStart)
 					sleepDur := execDur - elapsed
 					if sleepDur > 0 {
-						clog.Infof(ctx, "simulate cache miss in execRemote: sleep %s", sleepDur)
+						slog.InfoContext(ctx, "simulate cache miss in execRemote", "sleep", sleepDur)
 						select {
 						case <-ctx.Done():
 							return context.Cause(ctx)
@@ -115,7 +115,7 @@ func (b *Builder) execRemoteExecute(ctx context.Context, step *Step) error {
 						}
 					}
 				} else {
-					clog.Warningf(ctx, "simulate cache miss: missing execution metadata in action result")
+					slog.WarnContext(ctx, "simulate cache miss: missing execution metadata in action result")
 				}
 			}
 			attemptEnd := time.Now()
@@ -130,7 +130,7 @@ func (b *Builder) execRemoteExecute(ctx context.Context, step *Step) error {
 		})
 		reExecDur += attemptDur
 		if code := status.Code(err); noFallback && (code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded)) && reExecDur < timeout {
-			clog.Warningf(ctx, "exec remote timedout duration=%s timeout=%s: %v", reExecDur, timeout, err)
+			slog.WarnContext(ctx, "exec remote timed out", "duration", reExecDur, "timeout", timeout, "err", err)
 			err = status.Errorf(codes.Unavailable, "reapi timedout %v", err)
 		}
 		return err
@@ -246,10 +246,10 @@ func (b *Builder) repeatsLookupError(err error) bool {
 // logCacheCheckError logs why execRemoteCache did not return a cached result.
 func logCacheCheckError(ctx context.Context, err error) {
 	if isCacheMiss(err) {
-		clog.Infof(ctx, "cmd cache miss: %v", err)
+		slog.LogAttrs(ctx, slog.LevelInfo, "cmd cache miss", slog.Any("err", err))
 		return
 	}
-	clog.Warningf(ctx, "cmd cache check failed: %v", err)
+	slog.WarnContext(ctx, "cmd cache check failed", "err", err)
 }
 
 func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error) {
@@ -279,7 +279,7 @@ func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error
 		err := b.cache.GetActionResult(ctx, step.cmd)
 		if err != nil {
 			if errors.Is(err, execute.ErrOutputKindMismatch) {
-				clog.Errorf(ctx, "invalid cached action result (%v); ignore cache lookup", err)
+				slog.ErrorContext(ctx, "invalid cached action result; ignore cache lookup", "err", err)
 				step.cmd.SkipCacheLookup = true
 				step.cmd.SetActionResult(nil, false)
 				return status.Errorf(codes.NotFound, "invalid cached action result: %v", err)
@@ -287,7 +287,7 @@ func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error
 			return err
 		}
 		if experiments.Enabled("simulate-remote-cache-misses", "simulate cache miss") {
-			clog.Infof(ctx, "simulate cache miss in execRemoteCache")
+			slog.InfoContext(ctx, "simulate cache miss in execRemoteCache")
 			step.cmd.SetActionResult(nil, false)
 			return status.Errorf(codes.NotFound, "simulate cache miss")
 		}
@@ -296,7 +296,7 @@ func (b *Builder) execRemoteCache(ctx context.Context, step *Step) (retErr error
 		// "skip: no need to update", i.e. all outputs
 		// generated by the same action digest.
 		if result != nil && !validateRemoteActionResult(result) {
-			clog.Errorf(ctx, "no outputs in action result. ignore cache lookup. b/350360391")
+			slog.ErrorContext(ctx, "no outputs in action result; ignore cache lookup", "bug", "b/350360391")
 			step.cmd.SkipCacheLookup = true
 			step.cmd.SetActionResult(nil, false)
 			return status.Error(codes.NotFound, "no output in action result")

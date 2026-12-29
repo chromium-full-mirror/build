@@ -7,6 +7,7 @@ package build
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"runtime"
@@ -15,7 +16,6 @@ import (
 	"sync"
 
 	"go.chromium.org/build/siso/build/metadata/host"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/runtimex"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
@@ -74,6 +74,27 @@ type Limits struct {
 	Thread int
 }
 
+// LogValue formats Limits as a structured slog group so log entries keep field names.
+func (l Limits) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Int("step", l.Step),
+		slog.Bool("step_explicit", l.StepExplicit),
+		slog.Int("preproc", l.Preproc),
+		slog.Int("scandeps", l.ScanDeps),
+		slog.Int("local", l.Local),
+		slog.Int64("local_mem_bytes", l.LocalMemBytes),
+		slog.Bool("local_mem_explicit", l.LocalMemExplicit),
+		slog.Int("fast_local", l.FastLocal),
+		slog.Int("start_local", l.StartLocal),
+		slog.Int("remote", l.Remote),
+		slog.Int("rewrap", l.REWrap),
+		slog.Int("cache", l.Cache),
+		slog.Int("two_phase_cache", l.TwoPhaseCache),
+		slog.Int("upload", l.Upload),
+		slog.Int("thread", l.Thread),
+	)
+}
+
 var (
 	limitOnce     sync.Once
 	defaultLimits Limits
@@ -120,16 +141,16 @@ func applyLimitsOverrides(ctx context.Context, limits *Limits, overrides string)
 	remoteSet := false
 	for ov := range strings.SplitSeq(overrides, ",") {
 		ov = strings.TrimSpace(ov)
-		clog.Infof(ctx, "apply SISO_LIMITS=%s", ov)
+		slog.InfoContext(ctx, "apply SISO_LIMITS", "override", ov)
 		k, v, ok := strings.Cut(ov, "=")
 		if !ok {
-			clog.Warningf(ctx, "wrong SISO_LIMITS value %q", ov)
+			slog.WarnContext(ctx, "wrong SISO_LIMITS value", "override", ov)
 			continue
 		}
 		if k == "local_mem" {
 			memBytes, err := ninjautil.ParseMemoryBytes(v)
 			if err != nil {
-				clog.Warningf(ctx, "wrong limits value for %s: %v", k, v)
+				slog.WarnContext(ctx, "wrong limits value", "key", k, "value", v)
 				continue
 			}
 			limits.LocalMemBytes = memBytes
@@ -139,7 +160,7 @@ func applyLimitsOverrides(ctx context.Context, limits *Limits, overrides string)
 		}
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 || (n == 0 && k != "fastlocal") {
-			clog.Warningf(ctx, "wrong limits value for %s: %v", k, v)
+			slog.WarnContext(ctx, "wrong limits value", "key", k, "value", v)
 			continue
 		}
 		switch k {
@@ -170,7 +191,7 @@ func applyLimitsOverrides(ctx context.Context, limits *Limits, overrides string)
 		case "thread":
 			limits.Thread = n
 		default:
-			clog.Warningf(ctx, "unknown limits name %q", k)
+			slog.WarnContext(ctx, "unknown limits name", "key", k)
 			continue
 		}
 		ui.Default.PrintLines(ui.SGR(ui.Yellow, fmt.Sprintf("use SISO_LIMITS=%s=%d\n", k, n)))
@@ -185,7 +206,7 @@ func applyLimitsOverrides(ctx context.Context, limits *Limits, overrides string)
 // Otherwise, builder will start many steps, so hard to
 // test !hasReady before b.failuresAllowed in Build func in builder.go
 func UnitTestLimits(ctx context.Context) Limits {
-	clog.Infof(ctx, "UnitTest mode. limit to 2")
+	slog.InfoContext(ctx, "unit test mode: limit to 2")
 	return Limits{
 		Step:          2,
 		Preproc:       2,
@@ -208,7 +229,7 @@ func SetDefaultForTest(limits Limits) {
 func limitForLocalMem(ctx context.Context) int64 {
 	mem, err := host.MemoryTotal()
 	if err != nil {
-		clog.Warningf(ctx, "failed to detect host memory: %v", err)
+		slog.WarnContext(ctx, "failed to detect host memory", "err", err)
 		return 0
 	}
 	if mem > math.MaxInt64 {
@@ -259,7 +280,7 @@ func limitForREWrapper(ctx context.Context, numCPU int) int {
 	if v := os.Getenv("NINJA_CORE_MULTIPLIER"); v != "" {
 		p, err := strconv.Atoi(v)
 		if err != nil {
-			clog.Warningf(ctx, "wrong $NINJA_CORE_MULTIPLIER=%q; %v", v, err)
+			slog.WarnContext(ctx, "wrong NINJA_CORE_MULTIPLIER", "value", v, "err", err)
 		} else {
 			coreMultiplier = p
 		}
@@ -275,7 +296,7 @@ func limitForREWrapper(ctx context.Context, numCPU int) int {
 	if v := os.Getenv("NINJA_CORE_LIMIT"); v != "" {
 		p, err := strconv.Atoi(v)
 		if err != nil {
-			clog.Warningf(ctx, "wrong $NINJA_CORE_LIMIT=%q; %v", v, err)
+			slog.WarnContext(ctx, "wrong NINJA_CORE_LIMIT", "value", v, "err", err)
 		} else if limit > p {
 			limit = p
 		}

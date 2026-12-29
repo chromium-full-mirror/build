@@ -9,18 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"time"
 
-	log "github.com/golang/glog"
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
 
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 )
 
@@ -68,10 +67,12 @@ func (starCmdValue) Hash() (uint32, error) { return 0, errors.New("execute.Cmd i
 // Starlark function `actions.fix(inputs, tool_inputs, outputs, args)`
 // to fix the command's inputs/outputs/args in the context.
 func starActionsFix(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	log.V(1).Infof("actions.fix args=%s kwargs=%s", args, kwargs)
 	c, ok := fn.Receiver().(starCmdValue)
 	if !ok {
 		return starlark.None, fmt.Errorf("unexpected receiver: %v", fn.Receiver())
+	}
+	if slog.Default().Enabled(c.ctx, slog.LevelDebug) {
+		slog.LogAttrs(c.ctx, slog.LevelDebug, "actions.fix", slog.Any("args", args), slog.Any("kwargs", kwargs))
 	}
 	var inputsValue, toolInputsValue, outputsValue starlark.Value
 	var cmdArgsValue starlark.Value
@@ -196,10 +197,12 @@ func starActionsFix(thread *starlark.Thread, fn *starlark.Builtin, args starlark
 
 // Starlark function `actions.write(fname, content, is_executable)` to write the content a file in hashfs.
 func starActionsWrite(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	log.V(1).Infof("actions.write args=%s kwargs=%s", args, kwargs)
 	c, ok := fn.Receiver().(starCmdValue)
 	if !ok {
 		return starlark.None, fmt.Errorf("unexpected receiver: %v", fn.Receiver())
+	}
+	if slog.Default().Enabled(c.ctx, slog.LevelDebug) {
+		slog.LogAttrs(c.ctx, slog.LevelDebug, "actions.write", slog.Any("args", args), slog.Any("kwargs", kwargs))
 	}
 	var fname string
 	var content starlark.Bytes
@@ -214,10 +217,12 @@ func starActionsWrite(thread *starlark.Thread, fn *starlark.Builtin, args starla
 
 // Starlark function `actions.copy(src, dst, recursive)` to copy a file, or a dir, in hashfs.
 func starActionsCopy(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	log.V(1).Infof("actions.copy args=%s kwargs=%s", args, kwargs)
 	c, ok := fn.Receiver().(starCmdValue)
 	if !ok {
 		return starlark.None, fmt.Errorf("unexpected receiver: %v", fn.Receiver())
+	}
+	if slog.Default().Enabled(c.ctx, slog.LevelDebug) {
+		slog.LogAttrs(c.ctx, slog.LevelDebug, "actions.copy", slog.Any("args", args), slog.Any("kwargs", kwargs))
 	}
 	var src, dst string
 	var recursive bool
@@ -262,7 +267,7 @@ func starActionsCopy(thread *starlark.Thread, fn *starlark.Builtin, args starlar
 func actionsCopyRecursively(ctx context.Context, cmd *execute.Cmd, src, dst string, t time.Time, cmdhash, edgehash []byte, ignoreMissingIntermediates bool) ([]string, error) {
 	fi, err := cmd.HashFS.Stat(ctx, cmd.WorkspaceRoot, path.New(src))
 	if ignoreMissingIntermediates && errors.Is(err, fs.ErrNotExist) {
-		clog.Warningf(ctx, "copy src not exists %s: %v", src, err)
+		slog.WarnContext(ctx, "copy src not exists", "src", src, "err", err)
 		// just ignores
 		return nil, nil
 	}
@@ -273,7 +278,7 @@ func actionsCopyRecursively(ctx context.Context, cmd *execute.Cmd, src, dst stri
 		ents, err := cmd.HashFS.ReadDir(ctx, cmd.WorkspaceRoot, path.New(src))
 		if ignoreMissingIntermediates && errors.Is(err, fs.ErrNotExist) {
 			// hashfs Stat exists, but ReadDir may detect missing dir on local disk.
-			clog.Warningf(ctx, "copy src not exists %s: %v", src, err)
+			slog.WarnContext(ctx, "copy src not exists", "src", src, "err", err)
 			return nil, nil
 		}
 		if err != nil {
@@ -300,7 +305,7 @@ func actionsCopyRecursively(ctx context.Context, cmd *execute.Cmd, src, dst stri
 	}
 	err = cmd.HashFS.Copy(ctx, cmd.WorkspaceRoot, path.New(src), path.New(dst), t, cmdhash, edgehash)
 	if ignoreMissingIntermediates && errors.Is(err, fs.ErrNotExist) {
-		clog.Warningf(ctx, "copy src not exists %s: %v", src, err)
+		slog.WarnContext(ctx, "copy src not exists", "src", src, "err", err)
 		// just ignores
 		return nil, nil
 	}
@@ -315,10 +320,12 @@ func actionsCopyRecursively(ctx context.Context, cmd *execute.Cmd, src, dst stri
 
 // Starlark function `actions.symlink(target, linkpath)` to create a symlink in hashfs.
 func starActionsSymlink(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	log.V(1).Infof("actions.symlink args=%s kwargs=%s", args, kwargs)
 	c, ok := fn.Receiver().(starCmdValue)
 	if !ok {
 		return starlark.None, fmt.Errorf("unexpected receiver: %v", fn.Receiver())
+	}
+	if slog.Default().Enabled(c.ctx, slog.LevelDebug) {
+		slog.LogAttrs(c.ctx, slog.LevelDebug, "actions.symlink", slog.Any("args", args), slog.Any("kwargs", kwargs))
 	}
 	var target, linkpath string
 	err := starlark.UnpackArgs("symlink", args, kwargs, "target", &target, "linkpath", &linkpath)
@@ -332,10 +339,12 @@ func starActionsSymlink(thread *starlark.Thread, fn *starlark.Builtin, args star
 // Starlark function `actions.exit(exit_status, stdout, stderr)` to finish the execution of the command.
 // can be used when no actual command invocation is needed, such as stamp, copy.
 func starActionsExit(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	log.V(1).Infof("actions.exit args=%s kwargs=%s", args, kwargs)
 	c, ok := fn.Receiver().(starCmdValue)
 	if !ok {
 		return nil, fmt.Errorf("unexpected receiver: %v", fn.Receiver())
+	}
+	if slog.Default().Enabled(c.ctx, slog.LevelDebug) {
+		slog.LogAttrs(c.ctx, slog.LevelDebug, "actions.exit", slog.Any("args", args), slog.Any("kwargs", kwargs))
 	}
 	var exitStatus int32
 	var stdout, stderr starlark.Bytes

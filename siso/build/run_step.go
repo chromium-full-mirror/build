@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"runtime"
 	"slices"
@@ -21,7 +22,6 @@ import (
 
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
@@ -208,13 +208,13 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 		if !experiments.Enabled("keep-going-handle-error", "handle %s failed: %v", step, err) {
 			res := cmdOutput(ctx, cmdOutputResultFAILED, step.cmd, b.reapiclient.Instance(), step.def.Binding("command"), step.def.RuleName(), err)
 			step.cmd.SetOutputResult(b.logOutput(res, step.cmd.Console))
-			clog.Warningf(ctx, "Failed to exec(handle): %v", err)
+			slog.WarnContext(ctx, "failed to exec handler", "err", err)
 			return fmt.Errorf("failed to run handler for %s: %w", step, err)
 		}
 	} else if exited {
 		// store handler generated outputs to local disk.
 		// better to upload to CAS, or store in fs_state?
-		clog.Infof(ctx, "outputs[handler] %d", len(step.cmd.Outputs)+len(step.cmd.OutputDirs))
+		slog.InfoContext(ctx, "handler outputs", "count", len(step.cmd.Outputs)+len(step.cmd.OutputDirs))
 		_, mspan := trace.NewSpan(ctx, spanMaterializeOutputs)
 		err = b.hashFS.Flush(ctx, step.cmd.WorkspaceRoot, step.cmd.FlushOutputs())
 		mspan.Close(nil)
@@ -228,10 +228,10 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 		}
 		b.hashFS.ForgetOutputs(ctx, step.cmd.WorkspaceRoot, step.cmd.AllOutputs())
 		if errors.Is(err, context.Canceled) {
-			clog.Warningf(ctx, "handle step canceled: %v", err)
+			slog.WarnContext(ctx, "handle step canceled", "err", err)
 			return err
 		}
-		clog.Warningf(ctx, "handle step failure: %v", err)
+		slog.WarnContext(ctx, "handle step failure", "err", err)
 	}
 	if err := cmdutil.CheckCommandLine(step.cmd.Args); err != nil {
 		res := cmdOutput(ctx, cmdOutputResultFAILED, step.cmd,
@@ -258,7 +258,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 		if retErr != nil && !errors.Is(retErr, context.Canceled) {
 			// force flush to disk
 			ferr := b.hashFS.Flush(ctx, step.cmd.WorkspaceRoot, []path.Path{step.cmd.RSPFile})
-			clog.Warningf(ctx, "failed to exec %v: preserve rsp=%s flush:%v", retErr, step.cmd.RSPFile, ferr)
+			slog.WarnContext(ctx, "failed to exec, preserve rsp", "err", retErr, "rsp", step.cmd.RSPFile, "flush_err", ferr)
 			return
 		}
 		b.teardownRSP(ctx, step)
@@ -275,7 +275,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 	}
 	runCmd := b.runStrategy(step)
 	err = runCmd(ctx, step)
-	clog.Infof(ctx, "done err=%v", err)
+	slog.LogAttrs(ctx, slog.LevelInfo, "done", slog.Any("err", err))
 	if err != nil {
 		if ctx.Err() != nil {
 			err = fmt.Errorf("ctx err: %w: %w", ctx.Err(), err)
@@ -421,7 +421,7 @@ func (b *Builder) outputFailureSummary(ctx context.Context, step *Step, err erro
 	fmt.Fprintf(&buf, "%v\n", err)
 	_, err = b.failureSummaryWriter.Write(buf.Bytes())
 	if err != nil {
-		clog.Warningf(ctx, "failed to write failure_summary: %v", err)
+		slog.WarnContext(ctx, "failed to write failure_summary", "err", err)
 	}
 }
 
@@ -443,6 +443,6 @@ func (b *Builder) outputFailedCommands(ctx context.Context, step *Step, err erro
 	fmt.Fprint(&buf, newline)
 	_, err = b.failedCommandsWriter.Write(buf.Bytes())
 	if err != nil {
-		clog.Warningf(ctx, "failed to write failed commands: %v", err)
+		slog.WarnContext(ctx, "failed to write failed commands", "err", err)
 	}
 }

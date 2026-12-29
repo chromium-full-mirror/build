@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	log "github.com/golang/glog"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -28,7 +28,6 @@ import (
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
@@ -90,14 +89,14 @@ func (b *Builder) twoPhaseCachingLookup(ctx context.Context, step *Step) (ok boo
 		return true, context.Cause(ctx)
 	}
 	if _, ok := errors.AsType[twoPhaseCacheExecError](err); ok {
-		clog.Warningf(ctx, "two phase cache: %v", err)
+		slog.WarnContext(ctx, "two phase cache", "err", err)
 		return false, err
 	}
 	switch status.Code(err) {
 	case codes.PermissionDenied, codes.Unimplemented:
 		return true, fmt.Errorf("two phase cache unsupported: %w", err)
 	}
-	clog.Warningf(ctx, "two phase cache: %v", err)
+	slog.WarnContext(ctx, "two phase cache", "err", err)
 	if isLookupFailure(err) {
 		return true, err
 	}
@@ -200,8 +199,10 @@ func (rt reapiTwoPhaseCaching) ComputeLookupKey(ctx context.Context, step *Step)
 }
 
 func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step *Step) error {
-	if log.V(1) {
-		clog.Infof(ctx, "two phase cache: lookup=%s", lookupKey)
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
+	v2 := v1 && slog.Default().Enabled(ctx, slog.LevelDebug-1)
+	if v1 {
+		slog.LogAttrs(ctx, slog.LevelDebug, "two phase cache lookup", slog.String("lookup", lookupKey))
 	}
 	ocmd := step.cmd
 	started := time.Now()
@@ -212,7 +213,7 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 
 	commandDigest, err := step.cmd.CommandDigest(ctx, nil)
 	if err != nil {
-		clog.Warningf(ctx, "failed to compute command digest: %v", err)
+		slog.WarnContext(ctx, "failed to compute command digest", "err", err)
 	}
 	// RBE returns Order: newest / most recently added first.
 	// The 2PC proposal (go/2-phase-caching-api-proposal) noted from ABFS
@@ -229,22 +230,25 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 			return fmt.Errorf("list actions: %w", err)
 		}
 		if nactions > maxCandidates {
-			clog.Warningf(ctx, "too many candidates in %q: %d", lookupKey, nactions)
+			slog.WarnContext(ctx, "too many two phase cache candidates", "lookup", lookupKey, "count", nactions)
 			return fmt.Errorf("cache not found. too many candidates %d for %s", nactions, lookupKey)
 		}
-		collectInputs := bool(log.V(2))
+		collectInputs := v2
 		inputs, nInputs, outputs, err := rt.matchActionInputs(ctx, step, action, commandDigest, collectInputs)
 		if err != nil {
-			clog.Infof(ctx, "mismatch action %s: %v", action, err)
+			slog.InfoContext(ctx, "mismatch action", "action", action, "err", err)
 			continue
 		}
 		step.cmd = ocmd.Clone()
 		actionDigest, err := blob.DigestProtoMessage(rt.b.hashFS.DigestFunction(), action)
-		if log.V(1) {
-			clog.Infof(ctx, "match action %s => %s: %v", action, actionDigest, err)
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "match action",
+				slog.Any("action", action),
+				slog.Any("digest", actionDigest),
+				slog.Any("err", err))
 		}
 		if err != nil {
-			clog.Warningf(ctx, "failed to marshal matched action: %v", err)
+			slog.WarnContext(ctx, "failed to marshal matched action", "err", err)
 			step.cmd = ocmd
 			continue
 		}
@@ -265,9 +269,9 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 			step.cmd.OutputDirs = outputs.dirs
 			step.cmd.InitOutputs()
 		}
-		if log.V(2) {
-			clog.Infof(ctx, "inputs %q", step.cmd.Inputs)
-			clog.Infof(ctx, "outputs %q", step.cmd.Outputs)
+		if v2 {
+			slog.LogAttrs(ctx, slog.LevelDebug-1, "two phase cache inputs", slog.Any("inputs", step.cmd.Inputs))
+			slog.LogAttrs(ctx, slog.LevelDebug-1, "two phase cache outputs", slog.Any("outputs", step.cmd.Outputs))
 		}
 		step.cmd.Pure = true
 		err = rt.b.execRemoteCache(ctx, step)
@@ -284,12 +288,12 @@ func (rt reapiTwoPhaseCaching) Check(ctx context.Context, lookupKey string, step
 				return twoPhaseCacheExecError{err: err}
 			}
 			// cache miss
-			clog.Warningf(ctx, "cache miss: %v", err)
+			slog.WarnContext(ctx, "cache miss", "err", err)
 			continue
 		}
 		// cache hit
-		if log.V(1) {
-			clog.Infof(ctx, "cache hit in two phase caching")
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "cache hit in two phase caching")
 		}
 		step.metrics.TwoPhaseCachingActions = nactions
 		step.metrics.TwoPhaseCacheHit = true
@@ -562,7 +566,7 @@ type skippedSubtree struct {
 }
 
 // matchInputRootWalk checks inputRootDigest against HashFS. When collectInputs
-// is false (log.V(2) passes true) and DirTreeIndex is active, it skips non-root
+// is false (slog.LevelDebug-1 / -v=2 passes true) and DirTreeIndex is active, it skips non-root
 // subtrees matching an indexed (path, digest). If a walk skips any subtree and
 // DirTreeState breaks mid-walk, it re-walks once without skipping. When
 // ShouldVerify selects the root, it verifies only the skipped subtrees against
@@ -696,13 +700,14 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalkOnce(ctx context.Context, rootD
 	// cursor didn't match. WalkTreeSkip calls the callback for one
 	// directory at a time.
 	var slow []int
+	v2 := slog.Default().Enabled(ctx, slog.LevelDebug-1)
 
 	// wholeDir checks all the nodes of dir, the directory at
 	// nodes[pathIdx], which has no DirCursor, with HashFS.Entries.
 	wholeDir := func(pathIdx int32, dir *reapi.Dir, childStates []matchDirState, curIdxNode *execute.DirIndexNode) error {
 		ndirs := dir.NumDirectories()
 		dname := buildDirPath(nodes, pathIdx)
-		matched, err := rt.matchDirEntries(ctx, dname, dir, nil, collectInputs, &loose)
+		matched, err := rt.matchDirEntries(ctx, dname, dir, nil, collectInputs, &loose, v2)
 		if err != nil {
 			localErr = true
 			return err
@@ -736,8 +741,9 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalkOnce(ctx context.Context, rootD
 				childStates[i] = matchDirState{cur: childCur, idxNode: childIdx, pathIdx: idx}
 			}
 		}
-		if log.V(2) {
-			clog.Infof(ctx, "walkdir dir %q: match", dname)
+		if v2 {
+			slog.LogAttrs(ctx, slog.LevelDebug-1, "walkdir dir match",
+				slog.String("dir", dname))
 		}
 		return nil
 	}
@@ -749,8 +755,10 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalkOnce(ctx context.Context, rootD
 		shouldSkip = func(s matchDirState) bool { return s.skip }
 	}
 	err := reapi.WalkTreeSkip(ctx, rt.b.reapiclient, rootDigest, rootState, shouldSkip, func(state matchDirState, _ digest.Digest, dir *reapi.Dir, childStates []matchDirState) error {
-		if log.V(2) {
-			clog.Infof(ctx, "walkdir dir %q: %v", buildDirPath(nodes, state.pathIdx), dir)
+		if v2 {
+			slog.LogAttrs(ctx, slog.LevelDebug-1, "walkdir dir",
+				slog.String("dir", buildDirPath(nodes, state.pathIdx)),
+				slog.Any("value", dir))
 		}
 		if dir.IsEmpty() {
 			// An empty directory is an input by itself. WalkTreeSkip visits
@@ -860,7 +868,7 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalkOnce(ctx context.Context, rootD
 			if !haveDname {
 				dname, haveDname = buildDirPath(nodes, state.pathIdx), true
 			}
-			if _, err := rt.matchDirEntries(ctx, dname, dir, slow, false, nil); err != nil {
+			if _, err := rt.matchDirEntries(ctx, dname, dir, slow, false, nil, v2); err != nil {
 				skipped = skipped[:savedSkipped]
 				localErr = true
 				return err
@@ -896,11 +904,12 @@ func (rt reapiTwoPhaseCaching) matchInputRootWalkOnce(ctx context.Context, rootD
 			skips += int64(pendingSkips)
 			skippedInputs += int64(pendingSkippedInputs)
 		}
-		if log.V(2) {
+		if v2 {
 			if !haveDname {
 				dname = buildDirPath(nodes, state.pathIdx)
 			}
-			clog.Infof(ctx, "walkdir dir %q: match", dname)
+			slog.LogAttrs(ctx, slog.LevelDebug-1, "walkdir dir match",
+				slog.String("dir", dname))
 		}
 		return nil
 	})
@@ -949,7 +958,7 @@ func symlinkStaysBelow(depth int, target string) bool {
 // directories, then symlinks), or all of them if idx is empty. It returns
 // the number of files and symlinks, and appends their paths to *loose if
 // collectInputs is true.
-func (rt reapiTwoPhaseCaching) matchDirEntries(ctx context.Context, dname string, dir *reapi.Dir, idx []int, collectInputs bool, loose *[]path.Path) (int, error) {
+func (rt reapiTwoPhaseCaching) matchDirEntries(ctx context.Context, dname string, dir *reapi.Dir, idx []int, collectInputs bool, loose *[]path.Path, v2 bool) (int, error) {
 	nfiles, ndirs := dir.NumFiles(), dir.NumDirectories()
 	total := len(idx)
 	if total == 0 {
@@ -998,16 +1007,16 @@ func (rt reapiTwoPhaseCaching) matchDirEntries(ctx context.Context, dname string
 			}
 		}
 	}
-	if log.V(2) {
-		clog.Infof(ctx, "walkdir check %q", names)
+	if v2 {
+		slog.LogAttrs(ctx, slog.LevelDebug-1, "walkdir check", slog.Any("names", names))
 	}
 	// entries from workspace root to get symlink correctly.
 	ents, err := rt.b.hashFS.Entries(ctx, rt.b.path.WorkspaceRoot, names)
 	if err != nil {
 		return 0, fmt.Errorf("entries: %w", err)
 	}
-	if log.V(2) {
-		clog.Infof(ctx, "walkdir entries %v", len(ents))
+	if v2 {
+		slog.LogAttrs(ctx, slog.LevelDebug-1, "walkdir entries", slog.Int("count", len(ents)))
 	}
 	if len(ents) != len(names) {
 		return 0, fmt.Errorf("missing some entries locally in %q (local:%d, expected:%d)", dname, len(ents), len(names))
@@ -1066,6 +1075,6 @@ func (rt reapiTwoPhaseCaching) Add(ctx context.Context, lookupKey string, step *
 	ctx, span := trace.NewSpan(ctx, "twophasecaching-add-action-in-cache")
 	defer span.Close(nil)
 	// associate action to lookupKey.
-	clog.Infof(ctx, "two phase cache: add lookup=%s action=%s", lookupKey, step.cmd.ActionDigest())
+	slog.InfoContext(ctx, "two phase cache add", "lookup", lookupKey, "action", step.cmd.ActionDigest())
 	return rt.actionCacheMap.Add(ctx, lookupKey, step.cmd.ActionDigest())
 }

@@ -9,14 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/toolsupport/nsjailutil"
 )
@@ -49,8 +47,8 @@ func newNSJailExecutor(ctx context.Context, b *Builder, executor execute.Executo
 		return nil, fmt.Errorf("failed to setup nsjail_workdir: %w", err)
 	}
 	outDir := sandboxConfig["nsjail_outdir"]
-	if log.V(1) {
-		clog.Infof(ctx, "use nsjail=%q", exePath)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "use nsjail", slog.String("path", exePath))
 	}
 	publicDirs := splitPaths(sandboxConfig["default_readable_dirs"])
 	for i, d := range publicDirs {
@@ -113,7 +111,7 @@ func (n *nsjailExecutor) Run(ctx context.Context, cmd *execute.Cmd) (err error) 
 	if !n.phonyOutput {
 		newCmd.PostProc = jail.PostProc
 	}
-	clog.Infof(ctx, "run %q", newCmd.Args)
+	slog.InfoContext(ctx, "run nsjail", "args", newCmd.Args)
 	err = n.executor.Run(ctx, newCmd)
 	cmd.SetActionResult(newCmd.ActionResult())
 	if err != nil {
@@ -141,7 +139,7 @@ command: %q %d
 		command, dur.Milliseconds())
 	_, err := n.b.localexecLogWriter.Write(buf.Bytes())
 	if err != nil {
-		clog.Warningf(ctx, "failed to log localexec: %v", err)
+		slog.WarnContext(ctx, "failed to log localexec", "err", err)
 	}
 	return nil
 }

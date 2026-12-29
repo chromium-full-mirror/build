@@ -7,10 +7,10 @@ package build
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"runtime"
 	"time"
 
-	log "github.com/golang/glog"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -19,7 +19,6 @@ import (
 
 	"go.chromium.org/build/siso/build/cachestore"
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/iometrics"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi"
@@ -44,9 +43,7 @@ type Cache struct {
 
 // NewCache creates new cache.
 func NewCache(ctx context.Context, opts CacheOptions) (*Cache, error) {
-	clog.Infof(ctx, "cache store=%v read=%t",
-		opts.Store,
-		opts.EnableRead)
+	slog.InfoContext(ctx, "new cache", "store", opts.Store, "read", opts.EnableRead)
 	cache := &Cache{
 		store:      opts.Store,
 		enableRead: opts.EnableRead,
@@ -90,8 +87,8 @@ func (c *Cache) GetActionResult(ctx context.Context, cmd *execute.Cmd) error {
 		}
 		return cacheLookupError{err: err}
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "cached result: %s", result)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "cached result", slog.Any("result", result))
 	}
 
 	// copy the action result into cmd.
@@ -99,19 +96,19 @@ func (c *Cache) GetActionResult(ctx context.Context, cmd *execute.Cmd) error {
 	err = c.setActionResultStdout(ctx, cmd, result)
 	if err != nil {
 		cmd.SetActionResult(nil, false)
-		clog.Warningf(ctx, "cache-get (elapsed %s): failed to set stdout to action result: %v", time.Since(now), err)
+		slog.WarnContext(ctx, "cache-get: failed to set stdout to action result", "elapsed", time.Since(now), "err", err)
 		return err
 	}
 	err = c.setActionResultStderr(ctx, cmd, result)
 	if err != nil {
 		cmd.SetActionResult(nil, false)
-		clog.Warningf(ctx, "cache-get (elapsed %s): failed to set stderr to action result: %v", time.Since(now), err)
+		slog.WarnContext(ctx, "cache-get: failed to set stderr to action result", "elapsed", time.Since(now), "err", err)
 		return err
 	}
 	err = cmd.RecordOutputs(ctx, c.store, now)
 	if err != nil {
 		cmd.SetActionResult(nil, false)
-		clog.Warningf(ctx, "cache-get (elapsed %s): failed to record outputs from cache: %v", time.Since(now), err)
+		slog.WarnContext(ctx, "cache-get: failed to record outputs from cache", "elapsed", time.Since(now), "err", err)
 		return err
 	}
 	return nil

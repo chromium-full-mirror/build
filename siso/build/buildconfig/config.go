@@ -10,9 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"time"
 
-	log "github.com/golang/glog"
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
 
@@ -20,7 +20,6 @@ import (
 	"go.chromium.org/build/siso/build/metadata"
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 )
 
@@ -81,20 +80,20 @@ func New(ctx context.Context, fname string, flags map[string]string, repos map[s
 	thread := &starlark.Thread{
 		Name: "load",
 		Print: func(thread *starlark.Thread, msg string) {
-			clog.Infof(ctx, "thread:%s %s", thread.Name, msg)
+			slog.InfoContext(ctx, msg, "thread", thread.Name)
 		},
 		Load: loader.Load,
 	}
 	thread.SetLocal("modulename", fname)
 	globals, err := loader.Load(thread, fname)
 	if err != nil {
-		clog.Warningf(ctx, "thread:%s failed to exec file %s: %v", thread.Name, fname, err)
+		slog.WarnContext(ctx, "failed to exec file", "thread", thread.Name, "file", fname, "err", err)
 		if eerr, ok := errors.AsType[*starlark.EvalError](err); ok {
-			clog.Warningf(ctx, "stacktrace:\n%s", eerr.Backtrace())
+			slog.WarnContext(ctx, "stacktrace", "backtrace", eerr.Backtrace())
 		}
 		return nil, err
 	}
-	clog.Infof(ctx, "config: %s", globals)
+	slog.InfoContext(ctx, "config", "globals", globals)
 	v, ok := globals[configEntryPoint]
 	if !ok {
 		return nil, fmt.Errorf("%s is not defined in %s", configEntryPoint, fname)
@@ -162,7 +161,7 @@ func (cfg *Config) Init(ctx context.Context, hashFS *hashfs.HashFS, buildPath *b
 	thread := &starlark.Thread{
 		Name: configEntryPoint,
 		Print: func(thread *starlark.Thread, msg string) {
-			clog.Infof(ctx, "thread:%s %s", thread.Name, msg)
+			slog.InfoContext(ctx, msg, "thread", thread.Name)
 		},
 		Load: func(*starlark.Thread, string) (starlark.StringDict, error) {
 			return nil, fmt.Errorf("load is not allowed in init")
@@ -176,12 +175,12 @@ func (cfg *Config) Init(ctx context.Context, hashFS *hashfs.HashFS, buildPath *b
 		// want "envs" ?
 		"fs": starFS(ctx, hashFS.FileSystem(ctx, buildPath.WorkspaceRoot), buildPath, cfg.fscache),
 	})
-	clog.Infof(ctx, "hctx: %v", hctx)
+	slog.InfoContext(ctx, "hctx", "hctx", hctx)
 	ret, err := starlark.Call(thread, fun, starlark.Tuple([]starlark.Value{hctx}), nil)
 	if err != nil {
-		clog.Warningf(ctx, "thread:%s failed to run %s: %v", thread.Name, configEntryPoint, err)
+		slog.WarnContext(ctx, "failed to run config entry point", "thread", thread.Name, "entry", configEntryPoint, "err", err)
 		if eerr, ok := errors.AsType[*starlark.EvalError](err); ok {
-			clog.Warningf(ctx, "stacktrace:\n%s", eerr.Backtrace())
+			slog.WarnContext(ctx, "stacktrace", "backtrace", eerr.Backtrace())
 			return "", false, HandlerError{entry: configEntryPoint, fn: fun, err: eerr}
 		}
 		return "", false, fmt.Errorf("failed to run %s: %w", configEntryPoint, err)
@@ -223,12 +222,12 @@ func (cfg *Config) Init(ctx context.Context, hashFS *hashfs.HashFS, buildPath *b
 // Func returns a function for the handler name.
 func (cfg *Config) Func(ctx context.Context, handler string) (starlark.Value, bool) {
 	if cfg.handlers == nil {
-		clog.Warningf(ctx, "no handlers")
+		slog.WarnContext(ctx, "no handlers")
 		return starlark.None, false
 	}
 	fun, ok, err := cfg.handlers.Get(starlark.String(handler))
 	if !ok || err != nil {
-		clog.Warningf(ctx, "no handler:%q ok:%t err:%v dict:%v keys:%v", handler, ok, err, cfg.handlers, cfg.handlers.Keys())
+		slog.WarnContext(ctx, "no handler", "handler", handler, "ok", ok, "err", err, "dict", cfg.handlers, "keys", cfg.handlers.Keys())
 	}
 	return fun, ok && err == nil
 }
@@ -244,12 +243,12 @@ func (cfg *Config) Handle(ctx context.Context, handler string, bpath *build.Path
 	span.SetAttr("handler", handler)
 	started := time.Now()
 	defer func() {
-		clog.Infof(ctx, "handle:%s %s", handler, time.Since(started))
+		slog.InfoContext(ctx, "handle", "handler", handler, "elapsed", time.Since(started))
 	}()
 	thread := &starlark.Thread{
 		Name: "handler:" + handler,
 		Print: func(thread *starlark.Thread, msg string) {
-			clog.Infof(ctx, "thread:%s %s", thread.Name, msg)
+			slog.InfoContext(ctx, msg, "thread", thread.Name)
 		},
 		Load: func(*starlark.Thread, string) (starlark.StringDict, error) {
 			return nil, fmt.Errorf("load is not allowed in handler")
@@ -262,26 +261,27 @@ func (cfg *Config) Handle(ctx context.Context, handler string, bpath *build.Path
 		"flags":    starFlags(cfg.flags),
 		"fs":       starFS(ctx, cmd.HashFS.FileSystem(ctx, cmd.WorkspaceRoot), bpath, cfg.fscache),
 	})
-	if log.V(1) {
-		clog.Infof(ctx, "hctx: %v", hctx)
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "hctx", slog.Any("hctx", hctx))
 	}
 
-	hcmd, err := packCmd(cmd, expandedInputs)
+	hcmd, err := packCmd(ctx, cmd, expandedInputs)
 	if err != nil {
 		return fmt.Errorf("failed to pack cmd: %w", err)
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "hcmd: %v", hcmd)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "hcmd", slog.Any("hcmd", hcmd))
 	}
 	// hctx and hcmd will be frozen, so fun may not mutate hcmd.
 	_, err = starlark.Call(thread, fun, starlark.Tuple([]starlark.Value{hctx, hcmd}), nil)
 	if err != nil {
-		clog.Warningf(ctx, "thread:%s failed to run %s: %v", thread.Name, handler, err)
+		slog.WarnContext(ctx, "failed to run handler", "thread", thread.Name, "handler", handler, "err", err)
 		if ctx.Err() != nil {
 			return fmt.Errorf("failed to run %s: %w", handler, context.Cause(ctx))
 		}
 		if eerr, ok := errors.AsType[*starlark.EvalError](err); ok {
-			clog.Warningf(ctx, "stacktrace:\n%s", eerr.Backtrace())
+			slog.WarnContext(ctx, "stacktrace", "backtrace", eerr.Backtrace())
 			return HandlerError{entry: handler, fn: fun, err: eerr}
 		}
 		return fmt.Errorf("failed to run %s: %w", handler, err)

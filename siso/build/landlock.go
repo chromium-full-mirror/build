@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,7 +23,6 @@ import (
 	ll "github.com/landlock-lsm/go-landlock/landlock/syscall"
 
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // errOutputUnderWorkspaceRoot is returned when a Landlock action declares an
@@ -257,14 +257,14 @@ func (l *landlockExecutor) Run(ctx context.Context, cmd *execute.Cmd) error {
 	newCmd := &execute.Cmd{}
 	*newCmd = *cmd
 	newCmd.Args = args
-	clog.Infof(ctx, "run %q", newCmd.Args)
+	slog.InfoContext(ctx, "run landlock", "args", newCmd.Args)
 	err = l.innerExecutor.Run(ctx, newCmd)
 	cmd.SetActionResult(newCmd.ActionResult())
 	if err != nil {
 		return fmt.Errorf("failed to run landlocked command with config %s: %w", path, err)
 	}
 	if err := os.Remove(path); err != nil {
-		clog.Warningf(ctx, "Failed to remove %s: %s", path, err)
+		slog.WarnContext(ctx, "failed to remove landlock config", "path", path, "err", err)
 	}
 	return nil
 }

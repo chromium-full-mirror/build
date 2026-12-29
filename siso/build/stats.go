@@ -6,9 +6,9 @@ package build
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"sync"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 type stats struct {
@@ -60,7 +60,7 @@ func (s *stats) update(ctx context.Context, m *StepMetric, pure bool) {
 		}
 	case m.Err: // maybe canceled?
 	default:
-		clog.Warningf(ctx, "unexpected metrics? %#v", m)
+		slog.WarnContext(ctx, "unexpected step metrics", "metrics", fmt.Sprintf("%+v", m))
 	}
 
 	if m.Fallback {
@@ -122,6 +122,35 @@ type Stats struct {
 	RacingLocal         int // racing steps where local won
 	RacingRemote        int // racing steps where remote won (including CacheHitLate)
 	Total               int // total actions that ran during this build
+}
+
+// LogValue formats Stats as a structured slog group so log entries keep field names.
+func (s Stats) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Int("done", s.Done),
+		slog.Int("fail", s.Fail),
+		slog.Int("pure", s.Pure),
+		slog.Int("skipped", s.Skipped),
+		slog.Int("no_exec", s.NoExec),
+		slog.Int("scandeps_failed", s.ScanDepsFailed),
+		slog.Int("clang_scandeps", s.ClangScanDeps),
+		slog.Int("cache_hit", s.CacheHit),
+		slog.Int("cache_hit_early", s.CacheHitEarly),
+		slog.Int("cache_hit_late", s.CacheHitLate),
+		slog.Int("two_phase_cache_hit", s.TwoPhaseCacheHit),
+		slog.Int("local", s.Local),
+		slog.Int("remote", s.Remote),
+		slog.Int("local_fallback", s.LocalFallback),
+		slog.Int("cache_write", s.CacheWrite),
+		slog.Int("cache_write_err", s.CacheWriteErr),
+		slog.Int("cache_disabled", s.CacheDisabled),
+		slog.Int("local_cache_disabled", s.LocalCacheDisabled),
+		slog.Int("remote_cache_disabled", s.RemoteCacheDisabled),
+		slog.Int("remote_retry", s.RemoteRetry),
+		slog.Int("racing_local", s.RacingLocal),
+		slog.Int("racing_remote", s.RacingRemote),
+		slog.Int("total", s.Total),
+	)
 }
 
 func (s *stats) stats() Stats {

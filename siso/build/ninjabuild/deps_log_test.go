@@ -405,7 +405,7 @@ func TestUpdate_GrowsGeometrically(t *testing.T) {
 	allocs := testing.AllocsPerRun(1, func() {
 		d := &depsLog{}
 		for i := range n {
-			d.update(ctx, int64(i), rec)
+			d.update(ctx, int64(i), rec, false)
 		}
 	})
 	if allocs > 100 {
@@ -416,11 +416,11 @@ func TestUpdate_GrowsGeometrically(t *testing.T) {
 	d := &depsLog{}
 	first := &depsRecord{mtime: 1}
 	second := &depsRecord{mtime: 2}
-	if existed := d.update(ctx, 2, first); existed {
+	if existed := d.update(ctx, 2, first, false); existed {
 		t.Errorf("update(2) existed=true; want false")
 	}
 	jumpID := int64(cap(d.deps) + 50)
-	if existed := d.update(ctx, jumpID, second); existed {
+	if existed := d.update(ctx, jumpID, second, false); existed {
 		t.Errorf("update(%d) existed=true; want false", jumpID)
 	}
 	if got, want := len(d.deps), int(jumpID)+1; got != want {
@@ -441,7 +441,7 @@ func TestUpdate_GrowsGeometrically(t *testing.T) {
 			break
 		}
 	}
-	if existed := d.update(ctx, 2, second); !existed {
+	if existed := d.update(ctx, 2, second, false); !existed {
 		t.Errorf("second update(2) existed=false; want true")
 	}
 }

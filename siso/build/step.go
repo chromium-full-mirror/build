@@ -10,19 +10,17 @@ import (
 	"encoding/base64"
 	"fmt"
 	"iter"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	sisopath "go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
@@ -684,8 +682,8 @@ func (s *Step) init(ctx context.Context, b *Builder, stepManifest *stepManifest)
 		s.outputPaths = append(s.outputPaths, b.path.MaybeToRelative(ctx, string(out)))
 	}
 	s.cmd = newCmd(ctx, b, s.def, stepManifest)
-	if log.V(1) {
-		clog.Infof(ctx, "cmdhash:%s", base64.StdEncoding.EncodeToString(s.cmd.CmdHash))
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "step init", slog.String("cmdhash", base64.StdEncoding.EncodeToString(s.cmd.CmdHash)))
 	}
 }
 
@@ -778,7 +776,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		cmd.CanonicalizeDir = false
 	}
 	if stepDef.Binding("phony_output") != "" {
-		clog.Infof(ctx, "phony_output: no outputs by cmd")
+		slog.InfoContext(ctx, "phony_output: no outputs by cmd")
 		cmd.Outputs = nil
 		cmd.OutputDirs = nil
 	}
@@ -801,7 +799,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 	if stepDef.Binding("cache_disabled") == "true" {
 		cmd.SkipCacheLookup = true
 		cmd.DoNotCache = true
-		clog.Infof(ctx, "cache disabled")
+		slog.InfoContext(ctx, "cache disabled")
 	}
 	cmd.InitOutputs()
 
@@ -859,7 +857,7 @@ func stepTimeout(ctx context.Context, d string) time.Duration {
 	}
 	dur, err := time.ParseDuration(d)
 	if err != nil {
-		clog.Warningf(ctx, "failed to parse duration %q: %v", d, err)
+		slog.WarnContext(ctx, "failed to parse timeout duration", "duration", d, "err", err)
 		return defaultTimeout
 	}
 	return dur
@@ -871,7 +869,7 @@ func execTimeout(ctx context.Context, d string) time.Duration {
 	}
 	dur, err := time.ParseDuration(d)
 	if err != nil {
-		clog.Warningf(ctx, "failed to parse duration %q: %v", d, err)
+		slog.WarnContext(ctx, "failed to parse exec_timeout duration", "duration", d, "err", err)
 		return 0
 	}
 	return dur
@@ -953,7 +951,7 @@ func (b *Builder) loadEnvfile(ctx context.Context, fname string) []string {
 		//  Where ENVFILE is a binary file that contains an environment block suitable for CreateProcessA() on Windows (i.e. a series of zero-terminated strings that look like NAME=VALUE, followed by an extra zero terminator).
 		buf, err := b.hashFS.ReadFile(ctx, b.path.WorkspaceRoot, sisopath.New(b.path.MaybeFromRelative(ctx, fname)))
 		if err != nil {
-			clog.Warningf(ctx, "failed to load envfile %q: %v", fname, err)
+			slog.WarnContext(ctx, "failed to load envfile", "file", fname, "err", err)
 			return
 		}
 		for len(buf) > 0 {
@@ -968,7 +966,7 @@ func (b *Builder) loadEnvfile(ctx context.Context, fname string) []string {
 				env.envs = append(env.envs, e)
 			}
 		}
-		clog.Infof(ctx, "load envfile %q: %d", fname, len(env.envs))
+		slog.InfoContext(ctx, "loaded envfile", "file", fname, "vars", len(env.envs))
 	})
 	return env.envs
 }

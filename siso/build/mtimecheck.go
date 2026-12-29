@@ -11,12 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	stdpath "path"
 	"time"
 
-	log "github.com/golang/glog"
-
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/sync/shardmap"
@@ -58,13 +56,21 @@ func (b *Builder) needToRun(ctx context.Context, stepDef StepDef, stepManifest *
 			// if phony's inputs are dirty, mark this phony's output as dirty.
 			dirtyErr = err
 		}
+		v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 		for _, outpath := range stepManifest.outputs {
 			b.targets.Store(string(outpath), targetState{
 				dirtyErr: dirtyErr,
 				mtime:    mtime,
 			})
-			if dirtyErr != nil || log.V(1) {
-				clog.Infof(ctx, "phony output %s dirty=%v mtime=%v", outpath, dirtyErr, mtime)
+			if dirtyErr != nil || v1 {
+				lvl := slog.LevelDebug
+				if dirtyErr != nil {
+					lvl = slog.LevelInfo
+				}
+				slog.LogAttrs(ctx, lvl, "phony output",
+					slog.String("output", string(outpath)),
+					slog.Any("dirty", dirtyErr),
+					slog.Time("mtime", mtime))
 			}
 		}
 		// nothing to run for phony target.
@@ -89,7 +95,7 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 	outname := b.path.MaybeToRelative(ctx, string(out0))
 	lastInName := b.path.MaybeToRelative(ctx, lastIn)
 	if err != nil {
-		clog.Infof(ctx, "need %v", err)
+		slog.InfoContext(ctx, "need rebuild", "err", err)
 		reason := "missing-inputs"
 		switch {
 		case errors.Is(err, ErrMissingDeps):
@@ -104,19 +110,26 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 		return false
 	}
 	if outmtime.IsZero() {
-		clog.Infof(ctx, "need: output doesn't exist")
+		slog.InfoContext(ctx, "need rebuild: output doesn't exist")
 		span.SetAttr("run-reason", "no-output")
 		fmt.Fprintf(b.explainWriter, "output %s doesn't exist\n", outname)
 		return false
 	}
 	if inmtime.After(outmtime) {
-		clog.Infof(ctx, "need: in:%s > out:%s %s: in:%s out:%s", lastIn, out0, inmtime.Sub(outmtime), inmtime, outmtime)
+		slog.InfoContext(ctx, "need rebuild: input newer than output",
+			"input", lastIn,
+			"output", out0,
+			"diff", inmtime.Sub(outmtime),
+			"in_mtime", inmtime,
+			"out_mtime", outmtime)
 		span.SetAttr("run-reason", "dirty")
 		fmt.Fprintf(b.explainWriter, "output %s older than most recent input %s: out:%s in:+%s\n", outname, lastInName, outmtime.Format(time.RFC3339Nano), inmtime.Sub(outmtime))
 		return false
 	}
 	if !generator && !bytes.Equal(cmdhash, stepManifest.cmdHash) {
-		clog.Infof(ctx, "need: cmdhash differ %q -> %q", base64.StdEncoding.EncodeToString(cmdhash), base64.StdEncoding.EncodeToString(stepManifest.cmdHash))
+		slog.InfoContext(ctx, "need rebuild: cmdhash differ",
+			"old", base64.StdEncoding.EncodeToString(cmdhash),
+			"new", base64.StdEncoding.EncodeToString(stepManifest.cmdHash))
 		span.SetAttr("run-reason", "cmdhash-update")
 		if len(cmdhash) == 0 {
 			fmt.Fprintf(b.explainWriter, "command line not found in log for %s\n", outname)
@@ -127,36 +140,36 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 	}
 	if len(edgehash) == 0 {
 		if len(cmdhash) > 0 {
-			clog.Infof(ctx, "need: no edgehash on %s", stepManifest.edgeHashOutput)
+			slog.InfoContext(ctx, "need rebuild: no edgehash", "output", stepManifest.edgeHashOutput)
 			fmt.Fprintf(b.explainWriter, "edge changed for %s\n", outname)
 			return false
 		}
 		// Output written outside Siso (e.g. a generator) has neither hash.
-		clog.Warningf(ctx, "missing edgehash in output")
+		slog.WarnContext(ctx, "missing edgehash in output")
 	} else if !bytes.Equal(edgehash, stepManifest.edgeHash) {
-		reasonLog := fmt.Sprintf("edgehash differ %q -> %q", base64.StdEncoding.EncodeToString(edgehash), base64.StdEncoding.EncodeToString(stepManifest.edgeHash))
 		reasonExplain := "edge changed"
 		if b.stepSandboxed(stepDef) {
 			// we might just toggle sandboxing on?
 			edgehashNoSandbox := calculateEdgeHash(stepManifest.inputs, stepManifest.outputs, nil)
 			if bytes.Equal(edgehash, edgehashNoSandbox) {
-				reasonLog = "toggle sandbox on: " + reasonLog
 				reasonExplain = "toggle sandbox on"
 			}
 		} else {
 			// we might just toggle sandboxing off?
 			if bytes.Equal(edgehash, calculateEdgeHash(stepManifest.inputs, stepManifest.outputs, edgeExtraSandbox)) ||
 				bytes.Equal(edgehash, calculateEdgeHash(stepManifest.inputs, stepManifest.outputs, edgeExtraSandboxEnforceDepfile)) {
-				reasonLog = "toggle sandbox off: " + reasonLog
 				reasonExplain = "toggle sandbox off"
 			}
 		}
-		clog.Infof(ctx, "need: %s", reasonLog)
+		slog.InfoContext(ctx, "need rebuild: edgehash differ",
+			"reason", reasonExplain,
+			"old", base64.StdEncoding.EncodeToString(edgehash),
+			"new", base64.StdEncoding.EncodeToString(stepManifest.edgeHash))
 		fmt.Fprintf(b.explainWriter, "%s for %s\n", reasonExplain, outname)
 		return false
 	}
 	if b.clobber {
-		clog.Infof(ctx, "need: clobber")
+		slog.InfoContext(ctx, "need rebuild: clobber")
 		span.SetAttr("run-reason", "clobber")
 		// explain once at the beginning of the build.
 		return false
@@ -187,21 +200,25 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 			}
 		}
 	}
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	if len(localOutputs) > 0 {
 		err := b.hashFS.Flush(ctx, b.path.WorkspaceRoot, localOutputs)
 		if err != nil {
-			clog.Infof(ctx, "need: no local outputs %q: %v", localOutputs, err)
+			slog.InfoContext(ctx, "need rebuild: no local outputs", "outputs", localOutputs, "err", err)
 			span.SetAttr("run-reason", "missing-local-outputs")
 			fmt.Fprintf(b.explainWriter, "output %s flush error %s: %v\n", outname, localOutputs, err)
 			return false
 		}
-		if log.V(1) {
-			clog.Infof(ctx, "flush all outputs %s", localOutputs)
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "flush all outputs", slog.Any("outputs", localOutputs))
 		}
 	}
 
-	if log.V(1) {
-		clog.Infof(ctx, "skip: in:%s < out:%s %s", lastIn, out0, outmtime.Sub(inmtime))
+	if v1 {
+		slog.LogAttrs(ctx, slog.LevelDebug, "skip step: up to date",
+			slog.String("input", lastIn),
+			slog.String("output", string(out0)),
+			slog.Duration("diff", outmtime.Sub(inmtime)))
 	}
 	span.SetAttr("skip", true)
 	return true
@@ -218,6 +235,7 @@ func outputMtime(ctx context.Context, b *Builder, outputs []path.Path, edgeHashO
 	var outcmdhash []byte
 	var edgehash []byte
 	var out0 path.Path
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for i, outPath := range outputs {
 		statPath := DirTargetPath(string(outPath))
 		fi, err := b.hashFS.Stat(ctx, b.path.WorkspaceRoot, path.New(statPath))
@@ -228,15 +246,21 @@ func outputMtime(ctx context.Context, b *Builder, outputs []path.Path, edgeHashO
 			}
 			continue
 		}
-		if log.V(1) {
-			clog.Infof(ctx, "out-cmdhash %d:%s %s", i, outPath, base64.StdEncoding.EncodeToString(fi.CmdHash()))
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "out-cmdhash",
+				slog.Int("index", i),
+				slog.String("output", string(outPath)),
+				slog.String("cmdhash", base64.StdEncoding.EncodeToString(fi.CmdHash())))
 		}
 		if i == 0 {
 			outcmdhash = fi.CmdHash()
 		}
 		if !bytes.Equal(outcmdhash, fi.CmdHash()) {
-			if log.V(1) {
-				clog.Infof(ctx, "out-cmdhash differ %s %s->%s", outPath, base64.StdEncoding.EncodeToString(outcmdhash), base64.StdEncoding.EncodeToString(fi.CmdHash()))
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "out-cmdhash differ",
+					slog.String("output", string(outPath)),
+					slog.String("prev", base64.StdEncoding.EncodeToString(outcmdhash)),
+					slog.String("curr", base64.StdEncoding.EncodeToString(fi.CmdHash())))
 			}
 			outcmdhash = nil
 		}
@@ -250,7 +274,7 @@ func outputMtime(ctx context.Context, b *Builder, outputs []path.Path, edgeHashO
 				out0 = outPath
 				oerr = walkErr
 			}
-			clog.Warningf(ctx, "walk dir output %s: %v", outPath, walkErr)
+			slog.WarnContext(ctx, "walk dir output", "output", outPath, "err", walkErr)
 			continue
 		}
 		if outmtime.IsZero() {
@@ -294,9 +318,10 @@ func inputMtime(ctx context.Context, b *Builder, stepDef StepDef) (string, time.
 		}
 		return nil
 	}
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	var retErr error
 	appendSeq(ins, depsIter)(func(in path.Path) bool {
-		mtime, changed, err := inputState(ctx, b, in)
+		mtime, changed, err := inputStateLog(ctx, b, in, v1)
 		if err != nil {
 			retErr = fmt.Errorf("input %s: %w", in, err)
 			return false
@@ -309,7 +334,7 @@ func inputMtime(ctx context.Context, b *Builder, stepDef StepDef) (string, time.
 	}
 	if cutoffContentEnabled() {
 		in, err := stepDef.NewestIndirectInput(ctx, &b.indirectInputs, func(p path.Path) (InputState, error) {
-			mtime, changed, err := inputState(ctx, b, p)
+			mtime, changed, err := inputStateLog(ctx, b, p, v1)
 			st := InputState{Newest: p, Mtime: mtime}
 			if changed {
 				st.Changed = p
@@ -352,6 +377,12 @@ func (s InputState) Merge(o InputState) InputState {
 // inputState returns the mtime of an input and whether it changed in the
 // build session, and caches them in b.targets.
 func inputState(ctx context.Context, b *Builder, in path.Path) (time.Time, bool, error) {
+	return inputStateLog(ctx, b, in, slog.Default().Enabled(ctx, slog.LevelDebug))
+}
+
+// inputStateLog implements inputState using a precomputed debug-enabled flag
+// for callers in tight loops.
+func inputStateLog(ctx context.Context, b *Builder, in path.Path, v1 bool) (time.Time, bool, error) {
 	isDir := IsDirTarget(string(in))
 	ts, ok := b.targets.Load(string(in))
 	if ok {
@@ -377,8 +408,10 @@ func inputState(ctx context.Context, b *Builder, in path.Path) (time.Time, bool,
 	} else {
 		fi, err = fsys.StatMtime(lookupPath)
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "input %q -> %v", in, err)
+	if v1 {
+		slog.LogAttrs(ctx, slog.LevelDebug, "input check",
+			slog.String("input", string(in)),
+			slog.Any("err", err))
 	}
 	visited := fsys.Visited(fi)
 	isLeafSymlink := len(visited) > 0 && visited[0].Mode()&fs.ModeSymlink != 0

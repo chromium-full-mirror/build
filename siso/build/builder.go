@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"math"
 	"os"
@@ -27,7 +28,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	log "github.com/golang/glog"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -41,7 +41,6 @@ import (
 	"go.chromium.org/build/siso/execute/remoteexec"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/hashfs/osfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/iometrics"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/o11y/sisolog"
@@ -404,11 +403,11 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 			return nil, fmt.Errorf("reapi doesn't support UpdateActionResult, required for --re_cache_enable_write")
 		}
 
-		clog.Infof(ctx, "enable built-in remote exec")
+		slog.InfoContext(ctx, "enable built-in remote exec")
 		re = remoteexec.New(ctx, opts.REAPIClient)
 
 	} else {
-		clog.Infof(ctx, "disable built-in remote exec")
+		slog.InfoContext(ctx, "disable built-in remote exec")
 	}
 	experiments.ShowOnce()
 	numCPU := runtimex.NumCPU()
@@ -419,7 +418,7 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 	maxFallbackAllowed := int64(math.MaxInt64)
 	switch {
 	case opts.StrictRemote:
-		clog.Infof(ctx, "strict remote.  no fastlocal, no local fallback")
+		slog.InfoContext(ctx, "strict remote: no fastlocal, no local fallback")
 		opts.Limits.FastLocal = 0
 		maxFallbackAllowed = 0
 	case experiments.Enabled("allow-fallback-high", ""):
@@ -440,9 +439,8 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 	} else {
 		maxThreads = 10000
 	}
-	clog.Infof(ctx, "numcpu=%d gomaxprocs=%d threads:%d - limits=%#v", numCPU, runtime.GOMAXPROCS(0), maxThreads, opts.Limits)
-	clog.Infof(ctx, "correlated_invocations_id: %s", opts.JobID)
-	clog.Infof(ctx, "tool_invocation_id: %s", opts.ID)
+	slog.InfoContext(ctx, "builder limits", "numcpu", numCPU, "gomaxprocs", runtime.GOMAXPROCS(0), "max_threads", maxThreads, "limits", opts.Limits)
+	slog.InfoContext(ctx, "invocation ids", "correlated_invocations_id", opts.JobID, "tool_invocation_id", opts.ID)
 
 	var fastLocalSema *semaphore.Semaphore
 	if opts.Limits.FastLocal > 0 {
@@ -473,10 +471,10 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		if r.CPU > 0 && (localCap.CPU <= 0 || r.CPU < localCap.CPU) {
 			localCap.CPU = r.CPU
 		}
-		clog.Infof(ctx, "resource pool %s -> memory=%d,cpu=%d", k, r.MemoryBytes, r.CPU)
+		slog.InfoContext(ctx, "resource pool", "pool", k, "memory", r.MemoryBytes, "cpu", r.CPU)
 	}
 	if len(resourceLimits) > 0 {
-		clog.Infof(ctx, "limit localexec -> memory=%d,cpu=%d", localCap.MemoryBytes, localCap.CPU)
+		slog.InfoContext(ctx, "limit localexec", "memory", localCap.MemoryBytes, "cpu", localCap.CPU)
 	}
 	// Leave scanDeps BuildDir empty when BaseDir is the workspace root
 	// (e.g. "." or ""), since no workspace directory is outside the build dir.
@@ -602,7 +600,10 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 	}
 	if b.reapiclient != nil {
 		reapiVer := b.reapiclient.APIVersion()
-		clog.Infof(ctx, "reapi version=%v; output_paths=%t action.platform=%t", reapiVer, reapiVer.UseOutputPaths(), reapiVer.UseActionForPlatformProperties())
+		slog.InfoContext(ctx, "reapi version",
+			"version", reapiVer,
+			"output_paths", reapiVer.UseOutputPaths(),
+			"action_platform", reapiVer.UseActionForPlatformProperties())
 	}
 	if experiments.Enabled("ignore-missing-out-in-depfile", "ignore missing out error in depfile") {
 		makeutil.IgnoreMissingOut = true
@@ -622,7 +623,7 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		b.dirTrees = execute.NewDirTreeState(outDir, dirTreeVerifyAll(ctx))
 		if !experiments.Enabled("disable-dirtree-phase2", "") && b.twoPhaseCaching != nil && b.cache != nil && b.reCacheEnableRead {
 			if outDir == "" && !externalOut {
-				clog.Infof(ctx, "dirtree-phase2: disabled because build output dir is not separate from workspace root")
+				slog.InfoContext(ctx, "dirtree-phase2: disabled because build output dir is not separate from workspace root")
 			} else if err := b.dirTrees.EnableDirIndex(b.hashFS.DigestFunction(), experiments.Enabled("verify-dirtree-phase2", "")); err != nil {
 				return nil, err
 			}
@@ -736,12 +737,12 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 			buf := make([]byte, size)
 			buf = buf[:runtime.Stack(buf, false)]
 			loc := panicLocation(buf)
-			clog.Errorf(ctx, "panic in build: %v\n%s", r, loc)
+			slog.ErrorContext(ctx, fmt.Sprintf("panic in build: %v\n%s", r, loc))
 			if err == nil {
 				err = fmt.Errorf("panic in build: %v", r)
 			}
 		}
-		clog.Infof(ctx, "build %v", err)
+		slog.InfoContext(ctx, "build done", "err", err)
 	}()
 
 	if b.rebuildManifest == "" {
@@ -749,7 +750,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		for _, fname := range b.graph.Filenames() {
 			_, err = b.hashFS.Stat(ctx, b.path.AbsBase(), sisopath.New(fname))
 			if err != nil {
-				clog.Warningf(ctx, "failed to stat build file %q: %v", fname, err)
+				slog.WarnContext(ctx, "failed to stat build file", "file", fname, "err", err)
 			}
 		}
 	}
@@ -771,7 +772,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		var werr error
 		sw, werr = loadStepWeights(b.weightsFile)
 		if werr != nil {
-			clog.Warningf(ctx, "failed to load weights file %q: %v", b.weightsFile, werr)
+			slog.WarnContext(ctx, "failed to load weights file", "file", b.weightsFile, "err", werr)
 		}
 	}
 	var failedTargets []Target
@@ -779,7 +780,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		var err error
 		failedTargets, err = b.graph.Targets(ctx, slices.Collect(maps.Keys(b.lastFailureTargets))...)
 		if err != nil {
-			clog.Warningf(ctx, "failed to get last failure targets: %v", err)
+			slog.WarnContext(ctx, "failed to get last failure targets", "err", err)
 		}
 	}
 	b.fastLocalMaxWeight = 0
@@ -788,7 +789,14 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 	}
 	stepWeightFn, matchedWeights := newStepWeightFn(b.graph, sw, failedTargets)
 	if sw != nil {
-		clog.Infof(ctx, "loaded %d output weights (%d matched graph targets), %d action rules (default=%d, fast_local_max_weight=%d) from %q in %s", len(sw.outputs), matchedWeights, len(sw.rules), sw.defaultWeight, b.fastLocalMaxWeight, b.weightsFile, time.Since(weightsStart))
+		slog.InfoContext(ctx, "loaded output weights",
+			"output_weights", len(sw.outputs),
+			"matched_targets", matchedWeights,
+			"rules", len(sw.rules),
+			"default_weight", sw.defaultWeight,
+			"fast_local_max_weight", b.fastLocalMaxWeight,
+			"file", b.weightsFile,
+			"elapsed", time.Since(weightsStart))
 	}
 	schedOpts := schedulerOption{
 		NumTargets:                 b.graph.NumTargets(),
@@ -813,7 +821,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 
 	stat := b.Stats()
 	if stat.Total == 0 {
-		clog.Infof(ctx, "nothing to build for %q", args)
+		slog.InfoContext(ctx, "nothing to build", "args", args)
 		fmt.Printf("\r%s", ninjaNoWorkToDo)
 		return nil
 	}
@@ -840,7 +848,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 			v = localLimit
 		}
 		b.poolSemas[k] = semaphore.NewPrioritized(name, v)
-		clog.Infof(ctx, "limit %s -> %s=%d", k, name, v)
+		slog.InfoContext(ctx, "pool limit", "pool", k, "name", name, "limit", v)
 	}
 
 	var mftime time.Time
@@ -848,7 +856,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		fi, err := b.hashFS.Stat(ctx, b.path.WorkspaceRoot, sisopath.New(b.path.MaybeFromRelative(ctx, b.rebuildManifest)))
 		if err == nil {
 			mftime = fi.ModTime()
-			clog.Infof(ctx, "manifest %s: %s", b.rebuildManifest, mftime)
+			slog.InfoContext(ctx, "manifest mtime", "manifest", b.rebuildManifest, "mtime", mftime)
 		}
 	}
 	defer func() {
@@ -856,7 +864,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		if b.rebuildManifest != "" {
 			fi, mferr := b.hashFS.Stat(ctx, b.path.WorkspaceRoot, sisopath.New(b.path.MaybeFromRelative(ctx, b.rebuildManifest)))
 			if mferr != nil {
-				clog.Warningf(ctx, "failed to stat %s: %v", b.rebuildManifest, mferr)
+				slog.WarnContext(ctx, "failed to stat manifest", "manifest", b.rebuildManifest, "err", mferr)
 				err = fmt.Errorf("%w: missing manifest %s: %v", ErrManifest, b.rebuildManifest, mferr)
 				return
 			}
@@ -864,7 +872,12 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 				err = fmt.Errorf("%w: %v", ErrManifest, err)
 				return
 			}
-			clog.Infof(ctx, "rebuild manifest %#v %s: %s->%s: %s", stat, b.rebuildManifest, mftime, fi.ModTime(), time.Since(started))
+			slog.InfoContext(ctx, "rebuild manifest",
+				"stats", stat,
+				"manifest", b.rebuildManifest,
+				"prev_mtime", mftime,
+				"new_mtime", fi.ModTime(),
+				"elapsed", time.Since(started))
 			if fi.ModTime().After(mftime) || stat.Done != stat.Skipped {
 				ui.Default.PrintLines(fmt.Sprintf("%6s Regenerating ninja files\n\n", ui.FormatDuration(time.Since(started))))
 				err = ErrManifestModified
@@ -872,7 +885,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 			}
 			return
 		}
-		clog.Infof(ctx, "build %s %s: %v", time.Since(started), time.Since(b.start), err)
+		slog.InfoContext(ctx, "build summary", "elapsed", time.Since(started), "total_elapsed", time.Since(b.start), "err", err)
 		if stat.Skipped == stat.Total {
 			fmt.Printf("\r%s", ninjaNoWorkToDo)
 			return
@@ -946,11 +959,11 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 	defer func(ctx context.Context) {
 		perr := b.tracePprof.Close(ctx)
 		if perr != nil {
-			clog.Warningf(ctx, "pprof close: %v", perr)
+			slog.WarnContext(ctx, "pprof close", "err", perr)
 		}
 	}(ctx)
 	pstat := b.plan.stats()
-	clog.Infof(ctx, "build pendings=%d ready=%d", pstat.npendings, pstat.nready)
+	slog.InfoContext(ctx, "build start", "pendings", pstat.npendings, "ready", pstat.nready)
 	b.progress.report("build start: Ready %d Pending %d", pstat.nready, pstat.npendings)
 	b.progress.start(ctx, b)
 	defer b.progress.stop()
@@ -968,6 +981,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 	// errch yet.
 	var inflight int
 	errch := make(chan error, 1000)
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 
 loop:
 	for {
@@ -985,7 +999,7 @@ loop:
 		select {
 		case step, ok = <-q:
 			if !ok {
-				clog.Infof(ctx, "q is closed")
+				slog.InfoContext(ctx, "q is closed")
 				done(nil)
 				break loop
 			}
@@ -994,7 +1008,7 @@ loop:
 			inflight--
 			var shouldFail bool
 			if err != nil {
-				clog.Infof(ctx, "err from errch: %v", err)
+				slog.InfoContext(ctx, "err from errch", "err", err)
 				shouldFail = b.failures.shouldFail(err)
 			}
 			// After a step reported a LookupError, no ready step starts.
@@ -1003,17 +1017,25 @@ loop:
 			if !stuck {
 				stuck = inflight == 0 && !hasReady
 			}
-			if log.V(1) {
-				clog.Infof(ctx, "errs=%d inflight=%d hasReady=%t stuck=%t", b.failures.n, inflight, hasReady, stuck)
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "errch state",
+					slog.Int("errs", b.failures.n),
+					slog.Int("inflight", inflight),
+					slog.Bool("has_ready", hasReady),
+					slog.Bool("stuck", stuck))
 			}
 			if shouldFail || stuck {
-				clog.Infof(ctx, "unable to proceed nerrs=%d inflight=%d hasReady=%t stuck=%t", b.failures.n, inflight, hasReady, stuck)
+				slog.InfoContext(ctx, "unable to proceed",
+					"errs", b.failures.n,
+					"inflight", inflight,
+					"has_ready", hasReady,
+					"stuck", stuck)
 				cancel()
 				break loop
 			}
 			continue
 		case <-ctx.Done():
-			clog.Infof(ctx, "context done")
+			slog.InfoContext(ctx, "context done")
 			done(context.Cause(ctx))
 			cancel()
 			if q != nil {
@@ -1046,8 +1068,8 @@ loop:
 						out = fmt.Sprintf("%p", step)
 					}
 					loc := panicLocation(buf)
-					clog.Errorf(ctx, "runStep panic: %v\nstep: %s\n%s", r, out, loc)
-					clog.Warningf(ctx, "%s", buf)
+					slog.ErrorContext(ctx, fmt.Sprintf("runStep panic: %v\nstep: %s\n%s", r, out, loc))
+					slog.WarnContext(ctx, fmt.Sprintf("runStep panic stack:\n%s", buf))
 					err = fmt.Errorf("panic: %v: %s", r, loc)
 				}
 			}()
@@ -1056,13 +1078,13 @@ loop:
 			err = b.runStep(ctx, step)
 			select {
 			case <-ctx.Done():
-				clog.Infof(ctx, "context done")
+				slog.InfoContext(ctx, "context done")
 				return
 			default:
 			}
 		}(step)
 	}
-	clog.Infof(ctx, "all pendings becomes ready")
+	slog.InfoContext(ctx, "all pendings became ready")
 	errdone := make(chan error)
 	go func() {
 		var canceled bool
@@ -1127,7 +1149,7 @@ loop:
 	metrics.Duration = IntervalMetric(time.Since(b.start))
 	metrics.Err = err != nil
 	b.recordMetrics(ctx, metrics)
-	clog.Infof(ctx, "%s finished: %v", name, err)
+	slog.InfoContext(ctx, "build finished", "name", name, "err", err)
 	if b.rebuildManifest == "" && !b.fastExit && b.failureSummaryWriter != nil {
 		// fastExit should not trigger this check at the end of build.
 		// also check it uses failureSummaryWriter (which is mainly
@@ -1161,7 +1183,7 @@ func (b *Builder) uploadBuildNinja(ctx context.Context) {
 	inputs = append(inputs, "args.gn")
 	ents, err := b.hashFS.Entries(ctx, b.path.AbsBase(), sisopath.Paths(inputs))
 	if err != nil {
-		clog.Warningf(ctx, "failed to get build files entries: %v", err)
+		slog.WarnContext(ctx, "failed to get build files entries", "err", err)
 		return
 	}
 	ds := blob.NewStore()
@@ -1170,32 +1192,32 @@ func (b *Builder) uploadBuildNinja(ctx context.Context) {
 	for _, ent := range ents {
 		err := tree.Set(ent)
 		if err != nil {
-			clog.Warningf(ctx, "failed to set %s: %v", ent.Name, err)
+			slog.WarnContext(ctx, "failed to set build file entry", "name", ent.Name, "err", err)
 		}
 	}
 	d, err := tree.Build(ctx)
 	if err != nil {
-		clog.Warningf(ctx, "failed to calculate tree: %v", err)
+		slog.WarnContext(ctx, "failed to calculate build files tree", "err", err)
 		return
 	}
 	_, err = b.reapiclient.UploadAll(ctx, ds)
 	if err != nil {
-		clog.Warningf(ctx, "failed to upload build files tree %s: %v", d, err)
+		slog.WarnContext(ctx, "failed to upload build files tree", "digest", d, "err", err)
 		return
 	}
 	if b.resultSink != nil {
 		err := b.resultSink.UploadBuildNinja(ctx, d)
 		if err != nil {
-			clog.Warningf(ctx, "failed to set build files tree %s: %v", d, err)
+			slog.WarnContext(ctx, "failed to set build files tree", "digest", d, "err", err)
 		}
 	}
-	clog.Infof(ctx, "uploaded build files tree %s (%d entries) in %s", d, len(ents), time.Since(started))
+	slog.InfoContext(ctx, "uploaded build files tree", "digest", d, "entries", len(ents), "elapsed", time.Since(started))
 }
 
 func (b *Builder) recordMetrics(ctx context.Context, m StepMetric) {
 	mb, err := json.Marshal(m)
 	if err != nil {
-		clog.Warningf(ctx, "metrics marshal err: %v", err)
+		slog.WarnContext(ctx, "metrics marshal err", "err", err)
 		return
 	}
 	fmt.Fprintf(b.metricsJSONWriter, "%s\n", mb)
@@ -1316,11 +1338,14 @@ func dedupInputs(ctx context.Context, cmd *execute.Cmd) {
 	}()
 	lenBefore := len(cmd.Inputs)
 	inputs := cmd.Inputs[:0]
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for _, input := range cmd.Inputs {
 		key := sisopath.Path(strings.ToLower(string(input)))
 		if s, found := m[key]; found {
-			if log.V(1) {
-				clog.Infof(ctx, "dedup input %s (%s)", input, s)
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "dedup input",
+					slog.String("input", string(input)),
+					slog.String("kept", string(s)))
 			}
 			continue
 		}
@@ -1346,7 +1371,7 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 
 	outputs := step.cmd.Outputs
 	if step.def.Binding("phony_output") != "" {
-		clog.Infof(ctx, "phony_output. no check output files %q", outputs)
+		slog.InfoContext(ctx, "phony_output: skip checking output files", "outputs", outputs)
 		return nil
 	}
 
@@ -1385,7 +1410,7 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 	span.SetAttr("outputs-local", len(localOutputs))
 
 	seen := make(map[sisopath.Path]bool)
-	clog.Infof(ctx, "outputs %d->%d", len(outputs), len(localOutputs))
+	slog.InfoContext(ctx, "outputs", "total", len(outputs), "local", len(localOutputs))
 	defOutputs := step.def.Outputs(ctx)
 	// need to check against step.cmd.Outputs, not step.def.Outputs, since
 	// handler may add to step.cmd.Outputs.
@@ -1414,7 +1439,7 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 					// as other future step would access it locally.
 					_, err := b.hashFS.OS.Lstat(ctx, fullOut)
 					if err == nil {
-						clog.Infof(ctx, "output_local=false but local exists: %q", out)
+						slog.InfoContext(ctx, "output_local=false but local exists", "output", out)
 						localOutputs = append(localOutputs, out)
 						local = true
 					}
@@ -1434,13 +1459,13 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 					return fmt.Errorf("missing outputs %s: %w", out, err)
 				}
 			}
-			clog.Warningf(ctx, "missing outputs %s: %v", out, err)
+			slog.WarnContext(ctx, "missing outputs", "output", out, "err", err)
 			if !local {
 				// need to make sure it doesn't exist on disk too
 				// for local=true, Flush will remove.
 				err = b.hashFS.OS.Remove(ctx, fullOut)
 				if err != nil && !errors.Is(err, fs.ErrNotExist) {
-					clog.Warningf(ctx, "remove missing outputs %q: %v", out, err)
+					slog.WarnContext(ctx, "remove missing outputs", "output", out, "err", err)
 				}
 			}
 			continue
@@ -1468,7 +1493,7 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 					return fmt.Errorf("missing dir output %s: %w", dir, err)
 				}
 			}
-			clog.Warningf(ctx, "missing dir output %s: %v", dir, err)
+			slog.WarnContext(ctx, "missing dir output", "dir", dir, "err", err)
 			continue
 		}
 		if err := checkDirOutputMode(dir, fi.Mode()); err != nil {
@@ -1500,7 +1525,7 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 		if !local {
 			fullDir := sisopath.JoinRoot(step.cmd.WorkspaceRoot, dir)
 			if _, err := b.hashFS.OS.Lstat(ctx, string(fullDir)); err == nil {
-				clog.Infof(ctx, "output_local=false but local dir exists: %q", dir)
+				slog.InfoContext(ctx, "output_local=false but local dir exists", "dir", dir)
 				local = true
 			}
 		}
@@ -1513,7 +1538,7 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 			if isRequiredOutput(dir, defOutputs) && !experiments.Enabled("ignore-missing-outputs", "") {
 				return fmt.Errorf("walk dir output %s: %w", dir, walkErr)
 			}
-			clog.Warningf(ctx, "walk dir output %s: %v", dir, walkErr)
+			slog.WarnContext(ctx, "walk dir output", "dir", dir, "err", walkErr)
 		} else {
 			b.targets.Store(targetKey, targetState{
 				mtime:   mtime,
@@ -1639,19 +1664,19 @@ func (b *Builder) updateDeps(ctx context.Context, step *Step) error {
 		if step.cmd.Deps != "" || step.cmd.Depfile != "" {
 			return fmt.Errorf("update deps: %s declares deps=%q depfile=%q but has only directory outputs %v; deps require a file output to key on", step, step.cmd.Deps, step.cmd.Depfile, step.cmd.OutputDirs)
 		}
-		clog.Warningf(ctx, "update deps: no outputs")
+		slog.WarnContext(ctx, "update deps: no outputs")
 		return nil
 	}
 	outputInNinja := step.outputPaths[0]
 	outputPath := sisopath.Path(b.path.MaybeFromRelative(ctx, outputInNinja))
 	fi, err := b.hashFS.Stat(ctx, step.cmd.WorkspaceRoot, outputPath)
 	if err != nil {
-		clog.Warningf(ctx, "update deps: missing outputs %s: %v", outputPath, err)
+		slog.WarnContext(ctx, "update deps: missing outputs", "output", outputPath, "err", err)
 		return nil
 	}
 	ents, err := b.hashFS.Entries(ctx, step.cmd.WorkspaceRoot, []sisopath.Path{outputPath})
 	if err != nil || len(ents) == 0 {
-		clog.Warningf(ctx, "update deps: failed to get output entry %q %d: %v", outputPath, len(ents), err)
+		slog.WarnContext(ctx, "update deps: failed to get output entry", "output", outputPath, "entries", len(ents), "err", err)
 		return nil
 	}
 	deps, err := depsAfterRun(ctx, b, step)
@@ -1660,9 +1685,21 @@ func (b *Builder) updateDeps(ctx context.Context, step *Step) error {
 	}
 	updated, err := step.def.RecordDeps(ctx, outputInNinja, fi.ModTime(), ents[0].Data.Digest(), deps)
 	if err != nil {
-		clog.Warningf(ctx, "update deps: failed to record deps %s, %s, %s, %s, %s: %v", outputInNinja, base64.StdEncoding.EncodeToString(step.cmd.CmdHash), fi.ModTime(), ents[0].Data.Digest(), deps, err)
+		slog.WarnContext(ctx, "update deps: failed to record deps",
+			"output", outputInNinja,
+			"cmdhash", base64.StdEncoding.EncodeToString(step.cmd.CmdHash),
+			"mtime", fi.ModTime(),
+			"digest", ents[0].Data.Digest(),
+			"deps", deps,
+			"err", err)
 	}
-	clog.Infof(ctx, "update deps=%s: %s %s %d updated:%t pure:%t/%t->true", step.cmd.Deps, outputInNinja, base64.StdEncoding.EncodeToString(step.cmd.CmdHash), len(deps), updated, step.cmd.Pure, step.cmd.Pure)
+	slog.InfoContext(ctx, "update deps",
+		"deps_type", step.cmd.Deps,
+		"output", outputInNinja,
+		"cmdhash", base64.StdEncoding.EncodeToString(step.cmd.CmdHash),
+		"deps", len(deps),
+		"updated", updated,
+		"pure", step.cmd.Pure)
 	span.SetAttr("deps", len(deps))
 	span.SetAttr("updated", updated)
 	if step.depsAllVerified && !step.def.HasCaseSensitives() && depsHasCheckedPrefix(step.depsChecked, deps) {

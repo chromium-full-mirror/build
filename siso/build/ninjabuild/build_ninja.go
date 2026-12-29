@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +19,6 @@ import (
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/buildconfig"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	sisopath "go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/sync/semaphore"
@@ -83,7 +83,7 @@ func CheckManifest(ctx context.Context, filename string, buildPath *build.Path, 
 	started := time.Now()
 	defer func() {
 		ui.Default.PrintLines("")
-		clog.Infof(ctx, "check build ninja in %s", time.Since(started))
+		slog.InfoContext(ctx, "check build ninja", "elapsed", time.Since(started))
 	}()
 
 	graph, err := loadCheckGraph(ctx, filename, buildPath, config, hashFS, localDepsLog, bopts, started)
@@ -97,19 +97,19 @@ func CheckManifest(ctx context.Context, filename string, buildPath *build.Path, 
 
 	err = rebuildManifest(ctx, graph, *bopts)
 	if errors.Is(err, build.ErrManifestModified) {
-		clog.Warningf(ctx, "rebuild manifest %s: %v", filename, err)
+		slog.WarnContext(ctx, "rebuild manifest", "file", filename, "err", err)
 		return true, nil
 	}
 	if errors.Is(err, build.ErrNoTarget) {
 		// android soong doesn't have build target for ninja files.
 		// ignore no target error.
-		clog.Infof(ctx, "no target for %q", filename)
+		slog.InfoContext(ctx, "no target for manifest", "file", filename)
 		return false, nil
 	}
 	if err != nil {
 		// failed to build ninja files.
 		// e.g. failed to run `gn gen` b/481012408
-		clog.Warningf(ctx, "check build ninja: rebuild manifest %v", err)
+		slog.WarnContext(ctx, "check build ninja: rebuild manifest", "err", err)
 		return false, err
 	}
 	return false, nil
@@ -121,10 +121,10 @@ func loadCheckGraph(ctx context.Context, filename string, buildPath *build.Path,
 	nstate := ninjautil.NewState()
 	p := ninjautil.NewManifestParser(nstate)
 	if err := p.LoadSingle(ctx, filename); err != nil {
-		clog.Warningf(ctx, "check build ninja: load %v", err)
+		slog.WarnContext(ctx, "check build ninja: load", "err", err)
 		return nil, nil
 	}
-	clog.Infof(ctx, "check build ninja: load file in %s", time.Since(started))
+	slog.InfoContext(ctx, "check build ninja: load file", "elapsed", time.Since(started))
 
 	builddir := nstate.Binding("builddir")
 	// We initialize ninja_log here instead of at the caller side (ninja.go) because
@@ -134,7 +134,7 @@ func loadCheckGraph(ctx context.Context, filename string, buildPath *build.Path,
 	if err := initNinjaLogWriter(bopts, builddir); err != nil {
 		return nil, err
 	}
-	clog.Infof(ctx, "check build ninja: initialize ninja log in %s", time.Since(started))
+	slog.InfoContext(ctx, "check build ninja: initialize ninja log", "elapsed", time.Since(started))
 
 	// zero step config. no remote exec for gn gen?
 	stepConfig := &StepConfig{}
@@ -152,7 +152,7 @@ func Run(ctx context.Context, graph *Graph, bopts build.Options, targets []strin
 	spin := ui.Default.NewSpinner()
 
 	builddir := graph.Binding("builddir")
-	clog.Infof(ctx, "builddir=%q", builddir)
+	slog.InfoContext(ctx, "ninja builddir", "builddir", builddir)
 	closeNinjaLog := bopts.NinjaLogWriter == nil
 	err = initNinjaLogWriter(&bopts, builddir)
 	if err != nil {
@@ -165,20 +165,20 @@ func Run(ctx context.Context, graph *Graph, bopts build.Options, targets []strin
 		if closer, ok := bopts.NinjaLogWriter.(io.Closer); ok {
 			defer func() {
 				cerr := closer.Close()
-				clog.Infof(ctx, "close .ninja_log: %v", cerr)
+				slog.InfoContext(ctx, "close .ninja_log", "err", cerr)
 			}()
 		}
 	}
 
 	for {
 		registerManifestFiles(ctx, graph, bopts.BuildLabel)
-		clog.Infof(ctx, "build starts")
+		slog.InfoContext(ctx, "build starts")
 		stats, err := doBuild(ctx, graph, bopts, nopts, targets...)
 		if errors.Is(err, build.ErrManifestModified) {
 			if bopts.DryRun {
 				return stats, nil
 			}
-			clog.Infof(ctx, "build manifest was modified")
+			slog.InfoContext(ctx, "build manifest was modified")
 			spin.Start("reloading")
 			err := graph.Reload(ctx)
 			if err != nil {
@@ -186,10 +186,10 @@ func Run(ctx context.Context, graph *Graph, bopts build.Options, targets []strin
 				return stats, err
 			}
 			spin.Stop(nil)
-			clog.Infof(ctx, "reload done. build retry")
+			slog.InfoContext(ctx, "reload done, retrying build")
 			continue
 		}
-		clog.Infof(ctx, "build finished: %v", err)
+		slog.InfoContext(ctx, "build finished", "err", err)
 		if bopts.ResultSink != nil {
 			if err != nil {
 				fmt.Fprintf(bopts.ResultSink, "build failed: %v\n", err)
@@ -218,10 +218,10 @@ func rebuildManifest(ctx context.Context, graph *Graph, bopts build.Options) err
 	defer trace.Begin(ctx, "ninjabuild.rebuildManifest").End()
 	_, err := graph.Targets(ctx, graph.Filename())
 	if err != nil {
-		clog.Warningf(ctx, "don't rebuild manifest: no target for %s: %v", graph.Filename(), err)
+		slog.WarnContext(ctx, "skip rebuild manifest: no target", "file", graph.Filename(), "err", err)
 		return nil
 	}
-	clog.Infof(ctx, "rebuild manifest")
+	slog.InfoContext(ctx, "rebuild manifest")
 	mfbopts := bopts
 	mfbopts.Clobber = false
 	mfbopts.Prepare = false
@@ -328,7 +328,7 @@ func doBuild(ctx context.Context, graph *Graph, bopts build.Options, nopts RunNi
 		go func() {
 			err := build.NewStatuszServer(hctx, b, stateDir)
 			if err != nil {
-				clog.Warningf(ctx, "statusz: %v", err)
+				slog.WarnContext(ctx, "statusz", "err", err)
 			}
 		}()
 	}
@@ -336,7 +336,7 @@ func doBuild(ctx context.Context, graph *Graph, bopts build.Options, nopts RunNi
 	defer func(ctx context.Context) {
 		cerr := b.Close()
 		if cerr != nil {
-			clog.Warningf(ctx, "failed to close builder: %v", cerr)
+			slog.WarnContext(ctx, "failed to close builder", "err", cerr)
 		}
 	}(ctx)
 	// prof := newCPUProfiler(ctx, "build")
@@ -354,21 +354,21 @@ func doBuild(ctx context.Context, graph *Graph, bopts build.Options, nopts RunNi
 
 	tstats := b.TraceStats()
 	for _, ts := range tstats {
-		clog.Infof(ctx, "%s: n=%d avg=%s max=%s", ts.Name, ts.N, ts.Avg(), ts.Max)
+		slog.InfoContext(ctx, "trace stat", "name", ts.Name, "n", ts.N, "avg", ts.Avg(), "max", ts.Max)
 	}
 	if st := bopts.REAPIClient.WalkDirCacheStats(); st.CapBytes > 0 && (st.Entries > 0 || st.Evictions > 0 || st.Oversized > 0) {
-		clog.Infof(ctx, "walkdir cache: cap=%d bytes=%d entries=%d evictions=%d oversized=%d", st.CapBytes, st.Bytes, st.Entries, st.Evictions, st.Oversized)
+		slog.InfoContext(ctx, "walkdir cache", "cap", st.CapBytes, "bytes", st.Bytes, "entries", st.Entries, "evictions", st.Evictions, "oversized", st.Oversized)
 	}
 	semaStats := b.SemaStats()
 	if len(semaStats) > 0 {
 		rut := dumpResourceUsageTable(semaStats)
-		clog.Infof(ctx, "resource usage table:\n%s", rut)
+		slog.InfoContext(ctx, "resource usage table:\n"+rut)
 		if bopts.ResultSink != nil {
 			fmt.Fprintln(bopts.ResultSink, rut)
 		}
 	}
 	stats = b.Stats()
-	clog.Infof(ctx, "stats=%#v", stats)
+	slog.InfoContext(ctx, "build stats", "stats", stats)
 	if err != nil {
 		return stats, BuildError{Err: err}
 	}

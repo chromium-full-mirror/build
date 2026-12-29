@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -27,7 +28,6 @@ import (
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/buildconfig"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/sync/semaphore"
@@ -182,11 +182,14 @@ func NewStepConfig(ctx context.Context, fn digest.Function, config *buildconfig.
 	}
 	err = dec.Decode(stepConfig)
 	if err != nil {
-		clog.Errorf(ctx, "Failed to parse init output:\n%s", s)
+		slog.ErrorContext(ctx, "failed to parse init output", "output", s, "err", err)
 		return nil, fmt.Errorf("failed to parse init output: %w", err)
 	}
 
-	clog.Infof(ctx, "loaded %d platforms / %d input deps / %d rules", len(stepConfig.Platforms), len(stepConfig.InputDeps), len(stepConfig.Rules))
+	slog.InfoContext(ctx, "loaded step config",
+		"platforms", len(stepConfig.Platforms),
+		"input_deps", len(stepConfig.InputDeps),
+		"rules", len(stepConfig.Rules))
 	stepConfig.StateDir = stateDir
 	err = stepConfig.Init(ctx)
 	if err != nil {
@@ -201,7 +204,7 @@ func NewStepConfig(ctx context.Context, fn digest.Function, config *buildconfig.
 	if err != nil {
 		return nil, err
 	}
-	clog.Infof(ctx, "save to %s", configFilename)
+	slog.InfoContext(ctx, "saved step config", "file", configFilename)
 	err = updateFilegroups(ctx, config, p, tempHashFS, fname, stepConfig)
 	if err != nil {
 		return nil, err
@@ -227,25 +230,25 @@ func updateFilegroups(ctx context.Context, config *buildconfig.Config, buildPath
 	if fnameTime.Before(fgTime) {
 		buf, err := os.ReadFile(filegroupsFilename)
 		if err != nil {
-			clog.Warningf(ctx, "Failed to load %s: %v", filegroupsFilename, err)
+			slog.WarnContext(ctx, "failed to load filegroups", "file", filegroupsFilename, "err", err)
 		} else {
 			err = json.Unmarshal(buf, &fg)
 			if err != nil {
-				clog.Warningf(ctx, "Failed to unmarshal filegroups: %v", err)
+				slog.WarnContext(ctx, "failed to unmarshal filegroups", "err", err)
 			} else {
-				clog.Infof(ctx, "loaded %d filegroups", len(fg.Filegroups))
+				slog.InfoContext(ctx, "loaded filegroups", "count", len(fg.Filegroups))
 			}
 		}
 	}
 	started := time.Now()
 	defer func() {
-		clog.Infof(ctx, "update filegroups in %s", time.Since(started))
+		slog.InfoContext(ctx, "update filegroups", "elapsed", time.Since(started))
 	}()
 	fg, err = config.UpdateFilegroups(ctx, hashFS, buildPath, fg)
 	if err != nil {
 		return err
 	}
-	clog.Infof(ctx, "updated %d filegroups", len(fg.Filegroups))
+	slog.InfoContext(ctx, "updated filegroups", "count", len(fg.Filegroups))
 	buf, err := json.MarshalIndent(fg, "", " ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal filegroups: %w", err)
@@ -254,7 +257,7 @@ func updateFilegroups(ctx context.Context, config *buildconfig.Config, buildPath
 	if err != nil {
 		return err
 	}
-	clog.Infof(ctx, "save to %s", filegroupsFilename)
+	slog.InfoContext(ctx, "saved filegroups", "file", filegroupsFilename)
 	return sc.UpdateFilegroups(ctx, fg.Filegroups)
 }
 
@@ -274,7 +277,7 @@ func Load(ctx context.Context, fname string) (*ninjautil.State, error) {
 	if err := validatePoolResources(ctx, state); err != nil {
 		return nil, err
 	}
-	clog.Infof(ctx, "load %s %s", fname, time.Since(started))
+	slog.InfoContext(ctx, "loaded manifest", "file", fname, "elapsed", time.Since(started))
 	return state, nil
 }
 
@@ -629,18 +632,18 @@ func (g *Graph) initGlobals(ctx context.Context) error {
 	for _, label := range slices.Sorted(maps.Keys(inputsLabels)) {
 		if _, ok := g.globals.stepConfig.InputDeps[label]; ok {
 			// already registered
-			clog.Warningf(ctx, "%q already in input_deps", label)
+			slog.WarnContext(ctx, "label already in input_deps", "label", label)
 			continue
 		}
 		target := g.globals.path.MaybeToRelative(ctx, strings.TrimSuffix(label, ":inputs"))
 		n, ok := g.globals.nstate.LookupNodeByPath(target)
 		if !ok {
-			clog.Warningf(ctx, "no target for %q (%q)", label, target)
+			slog.WarnContext(ctx, "no target for input_deps label", "label", label, "target", target)
 			continue
 		}
 		edge, ok := n.InEdge()
 		if !ok {
-			clog.Warningf(ctx, "no inputs for %q (%q)", label, target)
+			slog.WarnContext(ctx, "no inputs for input_deps label", "label", label, "target", target)
 			continue
 		}
 		visited := make(map[*ninjautil.Edge]bool)
@@ -650,7 +653,7 @@ func (g *Graph) initGlobals(ctx context.Context) error {
 		for _, n := range stepInputs {
 			inputs = append(inputs, string(n))
 		}
-		clog.Infof(ctx, "add %q (%q) in input_deps: %d", label, target, len(inputs))
+		slog.InfoContext(ctx, "add label in input_deps", "label", label, "target", target, "inputs", len(inputs))
 		g.globals.stepConfig.InputDeps[label] = inputs
 	}
 	// initialize executables.
@@ -664,7 +667,7 @@ func (g *Graph) initGlobals(ctx context.Context) error {
 			absPath = path.JoinRoot(g.globals.path.WorkspaceRoot, path.New(f))
 		}
 		hfsExecutables[absPath] = true
-		clog.Infof(ctx, "set executable %q %q", f, absPath)
+		slog.InfoContext(ctx, "set executable", "file", f, "path", absPath)
 	}
 	g.globals.hashFS.SetExecutables(ctx, hfsExecutables)
 
@@ -677,7 +680,7 @@ func (g *Graph) initGlobals(ctx context.Context) error {
 	if _, ok := g.globals.nstate.LookupNodeByPath(g.fname); !ok {
 		// no node for g.fname (e.g. "build.ninja").
 		// so probably not build.ninja generated by gn.
-		clog.Infof(ctx, "no %s target. not gn?", g.fname)
+		slog.InfoContext(ctx, "no manifest target, not gn?", "file", g.fname)
 		return nil
 	}
 
@@ -759,7 +762,7 @@ func (g *Graph) initGlobals(ctx context.Context) error {
 			}
 		}
 	}
-	clog.Infof(ctx, "gn_targets=%d edges=%d in %s", nGNTargets, len(g.globals.gnTargets), time.Since(started))
+	slog.InfoContext(ctx, "inferred gn targets", "gn_targets", nGNTargets, "edges", len(g.globals.gnTargets), "elapsed", time.Since(started))
 	return nil
 }
 
@@ -798,7 +801,7 @@ func (g *Graph) Targets(ctx context.Context, args ...string) ([]build.Target, er
 		targets = append(targets, build.Target(n.ID()))
 		names = append(names, n.Path())
 	}
-	clog.Infof(ctx, "targets %q -> %q: %v", args, names, err)
+	slog.InfoContext(ctx, "resolved targets", "args", args, "targets", names, "err", err)
 	return targets, err
 }
 
@@ -1036,7 +1039,7 @@ func (g *Graph) CleanDead(ctx context.Context) (int, int, error) {
 			return len(deads), len(genFiles), err
 		}
 		if !filepath.IsLocal(string(rel)) {
-			clog.Warningf(ctx, "skip generated file not in out dir: %s", genFile)
+			slog.WarnContext(ctx, "skip generated file not in out dir", "file", genFile)
 			continue
 		}
 		rels = append(rels, rel)
@@ -1064,7 +1067,7 @@ func (g *Graph) CleanDead(ctx context.Context) (int, int, error) {
 			// Best-effort: a dead output that can't be removed (e.g. held
 			// open by another process on Windows) is left behind rather
 			// than failing the build.
-			clog.Warningf(ctx, "cleandead: leave %s: %v", rel, err)
+			slog.WarnContext(ctx, "cleandead: leave file", "file", rel, "err", err)
 			continue
 		}
 		deads = append(deads, rel)
@@ -1072,16 +1075,16 @@ func (g *Graph) CleanDead(ctx context.Context) (int, int, error) {
 			deadRoots = make(map[path.Path]struct{})
 		}
 		deadRoots[rel] = struct{}{}
-		clog.Infof(ctx, "deadfile %s", rel)
+		slog.InfoContext(ctx, "deadfile", "file", rel)
 	}
 	var err error
 	if len(deads) > 0 {
 		err = g.globals.hashFS.Flush(ctx, string(dir), deads)
 	}
 	if err != nil {
-		clog.Warningf(ctx, "cleandead %d/%d %s: %v", len(deads), len(genFiles), time.Since(started), err)
+		slog.WarnContext(ctx, "cleandead", "removed", len(deads), "total", len(genFiles), "elapsed", time.Since(started), "err", err)
 	} else {
-		clog.Infof(ctx, "cleandead %d/%d %s", len(deads), len(genFiles), time.Since(started))
+		slog.InfoContext(ctx, "cleandead", "removed", len(deads), "total", len(genFiles), "elapsed", time.Since(started))
 	}
 	return len(deads), len(genFiles), err
 }

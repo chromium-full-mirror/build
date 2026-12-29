@@ -9,18 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 
-	log "github.com/golang/glog"
 	"go.starlark.net/starlark"
 	"golang.org/x/sync/errgroup"
 
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 func parseFilegroups(v starlark.Value) (map[string]filegroupUpdater, error) {
@@ -126,9 +125,10 @@ func (cfg *Config) UpdateFilegroups(ctx context.Context, hashFS *hashfs.HashFS, 
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.SetLimit(runtime.GOMAXPROCS(0))
 	var mu sync.Mutex
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for k, g := range cfg.filegroups {
 		eg.Go(func() error {
-			clog.Infof(ctx, "filegroup %s", k)
+			slog.InfoContext(ctx, "filegroup", "name", k)
 			v := filegroup{
 				etag:  filegroups.ETags[k],
 				files: filegroups.Filegroups[k],
@@ -140,8 +140,8 @@ func (cfg *Config) UpdateFilegroups(ctx context.Context, hashFS *hashfs.HashFS, 
 			v, err := g.Update(ctx, fsys, v)
 			if errors.Is(err, fs.ErrNotExist) {
 				// ignore the filegroup. b/283203079
-				if log.V(1) {
-					clog.Warningf(ctx, "failed to update filegroup %q: %v", k, err)
+				if debug {
+					slog.LogAttrs(ctx, slog.LevelDebug, "failed to update filegroup", slog.String("filegroup", k), slog.Any("err", err))
 				}
 				return nil
 			}
