@@ -1546,6 +1546,9 @@ func TestAttrSerializationDirectAndOTLP(t *testing.T) {
 			if got := fields["intmap"].GetStringValue(); got != "map[1:a]" {
 				t.Errorf("direct intmap = %q, want map[1:a]", got)
 			}
+			if vals := fields["floats"].GetListValue().GetValues(); len(vals) != 2 || vals[0].GetNumberValue() != 1.5 || vals[1].GetStringValue() != "NaN" {
+				t.Errorf("direct floats = %v, want [1.5 NaN]", vals)
+			}
 			nested := fields["nested"].GetStructValue().GetFields()
 			if got := nested["mode"].GetStringValue(); got != "-rwxr-xr-x" {
 				t.Errorf("direct nested.mode = %q, want -rwxr-xr-x", got)
@@ -1624,6 +1627,9 @@ func TestAttrSerializationDirectAndOTLP(t *testing.T) {
 			if got := fields["nan"].GetStringValue(); got != "NaN" {
 				t.Errorf("otlp nan = %q, want NaN", got)
 			}
+			if vals := fields["floats"].GetArrayValue().GetValues(); len(vals) != 2 || vals[0].GetDoubleValue() != 1.5 || vals[1].GetStringValue() != "NaN" {
+				t.Errorf("otlp floats = %v, want [1.5 NaN]", vals)
+			}
 			nested := kvListMap(fields["nested"].GetKvlistValue())
 			if got := nested["i8"].GetIntValue(); got != -7 {
 				t.Errorf("otlp nested.i8 = %v, want -7", got)
@@ -1662,6 +1668,227 @@ func TestAttrSerializationDirectAndOTLP(t *testing.T) {
 	}
 	if !sawOtelErr {
 		t.Error("OTLP did not receive panic error report entry")
+	}
+}
+
+func TestStructuredAttrsDirectAndOTLP(t *testing.T) {
+	resetGlobals(t)
+	ctx := t.Context()
+
+	client, fakeCloud := startFakeCloudLoggingServer(t)
+	directRemote, err := NewRemote(ctx, client, "siso.log", "siso.step", nil, "")
+	if err != nil {
+		t.Fatalf("NewRemote direct: %v", err)
+	}
+	addr, fakeOTLP := startFakeOTLPServer(t)
+	otelRemote, err := NewRemote(ctx, nil, "siso.log", "siso.step", nil, addr)
+	if err != nil {
+		t.Fatalf("NewRemote OTLP: %v", err)
+	}
+
+	ts := time.Date(2026, time.December, 23, 12, 34, 56, 789, time.UTC)
+	wantTS := ts.Format(time.RFC3339Nano)
+	logger := slog.New(NewHandler())
+	for _, r := range []*RemoteLogger{directRemote, otelRemote} {
+		rctx := WithRemote(ctx, r)
+		// With + WithGroup and zero record attributes.
+		logger.With("pre", "v").WithGroup("unused").InfoContext(rctx, "pre attrs only")
+		// Merged groups across preAttrs and record attrs.
+		logger.With(slog.Group("merged", slog.String("a", "1"))).InfoContext(rctx, "group merge",
+			slog.Group("merged", slog.String("b", "2")),
+		)
+		// Full mix of slog kinds, empty/all-empty/inline groups, LogValuer,
+		// invalid UTF-8 keys/values, and typed/nil slices.
+		logger.WithGroup("outer").InfoContext(rctx, "structured parity",
+			slog.Attr{},
+			slog.Group("empty"),
+			slog.Group("all_empty", slog.Attr{}, slog.Group("inner_empty")),
+			slog.Group("", slog.String("inlined", "yes")),
+			slog.Group("g",
+				slog.Uint64("u_small", 7),
+				slog.Uint64("u_big", uint64(math.MaxInt64)+3),
+				slog.Bool("b", true),
+				slog.Duration("d", 250*time.Millisecond),
+				slog.Time("t", ts),
+				slog.Any("rv", resolvedValue("ok")),
+				slog.Any("gv", groupValuer{key: "k", val: "v"}),
+				slog.Any("", groupValuer{key: "ig", val: "iv"}),
+			),
+			slog.String("bad\xffkey", "bad\xffval"),
+			slog.Any("bytes", []byte("hi")),
+			slog.Any("strs", []string{"x"}),
+			slog.Any("bools", []bool{true, false}),
+			slog.Any("ints", []int{1, -2}),
+			slog.Any("int64s", []int64{3}),
+			slog.Any("anys", []any{"s", int16(4), int32(-5), uint(6), uint8(7), uint16(8), uintptr(9), float32(1.5), ts, time.Second}),
+			slog.Any("nil_anys", []any(nil)),
+			slog.Any("nil_map", map[string]any(nil)),
+		)
+	}
+	if err := directRemote.Close(); err != nil {
+		t.Fatalf("directRemote.Close: %v", err)
+	}
+	if err := otelRemote.Close(); err != nil {
+		t.Fatalf("otelRemote.Close: %v", err)
+	}
+
+	// Verify direct Cloud Logging structured entries.
+	directSeen := map[string]bool{}
+	for _, ent := range fakeCloud.snapshot() {
+		fields := ent.GetJsonPayload().GetFields()
+		if fields == nil {
+			continue
+		}
+		switch fields["message"].GetStringValue() {
+		case "pre attrs only":
+			directSeen["pre"] = true
+			if got := fields["pre"].GetStringValue(); got != "v" {
+				t.Errorf("direct pre = %q, want v", got)
+			}
+			if _, ok := fields["unused"]; ok {
+				t.Error("direct unexpectedly emitted empty WithGroup 'unused'")
+			}
+		case "group merge":
+			directSeen["merge"] = true
+			m := fields["merged"].GetStructValue().GetFields()
+			if m["a"].GetStringValue() != "1" || m["b"].GetStringValue() != "2" {
+				t.Errorf("direct merged = %v, want {a:1 b:2}", m)
+			}
+		case "structured parity":
+			directSeen["parity"] = true
+			outer := fields["outer"].GetStructValue().GetFields()
+			for _, omitted := range []string{"", "empty", "all_empty"} {
+				if _, ok := outer[omitted]; ok {
+					t.Errorf("direct outer unexpectedly contained %q", omitted)
+				}
+			}
+			if outer["inlined"].GetStringValue() != "yes" {
+				t.Errorf("direct outer.inlined = %q, want yes", outer["inlined"].GetStringValue())
+			}
+			if outer["bad\ufffdkey"].GetStringValue() != "bad\ufffdval" {
+				t.Errorf("direct bad UTF-8 key/val = %q, want bad\\ufffdval", outer["bad\ufffdkey"].GetStringValue())
+			}
+			g := outer["g"].GetStructValue().GetFields()
+			if g["u_small"].GetNumberValue() != 7 || !g["b"].GetBoolValue() || g["d"].GetStringValue() != "250ms" || g["t"].GetStringValue() != wantTS {
+				t.Errorf("direct outer.g scalars mismatch: %v", g)
+			}
+			if g["rv"].GetStringValue() != "resolved:ok" || g["ig"].GetStringValue() != "iv" {
+				t.Errorf("direct outer.g valuers mismatch: %v", g)
+			}
+			if g["gv"].GetStructValue().GetFields()["k"].GetStringValue() != "v" {
+				t.Errorf("direct outer.g.gv mismatch: %v", g["gv"])
+			}
+			if _, ok := outer["nil_anys"].GetKind().(*structpb.Value_NullValue); !ok {
+				t.Errorf("direct nil_anys kind = %T, want NullValue", outer["nil_anys"].GetKind())
+			}
+			if _, ok := outer["nil_map"].GetKind().(*structpb.Value_NullValue); !ok {
+				t.Errorf("direct nil_map kind = %T, want NullValue", outer["nil_map"].GetKind())
+			}
+			if len(outer["anys"].GetListValue().GetValues()) != 10 {
+				t.Errorf("direct anys len = %d, want 10", len(outer["anys"].GetListValue().GetValues()))
+			}
+		}
+	}
+	if len(directSeen) != 3 {
+		t.Errorf("direct missing structured entries: %v", directSeen)
+	}
+
+	// Verify OTLP structured entries.
+	otlpSeen := map[string]bool{}
+	for _, rec := range fakeOTLP.snapshot() {
+		kvlist := rec.GetBody().GetKvlistValue()
+		if kvlist == nil {
+			continue
+		}
+		fields := kvListMap(kvlist)
+		switch fields["message"].GetStringValue() {
+		case "pre attrs only":
+			otlpSeen["pre"] = true
+			if got := fields["pre"].GetStringValue(); got != "v" {
+				t.Errorf("otlp pre = %q, want v", got)
+			}
+			if _, ok := fields["unused"]; ok {
+				t.Error("otlp unexpectedly emitted empty WithGroup 'unused'")
+			}
+		case "group merge":
+			otlpSeen["merge"] = true
+			m := kvListMap(fields["merged"].GetKvlistValue())
+			if m["a"].GetStringValue() != "1" || m["b"].GetStringValue() != "2" {
+				t.Errorf("otlp merged = %v, want {a:1 b:2}", m)
+			}
+		case "structured parity":
+			otlpSeen["parity"] = true
+			outer := kvListMap(fields["outer"].GetKvlistValue())
+			for _, omitted := range []string{"", "empty", "all_empty"} {
+				if _, ok := outer[omitted]; ok {
+					t.Errorf("otlp outer unexpectedly contained %q", omitted)
+				}
+			}
+			if outer["inlined"].GetStringValue() != "yes" {
+				t.Errorf("otlp outer.inlined = %q, want yes", outer["inlined"].GetStringValue())
+			}
+			if outer["bad\ufffdkey"].GetStringValue() != "bad\ufffdval" {
+				t.Errorf("otlp bad UTF-8 key/val = %q, want bad\\ufffdval", outer["bad\ufffdkey"].GetStringValue())
+			}
+			g := kvListMap(outer["g"].GetKvlistValue())
+			if g["u_small"].GetIntValue() != 7 || g["u_big"].GetStringValue() != "9223372036854775810" || !g["b"].GetBoolValue() || g["d"].GetStringValue() != "250ms" || g["t"].GetStringValue() != wantTS {
+				t.Errorf("otlp outer.g scalars mismatch: %v", g)
+			}
+			if g["rv"].GetStringValue() != "resolved:ok" || g["ig"].GetStringValue() != "iv" {
+				t.Errorf("otlp outer.g valuers mismatch: %v", g)
+			}
+		}
+	}
+	if len(otlpSeen) != 3 {
+		t.Errorf("otlp missing structured entries: %v", otlpSeen)
+	}
+}
+
+func TestRemoteLoggerConcurrentCloseAndLog(t *testing.T) {
+	resetGlobals(t)
+	ctx := t.Context()
+
+	client, _ := startFakeCloudLoggingServer(t)
+	directRemote, err := NewRemote(ctx, client, "siso.log", "siso.step", nil, "")
+	if err != nil {
+		t.Fatalf("NewRemote direct: %v", err)
+	}
+	addr, _ := startFakeOTLPServer(t)
+	otelRemote, err := NewRemote(ctx, nil, "siso.log", "siso.step", nil, addr)
+	if err != nil {
+		t.Fatalf("NewRemote OTLP: %v", err)
+	}
+
+	logger := slog.New(NewHandler())
+	for _, r := range []*RemoteLogger{directRemote, otelRemote} {
+		rctx := WithRemote(ctx, r)
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for i := range 25 {
+					logger.InfoContext(rctx, "concurrent remote info", "i", i)
+					logger.ErrorContext(rctx, "concurrent remote err", "i", i)
+				}
+			})
+		}
+		for range 2 {
+			wg.Go(func() {
+				_ = r.Close()
+			})
+		}
+		wg.Wait()
+		// Drain any post-Close entries left in the Cloud Logging bundler before
+		// t.Cleanup closes the gRPC connection and stops the fake server.
+		if r.logger != nil {
+			if err := r.logger.Flush(); err != nil {
+				t.Errorf("r.logger.Flush: %v", err)
+			}
+		}
+		if r.accessLogger != nil {
+			if err := r.accessLogger.Flush(); err != nil {
+				t.Errorf("r.accessLogger.Flush: %v", err)
+			}
+		}
 	}
 }
 

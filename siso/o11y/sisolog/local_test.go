@@ -807,7 +807,7 @@ func TestLocalSinkAckPoolAndSynctest(t *testing.T) {
 	closeGate()
 	wg.Wait()
 	for _, ack := range held {
-		sink.ackPool <- ack.ch
+		ack.release(sink.ackPool)
 	}
 
 	if got := len(sink.ackPool); got != ackPoolCap {
@@ -1040,4 +1040,171 @@ func TestLocalSinkNoFileErrorFallbackAndQuoting(t *testing.T) {
 	if got != want {
 		t.Errorf("appendPlainLine = %q, want %q", got, want)
 	}
+}
+
+func TestLocalSinkBackpressureAndConcurrentStop(t *testing.T) {
+	resetGlobals(t)
+
+	t.Run("queue_full_backpressure", func(t *testing.T) {
+		dir := t.TempDir()
+		sink := newLocalSink(io.Discard)
+		t.Cleanup(func() { _ = sink.stop() })
+		logPath := filepath.Join(dir, "burst.INFO")
+		closeFile, err := sink.setFile(logPath)
+		if err != nil {
+			t.Fatalf("setFile: %v", err)
+		}
+		defer func() { _ = closeFile() }()
+
+		gate := make(chan struct{})
+		closeGate := sync.OnceFunc(func() { close(gate) })
+		entered := make(chan struct{})
+		var gateWG sync.WaitGroup
+		t.Cleanup(func() {
+			closeGate()
+			gateWG.Wait()
+		})
+		gateWG.Go(func() {
+			_ = sink.do(func(*localSink) error {
+				close(entered)
+				<-gate
+				return nil
+			})
+		})
+		<-entered
+
+		l := slog.New(&Handler{sink: sink})
+		ctx := t.Context()
+		for i := range localChanCap {
+			l.InfoContext(ctx, "fill", "i", i)
+		}
+
+		// Launch extra async and sync callers that exceed localChanCap.
+		const extraAsync, extraSync = 8, 4
+		var wg sync.WaitGroup
+		for i := range extraAsync {
+			wg.Go(func() {
+				l.InfoContext(ctx, "overflow-async", "i", i)
+			})
+		}
+		for i := range extraSync {
+			wg.Go(func() {
+				l.ErrorContext(ctx, "overflow-sync", "i", i)
+			})
+		}
+		for range 16 {
+			runtime.Gosched()
+		}
+		closeGate()
+		gateWG.Wait()
+		wg.Wait()
+		if err := closeFile(); err != nil {
+			t.Fatalf("closeFile: %v", err)
+		}
+
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+		wantLines := localChanCap + extraAsync + extraSync
+		if len(lines) != wantLines {
+			t.Errorf("drained line count = %d, want %d", len(lines), wantLines)
+		}
+		if got := len(sink.ackPool); got != ackPoolCap {
+			t.Errorf("ackPool len = %d, want %d", got, ackPoolCap)
+		}
+	})
+
+	t.Run("concurrent_close_file_and_log", func(t *testing.T) {
+		dir := t.TempDir()
+		sink := newLocalSink(io.Discard)
+		t.Cleanup(func() { _ = sink.stop() })
+		closeFile, err := sink.setFile(filepath.Join(dir, "race-close.INFO"))
+		if err != nil {
+			t.Fatalf("setFile: %v", err)
+		}
+		t.Cleanup(func() { _ = closeFile() })
+
+		l := slog.New(&Handler{sink: sink})
+		ctx := t.Context()
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for i := range 50 {
+					l.InfoContext(ctx, "info", "i", i)
+					l.ErrorContext(ctx, "err", "i", i)
+				}
+			})
+		}
+		wg.Go(func() {
+			_ = closeFile()
+		})
+		wg.Wait()
+	})
+
+	t.Run("concurrent_stop_and_log", func(t *testing.T) {
+		dir := t.TempDir()
+		sink := newLocalSink(io.Discard)
+		t.Cleanup(func() { _ = sink.stop() })
+
+		gate := make(chan struct{})
+		closeGate := sync.OnceFunc(func() { close(gate) })
+		entered := make(chan struct{})
+		var gateWG sync.WaitGroup
+		t.Cleanup(func() {
+			closeGate()
+			gateWG.Wait()
+		})
+		gateWG.Go(func() {
+			_ = sink.do(func(*localSink) error {
+				close(entered)
+				<-gate
+				return nil
+			})
+		})
+		<-entered
+
+		// Fill sink.ch and drain ackPool so excess senders and flushes hit both
+		// the blocking send path and spinAck while stop() runs.
+		l := slog.New(&Handler{sink: sink})
+		ctx := t.Context()
+		for i := range localChanCap {
+			l.InfoContext(ctx, "pre-stop", "i", i)
+		}
+		held := make([]cmdAck, 0, ackPoolCap-1)
+		for len(sink.ackPool) > 0 {
+			held = append(held, sink.acquireAck())
+		}
+
+		var wg sync.WaitGroup
+		for i := range 4 {
+			wg.Go(func() {
+				l.InfoContext(ctx, "stop-async", "i", i)
+				l.ErrorContext(ctx, "stop-sync", "i", i)
+			})
+		}
+		for range 4 {
+			wg.Go(func() {
+				sink.flush()
+			})
+		}
+		wg.Go(func() {
+			if closeFn, err := sink.setFile(filepath.Join(dir, "race-stop.INFO")); err == nil {
+				_ = closeFn()
+			}
+		})
+		wg.Go(func() {
+			_ = sink.stop()
+		})
+		for range 16 {
+			runtime.Gosched()
+		}
+		closeGate()
+		gateWG.Wait()
+		wg.Wait()
+		for _, ack := range held {
+			ack.release(sink.ackPool)
+		}
+	})
 }
