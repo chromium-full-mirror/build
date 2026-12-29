@@ -52,6 +52,7 @@ require (
 	go.opentelemetry.io/otel/sdk/log v1.48.0
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
+	go.opentelemetry.io/proto/otlp v1.11.1
 	go.starlark.net v0.0.0-20260708150628-5395d018f003
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sync v0.25.0
@@ -232,7 +233,6 @@ require (
 	go.opentelemetry.io/otel/exporters/stdout/stdoutlog v1.48.0 // indirect
 	go.opentelemetry.io/otel/exporters/stdout/stdoutmetric v1.48.0 // indirect
 	go.opentelemetry.io/otel/exporters/stdout/stdouttrace v1.48.0 // indirect
-	go.opentelemetry.io/proto/otlp v1.11.1 // indirect
 	go.opentelemetry.io/proto/slim/otlp v1.11.1 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
