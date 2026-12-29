@@ -24,6 +24,21 @@ import (
 	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
+// setVerbosity sets the global verbosity threshold via minLevel for tests.
+func setVerbosity(level int) {
+	setVerbosityOn(&minLevel, level)
+}
+
+// verbosity returns the current V-level verbosity derived from minLevel for tests.
+func verbosity() int {
+	return verbosityFrom(slog.Level(minLevel.Load()))
+}
+
+// v reports whether verbose logging at level is enabled for tests.
+func v(level int) bool {
+	return enabled(levelV(level))
+}
+
 // resetGlobals saves global sisolog flags and sink state, resets them to
 // clean defaults so test flags like -args -logtostderr do not break file
 // output tests, and restores the originals in t.Cleanup.
@@ -35,8 +50,8 @@ func resetGlobals(t *testing.T) {
 	origAlsoLogToStderr := alsoLogToStderr.Load()
 	origLogDir := LogDir()
 	origExit := exitFunc
-	minLevel.Store(int32(LevelInfo))
-	stderrThreshold.Store(int32(LevelFatal))
+	minLevel.Store(int32(levelInfo))
+	stderrThreshold.Store(int32(levelFatal))
 	SetLogToStderr(false)
 	alsoLogToStderr.Store(false)
 	SetLogDir("")
@@ -70,12 +85,12 @@ func TestCompactLineFormat(t *testing.T) {
 		wantP  byte
 	}{
 		{"v2_debug", levelV(2), "", 'D'},
-		{"debug", LevelDebug, "step-1", 'D'},
-		{"info", LevelInfo, "step-2", 'I'},
-		{"warn", LevelWarn, "", 'W'},
-		{"error", LevelError, "step-3", 'E'},
-		{"fatal", LevelFatal, "", 'F'},
-		{"exit", LevelExit, "", 'F'},
+		{"debug", levelDebug, "step-1", 'D'},
+		{"info", levelInfo, "step-2", 'I'},
+		{"warn", levelWarn, "", 'W'},
+		{"error", levelError, "step-3", 'E'},
+		{"fatal", levelFatal, "", 'F'},
+		{"exit", levelExit, "", 'F'},
 	}
 
 	linePattern := regexp.MustCompile(`^[DIWEF]1208 09:05:03\.456789 \d+ builder\.go:42\] (?:step-\d+ )?hello world k=v spaced="a b" n=7\n$`)
@@ -251,7 +266,7 @@ func TestTrailingNewlineTrimmedBeforeAttrs(t *testing.T) {
 	src := cachedSource{short: "local_test.go:1"}
 
 	for _, msg := range []string{"hello\n", "hello\r\n", "hello\n\n"} {
-		r := slog.NewRecord(ts, LevelInfo, msg, 0)
+		r := slog.NewRecord(ts, levelInfo, msg, 0)
 		r.Add("k", "v")
 
 		recLine := string(appendRecordLine(nil, r, src, "step-1", []slog.Attr{slog.String("pre", "1")}, ""))
@@ -358,7 +373,7 @@ func TestStderrRoutingFlags(t *testing.T) {
 	}
 
 	// Lowering stderrthreshold to WARN echoes warnings to stderr as well as file.
-	stderrThreshold.Store(int32(LevelWarn))
+	stderrThreshold.Store(int32(levelWarn))
 	l.WarnContext(ctx, "warn echoed")
 	sink.flush()
 	if !strings.Contains(stderr.String(), "warn echoed") {
@@ -366,7 +381,7 @@ func TestStderrRoutingFlags(t *testing.T) {
 	}
 
 	// Setting logtostderr sends info to stderr and skips the file.
-	stderrThreshold.Store(int32(LevelFatal))
+	stderrThreshold.Store(int32(levelFatal))
 	SetLogToStderr(true)
 	l.InfoContext(ctx, "stderr only")
 	sink.flush()
@@ -437,14 +452,14 @@ func TestLevelVAndFlags(t *testing.T) {
 	resetGlobals(t)
 
 	// Verify levelV mapping for non-positive and 1..9 values.
-	if got := levelV(-1); got != LevelInfo {
-		t.Errorf("levelV(-1) = %v, want %v", got, LevelInfo)
+	if got := levelV(-1); got != levelInfo {
+		t.Errorf("levelV(-1) = %v, want %v", got, levelInfo)
 	}
-	if got := levelV(0); got != LevelInfo {
-		t.Errorf("levelV(0) = %v, want %v", got, LevelInfo)
+	if got := levelV(0); got != levelInfo {
+		t.Errorf("levelV(0) = %v, want %v", got, levelInfo)
 	}
 	for n := 1; n <= 9; n++ {
-		want := LevelDebug - slog.Level(n-1)
+		want := levelDebug - slog.Level(n-1)
 		if got := levelV(n); got != want {
 			t.Errorf("levelV(%d) = %v, want %v", n, got, want)
 		}
@@ -455,18 +470,18 @@ func TestLevelVAndFlags(t *testing.T) {
 		in   string
 		want slog.Level
 	}{
-		{"debug", LevelDebug},
-		{"INFO", LevelInfo},
-		{"0", LevelInfo},
-		{"warn", LevelWarn},
-		{"WARNING", LevelWarn},
-		{"1", LevelWarn},
-		{"error", LevelError},
-		{"2", LevelError},
-		{"fatal", LevelFatal},
-		{"critical", LevelFatal},
-		{"emergency", LevelFatal},
-		{"3", LevelFatal},
+		{"debug", levelDebug},
+		{"INFO", levelInfo},
+		{"0", levelInfo},
+		{"warn", levelWarn},
+		{"WARNING", levelWarn},
+		{"1", levelWarn},
+		{"error", levelError},
+		{"2", levelError},
+		{"fatal", levelFatal},
+		{"critical", levelFatal},
+		{"emergency", levelFatal},
+		{"3", levelFatal},
 	}
 	for _, tc := range parseCases {
 		got, err := parseLevel(tc.in)
@@ -513,14 +528,14 @@ func TestLevelVAndFlags(t *testing.T) {
 	if got := verbosity(); got != 3 {
 		t.Errorf("verbosity() after -v=3 = %d, want 3", got)
 	}
-	if !V(1) || !V(3) || V(4) {
-		t.Errorf("unexpected V at -v=3: V(1)=%v V(3)=%v V(4)=%v", V(1), V(3), V(4))
+	if !v(1) || !v(3) || v(4) {
+		t.Errorf("unexpected V at -v=3: v(1)=%v v(3)=%v v(4)=%v", v(1), v(3), v(4))
 	}
 	if !LogToStderr() || !alsoLogToStderr.Load() {
 		t.Errorf("expected logtostderr and alsologtostderr to be true")
 	}
-	if got := slog.Level(stderrThreshold.Load()); got != LevelError {
-		t.Errorf("stderrThreshold = %v, want %v", got, LevelError)
+	if got := slog.Level(stderrThreshold.Load()); got != levelError {
+		t.Errorf("stderrThreshold = %v, want %v", got, levelError)
 	}
 
 	// Check PrintDefaults after -v=3 so zero-value verbosityFlag does not
@@ -537,20 +552,20 @@ func TestLevelVAndFlags(t *testing.T) {
 	if err := fs.Set("log_level", "warn"); err != nil {
 		t.Fatalf("fs.Set(log_level, warn): %v", err)
 	}
-	if got := slog.Level(minLevel.Load()); got != LevelWarn || verbosity() != 0 || V(1) {
-		t.Errorf("after -log_level=warn: level=%v verbosity=%d V(1)=%v", got, verbosity(), V(1))
+	if got := slog.Level(minLevel.Load()); got != levelWarn || verbosity() != 0 || v(1) {
+		t.Errorf("after -log_level=warn: level=%v verbosity=%d v(1)=%v", got, verbosity(), v(1))
 	}
 	setVerbosity(0)
-	if got := slog.Level(minLevel.Load()); got != LevelWarn {
-		t.Errorf("setVerbosity(0) clobbered LevelWarn to %v", got)
+	if got := slog.Level(minLevel.Load()); got != levelWarn {
+		t.Errorf("setVerbosity(0) clobbered levelWarn to %v", got)
 	}
 	setVerbosity(2)
 	if got := slog.Level(minLevel.Load()); got != levelV(2) {
 		t.Errorf("setVerbosity(2) = %v, want %v", got, levelV(2))
 	}
 	setVerbosity(0)
-	if got := slog.Level(minLevel.Load()); got != LevelInfo {
-		t.Errorf("setVerbosity(0) after verbose = %v, want %v", got, LevelInfo)
+	if got := slog.Level(minLevel.Load()); got != levelInfo {
+		t.Errorf("setVerbosity(0) after verbose = %v, want %v", got, levelInfo)
 	}
 
 	// Verify extreme verbosity values saturate at math.MinInt32 without overflowing int32.
@@ -562,16 +577,16 @@ func TestLevelVAndFlags(t *testing.T) {
 		if got := slog.Level(minLevel.Load()); got != slog.Level(math.MinInt32) {
 			t.Errorf("minLevel after setVerbosity(%d) = %v, want %v", huge, got, slog.Level(math.MinInt32))
 		}
-		if !V(1) || !V(1000) || !V(huge) {
-			t.Errorf("expected V(1), V(1000), and V(%d) to be true after setVerbosity(%d)", huge, huge)
+		if !v(1) || !v(1000) || !v(huge) {
+			t.Errorf("expected v(1), v(1000), and v(%d) to be true after setVerbosity(%d)", huge, huge)
 		}
 		if got := verbosity(); got != maxVerbosity {
 			t.Errorf("verbosity() after setVerbosity(%d) = %d, want %d", huge, got, maxVerbosity)
 		}
 	}
 	setVerbosity(math.MinInt)
-	if got := slog.Level(minLevel.Load()); got != LevelInfo {
-		t.Errorf("minLevel after setVerbosity(MinInt) = %v, want %v", got, LevelInfo)
+	if got := slog.Level(minLevel.Load()); got != levelInfo {
+		t.Errorf("minLevel after setVerbosity(MinInt) = %v, want %v", got, levelInfo)
 	}
 }
 
@@ -600,7 +615,7 @@ func TestCommandLineFlagsRegistered(t *testing.T) {
 
 func BenchmarkDisabled(b *testing.B) {
 	orig := minLevel.Load()
-	minLevel.Store(int32(LevelInfo))
+	minLevel.Store(int32(levelInfo))
 	defer minLevel.Store(orig)
 
 	ctx := b.Context()
@@ -616,10 +631,10 @@ func BenchmarkEnabledLocalAsync(b *testing.B) {
 	origToStderr := LogToStderr()
 	origAlso := alsoLogToStderr.Load()
 	origThresh := stderrThreshold.Load()
-	minLevel.Store(int32(LevelInfo))
+	minLevel.Store(int32(levelInfo))
 	SetLogToStderr(false)
 	alsoLogToStderr.Store(false)
-	stderrThreshold.Store(int32(LevelFatal))
+	stderrThreshold.Store(int32(levelFatal))
 	defer func() {
 		minLevel.Store(orig)
 		SetLogToStderr(origToStderr)
@@ -652,10 +667,10 @@ func BenchmarkEnabledLocalWithAttrs(b *testing.B) {
 	origToStderr := LogToStderr()
 	origAlso := alsoLogToStderr.Load()
 	origThresh := stderrThreshold.Load()
-	minLevel.Store(int32(LevelInfo))
+	minLevel.Store(int32(levelInfo))
 	SetLogToStderr(false)
 	alsoLogToStderr.Store(false)
-	stderrThreshold.Store(int32(LevelFatal))
+	stderrThreshold.Store(int32(levelFatal))
 	defer func() {
 		minLevel.Store(orig)
 		SetLogToStderr(origToStderr)
@@ -677,7 +692,7 @@ func BenchmarkEnabledLocalWithAttrs(b *testing.B) {
 	l := slog.New(&Handler{sink: sink}).With("component", "builder").WithGroup("step")
 	b.ReportAllocs()
 	for b.Loop() {
-		l.LogAttrs(ctx, LevelInfo, "compiled",
+		l.LogAttrs(ctx, levelInfo, "compiled",
 			slog.String("output", "obj/base/logging.o"),
 			slog.Int("retries", 0),
 			slog.Duration("elapsed", 150*time.Millisecond),
@@ -898,7 +913,7 @@ func TestLocalSinkReopenSamePathCreateTempAndPostCloseErrorFallback(t *testing.T
 		t.Errorf("reopened file missing fresh line: %q", data)
 	}
 
-	// After the local file closes, LevelError falls back to stderr under
+	// After the local file closes, levelError falls back to stderr under
 	// default stderrthreshold=FATAL rather than being silently dropped.
 	l.InfoContext(ctx, "post-close info dropped")
 	l.ErrorContext(ctx, "post-close error echoed")
@@ -910,12 +925,22 @@ func TestLocalSinkReopenSamePathCreateTempAndPostCloseErrorFallback(t *testing.T
 		t.Errorf("stderr missing post-close error fallback:\n%s", stderr.String())
 	}
 
-	// CreateLocalLogFile installs the open temp file handle directly.
+	// CreateLocalLogFile installs the open temp file handle directly with mode
+	// 0644 on POSIX (matching legacy glog and SetLocalLogFile).
 	logPath, closeTmp, err := CreateLocalLogFile(dir, "siso_test.*.INFO")
 	if err != nil {
 		t.Fatalf("CreateLocalLogFile: %v", err)
 	}
 	defer func() { _ = closeTmp() }()
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(logPath)
+		if err != nil {
+			t.Fatalf("Stat(%s): %v", logPath, err)
+		}
+		if got := fi.Mode().Perm(); got != 0644 {
+			t.Errorf("CreateLocalLogFile(%s) mode = %04o, want 0644", logPath, got)
+		}
+	}
 	slog.New(NewHandler()).InfoContext(ctx, "via create temp file")
 	if err := closeTmp(); err != nil {
 		t.Fatalf("closeTmp: %v", err)
@@ -933,9 +958,9 @@ func TestLocalSinkNoFileErrorFallbackAndQuoting(t *testing.T) {
 	resetGlobals(t)
 	ctx := t.Context()
 
-	// Without opening a local log file, Close() flushes buffered LevelError
-	// records to stderr (while dropping buffered LevelInfo), and overflowed
-	// LevelError records past maxPendingRecords echo to stderr immediately.
+	// Without opening a local log file, Close() flushes buffered levelError
+	// records to stderr (while dropping buffered levelInfo), and overflowed
+	// levelError records past maxPendingRecords echo to stderr immediately.
 	var stderr syncbuf.Buffer
 	sink := newLocalSink(&stderr)
 	t.Cleanup(func() { _ = sink.stop() })
@@ -1002,7 +1027,7 @@ func TestLocalSinkNoFileErrorFallbackAndQuoting(t *testing.T) {
 	// Empty messages omit leading spaces before attributes, keys with spaces
 	// or empty names are quoted, non-ASCII whitespace/invalid UTF-8 values are
 	// quoted, and KindAny nil formats without extra allocations.
-	r := slog.NewRecord(time.Now(), LevelInfo, "\n", 0)
+	r := slog.NewRecord(time.Now(), levelInfo, "\n", 0)
 	r.Add(
 		slog.String("bad key", "v"),
 		slog.String("", "empty-key"),

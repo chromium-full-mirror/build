@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +36,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/grpclog"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -292,6 +294,31 @@ func TestNewRemoteOTLPFallbackAndOverride(t *testing.T) {
 	}
 }
 
+// assertOTLPSourceLocation verifies that rec carries a non-zero timestamp and
+// a JSON-encoded BytesValue gcp.source_location pointing at cloud_test.go:wantLine.
+func assertOTLPSourceLocation(t *testing.T, rec *logspb.LogRecord, wantLine int) {
+	t.Helper()
+	if rec.GetTimeUnixNano() == 0 {
+		t.Errorf("record %q has zero TimeUnixNano, want non-zero timestamp", rec.GetBody().GetStringValue())
+	}
+	attrs := otlpAttrMap(rec)
+	raw, ok := attrs["gcp.source_location"]
+	if !ok {
+		t.Fatalf("record %q missing gcp.source_location", rec.GetBody().GetStringValue())
+	}
+	bv, ok := raw.GetValue().(*commonpb.AnyValue_BytesValue)
+	if !ok {
+		t.Fatalf("record %q gcp.source_location type = %T, want *commonpb.AnyValue_BytesValue", rec.GetBody().GetStringValue(), raw.GetValue())
+	}
+	var loc loggingpb.LogEntrySourceLocation
+	if err := json.Unmarshal(bv.BytesValue, &loc); err != nil {
+		t.Fatalf("record %q json.Unmarshal(gcp.source_location=%q): %v", rec.GetBody().GetStringValue(), bv.BytesValue, err)
+	}
+	if loc.GetFile() != "cloud_test.go" || loc.GetLine() != int64(wantLine) {
+		t.Errorf("record %q source_location = %s:%d, want cloud_test.go:%d", rec.GetBody().GetStringValue(), loc.GetFile(), loc.GetLine(), wantLine)
+	}
+}
+
 func TestSwitchableGRPCLoggerRemote(t *testing.T) {
 	resetGlobals(t)
 	ctx := t.Context()
@@ -302,10 +329,27 @@ func TestSwitchableGRPCLoggerRemote(t *testing.T) {
 		t.Fatalf("NewRemote: %v", err)
 	}
 
-	gl := NewSwitchableGRPCLogger()
+	// Route through DefaultGRPCLogger and the grpc/grpclog package wrapper so
+	// grpcCallerPC's grpclog frame-skipping is exercised end to end.
+	gl := DefaultGRPCLogger()
+	origRemoteInfo := gl.remoteInfo
+	gl.remoteInfo = false
+	t.Cleanup(func() {
+		gl.SetRemote(nil)
+		gl.remoteInfo = origRemoteInfo
+	})
 	gl.SetRemote(remote)
-	gl.Infof("grpc remote info %d", 42)
-	gl.Warningf("grpc remote warn")
+
+	// At default -log_level=info, gRPC Info is dropped while Warning+ still
+	// exports to remote logging (keeping metrics like grpc-dial-tcp-unreachable).
+	grpclog.Infof("grpc remote info dropped")
+	_, _, warnLine, _ := runtime.Caller(0)
+	grpclog.Warningf("grpc remote warn") // Must stay right after runtime.Caller(0).
+
+	// At -log_level=debug (-v=1), gRPC Info exports at DEBUG severity.
+	setVerbosity(1)
+	_, _, infoLine, _ := runtime.Caller(0)
+	grpclog.Infof("grpc remote info %d", 42) // Must stay right after runtime.Caller(0).
 	gl.SetRemote(nil)
 
 	if err := remote.Close(); err != nil {
@@ -315,10 +359,20 @@ func TestSwitchableGRPCLoggerRemote(t *testing.T) {
 	var sawInfo, sawWarn bool
 	for _, rec := range fake.snapshot() {
 		switch rec.GetBody().GetStringValue() {
+		case "grpc remote info dropped":
+			t.Error("OTLP unexpectedly received gRPC Info record at default -log_level=info")
 		case "grpc remote info 42":
 			sawInfo = true
+			if rec.GetSeverityNumber() != logspb.SeverityNumber_SEVERITY_NUMBER_DEBUG {
+				t.Errorf("grpc info severity = %v, want DEBUG", rec.GetSeverityNumber())
+			}
+			assertOTLPSourceLocation(t, rec, infoLine+1)
 		case "grpc remote warn":
 			sawWarn = true
+			if rec.GetSeverityNumber() != logspb.SeverityNumber_SEVERITY_NUMBER_WARN {
+				t.Errorf("grpc warn severity = %v, want WARN", rec.GetSeverityNumber())
+			}
+			assertOTLPSourceLocation(t, rec, warnLine+1)
 		}
 	}
 	if !sawInfo || !sawWarn {
@@ -365,8 +419,11 @@ func TestOTLPExportEndToEnd(t *testing.T) {
 
 	logger := slog.New(NewHandler())
 
-	// 1. Plain Info log and filtered Debug log inside step context.
-	logger.InfoContext(ctx, "hello from span")
+	// 1. Plain Info, Warn, and filtered Debug logs inside step context.
+	_, _, infoLine, _ := runtime.Caller(0)
+	logger.InfoContext(ctx, "hello from span") // Must stay right after runtime.Caller(0).
+	_, _, warnLine, _ := runtime.Caller(0)
+	logger.WarnContext(ctx, "warning from span") // Must stay right after runtime.Caller(0).
 	logger.DebugContext(ctx, "filtered debug message")
 
 	// 2. Structured slog record with With + WithGroup.
@@ -508,7 +565,7 @@ func TestOTLPExportEndToEnd(t *testing.T) {
 	}
 
 	// Inspect exported OTLP records.
-	var sawInfo, sawStructured, sawErr, sawFatal, sawExit, sawStart, sawStep400, sawStep499, sawTyped bool
+	var sawInfo, sawWarn, sawStructured, sawErr, sawFatal, sawExit, sawStart, sawStep400, sawStep499, sawTyped bool
 	for _, rec := range fake.snapshot() {
 		attrs := otlpAttrMap(rec)
 		body := rec.GetBody()
@@ -531,9 +588,18 @@ func TestOTLPExportEndToEnd(t *testing.T) {
 			if got := hex.EncodeToString(rec.GetSpanId()); got != spanHex {
 				t.Errorf("info span_id = %q, want %q", got, spanHex)
 			}
-			if _, ok := attrs["gcp.source_location"]; !ok {
-				t.Error("info record missing gcp.source_location")
+			if rec.GetSeverityNumber() != logspb.SeverityNumber_SEVERITY_NUMBER_INFO {
+				t.Errorf("info severity = %v, want INFO", rec.GetSeverityNumber())
 			}
+			assertOTLPSourceLocation(t, rec, infoLine+1)
+		}
+
+		if body.GetStringValue() == "warning from span" {
+			sawWarn = true
+			if rec.GetSeverityNumber() != logspb.SeverityNumber_SEVERITY_NUMBER_WARN {
+				t.Errorf("warn severity = %v, want WARN", rec.GetSeverityNumber())
+			}
+			assertOTLPSourceLocation(t, rec, warnLine+1)
 		}
 
 		if body.GetStringValue() == "CXX obj/foo.o" {
@@ -684,6 +750,7 @@ func TestOTLPExportEndToEnd(t *testing.T) {
 
 	checks := map[string]bool{
 		"info":       sawInfo,
+		"warn":       sawWarn,
 		"structured": sawStructured,
 		"error":      sawErr,
 		"fatal":      sawFatal,
@@ -1371,7 +1438,7 @@ func TestRemoteErrorPathsAndStepContextFallback(t *testing.T) {
 	noFileSink := newLocalSink(&noFileStderr)
 	defer func() { _ = noFileSink.stop() }()
 	exitCode = 0
-	noFileRec := slog.NewRecord(time.Now(), LevelExit, "sync failure no file", 0)
+	noFileRec := slog.NewRecord(time.Now(), levelExit, "sync failure no file", 0)
 	if err := (&Handler{sink: noFileSink}).Handle(WithRemote(ctx, r), noFileRec); err != nil {
 		t.Fatalf("Handle no-file exit: %v", err)
 	}

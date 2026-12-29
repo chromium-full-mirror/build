@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// exitFunc terminates the process on LevelFatal and LevelExit records.
+// exitFunc terminates the process on levelFatal and levelExit records.
 // Tests may override it to observe exit codes without terminating the binary.
 var exitFunc = os.Exit
 
@@ -87,15 +87,16 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 }
 
 // Handle formats and dispatches r to the context writer (if any), the local
-// diagnostic sink, and the context RemoteLogger (if any). Records at
-// LevelFatal or LevelExit flush all sinks and terminate the process.
+// diagnostic sink, and the context RemoteLogger (if any). Fatal or exit records
+// (as emitted by FatalContext and ExitContext, slog.Level(12) and above) flush
+// all sinks and terminate the process.
 func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 	src := lookupSource(r.PC)
 	step := stepFromContext(ctx)
 	sink := h.localSink()
 
-	isFatal := r.Level >= LevelFatal && r.Level < LevelExit
-	isExit := r.Level >= LevelExit
+	isFatal := r.Level >= levelFatal && r.Level < levelExit
+	isExit := r.Level >= levelExit
 	if isFatal || isExit {
 		// Drain buffered startup Error+ records before emitting the terminal
 		// line so they stay in chronological order when no log file is open.
@@ -103,19 +104,19 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 	}
 
 	// Write to any context io.Writer and enqueue the compact local log line.
-	writeLocalRecord(sink, writerFromContext(ctx), r, src, step.StepID, h.attrs, h.groupPrefix, r.Level >= LevelError)
+	writeLocalRecord(sink, writerFromContext(ctx), r, src, step.StepID, h.attrs, h.groupPrefix, r.Level >= levelError)
 
-	// Capture a stack trace only when needed for Cloud Error Reporting or LevelFatal stderr.
+	// Capture a stack trace only when needed for Cloud Error Reporting or levelFatal stderr.
 	remote := remoteFromContext(ctx)
 	hasRemote := remote.hasSink()
 	var stack []byte
-	if isFatal || (r.Level >= LevelError && hasRemote) {
+	if isFatal || (r.Level >= levelError && hasRemote) {
 		stack = debug.Stack()
 	}
 
 	// Emit to the remote Cloud Logging or OTLP backend if active in ctx.
 	if hasRemote {
-		if r.Level >= LevelFatal {
+		if r.Level >= levelFatal {
 			baseCtx := ctx
 			if baseCtx == nil {
 				baseCtx = context.Background()
@@ -123,7 +124,7 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 			syncCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), time.Minute)
 			defer cancel()
 			if err := remote.emitRecord(syncCtx, r, src, step, h.attrs, h.groups, stack, true); err != nil {
-				logLocalWithSink(sink, LevelError, callerPC(2), "logSync: "+err.Error())
+				logLocalWithSink(sink, levelError, callerPC(2), "logSync: "+err.Error())
 			}
 		} else {
 			_ = remote.emitRecord(ctx, r, src, step, h.attrs, h.groups, stack, false)
@@ -143,17 +144,17 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 	return nil
 }
 
-// FatalContext logs msg and optional slog attributes at LevelFatal, prints a
-// stack trace to the local log file and stderr, flushes local and remote sinks,
-// and exits with code 2.
+// FatalContext logs msg and optional slog attributes at fatal severity, prints
+// a stack trace to the local log file and stderr, flushes local and remote
+// sinks, and exits with code 2.
 func FatalContext(ctx context.Context, msg string, args ...any) {
-	logTerminalWithPC(ctx, LevelFatal, callerPC(3), msg, args...)
+	logTerminalWithPC(ctx, levelFatal, callerPC(3), msg, args...)
 }
 
-// ExitContext logs msg and optional slog attributes at LevelExit, flushes
+// ExitContext logs msg and optional slog attributes at exit severity, flushes
 // local and remote sinks, and exits with code 1 without printing a stack trace.
 func ExitContext(ctx context.Context, msg string, args ...any) {
-	logTerminalWithPC(ctx, LevelExit, callerPC(3), msg, args...)
+	logTerminalWithPC(ctx, levelExit, callerPC(3), msg, args...)
 }
 
 // wrapGroups nests attrs inside each group name in groups from outermost to innermost.
@@ -177,7 +178,7 @@ func writeLocalRecord(sink *localSink, w io.Writer, r slog.Record, src cachedSou
 	sink.enqueue(bp, r.Level, syncFlush)
 }
 
-// logTerminalWithPC dispatches a LevelFatal or LevelExit record through
+// logTerminalWithPC dispatches a levelFatal or levelExit record through
 // sisolog's Handler (using slog.Default if it is already a *Handler).
 func logTerminalWithPC(ctx context.Context, level slog.Level, pc uintptr, msg string, args ...any) {
 	if ctx == nil {
@@ -195,7 +196,7 @@ func logTerminalWithPC(ctx context.Context, level slog.Level, pc uintptr, msg st
 // logLocal emits an internal diagnostic message solely to the local sink
 // without re-entering remote Cloud Logging or OTLP sinks.
 func logLocal(level slog.Level, msg string) {
-	if !Enabled(level) {
+	if !enabled(level) {
 		return
 	}
 	logLocalWithSink(local, level, callerPC(3), msg)
@@ -204,5 +205,5 @@ func logLocal(level slog.Level, msg string) {
 // logLocalWithSink emits an internal diagnostic message directly to sink.
 func logLocalWithSink(sink *localSink, level slog.Level, pc uintptr, msg string) {
 	r := slog.NewRecord(time.Now(), level, msg, pc)
-	writeLocalRecord(sink, nil, r, lookupSource(pc), "", nil, "", level >= LevelError)
+	writeLocalRecord(sink, nil, r, lookupSource(pc), "", nil, "", level >= levelError)
 }

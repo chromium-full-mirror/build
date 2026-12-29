@@ -99,9 +99,9 @@ func NewRemote(ctx context.Context, client *logging.Client, logID, accessLogID s
 			if client == nil {
 				return nil, fmt.Errorf("init OTEL collector %q: %w", collectorAddr, err)
 			}
-			logLocal(LevelWarn, fmt.Sprintf("OTEL collector init failed, falling back to cloud logging: %v", err))
+			logLocal(levelWarn, fmt.Sprintf("OTEL collector init failed, falling back to cloud logging: %v", err))
 		} else {
-			logLocal(LevelInfo, "OTEL logging is ready. Disabling direct cloud logging uploads.")
+			logLocal(levelInfo, "OTEL logging is ready. Disabling direct cloud logging uploads.")
 			if client != nil {
 				_ = client.Close()
 				client = nil
@@ -121,7 +121,7 @@ func NewRemote(ctx context.Context, client *logging.Client, logID, accessLogID s
 		directOpts = append(directOpts, logging.ConcurrentWriteLimit(runtime.GOMAXPROCS(0)))
 		directOpts = append(directOpts, opts...)
 		client.OnError = func(err error) {
-			logLocal(LevelWarn, fmt.Sprintf("logger: %v", err))
+			logLocal(levelWarn, fmt.Sprintf("logger: %v", err))
 		}
 		pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
@@ -136,9 +136,9 @@ func NewRemote(ctx context.Context, client *logging.Client, logID, accessLogID s
 
 	// Log readiness locally and record the Go runtime build banner.
 	if r.otelLogger != nil {
-		logLocal(LevelInfo, fmt.Sprintf("OTEL logging is ready: %s", r.URL()))
+		logLocal(levelInfo, fmt.Sprintf("OTEL logging is ready: %s", r.URL()))
 	} else if r.client != nil {
-		logLocal(LevelInfo, fmt.Sprintf("cloud logging is ready: %s", r.URL()))
+		logLocal(levelInfo, fmt.Sprintf("cloud logging is ready: %s", r.URL()))
 	}
 	r.emitInternalInfo(fmt.Sprintf("Binary: Built with %s %s for %s/%s", runtime.Compiler, runtime.Version(), runtime.GOOS, runtime.GOARCH))
 	return r, nil
@@ -196,10 +196,10 @@ func (r *RemoteLogger) initOTLP(ctx context.Context, collectorAddr string) error
 
 // emitInternalInfo logs a lifecycle message to both local and remote sinks.
 func (r *RemoteLogger) emitInternalInfo(msg string) {
-	if !Enabled(LevelInfo) {
+	if !enabled(levelInfo) {
 		return
 	}
-	rec := slog.NewRecord(time.Now(), LevelInfo, msg, callerPC(3))
+	rec := slog.NewRecord(time.Now(), levelInfo, msg, callerPC(3))
 	_ = NewHandler().Handle(WithRemote(context.Background(), r), rec)
 }
 
@@ -264,13 +264,13 @@ func (r *RemoteLogger) Close() error {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if err := r.otelProvider.Shutdown(shutdownCtx); err != nil {
-				logLocal(LevelWarn, fmt.Sprintf("failed to shutdown OTLP log provider: %v", err))
+				logLocal(levelWarn, fmt.Sprintf("failed to shutdown OTLP log provider: %v", err))
 				errs = append(errs, fmt.Errorf("shutdown OTLP log provider: %w", err))
 			}
 		}
 		if r.otelGRPCConn != nil {
 			if err := r.otelGRPCConn.Close(); err != nil {
-				logLocal(LevelWarn, fmt.Sprintf("failed to close OTLP gRPC connection: %v", err))
+				logLocal(levelWarn, fmt.Sprintf("failed to close OTLP gRPC connection: %v", err))
 				errs = append(errs, fmt.Errorf("close OTLP gRPC connection: %w", err))
 			}
 		}
@@ -320,7 +320,7 @@ func (r *RemoteLogger) emitRecord(ctx context.Context, rec slog.Record, src cach
 	// allocating intermediate map[string]any or map[string]string maps.
 	if r.otelLogger != nil {
 		var body attribute.Value
-		if !hasAttrs && rec.Level < LevelError {
+		if !hasAttrs && rec.Level < levelError {
 			body = attribute.StringValue(rec.Message)
 		} else {
 			kvs := make([]attribute.KeyValue, 0, len(preAttrs)+rec.NumAttrs()+3)
@@ -329,7 +329,7 @@ func (r *RemoteLogger) emitRecord(ctx context.Context, rec slog.Record, src cach
 			}
 			// Write reserved keys last so user attrs cannot overwrite them.
 			setOTelKV(&kvs, "message", attribute.StringValue(rec.Message))
-			if rec.Level >= LevelError {
+			if rec.Level >= levelError {
 				// https://github.com/googleapis/google-cloud-go/blob/errorreporting/v0.4.0/errorreporting/errors.go#L180
 				setOTelKV(&kvs, "@type", attribute.StringValue(errorReportType))
 				setOTelKV(&kvs, "stack_trace", attribute.StringValue(r.buildErrorStackTrace(rec, preAttrs, groups, stack, hasAttrs)))
@@ -347,14 +347,14 @@ func (r *RemoteLogger) emitRecord(ctx context.Context, rec slog.Record, src cach
 	// logging.Logger.Log takes its *structpb.Struct fast path instead of
 	// running json.Marshal -> json.Unmarshal -> jsonMapToProtoStruct.
 	var payload any = rec.Message
-	if hasAttrs || rec.Level >= LevelError {
+	if hasAttrs || rec.Level >= levelError {
 		fields := make(map[string]*structpb.Value, len(preAttrs)+rec.NumAttrs()+3)
 		if hasAttrs {
 			addRecordAttrsToStruct(fields, preAttrs, groups, rec)
 		}
 		// Write reserved keys last so user attrs cannot overwrite them.
 		fields["message"] = structpbStringValue(rec.Message)
-		if rec.Level >= LevelError {
+		if rec.Level >= levelError {
 			// https://github.com/googleapis/google-cloud-go/blob/errorreporting/v0.4.0/errorreporting/errors.go#L180
 			fields["@type"] = structpb.NewStringValue(errorReportType)
 			fields["stack_trace"] = structpbStringValue(r.buildErrorStackTrace(rec, preAttrs, groups, stack, hasAttrs))
@@ -450,12 +450,12 @@ func (r *RemoteLogger) emitOtelCommon(ts time.Time, sev logging.Severity, body a
 	if traceID != "" {
 		hexID := traceID[strings.LastIndex(traceID, "/")+1:]
 		if otelTraceID, err = trace.TraceIDFromHex(hexID); err != nil {
-			logLocal(LevelWarn, fmt.Sprintf("failed to parse trace ID %q: %v", hexID, err))
+			logLocal(levelWarn, fmt.Sprintf("failed to parse trace ID %q: %v", hexID, err))
 		}
 	}
 	if spanID != "" {
 		if otelSpanID, err = trace.SpanIDFromHex(spanID); err != nil {
-			logLocal(LevelWarn, fmt.Sprintf("failed to parse span ID %q: %v", spanID, err))
+			logLocal(levelWarn, fmt.Sprintf("failed to parse span ID %q: %v", spanID, err))
 		}
 	}
 	if otelTraceID.IsValid() && otelSpanID.IsValid() {
@@ -490,7 +490,7 @@ func (r *RemoteLogger) emitOtelCommon(ts time.Time, sev logging.Severity, body a
 	if httpReq != nil {
 		logName = cmp.Or(r.accessLogID, "siso.step")
 		if hrBytes, err := marshalOtelHTTPRequest(httpReq); err != nil {
-			logLocal(LevelWarn, fmt.Sprintf("failed to marshal http request: %v", err))
+			logLocal(levelWarn, fmt.Sprintf("failed to marshal http request: %v", err))
 		} else {
 			attrs = append(attrs, attribute.ByteSlice("gcp.http_request", hrBytes))
 		}
@@ -873,11 +873,11 @@ func checkDirectEntrySize(e logging.Entry) bool {
 	}
 	m, err := logging.ToLogEntry(e, "log-entry-project-name")
 	if err != nil {
-		logLocal(LevelWarn, fmt.Sprintf("toLogEntry: %v\n%v", err, m))
+		logLocal(levelWarn, fmt.Sprintf("toLogEntry: %v\n%v", err, m))
 		return false
 	}
 	if s := proto.Size(m); s > logEntrySizeLimit {
-		logLocal(LevelWarn, fmt.Sprintf("exceed size: %d\n%v", s, m))
+		logLocal(levelWarn, fmt.Sprintf("exceed size: %d\n%v", s, m))
 		return false
 	}
 	return true

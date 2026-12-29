@@ -6,10 +6,16 @@ package trace
 
 import (
 	"encoding/json"
+	"fmt"
+	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 func TestExporter_CloseNil(t *testing.T) {
@@ -22,6 +28,69 @@ func TestSpan_ID_Nil(t *testing.T) {
 	traceID, spanID := s.ID("test-project")
 	if traceID != "" || spanID != "" {
 		t.Errorf("s.ID() = (%q, %q); want (\"\", \"\")", traceID, spanID)
+	}
+}
+
+// TestSpan_ProtoSameSpanIDAsParentPanics verifies that (*Span).proto logs an
+// error record and panics when a span shares its parent's span ID.
+func TestSpan_ProtoSameSpanIDAsParentPanics(t *testing.T) {
+	ctx := t.Context()
+
+	// Capture slog output to verify the error record logged before panicking.
+	var logBuf syncbuf.Buffer
+	orig := slog.Default()
+	origLogWriter := log.Writer()
+	origLogFlags := log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(orig)
+		log.SetOutput(origLogWriter)
+		log.SetFlags(origLogFlags)
+	})
+
+	// Construct a parent and child span sharing the same span ID.
+	dupID := [8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+	parent := &Span{
+		displayName: "parent-span",
+		spanID:      dupID,
+	}
+	child := &Span{
+		displayName: "child-span",
+		spanID:      dupID,
+		parent:      parent,
+	}
+
+	// Verify (*Span).proto panics when spanID equals parent's spanID.
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		child.proto(ctx, "test-project")
+	}()
+	if recovered == nil {
+		t.Fatal("child.proto did not panic when spanID == parent")
+	}
+	panicMsg := fmt.Sprint(recovered)
+	const wantSpanID = "0102030405060708"
+	for _, want := range []string{"spanID == parent:", wantSpanID, "child-span", "parent-span"} {
+		if !strings.Contains(panicMsg, want) {
+			t.Errorf("panic message %q missing %q", panicMsg, want)
+		}
+	}
+
+	// Verify the error log emitted before the panic includes the expected fields.
+	logs := logBuf.String()
+	for _, want := range []string{
+		"level=ERROR",
+		`msg="spanID equals parent"`,
+		"span_id=" + wantSpanID,
+		"span_name=child-span",
+		"parent_name=parent-span",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("error log %q missing %q", logs, want)
+		}
 	}
 }
 

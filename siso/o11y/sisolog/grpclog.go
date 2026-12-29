@@ -30,10 +30,14 @@ var (
 // When no RemoteLogger is attached, it delegates to a fallback LoggerV2
 // matching gRPC's default environment-configured stderr logger so non-cloud
 // runs do not flood siso.INFO or drop gRPC errors. When a RemoteLogger is
-// attached via SetRemote, logs route through sisolog with that RemoteLogger.
+// attached via SetRemote, logs route through sisolog with that RemoteLogger
+// (mapping gRPC Info logs to slog.LevelDebug by default unless
+// GRPC_GO_LOG_SEVERITY_LEVEL=info is set, while keeping Warning+ at Warn+
+// so Cloud Logging metrics stay intact).
 type SwitchableGRPCLogger struct {
-	remote   atomic.Pointer[RemoteLogger]
-	fallback grpclog.LoggerV2
+	remote     atomic.Pointer[RemoteLogger]
+	fallback   grpclog.LoggerV2
+	remoteInfo bool
 }
 
 // Compile-time check that SwitchableGRPCLogger satisfies grpclog.LoggerV2.
@@ -59,7 +63,32 @@ func NewSwitchableGRPCLogger() *SwitchableGRPCLogger {
 // newSwitchableGRPCLogger creates a SwitchableGRPCLogger with an explicit
 // fallback logger for when no RemoteLogger is attached.
 func newSwitchableGRPCLogger(fallback grpclog.LoggerV2) *SwitchableGRPCLogger {
-	return &SwitchableGRPCLogger{fallback: fallback}
+	return &SwitchableGRPCLogger{
+		fallback:   fallback,
+		remoteInfo: grpcInfoSeverityEnabled(),
+	}
+}
+
+// grpcInfoSeverityEnabled reports whether GRPC_GO_LOG_SEVERITY_LEVEL
+// explicitly requests INFO-level gRPC logs.
+func grpcInfoSeverityEnabled() bool {
+	switch os.Getenv("GRPC_GO_LOG_SEVERITY_LEVEL") {
+	case "INFO", "info":
+		return true
+	default:
+		return false
+	}
+}
+
+// remoteInfoLevel returns the slog.Level for gRPC Info logs when a
+// RemoteLogger is attached. By default it returns levelDebug so grpc-go's
+// verbose channelz/resolver dumps stay off at -log_level=info unless
+// GRPC_GO_LOG_SEVERITY_LEVEL=info is set.
+func (s *SwitchableGRPCLogger) remoteInfoLevel() slog.Level {
+	if s.remoteInfo {
+		return levelInfo
+	}
+	return levelDebug
 }
 
 // newDefaultGRPCLogger constructs a grpclog.LoggerV2 matching grpc-go's
@@ -102,16 +131,18 @@ func (s *SwitchableGRPCLogger) SetRemote(r *RemoteLogger) {
 	s.remote.Store(r)
 }
 
-// Info, Infoln, and Infof log at LevelInfo when a RemoteLogger is attached,
-// or delegate to the fallback gRPC logger otherwise.
+// Info, Infoln, and Infof log at slog.LevelDebug (or slog.LevelInfo when
+// GRPC_GO_LOG_SEVERITY_LEVEL=info) when a RemoteLogger is attached, or
+// delegate to the fallback gRPC logger otherwise.
 func (s *SwitchableGRPCLogger) Info(args ...any) {
 	r := s.remote.Load()
 	if r == nil {
 		s.fallbackLogger().Info(args...)
 		return
 	}
-	if s.enabledWithRemote(LevelInfo) {
-		s.emit(r, LevelInfo, fmt.Sprint(args...))
+	lvl := s.remoteInfoLevel()
+	if s.enabledWithRemote(lvl) {
+		s.emit(r, lvl, fmt.Sprint(args...))
 	}
 }
 func (s *SwitchableGRPCLogger) Infoln(args ...any) {
@@ -120,8 +151,9 @@ func (s *SwitchableGRPCLogger) Infoln(args ...any) {
 		s.fallbackLogger().Infoln(args...)
 		return
 	}
-	if s.enabledWithRemote(LevelInfo) {
-		s.emit(r, LevelInfo, sprintln(args...))
+	lvl := s.remoteInfoLevel()
+	if s.enabledWithRemote(lvl) {
+		s.emit(r, lvl, sprintln(args...))
 	}
 }
 func (s *SwitchableGRPCLogger) Infof(format string, args ...any) {
@@ -130,12 +162,13 @@ func (s *SwitchableGRPCLogger) Infof(format string, args ...any) {
 		s.fallbackLogger().Infof(format, args...)
 		return
 	}
-	if s.enabledWithRemote(LevelInfo) {
-		s.emit(r, LevelInfo, fmt.Sprintf(format, args...))
+	lvl := s.remoteInfoLevel()
+	if s.enabledWithRemote(lvl) {
+		s.emit(r, lvl, fmt.Sprintf(format, args...))
 	}
 }
 
-// Warning, Warningln, and Warningf log at LevelWarn when a RemoteLogger is
+// Warning, Warningln, and Warningf log at slog.LevelWarn when a RemoteLogger is
 // attached, or delegate to the fallback gRPC logger otherwise.
 func (s *SwitchableGRPCLogger) Warning(args ...any) {
 	r := s.remote.Load()
@@ -143,8 +176,8 @@ func (s *SwitchableGRPCLogger) Warning(args ...any) {
 		s.fallbackLogger().Warning(args...)
 		return
 	}
-	if s.enabledWithRemote(LevelWarn) {
-		s.emit(r, LevelWarn, fmt.Sprint(args...))
+	if s.enabledWithRemote(levelWarn) {
+		s.emit(r, levelWarn, fmt.Sprint(args...))
 	}
 }
 func (s *SwitchableGRPCLogger) Warningln(args ...any) {
@@ -153,8 +186,8 @@ func (s *SwitchableGRPCLogger) Warningln(args ...any) {
 		s.fallbackLogger().Warningln(args...)
 		return
 	}
-	if s.enabledWithRemote(LevelWarn) {
-		s.emit(r, LevelWarn, sprintln(args...))
+	if s.enabledWithRemote(levelWarn) {
+		s.emit(r, levelWarn, sprintln(args...))
 	}
 }
 func (s *SwitchableGRPCLogger) Warningf(format string, args ...any) {
@@ -163,12 +196,12 @@ func (s *SwitchableGRPCLogger) Warningf(format string, args ...any) {
 		s.fallbackLogger().Warningf(format, args...)
 		return
 	}
-	if s.enabledWithRemote(LevelWarn) {
-		s.emit(r, LevelWarn, fmt.Sprintf(format, args...))
+	if s.enabledWithRemote(levelWarn) {
+		s.emit(r, levelWarn, fmt.Sprintf(format, args...))
 	}
 }
 
-// Error, Errorln, and Errorf log at LevelError when a RemoteLogger is
+// Error, Errorln, and Errorf log at slog.LevelError when a RemoteLogger is
 // attached, or delegate to the fallback gRPC logger otherwise.
 func (s *SwitchableGRPCLogger) Error(args ...any) {
 	r := s.remote.Load()
@@ -176,8 +209,8 @@ func (s *SwitchableGRPCLogger) Error(args ...any) {
 		s.fallbackLogger().Error(args...)
 		return
 	}
-	if s.enabledWithRemote(LevelError) {
-		s.emit(r, LevelError, fmt.Sprint(args...))
+	if s.enabledWithRemote(levelError) {
+		s.emit(r, levelError, fmt.Sprint(args...))
 	}
 }
 func (s *SwitchableGRPCLogger) Errorln(args ...any) {
@@ -186,8 +219,8 @@ func (s *SwitchableGRPCLogger) Errorln(args ...any) {
 		s.fallbackLogger().Errorln(args...)
 		return
 	}
-	if s.enabledWithRemote(LevelError) {
-		s.emit(r, LevelError, sprintln(args...))
+	if s.enabledWithRemote(levelError) {
+		s.emit(r, levelError, sprintln(args...))
 	}
 }
 func (s *SwitchableGRPCLogger) Errorf(format string, args ...any) {
@@ -196,19 +229,19 @@ func (s *SwitchableGRPCLogger) Errorf(format string, args ...any) {
 		s.fallbackLogger().Errorf(format, args...)
 		return
 	}
-	if s.enabledWithRemote(LevelError) {
-		s.emit(r, LevelError, fmt.Sprintf(format, args...))
+	if s.enabledWithRemote(levelError) {
+		s.emit(r, levelError, fmt.Sprintf(format, args...))
 	}
 }
 
-// Fatal, Fatalln, and Fatalf log at LevelFatal and terminate the process.
+// Fatal, Fatalln, and Fatalf log at fatal severity and terminate the process.
 func (s *SwitchableGRPCLogger) Fatal(args ...any) {
 	r := s.remote.Load()
 	if r == nil {
 		s.fallbackLogger().Fatal(args...)
 		return
 	}
-	s.emit(r, LevelFatal, fmt.Sprint(args...))
+	s.emit(r, levelFatal, fmt.Sprint(args...))
 }
 func (s *SwitchableGRPCLogger) Fatalln(args ...any) {
 	r := s.remote.Load()
@@ -216,7 +249,7 @@ func (s *SwitchableGRPCLogger) Fatalln(args ...any) {
 		s.fallbackLogger().Fatalln(args...)
 		return
 	}
-	s.emit(r, LevelFatal, sprintln(args...))
+	s.emit(r, levelFatal, sprintln(args...))
 }
 func (s *SwitchableGRPCLogger) Fatalf(format string, args ...any) {
 	r := s.remote.Load()
@@ -224,7 +257,7 @@ func (s *SwitchableGRPCLogger) Fatalf(format string, args ...any) {
 		s.fallbackLogger().Fatalf(format, args...)
 		return
 	}
-	s.emit(r, LevelFatal, fmt.Sprintf(format, args...))
+	s.emit(r, levelFatal, fmt.Sprintf(format, args...))
 }
 
 // V reports whether verbosity level l is enabled.
@@ -243,7 +276,7 @@ func sprintln(args ...any) string {
 // enabledWithRemote reports whether gRPC logs at level are enabled on the
 // sisolog handler when a RemoteLogger is attached.
 func (s *SwitchableGRPCLogger) enabledWithRemote(level slog.Level) bool {
-	if level >= LevelFatal {
+	if level >= levelFatal {
 		return true
 	}
 	h, ok := slog.Default().Handler().(*Handler)
@@ -254,11 +287,11 @@ func (s *SwitchableGRPCLogger) enabledWithRemote(level slog.Level) bool {
 }
 
 // emit dispatches a gRPC log message through sisolog with r attached to the
-// context and handles LevelFatal via the terminal exit path.
+// context and handles levelFatal via the terminal exit path.
 func (s *SwitchableGRPCLogger) emit(r *RemoteLogger, level slog.Level, msg string) {
 	ctx := WithRemote(context.Background(), r)
-	if level >= LevelFatal {
-		logTerminalWithPC(ctx, LevelFatal, grpcCallerPC(), msg)
+	if level >= levelFatal {
+		logTerminalWithPC(ctx, levelFatal, grpcCallerPC(), msg)
 		return
 	}
 

@@ -291,6 +291,7 @@ func TestSwitchableGRPCLogger(t *testing.T) {
 
 	// Without an attached RemoteLogger, logs delegate to the fallback gRPC
 	// logger rather than flooding siso.INFO.
+	t.Setenv("GRPC_GO_LOG_SEVERITY_LEVEL", "")
 	var fbInfo, fbWarn, fbErr syncbuf.Buffer
 	fb := grpclog.NewLoggerV2WithVerbosity(&fbInfo, &fbWarn, &fbErr, 1)
 	gl := newSwitchableGRPCLogger(fb)
@@ -307,6 +308,8 @@ func TestSwitchableGRPCLogger(t *testing.T) {
 	}
 
 	// Attaching a RemoteLogger routes gRPC logs and V() through sisolog.
+	// By default at -log_level=info, gRPC Info logs are suppressed while
+	// Warning+ continue to flow through sisolog.
 	noopRemote := &RemoteLogger{}
 	gl.SetRemote(noopRemote)
 
@@ -314,6 +317,20 @@ func TestSwitchableGRPCLogger(t *testing.T) {
 	if gl.V(1) {
 		t.Error("gl.V(1) = true at verbosity 0, want false")
 	}
+	gl.Info("grpc info suppressed")
+	gl.Infoln("grpc infoln suppressed")
+	gl.Infof("grpc infof suppressed %d", 0)
+	gl.Warning("grpc warn at info")
+	gl.Error("grpc err at info")
+
+	// Explicit GRPC_GO_LOG_SEVERITY_LEVEL=info re-enables gRPC Info at default
+	// -log_level=info.
+	t.Setenv("GRPC_GO_LOG_SEVERITY_LEVEL", "info")
+	glEnvInfo := newSwitchableGRPCLogger(fb)
+	glEnvInfo.SetRemote(noopRemote)
+	glEnvInfo.Infof("grpc info via env")
+
+	// Enabling debug verbosity emits gRPC Info logs at DEBUG level.
 	setVerbosity(2)
 	if !gl.V(2) || gl.V(3) {
 		t.Errorf("unexpected V at verbosity 2: V(2)=%v V(3)=%v", gl.V(2), gl.V(3))
@@ -358,13 +375,24 @@ func TestSwitchableGRPCLogger(t *testing.T) {
 		t.Fatalf("ReadFile: %v", err)
 	}
 	fileText := string(fileBytes)
-	if strings.Contains(fileText, "fallback info") || strings.Contains(fileText, "fallback err") {
-		t.Errorf("siso.INFO unexpectedly received non-remote fallback gRPC logs:\n%s", fileText)
+	for _, unwanted := range []string{
+		"fallback info",
+		"fallback err",
+		"grpc info suppressed",
+		"grpc infoln suppressed",
+		"grpc infof suppressed",
+	} {
+		if strings.Contains(fileText, unwanted) {
+			t.Errorf("siso.INFO unexpectedly received %q:\n%s", unwanted, fileText)
+		}
 	}
 	wantCallerSite := fmt.Sprintf("handler_test.go:%d] grpc infof 1", wantLine+1)
 	for _, want := range []string{
 		"handler_test.go:",
 		wantCallerSite,
+		"grpc warn at info",
+		"grpc err at info",
+		"grpc info via env",
 		"grpc info",
 		"grpc infoln",
 		"grpc infof 1",
@@ -378,6 +406,14 @@ func TestSwitchableGRPCLogger(t *testing.T) {
 	} {
 		if !strings.Contains(fileText, want) {
 			t.Errorf("siso.INFO missing %q:\n%s", want, fileText)
+		}
+	}
+	for line := range strings.SplitSeq(fileText, "\n") {
+		if strings.Contains(line, "grpc infof 1") && !strings.HasPrefix(line, "D") {
+			t.Errorf("debug-gated grpc info line = %q, want D prefix", line)
+		}
+		if strings.Contains(line, "grpc info via env") && !strings.HasPrefix(line, "I") {
+			t.Errorf("env-enabled grpc info line = %q, want I prefix", line)
 		}
 	}
 }
@@ -402,7 +438,7 @@ func TestFatalAndExitNoFileErrorFallback(t *testing.T) {
 	// be dropped, and closeFile must not duplicate it.
 	l.InfoContext(ctx, "buffered info before fatal")
 	l.ErrorContext(ctx, "buffered error before fatal")
-	l.Log(ctx, LevelFatal, "fatal without file")
+	l.Log(ctx, levelFatal, "fatal without file")
 	if len(exitCodes) != 1 || exitCodes[0] != 2 {
 		t.Fatalf("fatal exitCodes = %v, want [2]", exitCodes)
 	}
@@ -424,7 +460,7 @@ func TestFatalAndExitNoFileErrorFallback(t *testing.T) {
 	stderr.Reset()
 	l.InfoContext(ctx, "buffered info before exit")
 	l.ErrorContext(ctx, "buffered error before exit")
-	l.Log(ctx, LevelExit, "exit without file")
+	l.Log(ctx, levelExit, "exit without file")
 	if err := sink.closeFile(); err != nil {
 		t.Fatalf("closeFile: %v", err)
 	}

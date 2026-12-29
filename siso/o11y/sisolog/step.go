@@ -71,7 +71,7 @@ type StepEndEvent struct {
 // LogStepStart logs a step start event to the local sink (and context writer if
 // set) and emits a siso.log entry with step labels to any context RemoteLogger.
 func LogStepStart(ctx context.Context, ev StepStartEvent) {
-	if !Enabled(LevelInfo) {
+	if !enabled(levelInfo) {
 		return
 	}
 
@@ -81,7 +81,7 @@ func LogStepStart(ctx context.Context, ev StepStartEvent) {
 	now := time.Now()
 
 	// Write "<stepID> <description>" to any context writer and the local sink.
-	emitStepLocal(ctx, now, LevelInfo, src, stepID, ev.Description)
+	emitStepLocal(ctx, now, levelInfo, src, stepID, ev.Description)
 
 	// Emit structured siso.log entry to remote backend if configured.
 	remote := remoteFromContext(ctx)
@@ -109,14 +109,14 @@ func LogStepStart(ctx context.Context, ev StepStartEvent) {
 // if set) and emits a siso.step access log entry with HTTPRequest metadata and
 // metrics labels to any context RemoteLogger.
 func LogStepEnd(ctx context.Context, ev StepEndEvent) {
-	level, severity, httpStatus := LevelInfo, logging.Info, http.StatusOK
+	level, severity, httpStatus := levelInfo, logging.Info, http.StatusOK
 	if ev.Canceled {
 		// https://cloud.google.com/apis/design/errors#handling_errors
-		level, severity, httpStatus = LevelWarn, logging.Warning, 499 // Client closed request
+		level, severity, httpStatus = levelWarn, logging.Warning, 499 // Client closed request
 	} else if ev.Err != nil {
-		level, severity, httpStatus = LevelWarn, logging.Warning, http.StatusBadRequest
+		level, severity, httpStatus = levelWarn, logging.Warning, http.StatusBadRequest
 	}
-	if !Enabled(level) {
+	if !enabled(level) {
 		return
 	}
 

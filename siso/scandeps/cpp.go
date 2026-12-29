@@ -127,7 +127,7 @@ func CPPScan(ctx context.Context, fname string, buf []byte) ([]string, map[strin
 				continue
 			}
 			line = bytes.TrimSpace(line)
-			addDefineWithDebug(ctx, defines, line, v1, v2)
+			addDefine(ctx, defines, line, v1, v2)
 			continue
 		default:
 			// ignore other directives
@@ -146,7 +146,7 @@ func CPPScan(ctx context.Context, fname string, buf []byte) ([]string, map[strin
 			}
 			continue
 		}
-		includes = addIncludeWithDebug(ctx, includes, line, v1)
+		includes = addInclude(ctx, includes, line, v1)
 	}
 	dur := time.Since(started)
 	if dur > time.Second {
@@ -158,13 +158,9 @@ func CPPScan(ctx context.Context, fname string, buf []byte) ([]string, map[strin
 // errUnsupportedMacro is error when it detects unsupported macro, such as func macro.
 var errUnsupportedMacro = errors.New("unsupported macro")
 
-func cppExpandMacros(ctx context.Context, paths []string, incname string, macros map[string][]string) ([]string, error) {
-	return cppExpandMacrosWithDebug(ctx, paths, incname, macros, slog.Default().Enabled(ctx, slog.LevelDebug))
-}
-
-// cppExpandMacrosWithDebug expands incname using macros, reusing a prechecked
+// cppExpandMacros expands incname using macros, reusing a prechecked
 // debug flag to avoid per-include slog.Enabled checks in hot scan loops.
-func cppExpandMacrosWithDebug(ctx context.Context, paths []string, incname string, macros map[string][]string, debug bool) ([]string, error) {
+func cppExpandMacros(ctx context.Context, paths []string, incname string, macros map[string][]string, debug bool) ([]string, error) {
 	if incname == "" {
 		return nil, nil
 	}
@@ -188,7 +184,7 @@ func cppExpandMacrosWithDebug(ctx context.Context, paths []string, incname strin
 	var retErr error
 	for _, v := range values {
 		var err error
-		paths, err = cppExpandMacrosWithDebug(ctx, paths, v, macros, debug)
+		paths, err = cppExpandMacros(ctx, paths, v, macros, debug)
 		if err != nil {
 			retErr = err
 		}
@@ -201,13 +197,9 @@ func cppExpandMacrosWithDebug(ctx context.Context, paths []string, incname strin
 	return paths, retErr
 }
 
-func addInclude(ctx context.Context, paths []string, incpath []byte) []string {
-	return addIncludeWithDebug(ctx, paths, incpath, slog.Default().Enabled(ctx, slog.LevelDebug))
-}
-
-// addIncludeWithDebug parses an include directive argument using a prechecked
+// addInclude parses an include directive argument using a prechecked
 // debug flag to avoid per-line slog.Enabled calls during CPPScan.
-func addIncludeWithDebug(ctx context.Context, paths []string, incpath []byte, debug bool) []string {
+func addInclude(ctx context.Context, paths []string, incpath []byte, debug bool) []string {
 	if debug {
 		slog.LogAttrs(ctx, slog.LevelDebug, "addInclude", slog.String("incpath", string(incpath)))
 	}
@@ -244,15 +236,9 @@ func addIncludeWithDebug(ctx context.Context, paths []string, incpath []byte, de
 	return append(paths, strings.Clone(string(incpath)))
 }
 
-func addDefine(ctx context.Context, defines map[string][]string, line []byte) {
-	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
-	v2 := v1 && slog.Default().Enabled(ctx, slog.LevelDebug-1)
-	addDefineWithDebug(ctx, defines, line, v1, v2)
-}
-
-// addDefineWithDebug parses a #define directive line using prechecked debug
+// addDefine parses a #define directive line using prechecked debug
 // flags to avoid per-line slog.Enabled calls during CPPScan.
-func addDefineWithDebug(ctx context.Context, defines map[string][]string, line []byte, v1, v2 bool) {
+func addDefine(ctx context.Context, defines map[string][]string, line []byte, v1, v2 bool) {
 	// line
 	//  MACRO "path.h"
 	//  MACRO <path.h>

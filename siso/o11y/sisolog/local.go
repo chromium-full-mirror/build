@@ -361,7 +361,7 @@ func (s *localSink) enqueue(bp *[]byte, level slog.Level, syncFlush bool) {
 		buf:         bp,
 		toFile:      !lts,
 		toStderr:    toStderr,
-		errFallback: !lts && !toStderr && level >= LevelError,
+		errFallback: !lts && !toStderr && level >= levelError,
 	}
 	if syncFlush {
 		cmd.ack = s.acquireAck()
@@ -462,8 +462,9 @@ func (s *localSink) setFile(path string) (func() error, error) {
 	return s.setOpenFile(f)
 }
 
-// createTempFile creates a unique log file matching pattern in dir and installs
-// the open handle directly without closing and reopening the path.
+// createTempFile creates a unique log file matching pattern in dir with mode
+// 0644 on POSIX and installs the open handle directly without closing and
+// reopening the path.
 func (s *localSink) createTempFile(dir, pattern string) (string, func() error, error) {
 	if s.isStopping() {
 		return "", nil, errors.New("sisolog: local sink stopped")
@@ -473,6 +474,15 @@ func (s *localSink) createTempFile(dir, pattern string) (string, func() error, e
 		return "", nil, err
 	}
 	logPath := f.Name()
+	// os.CreateTemp uses mode 0600; match legacy glog and SetLocalLogFile (0644)
+	// so log collectors and shared build log dirs can read the file.
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(0644); err != nil {
+			_ = f.Close()
+			_ = os.Remove(logPath)
+			return "", nil, err
+		}
+	}
 	closeLog, err := s.setOpenFile(f)
 	if err != nil {
 		_ = os.Remove(logPath)
@@ -564,8 +574,8 @@ func SetLocalLogFile(path string) (func() error, error) {
 }
 
 // CreateLocalLogFile creates a unique local log file matching pattern in dir
-// via os.CreateTemp and installs the open handle directly without closing and
-// reopening the path.
+// via os.CreateTemp (with mode 0644 on POSIX) and installs the open handle
+// directly without closing and reopening the path.
 func CreateLocalLogFile(dir, pattern string) (string, func() error, error) {
 	return local.createTempFile(dir, pattern)
 }

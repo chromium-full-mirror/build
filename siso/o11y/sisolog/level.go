@@ -21,16 +21,16 @@ import (
 
 // Standard log severity levels aligned with log/slog.
 const (
-	LevelDebug = slog.LevelDebug
-	LevelInfo  = slog.LevelInfo
-	LevelWarn  = slog.LevelWarn
-	LevelError = slog.LevelError
-	LevelFatal = slog.Level(12)
-	LevelExit  = slog.Level(16)
+	levelDebug = slog.LevelDebug
+	levelInfo  = slog.LevelInfo
+	levelWarn  = slog.LevelWarn
+	levelError = slog.LevelError
+	levelFatal = slog.Level(12)
+	levelExit  = slog.Level(16)
 )
 
 // maxVerbosity is the largest V-level whose slog.Level fits in int32.
-const maxVerbosity = int(int64(LevelDebug)-math.MinInt32) + 1
+const maxVerbosity = int(int64(levelDebug)-math.MinInt32) + 1
 
 // Process-wide atomic logging filter and stderr routing configuration.
 var (
@@ -42,8 +42,8 @@ var (
 )
 
 func init() {
-	minLevel.Store(int32(LevelInfo))
-	stderrThreshold.Store(int32(LevelFatal))
+	minLevel.Store(int32(levelInfo))
+	stderrThreshold.Store(int32(levelFatal))
 	RegisterFlags(flag.CommandLine)
 	InstallDefault()
 	DefaultGRPCLogger()
@@ -65,14 +65,9 @@ func RegisterFlags(fs *flag.FlagSet) {
 	register("stderrthreshold", &levelFlag{v: &stderrThreshold}, "logs at or above this threshold go to stderr: debug, info, warn, error, fatal")
 }
 
-// Enabled reports whether records at level will be logged.
-func Enabled(level slog.Level) bool {
+// enabled reports whether records at level will be logged.
+func enabled(level slog.Level) bool {
 	return level >= slog.Level(minLevel.Load())
-}
-
-// V reports whether verbose logging at level is enabled.
-func V(level int) bool {
-	return Enabled(levelV(level))
 }
 
 // SetLogToStderr controls whether local logs are sent to stderr instead of
@@ -104,16 +99,16 @@ func LogDir() string {
 }
 
 // levelV maps a numeric verbosity level n to a slog.Level. Non-positive values
-// map to LevelInfo; n >= 1 maps monotonically below LevelDebug and saturates at
+// map to levelInfo; n >= 1 maps monotonically below levelDebug and saturates at
 // math.MinInt32 so extreme values cannot overflow int32.
 func levelV(n int) slog.Level {
 	if n <= 0 {
-		return LevelInfo
+		return levelInfo
 	}
 	if n >= maxVerbosity {
 		return slog.Level(math.MinInt32)
 	}
-	return LevelDebug - slog.Level(n-1)
+	return levelDebug - slog.Level(n-1)
 }
 
 // clampLevelInt32 clamps level to the int32 range stored in atomic.Int32.
@@ -126,28 +121,23 @@ func clampLevelInt32(level slog.Level) int32 {
 func parseLevel(s string) (slog.Level, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "debug":
-		return LevelDebug, nil
+		return levelDebug, nil
 	case "info", "0":
-		return LevelInfo, nil
+		return levelInfo, nil
 	case "warn", "warning", "1":
-		return LevelWarn, nil
+		return levelWarn, nil
 	case "error", "2":
-		return LevelError, nil
+		return levelError, nil
 	case "fatal", "critical", "emergency", "3":
-		return LevelFatal, nil
+		return levelFatal, nil
 	default:
-		return LevelInfo, fmt.Errorf("unknown log level %q (want debug, info, warn, error, or fatal)", s)
+		return levelInfo, fmt.Errorf("unknown log level %q (want debug, info, warn, error, or fatal)", s)
 	}
 }
 
-// setVerbosity sets the global V(level) verbosity threshold via minLevel.
-// Values >= 1 set minLevel to levelV(level); values <= 0 reset debug/verbose
-// levels back to LevelInfo while preserving stricter thresholds like LevelWarn.
-func setVerbosity(level int) {
-	setVerbosityOn(&minLevel, level)
-}
-
-// setVerbosityOn applies setVerbosity semantics to the atomic level dst.
+// setVerbosityOn applies -v verbosity semantics to the atomic level dst.
+// Values >= 1 set dst to levelV(level); values <= 0 reset debug/verbose
+// levels back to levelInfo while preserving stricter thresholds like levelWarn.
 func setVerbosityOn(dst *atomic.Int32, level int) {
 	if level >= 1 {
 		dst.Store(clampLevelInt32(levelV(level)))
@@ -155,36 +145,31 @@ func setVerbosityOn(dst *atomic.Int32, level int) {
 	}
 	for {
 		cur := dst.Load()
-		if slog.Level(cur) >= LevelInfo || dst.CompareAndSwap(cur, int32(LevelInfo)) {
+		if slog.Level(cur) >= levelInfo || dst.CompareAndSwap(cur, int32(levelInfo)) {
 			return
 		}
 	}
 }
 
-// verbosity returns the current V-level verbosity derived from minLevel.
-func verbosity() int {
-	return verbosityFrom(slog.Level(minLevel.Load()))
-}
-
 // verbosityFrom converts a minimum slog.Level into its numeric V-level.
 func verbosityFrom(cur slog.Level) int {
-	if cur > LevelDebug {
+	if cur > levelDebug {
 		return 0
 	}
-	return int(LevelDebug-cur) + 1
+	return int(levelDebug-cur) + 1
 }
 
 // formatLevelName returns the uppercase severity label for l.
 // Its first byte also serves as the single-character glog prefix (D/I/W/E/F).
 func formatLevelName(l slog.Level) string {
 	switch {
-	case l >= LevelFatal:
+	case l >= levelFatal:
 		return "FATAL"
-	case l >= LevelError:
+	case l >= levelError:
 		return "ERROR"
-	case l >= LevelWarn:
+	case l >= levelWarn:
 		return "WARN"
-	case l >= LevelInfo:
+	case l >= levelInfo:
 		return "INFO"
 	default:
 		return "DEBUG"
@@ -194,15 +179,15 @@ func formatLevelName(l slog.Level) string {
 // slogLevelToSeverity maps a slog.Level to a Cloud Logging Severity.
 func slogLevelToSeverity(l slog.Level) logging.Severity {
 	switch {
-	case l >= LevelExit:
+	case l >= levelExit:
 		return logging.Emergency
-	case l >= LevelFatal:
+	case l >= levelFatal:
 		return logging.Critical
-	case l >= LevelError:
+	case l >= levelError:
 		return logging.Error
-	case l >= LevelWarn:
+	case l >= levelWarn:
 		return logging.Warning
-	case l >= LevelInfo:
+	case l >= levelInfo:
 		return logging.Info
 	default:
 		return logging.Debug

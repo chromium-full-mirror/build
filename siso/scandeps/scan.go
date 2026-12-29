@@ -266,7 +266,7 @@ func (s *scanner) nextInputs(ctx context.Context) ([]string, error) {
 		}
 		s.names = s.names[:0]
 		var err error
-		s.names, err = cppExpandMacrosWithDebug(ctx, s.names, incname, s.macros, s.debug)
+		s.names, err = cppExpandMacros(ctx, s.names, incname, s.macros, s.debug)
 		return s.names, err
 	}
 	return nil, nil

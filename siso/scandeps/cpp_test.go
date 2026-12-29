@@ -250,7 +250,7 @@ func TestAddInclude(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := addInclude(ctx, nil, []byte(tc.input))
+			got := addInclude(ctx, nil, []byte(tc.input), false)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("addInclude(ctx, nil, %q): diff -want +got:\n%s", tc.input, diff)
 			}
@@ -314,7 +314,7 @@ func TestAddDefine(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			defines := make(map[string][]string)
-			addDefine(ctx, defines, []byte(tc.input))
+			addDefine(ctx, defines, []byte(tc.input), false, false)
 			if diff := cmp.Diff(tc.want, defines); diff != "" {
 				t.Errorf("addDefines(ctx,defines,file,%q): diff -want +got:\n%s", tc.input, diff)
 			}
@@ -389,7 +389,7 @@ func TestExpandMacros(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := cppExpandMacros(ctx, nil, tc.incname, tc.macros)
+			got, err := cppExpandMacros(ctx, nil, tc.incname, tc.macros, false)
 			if gotErr := err != nil; gotErr != tc.wantErr {
 				t.Errorf("expandMacros(ctx, %q, macros)=%q, %v; want _, err=%t", tc.incname, got, err, tc.wantErr)
 			}
