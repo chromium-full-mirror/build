@@ -722,8 +722,12 @@ func TestInitLogDirTopLevelFallback(t *testing.T) {
 		if _, err := os.Stat(wantNinjaInfo); err != nil {
 			t.Errorf("Stat(%s): %v", wantNinjaInfo, err)
 		}
-		if _, err := os.Stat(filepath.Join(topDir2, filepath.Base(wantNinjaInfo))); !os.IsNotExist(err) {
-			t.Errorf("unexpected info log in topDir2 (err=%v)", err)
+		entries, err := os.ReadDir(topDir2)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", topDir2, err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("unexpected files in topDir2: %v", entries)
 		}
 	})
 
