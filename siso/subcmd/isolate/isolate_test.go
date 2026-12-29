@@ -81,3 +81,42 @@ func TestInitLocalLog(t *testing.T) {
 		t.Fatalf("closeLog(empty): %v", err)
 	}
 }
+
+func TestInitFallbackLocalLog(t *testing.T) {
+	origLogToStderr := sisolog.LogToStderr()
+	t.Cleanup(func() {
+		sisolog.SetLogToStderr(origLogToStderr)
+	})
+	sisolog.SetLogToStderr(false)
+
+	tmpFallback := t.TempDir()
+	t.Setenv("TMPDIR", tmpFallback)
+	t.Setenv("TEMP", tmpFallback)
+	t.Setenv("TMP", tmpFallback)
+	// Register Close after t.TempDir so Windows releases the file handle first.
+	t.Cleanup(func() { _ = sisolog.Close() })
+
+	// When top-level -log_dir fails (e.g. blocked by a file), fall back to os.TempDir().
+	blocked := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocked, []byte("x"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, _, err := initLocalLog(blocked); err == nil {
+		t.Fatalf("initLocalLog(%q) succeeded, want error", blocked)
+	}
+	logPath, closeLog, err := initFallbackLocalLog(blocked)
+	if err != nil {
+		t.Fatalf("initFallbackLocalLog(%q): %v", blocked, err)
+	}
+	if filepath.Dir(logPath) != tmpFallback {
+		t.Errorf("fallback logPath dir = %q, want %q", filepath.Dir(logPath), tmpFallback)
+	}
+	if err := closeLog(); err != nil {
+		t.Fatalf("closeLog: %v", err)
+	}
+
+	// When top-level -log_dir already equals os.TempDir(), do not retry it.
+	if gotPath, gotClose, err := initFallbackLocalLog(tmpFallback); gotPath != "" || gotClose != nil || err != nil {
+		t.Errorf("initFallbackLocalLog(tmpDir) = (%q, %v, %v), want empty/nil/nil", gotPath, gotClose != nil, err)
+	}
+}

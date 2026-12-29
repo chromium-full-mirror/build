@@ -176,9 +176,7 @@ func (c *Command) run(ctx context.Context) error {
 			}
 		}
 	}()
-	triedTopLogDir := false
 	if topLogDir != "" {
-		triedTopLogDir = true
 		if logPath, closeLog, lerr := initLocalLog(topLogDir); lerr != nil {
 			fmt.Fprintf(os.Stderr, "failed to open local log: %v\n", lerr)
 		} else {
@@ -217,12 +215,7 @@ func (c *Command) run(ctx context.Context) error {
 			// rather than build fails, fallback to local log.
 			fmt.Fprintf(os.Stderr, "cloud logging: %v\n", err)
 			if closeLocalLog == nil {
-				fallbackDir := topLogDir
-				if triedTopLogDir {
-					// topLogDir already failed above; fall back to os.TempDir().
-					fallbackDir = ""
-				}
-				logPath, closeLog, lerr := initLocalLog(fallbackDir)
+				logPath, closeLog, lerr := initFallbackLocalLog(topLogDir)
 				if lerr != nil {
 					fmt.Fprintf(os.Stderr, "failed to open local log: %v\n", lerr)
 				} else {
@@ -241,8 +234,8 @@ func (c *Command) run(ctx context.Context) error {
 			closeCloudLog = done
 			ctx = logCtx
 		}
-	} else if closeLocalLog == nil && !triedTopLogDir {
-		if _, closeLog, lerr := initLocalLog(topLogDir); lerr != nil {
+	} else if closeLocalLog == nil {
+		if _, closeLog, lerr := initFallbackLocalLog(topLogDir); lerr != nil {
 			fmt.Fprintf(os.Stderr, "failed to open local log: %v\n", lerr)
 		} else {
 			closeLocalLog = closeLog
@@ -506,6 +499,16 @@ func initLocalLog(logDir string) (string, func() error, error) {
 		return "", nil, err
 	}
 	return sisolog.CreateLocalLogFile(dir, "siso_isolate.*.INFO")
+}
+
+// initFallbackLocalLog opens a local log file in os.TempDir() after an empty or
+// failed top-level -log_dir attempt. If topLogDir already cleaned to
+// os.TempDir(), it skips retrying the same failing directory.
+func initFallbackLocalLog(topLogDir string) (string, func() error, error) {
+	if topLogDir != "" && filepath.Clean(topLogDir) == filepath.Clean(os.TempDir()) {
+		return "", nil, nil
+	}
+	return initLocalLog("")
 }
 
 func (c *Command) initCloudLogging(ctx context.Context, projectID, namespace string, credential cred.Cred, hasLocalLog bool) (context.Context, string, func(), error) {
