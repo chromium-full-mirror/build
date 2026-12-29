@@ -19,7 +19,7 @@ import (
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
 )
@@ -262,7 +262,7 @@ func TestDirTreeIndex(t *testing.T) {
 		}
 
 		var logBuf syncBuf
-		ctx := clog.NewContext(t.Context(), clog.FromContext(t.Context()).WithWriter(&logBuf))
+		ctx := sisolog.WithWriter(t.Context(), &logBuf)
 		s, idx := newTestIndex(t, "out", true)
 		s.LogStats(ctx) // empty no-op
 		idx.register(mustDirNode(t, testFile("tc/a.h", "a")))

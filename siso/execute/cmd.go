@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"math/bits"
 	"os"
@@ -25,7 +26,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	log "github.com/golang/glog"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"go.chromium.org/build/hashigo/digest"
@@ -33,7 +33,6 @@ import (
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/merkletree"
@@ -536,16 +535,40 @@ func (c *Cmd) Digest(ctx context.Context, ds *blob.Store) (actionDigest digest.D
 	}
 	var inputRootDigest, commandDigest digest.Digest
 	var treeDuration time.Duration
-	defer func() {
-		// -2 for command and action message.
-		clog.Infof(ctx, "action: %s {command; %s inputRoot: %s %d %s}: %v", actionDigest, commandDigest, inputRootDigest, ds.Size()-2, treeDuration, err)
-	}()
-	started := time.Now()
+	info := slog.Default().Enabled(ctx, slog.LevelInfo)
+	if info {
+		defer func() {
+			// -2 for command and action message. Omit err on success so the
+			// common path stays within slog.Record's 5-attr inline buffer.
+			if err != nil {
+				slog.LogAttrs(ctx, slog.LevelInfo, "action digest",
+					slog.String("action", actionDigest.String()),
+					slog.String("command", commandDigest.String()),
+					slog.String("input_root", inputRootDigest.String()),
+					slog.Int("blobs", ds.Size()-2),
+					slog.Duration("tree_elapsed", treeDuration),
+					slog.Any("err", err))
+			} else {
+				slog.LogAttrs(ctx, slog.LevelInfo, "action digest",
+					slog.String("action", actionDigest.String()),
+					slog.String("command", commandDigest.String()),
+					slog.String("input_root", inputRootDigest.String()),
+					slog.Int("blobs", ds.Size()-2),
+					slog.Duration("tree_elapsed", treeDuration))
+			}
+		}()
+	}
+	var started time.Time
+	if info {
+		started = time.Now()
+	}
 	inputRootDigest, err = c.inputRootDigest(ctx, ds)
 	if err != nil {
 		return digest.Digest{}, err
 	}
-	treeDuration = time.Since(started)
+	if info {
+		treeDuration = time.Since(started)
+	}
 	actionDigest, commandDigest, err = c.actionDigestWithInputRoot(ctx, inputRootDigest, ds)
 	return actionDigest, err
 }
@@ -628,7 +651,7 @@ func (c *Cmd) inputRootDigest(ctx context.Context, ds *blob.Store) (digest.Diges
 		ents, treeInputs = c.chrootDir(ctx, ents, treeInputs)
 	}
 
-	if c.DirDigests != nil && ds == nil && !log.V(2) {
+	if c.DirDigests != nil && ds == nil && !slog.Default().Enabled(ctx, slog.LevelDebug-1) {
 		if d, ok := c.DirDigests.TreeDigest(c.HashFS.DigestFunction(), treeInputs, ents); ok {
 			return d, nil
 		}
@@ -645,8 +668,11 @@ func (c *Cmd) inputRootDigest(ctx context.Context, ds *blob.Store) (digest.Diges
 // getEntriesBuf.
 func (c *Cmd) inputTree(ctx context.Context) (*[]merkletree.Entry, error) {
 	inputs := c.AllInputs()
-	if log.V(1) {
-		clog.Infof(ctx, "tree @%s %s", c.WorkspaceRoot, inputs)
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "input tree",
+			slog.String("root", c.WorkspaceRoot),
+			slog.Any("inputs", inputs))
 	}
 	var rootEnts []merkletree.Entry
 	switch {
@@ -672,7 +698,7 @@ func (c *Cmd) inputTree(ctx context.Context) (*[]merkletree.Entry, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to get entries for remote chroot inputs: %w", err)
 			}
-			clog.Infof(ctx, "external inputs %d -> %d", len(rootInputs), len(rootEnts))
+			slog.InfoContext(ctx, "external inputs", "inputs", len(rootInputs), "entries", len(rootEnts))
 		}
 		inputs = newInputs
 
@@ -684,7 +710,7 @@ func (c *Cmd) inputTree(ctx context.Context) (*[]merkletree.Entry, error) {
 			}
 			newInputs = append(newInputs, input)
 		}
-		clog.Infof(ctx, "drop %d system inputs -> %d", len(inputs)-len(newInputs), len(newInputs))
+		slog.InfoContext(ctx, "drop system inputs", "dropped", len(inputs)-len(newInputs), "kept", len(newInputs))
 		inputs = newInputs
 	}
 
@@ -710,8 +736,10 @@ func (c *Cmd) inputTree(ctx context.Context) (*[]merkletree.Entry, error) {
 	ents = append(ents, rootEnts...)
 
 	if len(c.RemoteInputs) > 0 {
-		if log.V(1) {
-			clog.Infof(ctx, "remote tree @%s %s", c.WorkspaceRoot, c.RemoteInputs)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "remote tree",
+				slog.String("root", c.WorkspaceRoot),
+				slog.Any("remote_inputs", c.RemoteInputs))
 		}
 		err = SubstituteRemoteInputs(ctx, c.HashFS, c.WorkspaceRoot, "", ents, c.RemoteInputs)
 		if err != nil {
@@ -946,16 +974,18 @@ func pathsOverlap(a, b path.Path) bool {
 func treeDigest(ctx context.Context, fn digest.Function, subtrees []merkletree.TreeEntry, entries []merkletree.Entry, ds *blob.Store) (digest.Digest, error) {
 	t := merkletree.NewPooled(fn, ds)
 	defer t.Release()
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
+	v2 := v1 && slog.Default().Enabled(ctx, slog.LevelDebug-1)
 	for _, subtree := range subtrees {
-		if log.V(2) {
-			clog.Infof(ctx, "input subtree: %#v", subtree)
+		if v2 {
+			slog.LogAttrs(ctx, slog.LevelDebug-1, "input subtree", slog.Any("subtree", subtree))
 		}
 		err := t.SetTree(subtree)
 		if errors.Is(err, merkletree.ErrPrecomputedSubTree) {
 			// probably wrong TreeInputs are set.
 			// assume upper subtree covers lower subtree,
 			// so ignore ErrPrecomputedSubTree here.
-			clog.Warningf(ctx, "ignore subtree %v: %v", subtree, err)
+			slog.WarnContext(ctx, "ignore subtree", "subtree", subtree, "err", err)
 			continue
 		}
 		if err != nil {
@@ -963,16 +993,18 @@ func treeDigest(ctx context.Context, fn digest.Function, subtrees []merkletree.T
 		}
 	}
 	for _, ent := range entries {
-		if log.V(2) {
-			clog.Infof(ctx, "input entry: %#v", ent)
+		if v2 {
+			slog.LogAttrs(ctx, slog.LevelDebug-1, "input entry", slog.Any("entry", ent))
 		}
 		err := t.Set(ent)
 		if errors.Is(err, merkletree.ErrPrecomputedSubTree) {
 			// wrong config or deps uses files in subtree.
 			// assume subtree contains the file,
 			// so ignore ErrPrecomputedSubTree here.
-			if log.V(1) {
-				clog.Warningf(ctx, "ignore entry in subtree %v: %v", ent, err)
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "ignore entry in subtree",
+					slog.Any("entry", ent),
+					slog.Any("err", err))
 			}
 			continue
 		}
@@ -994,8 +1026,10 @@ func (c *Cmd) canonicalizeDir(ctx context.Context, ents []merkletree.Entry, tree
 	if cdir == "" {
 		return ents, treeInputs
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "canonicalize dir: %s -> %s", c.WorkDir, cdir)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "canonicalize dir",
+			slog.String("from", string(c.WorkDir)),
+			slog.String("to", string(cdir)))
 	}
 	ents = c.canonicalizeEntries(cdir, ents)
 	treeInputs = slices.Clone(treeInputs)
@@ -1050,8 +1084,8 @@ func canonicalizePath(fname, dir, cdir path.Path) path.Path {
 // chrootDir converts pathnames in ents and treeInputs from workspace relative to "/" relative.
 func (c *Cmd) chrootDir(ctx context.Context, ents []merkletree.Entry, treeInputs []merkletree.TreeEntry) ([]merkletree.Entry, []merkletree.TreeEntry) {
 	dir := path.New(c.WorkspaceRoot)
-	if log.V(1) {
-		clog.Infof(ctx, "chdoor dir: %s", dir)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "chroot dir", slog.String("dir", string(dir)))
 	}
 	for i := range ents {
 		e := &ents[i]
@@ -1127,7 +1161,7 @@ func (c *Cmd) Command(ctx context.Context) (*rpb.Command, error) {
 		for _, out := range paths {
 			rout, err := out.Rel(c.WorkDir)
 			if err != nil {
-				clog.Warningf(ctx, "failed to get rel %s,%s: %v", c.WorkDir, out, err)
+				slog.WarnContext(ctx, "failed to get relative output path", "workdir", string(c.WorkDir), "out", string(out), "err", err)
 				res = append(res, string(out))
 				continue
 			}
@@ -1974,12 +2008,12 @@ func (c *Cmd) RecordOutputs(ctx context.Context, ds hashfs.DataSource, now time.
 	// fresh CAS-backed entry makes Flush restore a missing file from CAS.
 	c.HashFS.ForgetOutputs(ctx, c.WorkspaceRoot, c.AllOutputs())
 	entries, additionalEntries := c.entriesFromResult(ctx, ds, now)
-	clog.Infof(ctx, "output entries %d+%d", len(entries), len(additionalEntries))
+	slog.InfoContext(ctx, "output entries", "entries", len(entries), "additional", len(additionalEntries))
 	cutoff := false
 	if c.CutoffContent {
 		var reason string
 		cutoff, reason = c.contentCutoff(slices.Concat(entries, additionalEntries))
-		clog.Infof(ctx, "cutoff-content=%t: %s", cutoff, reason)
+		slog.InfoContext(ctx, "cutoff-content", "cutoff", cutoff, "reason", reason)
 	}
 	entries = c.computeOutputEntries(entries, now, c.CmdHash)
 	if len(additionalEntries) > 0 {
@@ -2032,9 +2066,9 @@ func updateLocalOutputDir(ctx context.Context, hfs *hashfs.HashFS, root string, 
 	started := time.Now()
 	defer func() {
 		if err != nil {
-			clog.Warningf(ctx, "failed to update local output dir %q: %v", dir, err)
+			slog.WarnContext(ctx, "failed to update local output dir", "dir", string(dir), "err", err)
 		} else {
-			clog.Infof(ctx, "update local output dir %q: %s", dir, time.Since(started))
+			slog.InfoContext(ctx, "update local output dir", "dir", string(dir), "elapsed", time.Since(started))
 		}
 	}()
 
@@ -2185,7 +2219,7 @@ func (c *Cmd) populateLocalRestatContentEntries(ctx context.Context, entries []h
 	ments, err := c.HashFS.Entries(ctx, c.WorkspaceRoot, candidates)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
-			clog.Warningf(ctx, "restat_content: failed to compute local output digests: %v", err)
+			slog.WarnContext(ctx, "restat_content: failed to compute local output digests", "err", err)
 		}
 		return
 	}
@@ -2386,9 +2420,17 @@ func (c *Cmd) logRestatOutputs(ctx context.Context, entries []hashfs.UpdateEntry
 			}
 			d := ent.Entry.Data.Digest()
 			if d.SizeBytes == 0 && (c.Depfile == "" || ent.Name != c.Depfile) {
-				clog.Warningf(ctx, "restat_content: %s empty output mtime restored %q %s->%s", kind, ent.Name, origMtime, ent.ModTime)
+				slog.WarnContext(ctx, "restat_content: empty output mtime restored",
+					"kind", kind,
+					"path", string(ent.Name),
+					"old_mtime", origMtime,
+					"new_mtime", ent.ModTime)
 			} else if diskMtimes != nil {
-				clog.Infof(ctx, "restat_content: local output mtime restored %q %s %s->%s", ent.Name, d, origMtime, ent.ModTime)
+				slog.InfoContext(ctx, "restat_content: local output mtime restored",
+					"path", string(ent.Name),
+					"digest", d,
+					"old_mtime", origMtime,
+					"new_mtime", ent.ModTime)
 			}
 		}
 	case c.Restat:
@@ -2414,7 +2456,11 @@ func (c *Cmd) logRestatOutputs(ctx context.Context, entries []hashfs.UpdateEntry
 			if entrySize(pent) != 0 {
 				continue
 			}
-			clog.Infof(ctx, "restat: empty file %q %s->%s (restat_content=false)", ent.Name, pent.ModTime, ent.ModTime)
+			slog.InfoContext(ctx, "restat: empty file",
+				"path", string(ent.Name),
+				"old_mtime", pent.ModTime,
+				"new_mtime", ent.ModTime,
+				"restat_content", false)
 		}
 	}
 }
@@ -2431,7 +2477,7 @@ func ResultFromEntries(ctx context.Context, fn digest.Function, result *rpb.Acti
 	for _, ent := range entries {
 		name, err := filepath.Rel(dir, string(ent.Name))
 		if err != nil {
-			clog.Warningf(ctx, "failed to get rel path %q: %v", ent.Name, err)
+			slog.WarnContext(ctx, "failed to get rel path", "path", string(ent.Name), "err", err)
 			continue
 		}
 		name = filepath.ToSlash(name)

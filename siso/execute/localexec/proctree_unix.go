@@ -9,14 +9,13 @@ package localexec
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // Process-tree management for non-console local actions, modeled on Bazel's
@@ -55,7 +54,7 @@ func cancelGroup(ctx context.Context, c *exec.Cmd) error {
 	// Gracefully ask the processes to terminate.
 	pgid := c.Process.Pid
 	err := syscall.Kill(-pgid, syscall.SIGTERM)
-	clog.Warningf(ctx, "send SIGTERM to pgid=%d: %v", pgid, err)
+	slog.WarnContext(ctx, "send SIGTERM to process group", "pgid", pgid, "err", err)
 	if err == syscall.ESRCH {
 		// Whole group already gone: the action finished on its own and
 		// cancellation lost the race. Report os.ErrProcessDone so os/exec keeps
@@ -114,7 +113,10 @@ func drainGroup(ctx context.Context, pgid int) {
 		if !time.Now().Before(deadline) {
 			// Stuck member we can't clear; containing it would need PID
 			// namespaces. Give up rather than hang the build.
-			clog.Warningf(ctx, "drainGroup pgid=%d: gave up after %s (last kill: %v); likely a setsid escapee, a uid-changed, or a D-state descendant left an uncollectable group member", pgid, drainTimeout, err)
+			slog.WarnContext(ctx, "drainGroup gave up; likely a setsid escapee, a uid-changed, or a D-state descendant left an uncollectable group member",
+				"pgid", pgid,
+				"timeout", drainTimeout,
+				"err", err)
 			return
 		}
 		time.Sleep(killInterval)

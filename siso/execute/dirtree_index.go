@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"hash/maphash"
+	"log/slog"
 	"math/bits"
 	"slices"
 	"strconv"
@@ -18,7 +19,6 @@ import (
 
 	"go.chromium.org/build/hashigo/digest"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
 )
@@ -352,7 +352,12 @@ func (idx *DirTreeIndex) RecordVerify(ctx context.Context, root digest.Digest, g
 	first := idx.mismatches.Add(1) == 1
 	idx.broken.Store(true)
 	if first {
-		clog.Errorf(ctx, "dirtree-phase2: mismatch for %s: skipped=(%d, %v) != full=(%d, %v); dirtree is off for the rest of the build", root, gotN, gotErr, wantN, wantErr)
+		slog.ErrorContext(ctx, "dirtree-phase2: mismatch; dirtree is off for the rest of the build",
+			"root", root,
+			"skipped_n", gotN,
+			"skipped_err", gotErr,
+			"full_n", wantN,
+			"full_err", wantErr)
 	}
 }
 
@@ -384,10 +389,22 @@ func (idx *DirTreeIndex) logStats(ctx context.Context) {
 	if st.VerifyAll {
 		mode = "verify"
 	}
-	logf := clog.Infof
+	level := slog.LevelInfo
 	if st.Mismatches > 0 {
-		logf = clog.Errorf
+		level = slog.LevelError
 	}
-	logf(ctx, "dirtree-phase2: mode=%s walks=%d skips=%d skipped_inputs=%d ver=%d mis=%d indexed=%d (%d trees, %d nodes, %d symdir_skip) off=%t",
-		mode, st.Walks, st.SkipHits, st.SkippedInputs, st.Verified, st.Mismatches, st.IndexedEntries, st.RegisteredTrees, st.TrieNodes, st.SymlinkDirSkipped, idx.broken.Load())
+	if slog.Default().Enabled(ctx, level) {
+		slog.LogAttrs(ctx, level, "dirtree-phase2 stats",
+			slog.String("mode", mode),
+			slog.Int64("walks", st.Walks),
+			slog.Int64("skips", st.SkipHits),
+			slog.Int64("skipped_inputs", st.SkippedInputs),
+			slog.Int64("ver", st.Verified),
+			slog.Int64("mis", st.Mismatches),
+			slog.Int64("indexed", st.IndexedEntries),
+			slog.Int64("trees", st.RegisteredTrees),
+			slog.Int64("nodes", st.TrieNodes),
+			slog.Int64("symdir_skip", st.SymlinkDirSkipped),
+			slog.Bool("off", idx.broken.Load()))
+	}
 }

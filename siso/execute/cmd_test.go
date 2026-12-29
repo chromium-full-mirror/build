@@ -7,7 +7,6 @@ package execute
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"log"
 	"log/slog"
@@ -1129,33 +1128,19 @@ func TestRecordOutputsFromLocal_RestatContent_DirOutput(t *testing.T) {
 	}
 }
 
-type severityTextHandler struct {
-	buf *syncBuf
-}
-
-func (severityTextHandler) Enabled(context.Context, slog.Level) bool { return true }
-
-func (h severityTextHandler) Handle(_ context.Context, r slog.Record) error {
-	sev := "Info"
-	switch {
-	case r.Level >= slog.LevelError:
-		sev = "Error"
-	case r.Level >= slog.LevelWarn:
-		sev = "Warning"
-	}
-	_, err := fmt.Fprintf(h.buf, "%s %s\n", sev, r.Message)
-	return err
-}
-
-func (h severityTextHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h severityTextHandler) WithGroup(string) slog.Handler      { return h }
-
 func captureSeverityLog(t *testing.T, buf *syncBuf) {
 	t.Helper()
 	orig := slog.Default()
 	origLogWriter := log.Writer()
 	origLogFlags := log.Flags()
-	slog.SetDefault(slog.New(severityTextHandler{buf: buf}))
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	})))
 	t.Cleanup(func() {
 		slog.SetDefault(orig)
 		log.SetOutput(origLogWriter)
@@ -1186,7 +1171,7 @@ func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
 			restatContent: true,
 			preContent:    "",
 			postContent:   "",
-			wantLogs:      []string{`Warning restat_content: local empty output mtime restored "out/Default/foo.stamp"`},
+			wantLogs:      []string{`level=WARN msg="restat_content: empty output mtime restored" kind=local path=out/Default/foo.stamp`},
 			forbidLogs:    []string{"restat: empty file"},
 		},
 		{
@@ -1195,7 +1180,7 @@ func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
 			restatContent: true,
 			preContent:    "",
 			skipWrite:     true,
-			forbidLogs:    []string{"Warning", "restat_content:", "restat: empty file"},
+			forbidLogs:    []string{"level=WARN", "restat_content:", "restat: empty file"},
 		},
 		{
 			name:          "restat_content_true_nonempty_rewritten_info_only",
@@ -1203,8 +1188,8 @@ func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
 			restatContent: true,
 			preContent:    "hello",
 			postContent:   "hello",
-			wantLogs:      []string{`Info restat_content: local output mtime restored "out/Default/foo.stamp"`},
-			forbidLogs:    []string{"Warning", "restat: empty file"},
+			wantLogs:      []string{`level=INFO msg="restat_content: local output mtime restored" path=out/Default/foo.stamp`},
+			forbidLogs:    []string{"level=WARN", "restat: empty file"},
 		},
 		{
 			name:          "restat_content_true_empty_depfile_no_warning",
@@ -1213,7 +1198,7 @@ func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
 			isDepfile:     true,
 			preContent:    "",
 			postContent:   "",
-			forbidLogs:    []string{"Warning", "restat: empty file"},
+			forbidLogs:    []string{"level=WARN", "restat: empty file"},
 		},
 		{
 			name:          "restat_content_false_empty_rewritten_info",
@@ -1221,8 +1206,8 @@ func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
 			restatContent: false,
 			preContent:    "",
 			postContent:   "",
-			wantLogs:      []string{`Info restat: empty file "out/Default/foo.stamp"`, "(restat_content=false)"},
-			forbidLogs:    []string{"Warning", "restat_content: local"},
+			wantLogs:      []string{`level=INFO msg="restat: empty file" path=out/Default/foo.stamp`, "restat_content=false"},
+			forbidLogs:    []string{"level=WARN", "restat_content:"},
 		},
 		{
 			name:          "restat_content_false_empty_untouched_silent",
@@ -1230,7 +1215,7 @@ func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
 			restatContent: false,
 			preContent:    "",
 			skipWrite:     true,
-			forbidLogs:    []string{"Warning", "restat: empty file"},
+			forbidLogs:    []string{"level=WARN", "restat: empty file"},
 		},
 		{
 			name:          "restat_content_false_nonempty_rewritten_silent",
@@ -1238,7 +1223,7 @@ func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
 			restatContent: false,
 			preContent:    "hello",
 			postContent:   "hello",
-			forbidLogs:    []string{"Warning", "restat: empty file"},
+			forbidLogs:    []string{"level=WARN", "restat: empty file"},
 		},
 		{
 			name:          "restat_content_false_empty_new_file_silent",
@@ -1246,14 +1231,14 @@ func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
 			restatContent: false,
 			noPre:         true,
 			postContent:   "",
-			forbidLogs:    []string{"Warning", "restat: empty file"},
+			forbidLogs:    []string{"level=WARN", "restat: empty file"},
 		},
 		{
 			name:          "restat_content_false_dir_silent",
 			restat:        true,
 			restatContent: false,
 			isDir:         true,
-			forbidLogs:    []string{"Warning restat", "restat: empty file", "restat_content:"},
+			forbidLogs:    []string{`level=WARN msg="restat`, "restat: empty file", "restat_content:"},
 		},
 	}
 
@@ -1391,7 +1376,7 @@ func TestRecordOutputs_EmptyRestatLogging(t *testing.T) {
 			restatContent: true,
 			preContent:    "",
 			postContent:   "",
-			wantLogs:      []string{`Warning restat_content: remote empty output mtime restored "out/Default/foo.stamp"`},
+			wantLogs:      []string{`level=WARN msg="restat_content: empty output mtime restored" kind=remote path=out/Default/foo.stamp`},
 			forbidLogs:    []string{"restat: empty file"},
 		},
 		{
@@ -1400,7 +1385,7 @@ func TestRecordOutputs_EmptyRestatLogging(t *testing.T) {
 			restatContent: true,
 			noPre:         true,
 			postContent:   "",
-			forbidLogs:    []string{"Warning", "restat: empty file"},
+			forbidLogs:    []string{"level=WARN", "restat: empty file"},
 		},
 		{
 			name:          "restat_content_true_nonempty_restored_no_warning",
@@ -1408,7 +1393,7 @@ func TestRecordOutputs_EmptyRestatLogging(t *testing.T) {
 			restatContent: true,
 			preContent:    "hello",
 			postContent:   "hello",
-			forbidLogs:    []string{"Warning", "restat: empty file"},
+			forbidLogs:    []string{"level=WARN", "restat: empty file"},
 		},
 		{
 			name:          "restat_content_true_empty_depfile_no_warning",
@@ -1417,7 +1402,7 @@ func TestRecordOutputs_EmptyRestatLogging(t *testing.T) {
 			isDepfile:     true,
 			preContent:    "",
 			postContent:   "",
-			forbidLogs:    []string{"Warning", "restat: empty file"},
+			forbidLogs:    []string{"level=WARN", "restat: empty file"},
 		},
 		{
 			name:          "restat_content_false_empty_info",
@@ -1425,8 +1410,8 @@ func TestRecordOutputs_EmptyRestatLogging(t *testing.T) {
 			restatContent: false,
 			preContent:    "",
 			postContent:   "",
-			wantLogs:      []string{`Info restat: empty file "out/Default/foo.stamp"`, "(restat_content=false)"},
-			forbidLogs:    []string{"Warning", "restat_content: remote"},
+			wantLogs:      []string{`level=INFO msg="restat: empty file" path=out/Default/foo.stamp`, "restat_content=false"},
+			forbidLogs:    []string{"level=WARN", "restat_content:"},
 		},
 		{
 			name:          "restat_content_false_nonempty_silent",
@@ -1434,7 +1419,7 @@ func TestRecordOutputs_EmptyRestatLogging(t *testing.T) {
 			restatContent: false,
 			preContent:    "hello",
 			postContent:   "hello",
-			forbidLogs:    []string{"Warning", "restat: empty file"},
+			forbidLogs:    []string{"level=WARN", "restat: empty file"},
 		},
 		{
 			name:          "restat_content_false_empty_new_file_silent",
@@ -1442,7 +1427,7 @@ func TestRecordOutputs_EmptyRestatLogging(t *testing.T) {
 			restatContent: false,
 			noPre:         true,
 			postContent:   "",
-			forbidLogs:    []string{"Warning", "restat: empty file"},
+			forbidLogs:    []string{"level=WARN", "restat: empty file"},
 		},
 	}
 

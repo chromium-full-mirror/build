@@ -9,16 +9,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
-
-	log "github.com/golang/glog"
 
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/execute"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi"
 	_ "go.chromium.org/build/siso/reapi/proto" // for auxiliary metadata
@@ -53,7 +51,9 @@ func (re *RemoteExec) prepareInputs(ctx context.Context, cmd *execute.Cmd) (dige
 		if err != nil {
 			return fmt.Errorf("failed to upload all %s: %w", cmd, err)
 		}
-		clog.Infof(ctx, "upload %d/%d", n, ds.Size())
+		slog.LogAttrs(ctx, slog.LevelInfo, "uploaded inputs",
+			slog.Int("uploaded", n),
+			slog.Int("total", ds.Size()))
 		return nil
 	})
 	return actionDigest, err
@@ -86,12 +86,17 @@ func (re *RemoteExec) Execute(ctx context.Context, cmd *execute.Cmd) (*rpb.Actio
 		DigestFunction:  re.client.DigestFunction().Value(),
 	})
 	cspan.Close(nil)
-	clog.Infof(ctx, "digest: %s, skipCacheLookup:%t opName: %s", actionDigest, cmd.SkipCacheLookup, opName)
-	if log.V(1) {
-		clog.Infof(ctx, "response: %s", resp)
+	if slog.Default().Enabled(ctx, slog.LevelInfo) {
+		slog.LogAttrs(ctx, slog.LevelInfo, "remote exec",
+			slog.String("digest", actionDigest.String()),
+			slog.Bool("skip_cache_lookup", cmd.SkipCacheLookup),
+			slog.String("op_name", opName))
+	}
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "remote exec response", slog.Any("response", resp))
 	}
 	if err != nil {
-		clog.Warningf(ctx, "digest: %s, err: %v", actionDigest, err)
+		slog.WarnContext(ctx, "remote exec failed", "digest", actionDigest, "err", err)
 	}
 	result := resp.GetResult()
 	re.recordExecuteMetadata(ctx, result, resp.GetCachedResult(), span)
@@ -163,23 +168,33 @@ func (re *RemoteExec) recordExecuteMetadata(ctx context.Context, result *rpb.Act
 	} else {
 		wspan.Add(ctx, output)
 	}
-	clog.Infof(ctx, "execution metadata: %s queue=%s worker=%s input=%s exec=%s output=%s", md.GetWorker(), queue.Duration(), worker.Duration(), input.Duration(), exec.Duration(), output.Duration())
+	if slog.Default().Enabled(ctx, slog.LevelInfo) {
+		slog.LogAttrs(ctx, slog.LevelInfo, "execution metadata",
+			slog.String("worker", md.GetWorker()),
+			slog.Duration("queue", queue.Duration()),
+			slog.Duration("worker_elapsed", worker.Duration()),
+			slog.Duration("input", input.Duration()),
+			slog.Duration("exec", exec.Duration()),
+			slog.Duration("output", output.Duration()))
+	}
 	for _, aux := range md.GetAuxiliaryMetadata() {
 		amd, err := aux.UnmarshalNew()
 		if err != nil {
-			clog.Warningf(ctx, "unknown aux metadata %s: %v", aux.GetTypeUrl(), err)
+			slog.WarnContext(ctx, "unknown aux metadata", "type_url", aux.GetTypeUrl(), "err", err)
 			continue
 		}
-		clog.Infof(ctx, "execution auxiliary metadata %T: %s", amd, amd)
+		slog.InfoContext(ctx, "execution auxiliary metadata", "type_url", aux.GetTypeUrl(), "metadata", amd)
 	}
 }
 
 // ProcessResult downloads the results from the remote step (outputs, stdout, stderr) and places them.
 func (re *RemoteExec) ProcessResult(ctx context.Context, cmd *execute.Cmd, result *rpb.ActionResult, cached bool, err error) error {
 	if result.GetExitCode() == 0 && err == nil {
-		clog.Infof(ctx, "exit=%d cache=%t", result.GetExitCode(), cached)
+		slog.LogAttrs(ctx, slog.LevelInfo, "remote exec result",
+			slog.Int("exit", int(result.GetExitCode())),
+			slog.Bool("cache", cached))
 	} else {
-		clog.Warningf(ctx, "exit=%d cache=%t result=%v err:%v", result.GetExitCode(), cached, result, err)
+		slog.WarnContext(ctx, "remote exec result", "exit", result.GetExitCode(), "cache", cached, "result", result, "err", err)
 	}
 	if result == nil {
 		if err != nil {

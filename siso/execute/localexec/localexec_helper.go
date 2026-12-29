@@ -8,13 +8,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync/atomic"
 
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/execute"
 	epb "go.chromium.org/build/siso/execute/proto"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // SpawnHelper is the interface for a spawn helper.
@@ -60,7 +60,7 @@ func StopSpawnHelper(ctx context.Context) error {
 	}
 	if c, ok := h.(io.Closer); ok {
 		if err := c.Close(); err != nil {
-			clog.Warningf(ctx, "spawn helper close: %v", err)
+			slog.WarnContext(ctx, "spawn helper close failed", "err", err)
 		}
 	}
 	if w, ok := h.(interface{ Wait() error }); ok {

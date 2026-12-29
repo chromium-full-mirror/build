@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	stdpath "path"
 	"path/filepath"
 	"slices"
@@ -19,7 +20,6 @@ import (
 
 	"go.chromium.org/build/hashigo/digest"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
 )
@@ -248,7 +248,12 @@ func (s *DirTreeState) ReportMismatch(ctx context.Context, mode DirTreeMode, ste
 	for i, t := range trees {
 		names[i] = t.Name
 	}
-	clog.Errorf(ctx, "dirtree: %s mismatch for %s (trees %q): %s != flat %s; dirtree is off for the rest of the build", mode.label(), step, names, got, want)
+	slog.ErrorContext(ctx, "dirtree: mismatch; dirtree is off for the rest of the build",
+		"mode", mode.label(),
+		"step", step,
+		"trees", names,
+		"got", got.String(),
+		"want", want.String())
 }
 
 // Stats returns a snapshot of the counters recorded on s.
@@ -273,14 +278,27 @@ func (s *DirTreeState) LogStats(ctx context.Context) {
 	if keys == 0 && actions == 0 && st.CachedTrees == 0 {
 		return
 	}
-	msg := fmt.Sprintf("dirtree: keys=%d (used=%d fb=%d ver=%d mis=%d) actions=%d (used=%d fb=%d ver=%d mis=%d steps=%d exp=%d) cached=%d (%d entries) off=%t",
-		keys, st.Key.Used, st.Key.Fallbacks, st.Key.Verified, st.Key.Mismatches,
-		actions, st.Action.Used, st.Action.Fallbacks, st.Action.Verified, st.Action.Mismatches, st.ActionSteps, st.ActionExpanded,
-		st.CachedTrees, st.CachedEntries, s.Broken())
+	level := slog.LevelInfo
 	if st.Key.Mismatches > 0 || st.Action.Mismatches > 0 {
-		clog.Errorf(ctx, "%s", msg)
-	} else {
-		clog.Infof(ctx, "%s", msg)
+		level = slog.LevelError
+	}
+	if slog.Default().Enabled(ctx, level) {
+		slog.LogAttrs(ctx, level, "dirtree stats",
+			slog.Int64("keys", keys),
+			slog.Int64("keys_used", st.Key.Used),
+			slog.Int64("keys_fb", st.Key.Fallbacks),
+			slog.Int64("keys_ver", st.Key.Verified),
+			slog.Int64("keys_mis", st.Key.Mismatches),
+			slog.Int64("actions", actions),
+			slog.Int64("actions_used", st.Action.Used),
+			slog.Int64("actions_fb", st.Action.Fallbacks),
+			slog.Int64("actions_ver", st.Action.Verified),
+			slog.Int64("actions_mis", st.Action.Mismatches),
+			slog.Int64("steps", st.ActionSteps),
+			slog.Int64("exp", st.ActionExpanded),
+			slog.Int64("cached", st.CachedTrees),
+			slog.Int64("cached_entries", st.CachedEntries),
+			slog.Bool("off", s.Broken()))
 	}
 }
 
@@ -300,7 +318,11 @@ func (c *Cmd) DigestWithDirTrees(ctx context.Context, own []path.Path, trees []D
 	if dtc != nil {
 		stats = &dtc.modes[mode]
 	}
-	started := time.Now()
+	info := slog.Default().Enabled(ctx, slog.LevelInfo)
+	var started time.Time
+	if info {
+		started = time.Now()
+	}
 	inputRootDigest, numInputs, ok, err := c.inputRootDigestWithDirTrees(ctx, own, trees, dtc, stats)
 	if err != nil {
 		return digest.Digest{}, 0, false, err
@@ -315,7 +337,10 @@ func (c *Cmd) DigestWithDirTrees(ctx context.Context, own []path.Path, trees []D
 		stats.fallbacks.Add(1)
 		return digest.Digest{}, 0, false, nil
 	}
-	treeDuration := time.Since(started)
+	var treeDuration time.Duration
+	if info {
+		treeDuration = time.Since(started)
+	}
 	actionDigest, commandDigest, err := c.actionDigestWithInputRoot(ctx, inputRootDigest, nil)
 	if err != nil {
 		return digest.Digest{}, 0, false, err
@@ -328,7 +353,14 @@ func (c *Cmd) DigestWithDirTrees(ctx context.Context, own []path.Path, trees []D
 	if stats != nil {
 		stats.used.Add(1)
 	}
-	clog.Infof(ctx, "action: %s {command; %s inputRoot: %s dirtree %d %s}", actionDigest, commandDigest, inputRootDigest, len(trees), treeDuration)
+	if info {
+		slog.LogAttrs(ctx, slog.LevelInfo, "action dirtree",
+			slog.String("action", actionDigest.String()),
+			slog.String("command", commandDigest.String()),
+			slog.String("input_root", inputRootDigest.String()),
+			slog.Int("trees", len(trees)),
+			slog.Duration("tree_elapsed", treeDuration))
+	}
 	return actionDigest, numInputs, true, nil
 }
 

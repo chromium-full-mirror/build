@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,7 +27,6 @@ import (
 
 	"go.chromium.org/build/siso/execute"
 	epb "go.chromium.org/build/siso/execute/proto"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/sync/semaphore"
 	"go.chromium.org/build/siso/ui"
 )
@@ -61,23 +61,38 @@ func (LocalExec) Run(ctx context.Context, cmd *execute.Cmd) (err error) {
 	}
 	if ctx.Err() != nil && res != nil && res.ExitCode == 0 {
 		// if we canceled, handle it as failed action.
-		clog.Infof(ctx, "localExec canceled. set exit_code=1")
+		slog.InfoContext(ctx, "localExec canceled, setting exit_code=1")
 		res.ExitCode = 1
 	}
 	cmd.SetActionResult(res, false)
 	if res.ExecutionMetadata == nil {
 		res.ExecutionMetadata = &rpb.ExecutedActionMetadata{}
 	}
-	duration := res.ExecutionMetadata.ExecutionCompletedTimestamp.AsTime().Sub(res.ExecutionMetadata.ExecutionStartTimestamp.AsTime())
-	tapResult, tapped := ExtractTapResult(res)
-	if tapped {
-		var errmsg string
-		if tapResult.Error != "" {
-			errmsg = ": " + tapResult.Error
+	if slog.Default().Enabled(ctx, slog.LevelInfo) {
+		duration := res.ExecutionMetadata.ExecutionCompletedTimestamp.AsTime().Sub(res.ExecutionMetadata.ExecutionStartTimestamp.AsTime())
+		tapResult, tapped := ExtractTapResult(res)
+		var attrsBuf [9]slog.Attr
+		attrs := attrsBuf[:0]
+		attrs = append(attrs,
+			slog.Any("args", cmd.Args),
+			slog.Duration("duration", duration),
+			slog.Int("exit", int(res.ExitCode)),
+			slog.Int("stdout", len(res.StdoutRaw)),
+			slog.Int("stderr", len(res.StderrRaw)),
+		)
+		if tapped {
+			attrs = append(attrs,
+				slog.Int("tap_reads", len(tapResult.Reads)),
+				slog.Int("tap_writes", len(tapResult.Writes)),
+				slog.Int("tap_deletes", len(tapResult.Deletes)),
+			)
+			if tapResult.Error != "" {
+				attrs = append(attrs, slog.String("tap_err", tapResult.Error))
+			}
+		} else {
+			attrs = append(attrs, slog.Any("metadata", res.ExecutionMetadata))
 		}
-		clog.Infof(ctx, "localexec: %v duration=%s exit=%d stdout=%d stderr=%d tap reads=%d writes=%d deletes=%d%s", cmd.Args, duration, res.ExitCode, len(res.StdoutRaw), len(res.StderrRaw), len(tapResult.Reads), len(tapResult.Writes), len(tapResult.Deletes), errmsg)
-	} else {
-		clog.Infof(ctx, "localexec: %v duration=%s exit=%d stdout=%d stderr=%d metadata=%s", cmd.Args, duration, res.ExitCode, len(res.StdoutRaw), len(res.StderrRaw), res.ExecutionMetadata)
+		slog.LogAttrs(ctx, slog.LevelInfo, "localexec", attrs...)
 	}
 
 	if res.ExitCode != 0 {
@@ -117,7 +132,7 @@ func run(ctx context.Context, cmd *execute.Cmd) (*rpb.ActionResult, error) {
 			// non-ETXTBSY error, or budget exhausted.
 			return res, err
 		}
-		clog.Warningf(ctx, "ETXTBSY starting %s; retrying in %s", cmd.Args[0], backoff)
+		slog.WarnContext(ctx, "ETXTBSY starting command, retrying", "arg0", cmd.Args[0], "backoff", backoff)
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
@@ -138,7 +153,7 @@ func runOnce(ctx context.Context, cmd *execute.Cmd) (*rpb.ActionResult, error) {
 		// child rather than the process group.
 		c.Cancel = func() error {
 			err := c.Process.Signal(os.Interrupt)
-			clog.Warningf(ctx, "send interrupt to pid=%d: %v", c.Process.Pid, err)
+			slog.WarnContext(ctx, "send interrupt", "pid", c.Process.Pid, "err", err)
 			return err
 		}
 	} else {
@@ -171,7 +186,7 @@ func runOnce(ctx context.Context, cmd *execute.Cmd) (*rpb.ActionResult, error) {
 		checkClose := func(f *os.File, s string) {
 			err := f.Close()
 			if err != nil && !errors.Is(err, fs.ErrClosed) {
-				clog.Warningf(ctx, "close %s: %v", s, err)
+				slog.WarnContext(ctx, "close console pipe failed", "stream", s, "err", err)
 			}
 		}
 		stdoutr, stdoutw, err := os.Pipe()
@@ -201,7 +216,7 @@ func runOnce(ctx context.Context, cmd *execute.Cmd) (*rpb.ActionResult, error) {
 			var buf [1]byte
 			n, err := r.Read(buf[:])
 			if err != nil {
-				clog.Warningf(rctx, "consoleOut %s: read %v", s, err)
+				slog.WarnContext(rctx, "consoleOut read failed", "stream", s, "err", err)
 				return
 			}
 			if !cmd.ConsoleOut.Swap(true) {
@@ -209,11 +224,11 @@ func runOnce(ctx context.Context, cmd *execute.Cmd) (*rpb.ActionResult, error) {
 			}
 			_, err = w.Write(buf[:n])
 			if err != nil {
-				clog.Warningf(rctx, "console write %s: %v", s, err)
+				slog.WarnContext(rctx, "console write failed", "stream", s, "err", err)
 			}
 			_, err = io.Copy(w, r)
 			if err != nil && !errors.Is(err, os.ErrClosed) {
-				clog.Warningf(rctx, "console copy %s: %v", s, err)
+				slog.WarnContext(rctx, "console copy failed", "stream", s, "err", err)
 			}
 		}
 
@@ -277,7 +292,7 @@ func runOnce(ctx context.Context, cmd *execute.Cmd) (*rpb.ActionResult, error) {
 	if ru != nil {
 		p, err := anypb.New(ru)
 		if err != nil {
-			clog.Warningf(ctx, "pack rusage: %v", err)
+			slog.WarnContext(ctx, "pack rusage failed", "err", err)
 		} else {
 			result.ExecutionMetadata.AuxiliaryMetadata = append(result.ExecutionMetadata.AuxiliaryMetadata, p)
 		}

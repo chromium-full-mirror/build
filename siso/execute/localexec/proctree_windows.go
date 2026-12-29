@@ -8,9 +8,8 @@ package localexec
 
 import (
 	"context"
+	"log/slog"
 	"os/exec"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // Windows has no unix process groups, so these are no-op/direct-child stubs;
@@ -24,7 +23,7 @@ func setProcGroup(c *exec.Cmd) {}
 // cancelGroup kills the direct child only (Go can't signal a group on Windows).
 func cancelGroup(ctx context.Context, c *exec.Cmd) error {
 	err := c.Process.Kill()
-	clog.Warningf(ctx, "send kill to pid=%d: %v", c.Process.Pid, err)
+	slog.WarnContext(ctx, "send kill to process", "pid", c.Process.Pid, "err", err)
 	// Return err verbatim: nil when we killed a live child (os/exec reports the
 	// cancellation), os.ErrProcessDone when it had already exited (os/exec keeps
 	// the real exit status). Matches the unix cancelGroup's ESRCH handling.

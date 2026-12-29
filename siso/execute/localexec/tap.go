@@ -7,6 +7,7 @@ package localexec
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"runtime"
@@ -19,7 +20,6 @@ import (
 
 	"go.chromium.org/build/siso/execute"
 	pb "go.chromium.org/build/siso/execute/proto"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // external tap command
@@ -40,10 +40,10 @@ func lookupTapCommand(ctx context.Context) string {
 		var err error
 		sisoTapPath, err = exec.LookPath("siso-tap")
 		if err != nil {
-			clog.Warningf(ctx, "siso-tap is not found: %v", err)
+			slog.WarnContext(ctx, "siso-tap not found", "err", err)
 			return
 		}
-		clog.Infof(ctx, "use siso-tap=%s", sisoTapPath)
+		slog.InfoContext(ctx, "use siso-tap", "path", sisoTapPath)
 	})
 	return sisoTapPath
 }
@@ -76,7 +76,7 @@ func tapCmd(ctx context.Context, cmd *execute.Cmd) (*execute.Cmd, func(context.C
 	postProcess := func(ctx context.Context, res *rpb.ActionResult) error {
 		err := attachTapResult(tapLogFile.Name(), res)
 		if rerr := os.Remove(tapLogFile.Name()); rerr != nil {
-			clog.Warningf(ctx, "failed to remove tap tempfile %q: %v", tapLogFile.Name(), rerr)
+			slog.WarnContext(ctx, "failed to remove tap tempfile", "path", tapLogFile.Name(), "err", rerr)
 		}
 		return err
 	}
