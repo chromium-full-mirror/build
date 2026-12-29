@@ -1189,8 +1189,10 @@ func (s *StepDef) ExpandedCaseSensitives(ctx context.Context, inputs []path.Path
 		}
 	}
 	newLen := len(expanded)
-	if oldLen != newLen {
-		slog.InfoContext(ctx, "expand case-sensitive", "before", oldLen, "after", newLen)
+	if oldLen != newLen && slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "expand case-sensitive",
+			slog.Int("before", oldLen),
+			slog.Int("after", newLen))
 	}
 	return expanded
 }
@@ -1881,7 +1883,9 @@ func (s *StepDef) Handle(ctx context.Context, cmd *execute.Cmd) error {
 		// expand here if handler calls cmd.expand_inputs().
 		// if handler is not set, expand later by depsExpandInput in build/builder.go
 		inputs := s.ExpandedInputs(ctx)
-		slog.InfoContext(ctx, "cmd.expandedInputs", "count", len(inputs))
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "cmd.expandedInputs", slog.Int("count", len(inputs)))
+		}
 		return path.Strings(inputs)
 	})
 	if err != nil {

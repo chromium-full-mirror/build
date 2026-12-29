@@ -103,7 +103,9 @@ func (depsGCC) fixForSplitDwarf(ctx context.Context, cmd *execute.Cmd) {
 			continue
 		}
 	}
-	slog.InfoContext(ctx, "add dwo output", "dwo", dwo)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "add dwo output", slog.String("dwo", dwo))
+	}
 	cmd.Outputs = uniquePathFiles(cmd.Outputs, []path.Path{path.New(dwo)})
 }
 

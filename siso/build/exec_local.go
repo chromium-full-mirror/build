@@ -450,13 +450,20 @@ func (b *Builder) prepareLocalInputs(ctx context.Context, step *Step, expanded b
 	inputs := step.cmd.AllInputs()
 	span.SetAttr("inputs", len(inputs))
 	start := time.Now()
-	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
 		slog.LogAttrs(ctx, slog.LevelDebug, "prepare-local-inputs", slog.Int("inputs", len(inputs)))
 	}
 	_, mspan := trace.NewSpan(ctx, spanMaterializeInputs)
 	err := b.hashFS.Flush(ctx, step.cmd.WorkspaceRoot, inputs)
 	mspan.Close(nil)
-	slog.InfoContext(ctx, "prepare-local-inputs", "inputs", len(inputs), "elapsed", time.Since(start), "err", err)
+	if err != nil {
+		slog.InfoContext(ctx, "prepare-local-inputs", "inputs", len(inputs), "elapsed", time.Since(start), "err", err)
+	} else if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "prepare-local-inputs",
+			slog.Int("inputs", len(inputs)),
+			slog.Duration("elapsed", time.Since(start)))
+	}
 	if errors.Is(err, context.Canceled) {
 		return err
 	}
@@ -478,7 +485,11 @@ func (b *Builder) prepareLocalInputs(ctx context.Context, step *Step, expanded b
 		inputs = b.hashFS.Availables(ctx, step.cmd.WorkspaceRoot, step.cmd.Inputs)
 	}
 	if len(inputs) != len(step.cmd.Inputs) {
-		slog.InfoContext(ctx, "deps remove missing inputs", "before", len(step.cmd.Inputs), "after", len(inputs))
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "deps remove missing inputs",
+				slog.Int("before", len(step.cmd.Inputs)),
+				slog.Int("after", len(inputs)))
+		}
 		step.cmd.Inputs = inputs
 	}
 	return err
@@ -489,6 +500,7 @@ func (b *Builder) prepareLocalOutdirs(ctx context.Context, step *Step) error {
 	defer span.Close(nil)
 
 	seen := make(map[path.Path]bool)
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for _, out := range step.cmd.Outputs {
 		outdir := out.Dir()
 		if seen[outdir] {
@@ -498,7 +510,9 @@ func (b *Builder) prepareLocalOutdirs(ctx context.Context, step *Step) error {
 			seen[outdir] = true
 			continue
 		}
-		slog.InfoContext(ctx, "prepare outdir", "dir", outdir)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "prepare outdir", slog.String("dir", string(outdir)))
+		}
 		err := b.hashFS.Mkdir(ctx, b.path.WorkspaceRoot, outdir, nil, nil)
 		if err != nil {
 			return fmt.Errorf("prepare outdir %q: %w", outdir, err)

@@ -196,7 +196,8 @@ func (fsys *filesystem) update(ctx context.Context, fi *hashfs.FileInfo) {
 
 // updatePath updates cached state after fname is created or modified.
 func (fsys *filesystem) updatePath(ctx context.Context, fname path.Path, isDir bool) {
-	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
 		slog.LogAttrs(ctx, slog.LevelDebug, "scandeps fs update",
 			slog.String("path", string(fname)),
 			slog.Bool("dir", isDir))
@@ -223,7 +224,9 @@ func (fsys *filesystem) updatePath(ctx context.Context, fname path.Path, isDir b
 		select {
 		case <-dc.wait:
 		default:
-			slog.InfoContext(ctx, "update race with ReadDir", "path", string(fname))
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "update race with ReadDir", slog.String("path", string(fname)))
+			}
 			fsys.dircache.Delete(dname)
 			if fsys.isStatic(dname) {
 				touchedStatic = true
@@ -234,7 +237,11 @@ func (fsys *filesystem) updatePath(ctx context.Context, fname path.Path, isDir b
 		}
 		if dc.err != nil {
 			// negative cache?
-			slog.InfoContext(ctx, "update clear negative cache", "path", string(fname), "err", dc.err)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "update clear negative cache",
+					slog.String("path", string(fname)),
+					slog.Any("err", dc.err))
+			}
 			fsys.dircache.Delete(dname)
 			if fsys.isStatic(dname) {
 				touchedStatic = true
@@ -487,14 +494,21 @@ type hmapresult struct {
 // getHmap returns hmap and success flag.
 // If the same hamp has been computed, the results are returned from cache.
 func (fsys *filesystem) getHmap(ctx context.Context, workspaceRoot string, fname path.Path) (map[string]string, bool) {
-	slog.InfoContext(ctx, "check hmap", "path", string(fname))
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "check hmap", slog.String("path", string(fname)))
+	}
 	v, _ := fsys.hmaps.LoadOrStore(path.JoinRoot(workspaceRoot, fname), new(hmapresult))
 	hr := v.(*hmapresult)
 	hr.mu.Lock()
 	defer hr.mu.Unlock()
 	defer func() { hr.done = true }()
 	if hr.done {
-		slog.InfoContext(ctx, "reuse cached hmap", "path", string(fname), "ok", hr.ok)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "reuse cached hmap",
+				slog.String("path", string(fname)),
+				slog.Bool("ok", hr.ok))
+		}
 		return hr.m, hr.ok
 	}
 	buf, err := fsys.hashfs.ReadFile(ctx, workspaceRoot, fname)
@@ -507,7 +521,12 @@ func (fsys *filesystem) getHmap(ctx context.Context, workspaceRoot string, fname
 		slog.WarnContext(ctx, "failed to parse hmap", "path", string(fname), "err", err)
 		return nil, false
 	}
-	slog.InfoContext(ctx, "parsed hmap", "path", string(fname), "bytes", len(buf), "entries", m)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "parsed hmap",
+			slog.String("path", string(fname)),
+			slog.Int("bytes", len(buf)),
+			slog.Any("entries", m))
+	}
 	hr.m = m
 	hr.ok = true
 	return hr.m, hr.ok

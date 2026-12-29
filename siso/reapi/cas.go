@@ -908,16 +908,22 @@ func (c *Client) uploadAll(ctx context.Context, ds *blob.Store, detach bool) (nu
 	span.SetAttr("pending", len(pendingBlobs))
 	span.SetAttr("skipped", skippedBlobs)
 
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	var durWaitUpload time.Duration
 	if len(newBlobs) > 0 {
-		t := time.Now()
+		var t time.Time
+		if debug {
+			t = time.Now()
+		}
 		if detach {
 			req := c.uploader.submit(ctx, ds, newBlobs)
 			numUploaded, err = req.wait(ctx)
 		} else {
 			numUploaded, err = c.uploadNewBlobs(ctx, ds, newBlobs, span)
 		}
-		durWaitUpload = time.Since(t)
+		if debug {
+			durWaitUpload = time.Since(t)
+		}
 		if err != nil {
 			return numUploaded, fmt.Errorf("upload %d blobs: %w", len(newBlobs), err)
 		}
@@ -926,22 +932,29 @@ func (c *Client) uploadAll(ctx context.Context, ds *blob.Store, detach bool) (nu
 	// Finally, wait for any blobs that are being uploaded by other upload operations, before we return.
 	var durWaitPending time.Duration
 	if len(pendingBlobs) > 0 {
-		t := time.Now()
+		var t time.Time
+		if debug {
+			t = time.Now()
+		}
 		for d, uop := range pendingBlobs {
 			if err := uop.wait(ctx); err != nil {
 				return numUploaded, fmt.Errorf("wait for digest=%s: %w", d, err)
 			}
 			ds.Persist(ctx, d)
 		}
-		durWaitPending = time.Since(t)
+		if debug {
+			durWaitPending = time.Since(t)
+		}
 	}
-	slog.InfoContext(ctx, "upload all",
-		"blobs", len(blobs),
-		"uploaded", numUploaded,
-		"pending", len(pendingBlobs),
-		"skipped", skippedBlobs,
-		"wait_upload", durWaitUpload.Round(time.Microsecond),
-		"wait_pending", durWaitPending.Round(time.Microsecond))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "upload all",
+			slog.Int("blobs", len(blobs)),
+			slog.Int("uploaded", numUploaded),
+			slog.Int("pending", len(pendingBlobs)),
+			slog.Int("skipped", skippedBlobs),
+			slog.Duration("wait_upload", durWaitUpload.Round(time.Microsecond)),
+			slog.Duration("wait_pending", durWaitPending.Round(time.Microsecond)))
+	}
 
 	return numUploaded, nil
 }
@@ -957,14 +970,24 @@ func (c *Client) uploadNewBlobs(ctx context.Context, ds *blob.Store, newBlobs ma
 		for _, uop := range newBlobs {
 			uop.done(ctx, ds, cmp.Or(err, errUploadNotFinished))
 		}
-		slog.InfoContext(ctx, "upload new blobs",
-			"new", len(newBlobs),
-			"uploaded", numUploaded,
-			"missing", len(missingBlobs),
-			"found", len(foundBlobs),
-			"find_missing", durFindMissing.Round(time.Microsecond),
-			"upload", durUpload.Round(time.Microsecond),
-			"err", err)
+		if err != nil {
+			slog.InfoContext(ctx, "upload new blobs",
+				"new", len(newBlobs),
+				"uploaded", numUploaded,
+				"missing", len(missingBlobs),
+				"found", len(foundBlobs),
+				"find_missing", durFindMissing.Round(time.Microsecond),
+				"upload", durUpload.Round(time.Microsecond),
+				"err", err)
+		} else if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "upload new blobs",
+				slog.Int("new", len(newBlobs)),
+				slog.Int("uploaded", numUploaded),
+				slog.Int("missing", len(missingBlobs)),
+				slog.Int("found", len(foundBlobs)),
+				slog.Duration("find_missing", durFindMissing.Round(time.Microsecond)),
+				slog.Duration("upload", durUpload.Round(time.Microsecond)))
+		}
 	}()
 
 	// For all "new" blobs, use FindMissingBlobs to ask the remote CAS which of them are
@@ -1104,7 +1127,11 @@ func (c *Client) upload(ctx context.Context, ds *blob.Store, blobs []digest.Dige
 
 	// Separate small blobs and large blobs because they are going to use different RPCs.
 	smalls, larges := separateBlobs(c.opt.Instance, c.digestFn, blobs, byteLimit)
-	slog.InfoContext(ctx, "upload by batch", "small", len(smalls), "total", len(blobs))
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "upload by batch",
+			slog.Int("small", len(smalls)),
+			slog.Int("total", len(blobs)))
+	}
 	span.SetAttr("small", len(smalls))
 	span.SetAttr("large", len(larges))
 
@@ -1211,6 +1238,7 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 		MaxRetries: c.opt.MaxRetries,
 	}
 
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	err := backoff.Do(ctx, func() error {
 		retryBlobErrs = nil
 		batchResp, err := casClient.BatchUpdateBlobs(ctx, curReq)
@@ -1220,7 +1248,6 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-
 		checkBlobs := make(map[digest.Digest]*rpb.BatchUpdateBlobsRequest_Request, len(curReq.Requests))
 		for _, req := range curReq.Requests {
 			checkBlobs[digest.FromProto(req.Digest)] = req
@@ -1273,16 +1300,20 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 				uploads[blob].done(ctx, ds, err)
 				continue
 			}
-			slog.InfoContext(ctx, "uploaded in batch", "data", data)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "uploaded in batch", slog.Any("data", data))
+			}
 			c.m.WriteDone(int(blob.SizeBytes), nil)
 			uploads[blob].done(ctx, ds, nil)
 		}
-		slog.InfoContext(ctx, "upload by batch done",
-			"requested", len(curReq.Requests),
-			"responses", len(batchResp.GetResponses()),
-			"noresp", len(checkBlobs),
-			"retry", len(retryReqs),
-			"missing", missingBlobs.Size())
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "upload by batch done",
+				slog.Int("requested", len(curReq.Requests)),
+				slog.Int("responses", len(batchResp.GetResponses())),
+				slog.Int("noresp", len(checkBlobs)),
+				slog.Int("retry", len(retryReqs)),
+				slog.Int("missing", missingBlobs.Size()))
+		}
 		if len(checkBlobs) > 0 {
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
@@ -1529,7 +1560,10 @@ func createBatchUpdateBlobsRequests(instance string, fn digest.Function, blobReq
 }
 
 func (c *Client) uploadWithByteStream(ctx context.Context, digests []digest.Digest, uploads map[digest.Digest]*uploadOp, ds *blob.Store) ([]missingBlob, error) {
-	slog.InfoContext(ctx, "upload by streaming", "count", len(digests))
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "upload by streaming", slog.Int("count", len(digests)))
+	}
 
 	var (
 		mu      sync.Mutex
@@ -1557,7 +1591,13 @@ func (c *Client) uploadWithByteStream(ctx context.Context, digests []digest.Dige
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
 	}
-	slog.InfoContext(ctx, "uploaded by streaming", "count", len(digests), "missing", len(missing))
+	if len(missing) > 0 {
+		slog.InfoContext(ctx, "uploaded by streaming", "count", len(digests), "missing", len(missing))
+	} else if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "uploaded by streaming",
+			slog.Int("count", len(digests)),
+			slog.Int("missing", 0))
+	}
 	return missing, nil
 }
 
@@ -1661,7 +1701,11 @@ func (c *Client) streamOneBlob(ctx context.Context, d digest.Digest, uploads map
 		addMissing(missingBlob{Digest: d, Err: err})
 		return nil
 	}
-	slog.InfoContext(ctx, "uploaded streaming", "data", data, "elapsed", time.Since(started))
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "uploaded streaming",
+			slog.Any("data", data),
+			slog.Duration("elapsed", time.Since(started)))
+	}
 	return nil
 }
 

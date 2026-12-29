@@ -30,7 +30,10 @@ var ErrBadPlatformContainerImage = errors.New("reapi: bad platform container ima
 
 // ExecuteAndWait executes a cmd and waits for the result.
 func (c *Client) ExecuteAndWait(ctx context.Context, req *rpb.ExecuteRequest, opts ...grpc.CallOption) (string, *rpb.ExecuteResponse, error) {
-	slog.InfoContext(ctx, "execute action")
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "execute action")
+	}
 
 	if req.InstanceName == "" {
 		req.InstanceName = c.opt.Instance
@@ -101,18 +104,16 @@ retryLoop:
 					if err != nil {
 						slog.WarnContext(ctx, "failed to unmarshal metadata", "err", err)
 					} else {
-						lastStage := lastExecOpMetadata.GetStage()
-						stage := metadata.GetStage()
-						if slog.Default().Enabled(ctx, slog.LevelInfo) {
-							slog.LogAttrs(ctx, slog.LevelInfo, "operation stage",
+						if debug {
+							lastStage := lastExecOpMetadata.GetStage()
+							stage := metadata.GetStage()
+							slog.LogAttrs(ctx, slog.LevelDebug, "operation stage",
 								slog.Any("from", lastStage),
 								slog.Any("to", stage),
 								slog.String("details", ongoingDetails(metadata.GetPartialExecutionMetadata())))
-						}
-						lastExecOpMetadata = metadata
-						if slog.Default().Enabled(ctx, slog.LevelDebug) {
 							slog.LogAttrs(ctx, slog.LevelDebug, "operation metadata", slog.Any("metadata", metadata))
 						}
+						lastExecOpMetadata = metadata
 					}
 					continue
 				}

@@ -1410,7 +1410,12 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 	span.SetAttr("outputs-local", len(localOutputs))
 
 	seen := make(map[sisopath.Path]bool)
-	slog.InfoContext(ctx, "outputs", "total", len(outputs), "local", len(localOutputs))
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "outputs",
+			slog.Int("total", len(outputs)),
+			slog.Int("local", len(localOutputs)))
+	}
 	defOutputs := step.def.Outputs(ctx)
 	// need to check against step.cmd.Outputs, not step.def.Outputs, since
 	// handler may add to step.cmd.Outputs.
@@ -1439,7 +1444,10 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 					// as other future step would access it locally.
 					_, err := b.hashFS.OS.Lstat(ctx, fullOut)
 					if err == nil {
-						slog.InfoContext(ctx, "output_local=false but local exists", "output", out)
+						if debug {
+							slog.LogAttrs(ctx, slog.LevelDebug, "output_local=false but local exists",
+								slog.String("output", string(out)))
+						}
 						localOutputs = append(localOutputs, out)
 						local = true
 					}
@@ -1525,7 +1533,10 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 		if !local {
 			fullDir := sisopath.JoinRoot(step.cmd.WorkspaceRoot, dir)
 			if _, err := b.hashFS.OS.Lstat(ctx, string(fullDir)); err == nil {
-				slog.InfoContext(ctx, "output_local=false but local dir exists", "dir", dir)
+				if debug {
+					slog.LogAttrs(ctx, slog.LevelDebug, "output_local=false but local dir exists",
+						slog.String("dir", string(dir)))
+				}
 				local = true
 			}
 		}
@@ -1693,13 +1704,15 @@ func (b *Builder) updateDeps(ctx context.Context, step *Step) error {
 			"deps", deps,
 			"err", err)
 	}
-	slog.InfoContext(ctx, "update deps",
-		"deps_type", step.cmd.Deps,
-		"output", outputInNinja,
-		"cmdhash", base64.StdEncoding.EncodeToString(step.cmd.CmdHash),
-		"deps", len(deps),
-		"updated", updated,
-		"pure", step.cmd.Pure)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "update deps",
+			slog.String("deps_type", step.cmd.Deps),
+			slog.String("output", outputInNinja),
+			slog.String("cmdhash", base64.StdEncoding.EncodeToString(step.cmd.CmdHash)),
+			slog.Int("deps", len(deps)),
+			slog.Bool("updated", updated),
+			slog.Bool("pure", step.cmd.Pure))
+	}
 	span.SetAttr("deps", len(deps))
 	span.SetAttr("updated", updated)
 	if step.depsAllVerified && !step.def.HasCaseSensitives() && depsHasCheckedPrefix(step.depsChecked, deps) {

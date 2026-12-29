@@ -67,14 +67,19 @@ func (msvc depsMSVC) fixCmdInputs(ctx context.Context, b *Builder, cmd *execute.
 	inputs = append(inputs, params.Sysroots...)
 	inputs = b.expandInputs(ctx, inputs)
 
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	var fixFn func(context.Context, []string) []string
 	if cmd.Platform["OSFamily"] != "Windows" {
-		slog.InfoContext(ctx, "expand case sensitive includes")
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "expand case sensitive includes")
+		}
 		fixFn = func(ctx context.Context, files []string) []string {
 			return expandCPPCaseSensitiveIncludes(ctx, b, files)
 		}
 	} else {
-		slog.InfoContext(ctx, "msvc cmd platform", "platform", cmd.Platform)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "msvc cmd platform", slog.Any("platform", cmd.Platform))
+		}
 		// filegroups may contain case sensitive filenames,
 		// but if we use it with OSFamily=Windows, need to
 		// deduplicate such case sensitive filenames.
@@ -94,7 +99,9 @@ func (msvc depsMSVC) fixCmdInputs(ctx context.Context, b *Builder, cmd *execute.
 		return nil, err
 	}
 	cmd.TreeInputs = append(cmd.TreeInputs, treeEntries...)
-	slog.InfoContext(ctx, "msvc tree inputs", "tree_inputs", cmd.TreeInputs)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "msvc tree inputs", slog.Any("tree_inputs", cmd.TreeInputs))
+	}
 	return inputs, nil
 }
 
@@ -140,12 +147,14 @@ func (depsMSVC) DepsAfterRun(ctx context.Context, b *Builder, step *Step) ([]str
 			deps = append(deps, arg)
 		}
 	}
-	slog.InfoContext(ctx, "deps-for-msvc",
-		"stdout", len(step.cmd.Stdout()),
-		"stderr", len(step.cmd.Stderr()),
-		"deps", len(deps),
-		"inputs", step.numInputs(),
-		"extra", string(filteredOutput))
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "deps-for-msvc",
+			slog.Int("stdout", len(step.cmd.Stdout())),
+			slog.Int("stderr", len(step.cmd.Stderr())),
+			slog.Int("deps", len(deps)),
+			slog.Int("inputs", step.numInputs()),
+			slog.String("extra", string(filteredOutput)))
+	}
 	return deps, nil
 }
 
@@ -266,12 +275,19 @@ func fixCaseSensitiveIncludes(ctx context.Context, files []string) []string {
 	if len(files) == len(newFiles) {
 		return files
 	}
-	slog.InfoContext(ctx, "fix case-sensitive includes", "before", len(files), "after", len(newFiles))
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "fix case-sensitive includes",
+			slog.Int("before", len(files)),
+			slog.Int("after", len(newFiles)))
+	}
 	return slices.Clip(newFiles)
 }
 
 func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []string) []string {
-	slog.InfoContext(ctx, "expand case-sensitive includes", "files", len(files))
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "expand case-sensitive includes", slog.Int("files", len(files)))
+	}
 	seen := make(map[string]bool)
 	includeNames := make(map[string]bool)
 	includePaths := make(map[string][]string)
@@ -282,9 +298,13 @@ func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []str
 		seen[f] = true
 		switch strings.ToLower(filepath.Ext(f)) {
 		case ".h", ".hxx", ".hpp", ".inc":
-			slog.InfoContext(ctx, "expand cs header", "file", f)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "expand cs header", slog.String("file", f))
+			}
 		default:
-			slog.InfoContext(ctx, "expand cs ignore", "file", f)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "expand cs ignore", slog.String("file", f))
+			}
 			continue
 		}
 
@@ -317,7 +337,9 @@ func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []str
 		}
 	}
 	for inc := range includeNames {
-		slog.InfoContext(ctx, "expand cs include", "inc", inc)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "expand cs include", slog.String("inc", inc))
+		}
 		switch strings.Count(inc, "/") {
 		case 0, 1:
 			for _, dir := range includePaths[strings.ToLower(inc)] {
@@ -326,7 +348,11 @@ func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []str
 					continue
 				}
 				seen[f] = true
-				slog.InfoContext(ctx, "expand cs match", "inc", inc, "file", f)
+				if debug {
+					slog.LogAttrs(ctx, slog.LevelDebug, "expand cs match",
+						slog.String("inc", inc),
+						slog.String("file", f))
+				}
 				files = append(files, f)
 			}
 		default:
@@ -338,7 +364,11 @@ func expandCPPCaseSensitiveIncludes(ctx context.Context, b *Builder, files []str
 						continue
 					}
 					seen[f] = true
-					slog.InfoContext(ctx, "expand cs match", "inc", inc, "file", f)
+					if debug {
+						slog.LogAttrs(ctx, slog.LevelDebug, "expand cs match",
+							slog.String("inc", inc),
+							slog.String("file", f))
+					}
 					files = append(files, f)
 				}
 			}

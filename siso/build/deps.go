@@ -116,7 +116,11 @@ func depsExpandInputs(ctx context.Context, b *Builder, step *Step) {
 		expanded = step.def.ExpandedInputs(ctx)
 	}
 	inputs := mergeExpandedInputs(ctx, b, step.cmd.Inputs, expanded)
-	slog.InfoContext(ctx, "deps expands", "before", oldlen, "after", len(inputs))
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "deps expands",
+			slog.Int("before", oldlen),
+			slog.Int("after", len(inputs)))
+	}
 	step.cmd.Inputs = inputs
 }
 
@@ -325,12 +329,18 @@ func depsCmd(ctx context.Context, b *Builder, step *Step) error {
 		depsIns, err := ds.DepsCmd(ctx, b, step)
 		depsInPaths := step.def.ExpandedCaseSensitives(ctx, depsIns)
 		inputs := uniquePathFiles(baseInputs, depsInPaths)
-		slog.InfoContext(ctx, "deps", "type", step.cmd.Deps, "inputs", len(inputs), "elapsed", time.Since(start), "err", err)
 		if err != nil {
+			slog.InfoContext(ctx, "deps", "type", step.cmd.Deps, "inputs", len(inputs), "elapsed", time.Since(start), "err", err)
 			return err
 		}
-		if slog.Default().Enabled(ctx, slog.LevelDebug-1) {
-			slog.LogAttrs(ctx, slog.LevelDebug-1, "deps inputs", slog.Any("inputs", inputs))
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "deps",
+				slog.String("type", step.cmd.Deps),
+				slog.Int("inputs", len(inputs)),
+				slog.Duration("elapsed", time.Since(start)))
+			if slog.Default().Enabled(ctx, slog.LevelDebug-1) {
+				slog.LogAttrs(ctx, slog.LevelDebug-1, "deps inputs", slog.Any("inputs", inputs))
+			}
 		}
 		step.cmd.Inputs = inputs
 		step.depsExpanded = true
@@ -740,6 +750,7 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 
 	platform := step.cmd.Platform
 	relocatableReq := platform["InputRootAbsolutePath"] == ""
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for i, dep := range deps {
 		if canFast {
 			if rel, fromRoot, ok := dc.hasReadyFile(dep, missingDepsCheckEnabled, outBase0, outBases); ok {
@@ -777,7 +788,11 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 			if err != nil {
 				return fmt.Errorf("failed to make dir relpath %q: %w", rel, err)
 			}
-			slog.InfoContext(ctx, "relativized dep", "dep", dep, "rel", relDep)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "relativized dep",
+					slog.String("dep", dep),
+					slog.String("rel", relDep))
+			}
 		}
 		// all dep (== inputs) should exist just after step ran.
 		input := path.New(b.path.MaybeFromRelative(ctx, relDep))

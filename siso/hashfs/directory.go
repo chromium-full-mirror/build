@@ -1078,7 +1078,9 @@ func (d *directory) deleteNotGeneratedEntry(ctx context.Context, hfs *HashFS, e 
 	sub := e.getDir()
 	if sub == nil {
 		if !e.isGenerated() && dir != nil {
-			slog.InfoContext(ctx, "forget missing", "path", string(fname))
+			if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				slog.LogAttrs(ctx, slog.LevelDebug, "forget missing", slog.String("path", string(fname)))
+			}
 			dir.deleteChildIf(string(fname.Base()), e)
 		}
 		return

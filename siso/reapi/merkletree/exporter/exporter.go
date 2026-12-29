@@ -84,7 +84,12 @@ func (e *Exporter) Export(ctx context.Context, dir string, d digest.Digest, w io
 }
 
 func (e *Exporter) exportDir(ctx context.Context, dir string, d digest.Digest, w io.Writer, stats *statsCollector) error {
-	slog.InfoContext(ctx, "export dir", "dir", dir, "digest", d)
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "export dir",
+			slog.String("dir", dir),
+			slog.Any("digest", d))
+	}
 	stats.numDirs.Add(1)
 	if w == nil {
 		err := os.MkdirAll(dir, 0755)
@@ -122,7 +127,11 @@ func (e *Exporter) exportDir(ctx context.Context, dir string, d digest.Digest, w
 	}
 	for _, s := range curdir.Symlinks {
 		fname := filepath.Join(dir, s.Name)
-		slog.InfoContext(ctx, "export symlink", "path", fname, "target", s.Target)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "export symlink",
+				slog.String("path", fname),
+				slog.String("target", s.Target))
+		}
 		stats.numSymlinks.Add(1)
 		if w == nil {
 			err := os.Symlink(s.Target, fname)
@@ -137,7 +146,12 @@ func (e *Exporter) exportDir(ctx context.Context, dir string, d digest.Digest, w
 }
 
 func (e *Exporter) exportFile(ctx context.Context, fname string, d digest.Digest, isExecutable bool, w io.Writer, stats *statsCollector) error {
-	slog.InfoContext(ctx, "export file", "path", fname, "digest", d, "executable", isExecutable)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "export file",
+			slog.String("path", fname),
+			slog.Any("digest", d),
+			slog.Bool("executable", isExecutable))
+	}
 	stats.numFiles.Add(1)
 	stats.totalBytes.Add(d.SizeBytes)
 	if w != nil {

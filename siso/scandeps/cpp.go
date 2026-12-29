@@ -177,7 +177,9 @@ func cppExpandMacrosWithDebug(ctx context.Context, paths []string, incname strin
 	}
 	values, ok := macros[incname]
 	if !ok {
-		slog.InfoContext(ctx, "missing macro", "macro", incname)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "missing macro", slog.String("macro", incname))
+		}
 		return paths, nil
 	}
 	// TODO: it would be ok to fail to expand some variant,

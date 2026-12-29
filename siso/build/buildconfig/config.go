@@ -241,10 +241,15 @@ func (cfg *Config) Handle(ctx context.Context, handler string, bpath *build.Path
 	ctx, span := trace.NewSpan(ctx, "handle")
 	defer span.Close(nil)
 	span.SetAttr("handler", handler)
-	started := time.Now()
-	defer func() {
-		slog.InfoContext(ctx, "handle", "handler", handler, "elapsed", time.Since(started))
-	}()
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		started := time.Now()
+		defer func() {
+			slog.LogAttrs(ctx, slog.LevelDebug, "handle",
+				slog.String("handler", handler),
+				slog.Duration("elapsed", time.Since(started)))
+		}()
+	}
 	thread := &starlark.Thread{
 		Name: "handler:" + handler,
 		Print: func(thread *starlark.Thread, msg string) {
@@ -261,7 +266,6 @@ func (cfg *Config) Handle(ctx context.Context, handler string, bpath *build.Path
 		"flags":    starFlags(cfg.flags),
 		"fs":       starFS(ctx, cmd.HashFS.FileSystem(ctx, cmd.WorkspaceRoot), bpath, cfg.fscache),
 	})
-	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	if debug {
 		slog.LogAttrs(ctx, slog.LevelDebug, "hctx", slog.Any("hctx", hctx))
 	}

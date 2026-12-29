@@ -2008,7 +2008,11 @@ func (c *Cmd) RecordOutputs(ctx context.Context, ds hashfs.DataSource, now time.
 	// fresh CAS-backed entry makes Flush restore a missing file from CAS.
 	c.HashFS.ForgetOutputs(ctx, c.WorkspaceRoot, c.AllOutputs())
 	entries, additionalEntries := c.entriesFromResult(ctx, ds, now)
-	slog.InfoContext(ctx, "output entries", "entries", len(entries), "additional", len(additionalEntries))
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "output entries",
+			slog.Int("entries", len(entries)),
+			slog.Int("additional", len(additionalEntries)))
+	}
 	cutoff := false
 	if c.CutoffContent {
 		var reason string
@@ -2063,12 +2067,18 @@ func (c *Cmd) RecordAuxiliaryOutputDigests(ctx context.Context, result *rpb.Acti
 // untagged directory is dropped by initDir, and an untagged file is reconciled
 // as a source rather than an output.
 func updateLocalOutputDir(ctx context.Context, hfs *hashfs.HashFS, root string, dir path.Path, cmdhash []byte, outputs map[path.Path]hashfs.UpdateEntry) (err error) {
-	started := time.Now()
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	var started time.Time
+	if debug {
+		started = time.Now()
+	}
 	defer func() {
 		if err != nil {
 			slog.WarnContext(ctx, "failed to update local output dir", "dir", string(dir), "err", err)
-		} else {
-			slog.InfoContext(ctx, "update local output dir", "dir", string(dir), "elapsed", time.Since(started))
+		} else if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "update local output dir",
+				slog.String("dir", string(dir)),
+				slog.Duration("elapsed", time.Since(started)))
 		}
 	}()
 

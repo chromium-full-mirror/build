@@ -397,7 +397,14 @@ func (c *LocalCache) SetContent(ctx context.Context, d digest.Digest, fname stri
 		})
 		return nil, err
 	})
-	slog.InfoContext(ctx, "write cache content", "digest", d, "path", fname, "shared", shared, "err", err)
+	if err != nil {
+		slog.InfoContext(ctx, "write cache content", "digest", d, "path", fname, "shared", shared, "err", err)
+	} else if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "write cache content",
+			slog.Any("digest", d),
+			slog.String("path", fname),
+			slog.Bool("shared", shared))
+	}
 	return err
 }
 
@@ -463,7 +470,11 @@ func (c *LocalCache) ContentSink(ctx context.Context, d digest.Digest, fname str
 	if err != nil {
 		return nil, err
 	}
-	slog.InfoContext(ctx, "write cache content", "digest", d, "path", fname)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "write cache content",
+			slog.Any("digest", d),
+			slog.String("path", fname))
+	}
 	zw, err := zstd.NewWriter(f)
 	if err != nil {
 		f.Close()

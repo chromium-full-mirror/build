@@ -94,8 +94,11 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 
 	outname := b.path.MaybeToRelative(ctx, string(out0))
 	lastInName := b.path.MaybeToRelative(ctx, lastIn)
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	if err != nil {
-		slog.InfoContext(ctx, "need rebuild", "err", err)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "need rebuild", slog.Any("err", err))
+		}
 		reason := "missing-inputs"
 		switch {
 		case errors.Is(err, ErrMissingDeps):
@@ -110,26 +113,32 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 		return false
 	}
 	if outmtime.IsZero() {
-		slog.InfoContext(ctx, "need rebuild: output doesn't exist")
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "need rebuild: output doesn't exist")
+		}
 		span.SetAttr("run-reason", "no-output")
 		fmt.Fprintf(b.explainWriter, "output %s doesn't exist\n", outname)
 		return false
 	}
 	if inmtime.After(outmtime) {
-		slog.InfoContext(ctx, "need rebuild: input newer than output",
-			"input", lastIn,
-			"output", out0,
-			"diff", inmtime.Sub(outmtime),
-			"in_mtime", inmtime,
-			"out_mtime", outmtime)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "need rebuild: input newer than output",
+				slog.String("input", lastIn),
+				slog.String("output", string(out0)),
+				slog.Duration("diff", inmtime.Sub(outmtime)),
+				slog.Time("in_mtime", inmtime),
+				slog.Time("out_mtime", outmtime))
+		}
 		span.SetAttr("run-reason", "dirty")
 		fmt.Fprintf(b.explainWriter, "output %s older than most recent input %s: out:%s in:+%s\n", outname, lastInName, outmtime.Format(time.RFC3339Nano), inmtime.Sub(outmtime))
 		return false
 	}
 	if !generator && !bytes.Equal(cmdhash, stepManifest.cmdHash) {
-		slog.InfoContext(ctx, "need rebuild: cmdhash differ",
-			"old", base64.StdEncoding.EncodeToString(cmdhash),
-			"new", base64.StdEncoding.EncodeToString(stepManifest.cmdHash))
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "need rebuild: cmdhash differ",
+				slog.String("old", base64.StdEncoding.EncodeToString(cmdhash)),
+				slog.String("new", base64.StdEncoding.EncodeToString(stepManifest.cmdHash)))
+		}
 		span.SetAttr("run-reason", "cmdhash-update")
 		if len(cmdhash) == 0 {
 			fmt.Fprintf(b.explainWriter, "command line not found in log for %s\n", outname)
@@ -140,7 +149,10 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 	}
 	if len(edgehash) == 0 {
 		if len(cmdhash) > 0 {
-			slog.InfoContext(ctx, "need rebuild: no edgehash", "output", stepManifest.edgeHashOutput)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "need rebuild: no edgehash",
+					slog.String("output", string(stepManifest.edgeHashOutput)))
+			}
 			fmt.Fprintf(b.explainWriter, "edge changed for %s\n", outname)
 			return false
 		}
@@ -161,15 +173,19 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 				reasonExplain = "toggle sandbox off"
 			}
 		}
-		slog.InfoContext(ctx, "need rebuild: edgehash differ",
-			"reason", reasonExplain,
-			"old", base64.StdEncoding.EncodeToString(edgehash),
-			"new", base64.StdEncoding.EncodeToString(stepManifest.edgeHash))
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "need rebuild: edgehash differ",
+				slog.String("reason", reasonExplain),
+				slog.String("old", base64.StdEncoding.EncodeToString(edgehash)),
+				slog.String("new", base64.StdEncoding.EncodeToString(stepManifest.edgeHash)))
+		}
 		fmt.Fprintf(b.explainWriter, "%s for %s\n", reasonExplain, outname)
 		return false
 	}
 	if b.clobber {
-		slog.InfoContext(ctx, "need rebuild: clobber")
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "need rebuild: clobber")
+		}
 		span.SetAttr("run-reason", "clobber")
 		// explain once at the beginning of the build.
 		return false
@@ -200,7 +216,6 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 			}
 		}
 	}
-	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	if len(localOutputs) > 0 {
 		err := b.hashFS.Flush(ctx, b.path.WorkspaceRoot, localOutputs)
 		if err != nil {
@@ -209,12 +224,12 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 			fmt.Fprintf(b.explainWriter, "output %s flush error %s: %v\n", outname, localOutputs, err)
 			return false
 		}
-		if v1 {
+		if debug {
 			slog.LogAttrs(ctx, slog.LevelDebug, "flush all outputs", slog.Any("outputs", localOutputs))
 		}
 	}
 
-	if v1 {
+	if debug {
 		slog.LogAttrs(ctx, slog.LevelDebug, "skip step: up to date",
 			slog.String("input", lastIn),
 			slog.String("output", string(out0)),

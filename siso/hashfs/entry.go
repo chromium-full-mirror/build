@@ -485,12 +485,13 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 		markAbsent()
 		return nil
 	}
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	prevMtime, epoch := dir.getMtimeAndEpoch()
 	if fi.ModTime().Equal(prevMtime) && dir.bumpGenIfPresent() {
 		if hfs.hasAbsentTracking() {
 			hfs.clearAbsentAncestorsResolved(path.Path(dname), path.Path(origDname))
 		}
-		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		if debug {
 			slog.LogAttrs(ctx, slog.LevelDebug, "updateDir up-to-date",
 				slog.String("dir", dname),
 				slog.Time("mtime", e.getMtime()))
@@ -501,7 +502,10 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 		hfs.invalidateDirInputCachePair(path.Path(dname), path.Path(origDname))
 	}
 	hfs.clearAbsentAncestorsResolved(path.Path(dname), path.Path(origDname))
-	started := time.Now()
+	var started time.Time
+	if debug {
+		started = time.Now()
+	}
 	names, err := d.Readdirnames(-1)
 	if err != nil {
 		slog.WarnContext(ctx, "updateDir readdirnames failed", "dir", dname, "err", err)
@@ -575,12 +579,14 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 		}
 	}
 	dirMtime := fi.ModTime()
-	slog.InfoContext(ctx, "updateDir mtime",
-		"dir", dname,
-		"entries", len(names),
-		"old_mtime", prevMtime,
-		"new_mtime", dirMtime,
-		"elapsed", time.Since(started))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "updateDir mtime",
+			slog.String("dir", dname),
+			slog.Int("entries", len(names)),
+			slog.Time("old_mtime", prevMtime),
+			slog.Time("new_mtime", dirMtime),
+			slog.Duration("elapsed", time.Since(started)))
+	}
 	if dir.setMtimeIfEpoch(epoch, dirMtime) {
 		// if local dir is updated after hashfs update, update hashfs mtime.
 		e.mu.Lock()
@@ -700,11 +706,16 @@ func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, tmpSuf
 // read holds the file open: openRead shares FILE_SHARE_DELETE on Windows.
 func (e *entry) flushRemove(ctx context.Context, fname string, osfs *osfs.OSFS) error {
 	err := osfs.Remove(ctx, fname)
-	slog.InfoContext(ctx, "flush remove", "path", fname, "err", err)
-	if errors.Is(err, fs.ErrNotExist) {
-		err = nil
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		slog.InfoContext(ctx, "flush remove", "path", fname, "err", err)
+		return err
 	}
-	return err
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "flush remove",
+			slog.String("path", fname),
+			slog.Any("err", err))
+	}
+	return nil
 }
 
 // removeStaleForFlush removes an on-disk entry whose type no longer matches
@@ -822,8 +833,14 @@ func (e *entry) flushDir(ctx context.Context, fname string, osfs *osfs.OSFS) err
 		slog.InfoContext(ctx, "flush dir", "path", fname, "err", err)
 	} else {
 		err = osfs.Chtimes(ctx, fname, time.Time{}, mtime)
-		slog.InfoContext(ctx, "flush dir chtime", "path", fname, "mtime", mtime, "err", err)
-		if err == nil {
+		if err != nil {
+			slog.InfoContext(ctx, "flush dir chtime", "path", fname, "mtime", mtime, "err", err)
+		} else {
+			if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				slog.LogAttrs(ctx, slog.LevelDebug, "flush dir chtime",
+					slog.String("path", fname),
+					slog.Time("mtime", mtime))
+			}
 			e.directory.recordPresent()
 		}
 	}
@@ -865,7 +882,13 @@ func (e *entry) flushSymlink(ctx context.Context, fname string, osfs *osfs.OSFS)
 		}
 		err = osfs.Symlink(ctx, e.target, fname)
 	}
-	slog.InfoContext(ctx, "flush symlink", "path", fname, "target", e.target, "err", err)
+	if err != nil {
+		slog.InfoContext(ctx, "flush symlink", "path", fname, "target", e.target, "err", err)
+	} else if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "flush symlink",
+			slog.String("path", fname),
+			slog.String("target", e.target))
+	}
 	// don't change mtimes. it fails if target doesn't exist.
 	return err
 }
@@ -889,7 +912,9 @@ func (e *entry) flushRegularFile(ctx context.Context, fname string, osfs *osfs.O
 	if err == nil {
 		if e.matchesFileInfo(fi) {
 			// TODO: check hash, mode?
-			slog.InfoContext(ctx, "flush already exists", "path", fname)
+			if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				slog.LogAttrs(ctx, slog.LevelDebug, "flush already exists", slog.String("path", fname))
+			}
 			return nil
 		}
 		removeReason = flushRemoveReason(fi)
@@ -916,15 +941,19 @@ func (e *entry) flushRegularFile(ctx context.Context, fname string, osfs *osfs.O
 		if removeReason != "" {
 			if err := osfs.Remove(ctx, fname); err != nil {
 				slog.WarnContext(ctx, "flush remove failed", "path", fname, "reason", removeReason, "err", err)
-			} else {
-				slog.InfoContext(ctx, "flush remove", "path", fname, "reason", removeReason)
+			} else if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				slog.LogAttrs(ctx, slog.LevelDebug, "flush remove",
+					slog.String("path", fname),
+					slog.String("reason", removeReason))
 			}
 		}
 	}
 	switch {
 	case d.SizeBytes == 0:
 		removeBeforeWrite()
-		slog.InfoContext(ctx, "flush empty file", "path", fname)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "flush empty file", slog.String("path", fname))
+		}
 		err = osfs.WriteFile(ctx, fname, nil, 0644)
 	case len(e.buf) > 0:
 		err = e.flushBuf(ctx, fname, osfs, tmpSuffix, removeReason)
@@ -1020,11 +1049,17 @@ func (e *entry) flushBuf(ctx context.Context, fname string, osfs *osfs.OSFS, tmp
 	if e.inPlace {
 		err := osfs.CreateFile(ctx, fname, e.buf, e.mode)
 		if !errors.Is(err, fs.ErrExist) {
-			slog.InfoContext(ctx, "flush from embedded buf in place", "path", fname, "err", err)
+			if err != nil {
+				slog.InfoContext(ctx, "flush from embedded buf in place", "path", fname, "err", err)
+			} else if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				slog.LogAttrs(ctx, slog.LevelDebug, "flush from embedded buf in place", slog.String("path", fname))
+			}
 			return err
 		}
 	}
-	slog.InfoContext(ctx, "flush from embedded buf", "path", fname)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "flush from embedded buf", slog.String("path", fname))
+	}
 	return writeFileAtomic(ctx, fname, osfs, tmpSuffix, e.buf, e.mode, removeReason)
 }
 
@@ -1051,8 +1086,10 @@ func writeFileAtomic(ctx context.Context, fname string, osfs *osfs.OSFS, tmpSuff
 	if removeReason != "" {
 		if err := osfs.Remove(ctx, fname); err != nil {
 			slog.WarnContext(ctx, "flush remove failed", "path", fname, "reason", removeReason, "err", err)
-		} else {
-			slog.InfoContext(ctx, "flush remove", "path", fname, "reason", removeReason)
+		} else if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "flush remove",
+				slog.String("path", fname),
+				slog.String("reason", removeReason))
 		}
 	}
 	return renameTemp(ctx, osfs, tmpname, fname)
@@ -1075,11 +1112,18 @@ func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, t
 		if removeReason != "" {
 			if err := osfs.Remove(ctx, fname); err != nil {
 				slog.WarnContext(ctx, "flush remove failed", "path", fname, "reason", removeReason, "err", err)
-			} else {
-				slog.InfoContext(ctx, "flush remove", "path", fname, "reason", removeReason)
+			} else if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				slog.LogAttrs(ctx, slog.LevelDebug, "flush remove",
+					slog.String("path", fname),
+					slog.String("reason", removeReason))
 			}
 		}
-		slog.InfoContext(ctx, "flush clone from source", "path", fname, "digest", d, "src", lsrc.Fname)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "flush clone from source",
+				slog.String("path", fname),
+				slog.Any("digest", d),
+				slog.String("src", lsrc.Fname))
+		}
 		err := osfsc.Clonefile(ctx, lsrc.Fname, fname)
 		if err == nil {
 			return osfs.Chmod(ctx, fname, e.mode)
@@ -1127,10 +1171,17 @@ func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, t
 	if removeReason != "" {
 		if err := osfs.Remove(ctx, fname); err != nil {
 			slog.WarnContext(ctx, "flush remove failed", "path", fname, "reason", removeReason, "err", err)
-		} else {
-			slog.InfoContext(ctx, "flush remove", "path", fname, "reason", removeReason)
+		} else if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "flush remove",
+				slog.String("path", fname),
+				slog.String("reason", removeReason))
 		}
 	}
-	slog.InfoContext(ctx, "flush from source", "path", fname, "digest", d, "src", srcname)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "flush from source",
+			slog.String("path", fname),
+			slog.Any("digest", d),
+			slog.String("src", srcname))
+	}
 	return renameTemp(ctx, osfs, tmpname, fname)
 }

@@ -29,7 +29,11 @@ func (depsDepfile) DepsAfterRun(ctx context.Context, b *Builder, step *Step) ([]
 	if err != nil {
 		return nil, fmt.Errorf("error in depfile %q: %w", step.cmd.Depfile, err)
 	}
-	slog.InfoContext(ctx, "depfile parsed", "depfile", step.cmd.Depfile, "deps", len(depins))
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "depfile parsed",
+			slog.String("depfile", string(step.cmd.Depfile)),
+			slog.Int("deps", len(depins)))
+	}
 	return depins, nil
 }
 
