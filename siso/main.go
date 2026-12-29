@@ -125,7 +125,6 @@ Use "siso flags" to display all flags.
 
 	sisolog.RegisterFlags(flag.CommandLine)
 	flag.Parse()
-	sisolog.SyncGlogFlags()
 	sisolog.InstallDefault()
 
 	ctx := context.Background()

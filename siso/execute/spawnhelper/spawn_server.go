@@ -91,9 +91,9 @@ func (s *Server) Serve(ctx context.Context, spawner Spawner) error {
 	}
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetOutput(logw)
-	// TODO: we'd like to plumb logging via clog as
-	// localexec spawner may use clog for logging,
-	// but clog doesn't support standard log.Logger as sink.
+	// TODO: we'd like to plumb logging via slog as
+	// localexec spawner uses slog for logging,
+	// while spawn-helper writes to standard log.Logger.
 
 	s.inflight = make(map[uint64]context.CancelFunc)
 

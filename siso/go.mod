@@ -15,7 +15,6 @@ require (
 	cloud.google.com/go/trace v1.17.0
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.62.0
 	github.com/PuerkitoBio/goquery v1.12.0
-	github.com/golang/glog v1.2.5
 	github.com/google/go-cmp v0.7.0
 	github.com/google/subcommands v1.2.0
 	github.com/kelindar/bitmap v1.5.5

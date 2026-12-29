@@ -23,14 +23,18 @@ $ go install .
 $ go test ./...
 ```
 
-To enable glog/clog output during tests, use the `-args` flag to pass glog flags:
+To enable log output during tests in packages that import `siso/o11y/sisolog`,
+use `-args` to pass Siso logging flags (packages using only stdlib `log/slog`
+already log `INFO` and above to stderr by default):
 
 ```
-$ go test -v ./... -args -logtostderr
+$ go test -v ./subcmd/ninja -args -logtostderr
 ```
 
-Other glog flags can also be passed after `-args`. See
-https://pkg.go.dev/github.com/golang/glog for more details.
+Supported logging flags are `-log_dir`, `-log_level` (`debug`, `info`, `warn`,
+`error`, `fatal`), `-v` (numeric verbosity; `>= 1` enables debug level),
+`-logtostderr`, `-alsologtostderr`, and `-stderrthreshold` (names or numeric
+glog indices `0`..`3`).
 
 To build chromium with your Siso,
 
