@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	stdpath "path"
 	"path/filepath"
@@ -29,7 +30,6 @@ import (
 	"syscall"
 	"time"
 
-	log "github.com/golang/glog"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -41,7 +41,7 @@ import (
 	"go.chromium.org/build/siso/hashfs/osfs"
 	pb "go.chromium.org/build/siso/hashfs/proto"
 	"go.chromium.org/build/siso/mmapfile"
-	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/resource"
@@ -241,7 +241,7 @@ func loadZstdParallel(ctx context.Context, buf []byte, threads int) ([]byte, err
 	}
 	totalUncompressed := outOffset
 
-	clog.Infof(ctx, "parallel decode of %d frames (%d bytes) using %d threads", numFrames, totalUncompressed, threads)
+	slog.InfoContext(ctx, "parallel zstd decode", "frames", numFrames, "bytes", totalUncompressed, "threads", threads)
 
 	// Pre-allocate the output buffer.
 	out := make([]byte, totalUncompressed)
@@ -314,7 +314,7 @@ func loadFile(ctx context.Context, opts Option) ([]byte, error) {
 		// older Siso versions that only check the first four bytes for
 		// zstdMagic (0xFD2FB528) correctly identify the file as zstd and
 		// decompress it using the standard sequential decoder.
-		clog.Infof(ctx, "fs_state is zstd compressed (%d bytes)", len(compressed))
+		slog.InfoContext(ctx, "fs_state is zstd compressed", "bytes", len(compressed))
 		compressed = bytes.TrimPrefix(compressed, zstdEmptyFrame)
 
 		// If we find a zstd skippable frame next, we attempt to decode it
@@ -326,7 +326,7 @@ func loadFile(ctx context.Context, opts Option) ([]byte, error) {
 			if err == nil {
 				return result, nil
 			}
-			clog.Warningf(ctx, "parallel zstd decode failed, falling back to sequential: %v", err)
+			slog.WarnContext(ctx, "parallel zstd decode failed, falling back to sequential", "err", err)
 		}
 
 		// Standard sequential zstd decoding is always supported.
@@ -340,7 +340,7 @@ func loadFile(ctx context.Context, opts Option) ([]byte, error) {
 	if isGzip(compressed) {
 		// Backward compatibility: decompress old gzip/bgzf state files.
 		// Go's gzip.Reader handles both plain gzip and bgzf (concatenated gzip members).
-		clog.Infof(ctx, "fs_state is gzip compressed (legacy format, %d bytes)", len(compressed))
+		slog.InfoContext(ctx, "fs_state is gzip compressed (legacy format)", "bytes", len(compressed))
 		r, err := gzip.NewReader(bytes.NewReader(compressed))
 		if err != nil {
 			return nil, err
@@ -369,7 +369,11 @@ func Load(ctx context.Context, opts Option) (*pb.State, error) {
 		return nil, err
 	}
 	durUnmarshal := time.Since(start)
-	clog.Infof(ctx, "Load fs state from %s: read/uncompress %s + unmarshal %s = total %s", opts.StateFile, durUncompress, durUnmarshal, durUncompress+durUnmarshal)
+	slog.InfoContext(ctx, "load fs state",
+		"path", opts.StateFile,
+		"uncompress", durUncompress,
+		"unmarshal", durUnmarshal,
+		"total", durUncompress+durUnmarshal)
 
 	return state, nil
 }
@@ -497,6 +501,7 @@ type initialEntryStates struct {
 	osfs        *osfs.OSFS
 
 	keepTainted bool
+	debug       bool
 
 	// counters
 	neq         atomic.Int64
@@ -792,7 +797,7 @@ func (ies *initialEntryStates) prepareRange(ctx context.Context, entries []*pb.E
 			}
 		}
 		if ies.ignore(ctx, name) {
-			clog.Infof(ctx, "ignore %q", name)
+			slog.InfoContext(ctx, "ignore state entry", "path", name)
 			continue
 		}
 		if kind == pb.Entry_KIND_DIR {
@@ -915,7 +920,7 @@ func (ies *initialEntryStates) prepareForOS(ctx context.Context, state *pb.State
 		}
 		return cmp.Compare(a.idx, b.idx)
 	})
-	clog.Infof(ctx, "initial entryState init %d (dirs=%d) %s", n, ndirs, time.Since(started))
+	slog.InfoContext(ctx, "initial entryState init", "entries", n, "dirs", ndirs, "elapsed", time.Since(started))
 }
 
 // updateFromDisk updates file entries from *pb.State and local disk
@@ -989,7 +994,7 @@ func (ies *initialEntryStates) updateFromDisk(ctx context.Context) ([]path.Path,
 			}
 			checked++
 			if err := os.Remove(es.ent.Name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				clog.Warningf(ctx, "failed to remove stale old local dir %q: %v", es.ent.Name, err)
+				slog.WarnContext(ctx, "failed to remove stale old local dir", "path", es.ent.Name, "err", err)
 				es.ftype = ""
 				ies.ninvalidate.Add(1)
 			}
@@ -1018,7 +1023,7 @@ func (ies *initialEntryStates) updateFromDisk(ctx context.Context) ([]path.Path,
 			taintedFiles = append(taintedFiles, es.ent.Name)
 		}
 	}
-	clog.Infof(ctx, "update from disk %s", time.Since(started))
+	slog.InfoContext(ctx, "update from disk", "elapsed", time.Since(started))
 	return previouslyGeneratedFiles, taintedFiles, nil
 }
 
@@ -1044,7 +1049,7 @@ func (ies *initialEntryStates) updateEntryFromDisk(ctx context.Context, es *entr
 		es.ftype = ""
 		ies.ninvalidate.Add(1)
 		ies.dirty.Store(true)
-		clog.Warningf(ctx, "invalidate %q: blocked by non-dir ancestor", es.ent.Name)
+		slog.WarnContext(ctx, "invalidate: blocked by non-dir ancestor", "path", es.ent.Name)
 		return nil
 	}
 	fi, err := ies.fsm.FileInfo(ctx, es.ent)
@@ -1081,14 +1086,14 @@ func (ies *initialEntryStates) updateEntryFromDisk(ctx context.Context, es *entr
 
 // initNotExist initializes an entry for file that doesn't exist on local disk.
 func (ies *initialEntryStates) initNotExist(ctx context.Context, es *entryState) {
-	if log.V(1) {
-		clog.Infof(ctx, "not exist %q", es.ent.Name)
+	if ies.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "not exist", slog.String("path", es.ent.Name))
 	}
 	if len(es.ent.CmdHash) == 0 {
 		es.e.err = fs.ErrNotExist
 		ies.nnotexist.Add(1)
 		ies.dirty.Store(true)
-		clog.Infof(ctx, "not exist with no cmd hash: %q", es.ent.Name)
+		slog.InfoContext(ctx, "not exist with no cmd hash", "path", es.ent.Name)
 		return
 	}
 	if es.mtimeOnly {
@@ -1096,7 +1101,7 @@ func (ies *initialEntryStates) initNotExist(ctx context.Context, es *entryState)
 		es.e.err = fs.ErrNotExist
 		ies.nnotexist.Add(1)
 		ies.dirty.Store(true)
-		clog.Warningf(ctx, "not exist output without digest: %q", es.ent.Name)
+		slog.WarnContext(ctx, "not exist output without digest", "path", es.ent.Name)
 		return
 	}
 	// recorded as output file, but missing on disk.
@@ -1106,7 +1111,7 @@ func (ies *initialEntryStates) initNotExist(ctx context.Context, es *entryState)
 		es.e.err = fs.ErrNotExist
 		ies.nnotexist.Add(1)
 		ies.dirty.Store(true)
-		clog.Warningf(ctx, "not exist output-needed file: %q", es.ent.Name)
+		slog.WarnContext(ctx, "not exist output-needed file", "path", es.ent.Name)
 		return
 	}
 	// remote generated file, build without bytes.
@@ -1116,7 +1121,7 @@ func (ies *initialEntryStates) initNotExist(ctx context.Context, es *entryState)
 // initErr initializes an entry for file with err.
 func (ies *initialEntryStates) initErr(ctx context.Context, es *entryState, err error) {
 	es.e.err = err
-	clog.Warningf(ctx, "failed to stat %q: %v", es.ent.Name, err)
+	slog.WarnContext(ctx, "failed to stat", "path", es.ent.Name, "err", err)
 	ies.nfail.Add(1)
 	ies.dirty.Store(true)
 }
@@ -1216,14 +1221,14 @@ func (ies *initialEntryStates) initDir(ctx context.Context, es *entryState, fi f
 		ies.blockDir(es.ent.Name)
 		es.prevGenerated = false
 		es.ftype = ""
-		clog.Warningf(ctx, "entry is dir, but local is not dir %q: mode=%s", es.ent.Name, fi.Mode())
+		slog.WarnContext(ctx, "entry is dir, but local is not dir", "path", es.ent.Name, "mode", fi.Mode())
 		ies.nfail.Add(1)
 		ies.dirty.Store(true)
 		return false
 	}
 	if !es.prevGenerated { // len(es.e.cmdhash) == 0
 		es.ftype = ""
-		clog.Infof(ctx, "ignore dir %q: no cmd hash", es.ent.Name)
+		slog.InfoContext(ctx, "ignore dir with no cmd hash", "path", es.ent.Name)
 		return false
 	}
 	return true
@@ -1238,7 +1243,7 @@ func (ies *initialEntryStates) initSymlink(ctx context.Context, es *entryState) 
 			return true
 		}
 		es.ftype = ""
-		clog.Warningf(ctx, "failed to readlink %q: %v", es.ent.Name, err)
+		slog.WarnContext(ctx, "failed to readlink", "path", es.ent.Name, "err", err)
 		ies.nfail.Add(1)
 		ies.dirty.Store(true)
 		return false
@@ -1249,15 +1254,18 @@ func (ies *initialEntryStates) initSymlink(ctx context.Context, es *entryState) 
 			return true
 		}
 		es.ftype = ""
-		clog.Warningf(ctx, "invalidate symlink %q: target:%q->%q", es.ent.Name, es.e.target, t)
+		slog.WarnContext(ctx, "invalidate symlink", "path", es.ent.Name, "old_target", es.e.target, "new_target", t)
 		ies.ninvalidate.Add(1)
 		ies.dirty.Store(true)
 		return false
 	}
 	// symlink matches, make entry equals local
 	if es.et != entryEqLocal {
-		if log.V(1) {
-			clog.Warningf(ctx, "symlnk target match %q: state=%v->%v", es.ent.Name, es.et, entryEqLocal)
+		if ies.debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "symlink target match",
+				slog.String("path", es.ent.Name),
+				slog.String("old_state", es.et.String()),
+				slog.String("new_state", entryEqLocal.String()))
 		}
 		if es.et == entryAfterLocal {
 			es.e.initLocalReady(true)
@@ -1285,7 +1293,7 @@ func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi 
 		}
 		if reason != "" {
 			es.ftype = ""
-			clog.Warningf(ctx, "invalidate file without digest %q: %s", es.ent.Name, reason)
+			slog.WarnContext(ctx, "invalidate file without digest", "path", es.ent.Name, "reason", reason)
 			ies.ninvalidate.Add(1)
 			ies.dirty.Store(true)
 			return false
@@ -1311,13 +1319,24 @@ func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi 
 			if isHardlink(fi) {
 				// Don't roll back a hard-linked inode's shared mtime: another
 				// output linked to the same inode may rely on the newer mtime.
-				clog.Infof(ctx, "reconcile hardlink %q digest match (state:%v disk:%v)", es.ent.Name, es.e.mtime, fi.ModTime())
+				slog.InfoContext(ctx, "reconcile hardlink digest match",
+					"path", es.ent.Name,
+					"state_mtime", es.e.mtime,
+					"disk_mtime", fi.ModTime())
 			} else {
 				err = ies.osfs.Chtimes(ctx, es.ent.Name, time.Now(), es.e.mtime)
-				clog.Infof(ctx, "reconcile mtime %q %v -> %v: %v", es.ent.Name, fi.ModTime(), es.e.mtime, err)
+				slog.InfoContext(ctx, "reconcile mtime",
+					"path", es.ent.Name,
+					"disk_mtime", fi.ModTime(),
+					"state_mtime", es.e.mtime,
+					"err", err)
 			}
 		} else {
-			clog.Warningf(ctx, "failed to reconcile mtime %q digest %s(stat) != %s(local) err: %v", es.ent.Name, es.e.d, data.Digest(), err)
+			slog.WarnContext(ctx, "failed to reconcile mtime",
+				"path", es.ent.Name,
+				"state_digest", es.e.d,
+				"local_digest", data.Digest(),
+				"err", err)
 		}
 	}
 	return true
@@ -1352,7 +1371,13 @@ func (ies *initialEntryStates) handleBeforeLocal(ctx context.Context, es *entryS
 	ies.ninvalidate.Add(1)
 	ies.dirty.Store(true)
 	if !es.prevGenerated || !ies.keepTainted {
-		clog.Warningf(ctx, "invalidate %s %q: state:%s disk:%s, prevGenerated:%t, keepTainted:%t", es.ftype, es.ent.Name, es.e.mtime, fi.ModTime(), es.prevGenerated, ies.keepTainted)
+		slog.WarnContext(ctx, "invalidate entry",
+			"type", es.ftype,
+			"path", es.ent.Name,
+			"state_mtime", es.e.mtime,
+			"disk_mtime", fi.ModTime(),
+			"prev_generated", es.prevGenerated,
+			"keep_tainted", ies.keepTainted)
 		es.ftype = ""
 		return nil
 	}
@@ -1360,7 +1385,7 @@ func (ies *initialEntryStates) handleBeforeLocal(ctx context.Context, es *entryS
 		src := ies.osfs.FileSource(es.ent.Name, fi.Size())
 		data, err := localDigest(ctx, ies.osfs.DigestFunction(), src, es.ent.Name)
 		if err != nil {
-			clog.Warningf(ctx, "failed to calculate digest for tainted %q: %v", es.ent.Name, err)
+			slog.WarnContext(ctx, "failed to calculate digest for tainted", "path", es.ent.Name, "err", err)
 			es.ftype = ""
 			return nil
 		}
@@ -1369,7 +1394,11 @@ func (ies *initialEntryStates) handleBeforeLocal(ctx context.Context, es *entryS
 		es.e.d = data.Digest()
 	}
 	es.tainted = true
-	clog.Warningf(ctx, "keep tainted %s %q: state:%s disk:%s", es.ftype, es.ent.Name, es.e.mtime, fi.ModTime())
+	slog.WarnContext(ctx, "keep tainted entry",
+		"type", es.ftype,
+		"path", es.ent.Name,
+		"state_mtime", es.e.mtime,
+		"disk_mtime", fi.ModTime())
 	// keep this entry to preserve cmdhash
 	// but use mtime of actual file.
 	es.e.mtime = fi.ModTime()
@@ -1383,8 +1412,11 @@ func (ies *initialEntryStates) handleBeforeLocal(ctx context.Context, es *entryS
 // i.e. *pb.Entry matches with local disk. no modification since last build.
 func (ies *initialEntryStates) handleEqLocal(ctx context.Context, es *entryState) error {
 	ies.neq.Add(1)
-	if log.V(1) {
-		clog.Infof(ctx, "equal local %s %q: %s", es.ftype, es.ent.Name, es.e.mtime)
+	if ies.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "equal local",
+			slog.String("type", es.ftype),
+			slog.String("path", es.ent.Name),
+			slog.Time("mtime", es.e.mtime))
 	}
 	return nil
 }
@@ -1395,12 +1427,23 @@ func (ies *initialEntryStates) handleAfterLocal(ctx context.Context, es *entrySt
 	ies.nnew.Add(1)
 	ies.dirty.Store(true)
 	if !es.prevGenerated {
+		slog.WarnContext(ctx, "old local source",
+			"type", es.ftype,
+			"path", es.ent.Name,
+			"state_mtime", es.e.mtime,
+			"disk_mtime", fi.ModTime())
 		es.ftype = ""
-		clog.Warningf(ctx, "old local source %s %q: state:%s disk:%s", es.ftype, es.ent.Name, es.e.mtime, fi.ModTime())
 		return nil
 	}
 	isOutputLocal := !es.replaceStale && ies.isOutputLocal(ctx, es)
-	clog.Infof(ctx, "old local %s %q: state:%s disk:%s cmdhash:%s local:%t outputLocal:%t", es.ftype, es.ent.Name, es.e.mtime, fi.ModTime(), base64.StdEncoding.EncodeToString(es.e.cmdhash), es.ent.Local, isOutputLocal)
+	slog.InfoContext(ctx, "old local",
+		"type", es.ftype,
+		"path", es.ent.Name,
+		"state_mtime", es.e.mtime,
+		"disk_mtime", fi.ModTime(),
+		"cmdhash", base64.StdEncoding.EncodeToString(es.e.cmdhash),
+		"local", es.ent.Local,
+		"output_local", isOutputLocal)
 	if es.ent.Local || isOutputLocal {
 		// output file that was produced locally or is needed on the disk is stale.
 		// need to forget to trigger steps for the output. b/418221857
@@ -1425,7 +1468,7 @@ func (ies *initialEntryStates) handleAfterLocal(ctx context.Context, es *entrySt
 				es.prevGenerated = false
 			}
 		}
-		clog.Warningf(ctx, "failed to remove stale old local file %q: %v", es.ent.Name, err)
+		slog.WarnContext(ctx, "failed to remove stale old local file", "path", es.ent.Name, "err", err)
 		es.ftype = ""
 		ies.ninvalidate.Add(1)
 		return nil
@@ -1487,7 +1530,7 @@ func (ies *initialEntryStates) triggerDigestCalculation(ctx context.Context, hfs
 	for _, fname := range ies.missingDigests {
 		hfs.Stat(ctx, "", path.Path(fname)) // access and trigger lazy digest calculation
 	}
-	clog.Infof(ctx, "set missing_digests=%d: %s", len(ies.missingDigests), time.Since(start))
+	slog.InfoContext(ctx, "triggered digest calculation", "missing_digests", len(ies.missingDigests), "elapsed", time.Since(start))
 }
 
 // info returns info of the entryStates initialization.
@@ -1515,7 +1558,9 @@ func discardOnFunctionMismatch(ctx context.Context, fn digest.Function, state *p
 	if fn.Matches(rpb.DigestFunction_Value(state.GetDigestFunction())) {
 		return state, false
 	}
-	clog.Warningf(ctx, "digest function changed (state=%d, current=%d); discarding persisted fs state", state.GetDigestFunction(), int32(fn.Value()))
+	slog.WarnContext(ctx, "digest function changed, discarding persisted fs state",
+		"state_fn", state.GetDigestFunction(),
+		"current_fn", int32(fn.Value()))
 	return &pb.State{}, true
 }
 
@@ -1534,24 +1579,24 @@ func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
 			fmt.Fprintf(logw, "hashfs.SetState\n")
 			defer fmt.Fprintf(logw, "hashfs.SetState done\n")
 		}
-		ctx = clog.NewContext(ctx, clog.FromContext(ctx).WithWriter(logw))
+		ctx = sisolog.WithWriter(ctx, logw)
 	}
 
 	if state.BuildTargets != nil {
 		hfs.buildTargets = make([]string, len(state.BuildTargets.Targets))
 		copy(hfs.buildTargets, state.BuildTargets.Targets)
-		clog.Infof(ctx, "build targets=%q", hfs.buildTargets)
+		slog.InfoContext(ctx, "build targets", "targets", hfs.buildTargets)
 	} else {
 		hfs.buildTargets = nil
-		clog.Infof(ctx, "no build targets")
+		slog.InfoContext(ctx, "no build targets")
 	}
 	var fsm FileInfoer = osfsInfoer{}
 	if hfs.opt.FSMonitor != nil && state.LastChecked != "" {
 		f, err := hfs.opt.FSMonitor.Scan(ctx, state.LastChecked)
 		if err != nil {
-			clog.Warningf(ctx, "failed to fsmonitor scan %q: %v", state.LastChecked, err)
+			slog.WarnContext(ctx, "failed to fsmonitor scan", "token", state.LastChecked, "err", err)
 		} else {
-			clog.Infof(ctx, "use fsmonitor scan %q", state.LastChecked)
+			slog.InfoContext(ctx, "use fsmonitor scan", "token", state.LastChecked)
 			if logw != nil {
 				fmt.Fprintf(logw, "use fsmonitor scan %q\n", state.LastChecked)
 			}
@@ -1565,13 +1610,14 @@ func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
 	initial.dataSource = hfs.opt.DataSource
 	initial.osfs = hfs.OS
 	initial.keepTainted = hfs.opt.KeepTainted
+	initial.debug = slog.Default().Enabled(ctx, slog.LevelDebug)
 
 	initial.prepare(ctx, state)
 
 	var err error
 	hfs.previouslyGeneratedFiles, hfs.taintedFiles, err = initial.updateFromDisk(ctx)
 	if err != nil {
-		clog.Warningf(ctx, "failed in SetState updateFromDisk: %v", err)
+		slog.WarnContext(ctx, "failed in SetState updateFromDisk", "err", err)
 		return err
 	}
 
@@ -1618,9 +1664,9 @@ func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
 			return
 		}
 		hfs.loaded.Store(true)
-		clog.Infof(ctx, "set state done: clean:%t loaded:true: %s", hfs.clean.Load(), time.Since(start))
+		slog.InfoContext(ctx, "set state done", "clean", hfs.clean.Load(), "loaded", true, "elapsed", time.Since(start))
 		if hfs.opt.DeferDigest {
-			clog.Infof(ctx, "deferred stat missing_digests=%d", len(state.MissingDigests))
+			slog.InfoContext(ctx, "deferred stat", "missing_digests", len(state.MissingDigests))
 		} else {
 			initial.triggerDigestCalculation(ctx, hfs)
 		}
@@ -1640,7 +1686,11 @@ func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
 			appliedExecs = execs
 		}
 	}()
-	clog.Infof(ctx, "load state done: %s tainted:%d prevGenerated:%d %s", initial.info(), len(hfs.taintedFiles), len(hfs.previouslyGeneratedFiles), time.Since(start))
+	slog.InfoContext(ctx, "load state done",
+		"summary", initial.info(),
+		"tainted", len(hfs.taintedFiles),
+		"prev_generated", len(hfs.previouslyGeneratedFiles),
+		"elapsed", time.Since(start))
 	return nil
 }
 
@@ -1782,7 +1832,10 @@ func saveFile(ctx context.Context, data []byte, opts Option) (retErr error) {
 	}
 
 	level := zstd.EncoderLevelFromZstd(opts.CompressLevel)
-	clog.Infof(ctx, "compressing fs_state with zstd (level %d, %d threads, %d bytes)", opts.CompressLevel, compressThreads, len(data))
+	slog.InfoContext(ctx, "compressing fs_state with zstd",
+		"level", opts.CompressLevel,
+		"threads", compressThreads,
+		"bytes", len(data))
 
 	comp, err := newZstdCompressor(len(data), level, compressThreads)
 	if err != nil {
@@ -1818,7 +1871,10 @@ func saveFile(ctx context.Context, data []byte, opts Option) (retErr error) {
 			closer()
 			return err
 		}
-		clog.Infof(ctx, "compressed %d -> %d bytes (%.1fx)", len(data), actualSize, float64(len(data))/float64(actualSize))
+		slog.InfoContext(ctx, "compressed fs_state",
+			"raw_bytes", len(data),
+			"compressed_bytes", actualSize,
+			"ratio", float64(len(data))/float64(actualSize))
 
 		if err := closer(); err != nil {
 			return err
@@ -1834,7 +1890,10 @@ func saveFile(ctx context.Context, data []byte, opts Option) (retErr error) {
 		if err != nil {
 			return err
 		}
-		clog.Infof(ctx, "compressed %d -> %d bytes (%.1fx)", len(data), actualSize, float64(len(data))/float64(actualSize))
+		slog.InfoContext(ctx, "compressed fs_state",
+			"raw_bytes", len(data),
+			"compressed_bytes", actualSize,
+			"ratio", float64(len(data))/float64(actualSize))
 
 		if _, err := f.Write(out[:actualSize]); err != nil {
 			f.Close()
@@ -1854,7 +1913,7 @@ func saveFile(ctx context.Context, data []byte, opts Option) (retErr error) {
 		return err
 	}
 	err = os.Rename(f.Name(), opts.StateFile)
-	clog.Infof(ctx, "replace %s: %v", opts.StateFile, err)
+	slog.InfoContext(ctx, "replace fs_state", "path", opts.StateFile, "err", err)
 	return err
 }
 
@@ -1866,10 +1925,10 @@ func Save(ctx context.Context, state *pb.State, opts Option) error {
 			return
 		}
 		// state is broken?? panic in proto.Marshal b/323265794
-		// use glog, not cloud logging
-		// because siso terminates before cloud logging entries
+		// Log without ctx so entries go to the local log only, not
+		// cloud logging, because siso terminates before remote entries
 		// are uploaded.
-		log.Errorf("state: %d entries", len(state.Entries))
+		slog.Error("broken fs state during marshal", "entries", len(state.Entries))
 		for i, ent := range state.Entries {
 			err := func(ent *pb.Entry) (err error) {
 				defer func() {
@@ -1881,9 +1940,13 @@ func Save(ctx context.Context, state *pb.State, opts Option) error {
 				_, err = proto.Marshal(ent)
 				return err
 			}(ent)
-			log.Errorf("entries[%d] = %v: %v", i, ent, err)
+			if err != nil {
+				slog.Error("state entry marshal check", "index", i, "entry", ent, "err", err)
+			} else {
+				slog.Info("state entry marshal check", "index", i, "entry", ent)
+			}
 		}
-		log.Flush()
+		sisolog.Flush()
 		panic(r)
 	}()
 	start := time.Now()
@@ -1900,7 +1963,11 @@ func Save(ctx context.Context, state *pb.State, opts Option) error {
 	}
 	durSave := time.Since(start)
 
-	clog.Infof(ctx, "Save fs state to %s: marshal %s + compress/save %s = total %s", opts.StateFile, durMarshal, durSave, durMarshal+durSave)
+	slog.InfoContext(ctx, "save fs state",
+		"path", opts.StateFile,
+		"marshal", durMarshal,
+		"save", durSave,
+		"total", durMarshal+durSave)
 
 	// Journal data are already included in state.
 	// Remove journal file as it is not needed to reconcile in next build.
@@ -1921,12 +1988,15 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 	}
 	var dirs []d
 	dirs = append(dirs, d{name: "/", dir: hfs.directory})
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for len(dirs) > 0 {
 		dir := dirs[0]
 		dirs = dirs[1:]
 		var names []string
-		if log.V(1) {
-			clog.Infof(ctx, "state dir=%s dirs=%d", dir.name, len(dirs))
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "state dir",
+				slog.String("dir", dir.name),
+				slog.Int("dirs", len(dirs)))
 		}
 		// TODO(b/254182269): need mutex here?
 		for _, c := range dir.dir.children() {
@@ -1934,8 +2004,10 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 			names = append(names, name)
 		}
 		sort.Strings(names)
-		if log.V(1) {
-			clog.Infof(ctx, "state dir=%s -> %q", dir.name, names)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "state dir entries",
+				slog.String("dir", dir.name),
+				slog.Any("names", names))
 		}
 		for _, name := range names {
 			e, ok := dir.dir.child(filepath.Base(name))
@@ -1943,18 +2015,23 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 				if dir.name == "/" && name == "/" {
 					continue
 				}
-				clog.Errorf(ctx, "dir:%s name:%s entries:%v", dir.name, name, dir.dir)
+				slog.ErrorContext(ctx, "missing child in state dir", "dir", dir.name, "name", name, "entries", dir.dir)
 				continue
 			}
 			if err := e.getErr(); err != nil {
-				if bool(log.V(1)) || !errors.Is(err, fs.ErrNotExist) {
-					clog.Infof(ctx, "ignore %s: err:%v", name, err)
+				if !errors.Is(err, fs.ErrNotExist) {
+					slog.InfoContext(ctx, "ignore entry with error", "path", name, "err", err)
+				} else if debug {
+					slog.LogAttrs(ctx, slog.LevelDebug, "ignore missing entry",
+						slog.String("path", name),
+						slog.Any("err", err))
 				}
 				continue
 			}
 			if e.isMemOnly() {
-				if log.V(1) {
-					clog.Infof(ctx, "ignore %s: memOnly", name)
+				if debug {
+					slog.LogAttrs(ctx, slog.LevelDebug, "ignore memOnly",
+						slog.String("path", name))
 				}
 				continue
 			}
@@ -1981,9 +2058,9 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 			e.mu.RUnlock()
 			if mtime.IsZero() {
 				if len(e.cmdhash) > 0 {
-					clog.Warningf(ctx, "wrong entry for %s: mtime is zero, but cmdhash set %s", name, e.cmdhash)
-				} else if log.V(1) {
-					clog.Infof(ctx, "ignore %s: no mtime", name)
+					slog.WarnContext(ctx, "wrong entry: zero mtime with cmdhash", "path", name, "cmdhash", base64.StdEncoding.EncodeToString(e.cmdhash))
+				} else if debug {
+					slog.LogAttrs(ctx, slog.LevelDebug, "ignore entry with no mtime", slog.String("path", name))
 				}
 				continue
 			}
@@ -1992,19 +2069,19 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 			if !e.isDirectory() && !e.isSymlink() && ed.IsZero() {
 				// digest is not calculated yet?
 				if e.src == nil {
-					clog.Warningf(ctx, "wrong entry for %s?", name)
+					slog.WarnContext(ctx, "wrong entry with no source", "path", name)
 					state.MissingDigests = append(state.MissingDigests, name)
 				} else if len(e.cmdhash) > 0 {
-					clog.Warningf(ctx, "need to calculate digest for %s: cmdhash=%v", name, e.cmdhash)
+					slog.WarnContext(ctx, "need to calculate digest", "path", name, "cmdhash", base64.StdEncoding.EncodeToString(e.cmdhash))
 					err := hfs.digester.computeEntry(ctx, name, e)
 					if err != nil {
-						clog.Warningf(ctx, "failed to calculate digest for %s: %v", name, err)
+						slog.WarnContext(ctx, "failed to calculate digest", "path", name, "err", err)
 						state.MissingDigests = append(state.MissingDigests, name)
 					} else {
 						ed = e.digest()
 						if ed.IsZero() {
 							// e.compute failed to calculate digest?
-							clog.Warningf(ctx, "compute returned nil-error, but failed to calculate digest for %s?", name)
+							slog.WarnContext(ctx, "compute returned nil error but digest is zero", "path", name)
 							state.MissingDigests = append(state.MissingDigests, name)
 						}
 					}
@@ -2012,13 +2089,13 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 					// statted, but not read. record it without
 					// digest. it is checked by mtime, type and size
 					// on load.
-					if log.V(1) {
-						clog.Infof(ctx, "digest is unknown %s", name)
+					if debug {
+						slog.LogAttrs(ctx, slog.LevelDebug, "digest is unknown", slog.String("path", name))
 					}
 					mtimeOnly = true
 				} else {
-					if log.V(1) {
-						clog.Infof(ctx, "ignore %s: not referenced", name)
+					if debug {
+						slog.LogAttrs(ctx, slog.LevelDebug, "ignore unreferenced entry", slog.String("path", name))
 					}
 					continue
 				}
@@ -2058,7 +2135,7 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 					Kind:        pb.Entry_KIND_DIR,
 				})
 			} else if len(e.cmdhash) > 0 {
-				clog.Warningf(ctx, "wrong entry for %s: cmdhash is set, but no digest?", name)
+				slog.WarnContext(ctx, "wrong entry: cmdhash set without digest", "path", name)
 			}
 		}
 	}
@@ -2066,9 +2143,9 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 	if hfs.opt.FSMonitor != nil {
 		token, err := hfs.opt.FSMonitor.ClockToken(ctx)
 		if err != nil {
-			clog.Warningf(ctx, "failed to get fsmonitor token: %v", err)
+			slog.WarnContext(ctx, "failed to get fsmonitor token", "err", err)
 		} else {
-			clog.Infof(ctx, "fsmonitor last checked = %q", token)
+			slog.InfoContext(ctx, "fsmonitor last checked", "token", token)
 			state.LastChecked = token
 		}
 	}
@@ -2086,7 +2163,13 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 
 	hfs.saveBuildLabels(state)
 
-	clog.Infof(ctx, "state %d entries token:%q buildTargets:%v: missingOutputs:%d missingDigests:%d %s", len(state.Entries), state.LastChecked, state.BuildTargets, len(state.MissingOutputs), len(state.MissingDigests), time.Since(started))
+	slog.InfoContext(ctx, "state summary",
+		"entries", len(state.Entries),
+		"token", state.LastChecked,
+		"build_targets", state.BuildTargets,
+		"missing_outputs", len(state.MissingOutputs),
+		"missing_digests", len(state.MissingDigests),
+		"elapsed", time.Since(started))
 	return state
 }
 
@@ -2133,9 +2216,9 @@ func loadJournal(ctx context.Context, fn digest.Function, fname string, state *p
 	b, err := os.ReadFile(fname)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			clog.Infof(ctx, "no fs state journal: %v", err)
+			slog.InfoContext(ctx, "no fs state journal", "err", err)
 		} else {
-			clog.Warningf(ctx, "Failed to load journal: %v", err)
+			slog.WarnContext(ctx, "failed to load journal", "err", err)
 		}
 		return false
 	}
@@ -2154,12 +2237,12 @@ func loadJournal(ctx context.Context, fn digest.Function, fname string, state *p
 	if err := dec.Decode(&hdr); err == nil {
 		name, ok := strings.CutPrefix(hdr, journalHeaderPrefix)
 		if !ok {
-			clog.Warningf(ctx, "unrecognized journal header %q; discarding journal", hdr)
+			slog.WarnContext(ctx, "unrecognized journal header, discarding journal", "header", hdr)
 			return false
 		}
 		jfn, err = digest.ParseFunction(name)
 		if err != nil {
-			clog.Warningf(ctx, "unrecognized journal digest function: %v; discarding journal", err)
+			slog.WarnContext(ctx, "unrecognized journal digest function, discarding journal", "err", err)
 			return false
 		}
 	} else {
@@ -2168,17 +2251,18 @@ func loadJournal(ctx context.Context, fn digest.Function, fname string, state *p
 		dec = json.NewDecoder(bytes.NewReader(b))
 	}
 	if jfn != fn {
-		clog.Warningf(ctx, "journal digest function %s doesn't match current %s; discarding journal", jfn, fn)
+		slog.WarnContext(ctx, "journal digest function mismatch, discarding journal", "journal_fn", jfn, "current_fn", fn)
 		return false
 	}
 	var cnt int
 	var broken bool
 	var m map[string]*pb.Entry
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for dec.More() {
 		ent := &pb.Entry{}
 		err := dec.Decode(&ent)
 		if err != nil {
-			clog.Warningf(ctx, "Failed to decode journal: %v", err)
+			slog.WarnContext(ctx, "failed to decode journal", "err", err)
 			broken = true
 			break
 		}
@@ -2187,8 +2271,8 @@ func loadJournal(ctx context.Context, fn digest.Function, fname string, state *p
 			m = StateMap(fn, state)
 		}
 		m[ent.Name] = ent
-		if log.V(1) {
-			clog.Infof(ctx, "from journal %s", ent.Name)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "from journal", slog.String("path", ent.Name))
 		}
 		cnt++
 	}
@@ -2210,7 +2294,7 @@ func loadJournal(ctx context.Context, fn digest.Function, fname string, state *p
 	// the reconciliation (e.g. an empty fresh-build state) doesn't leave
 	// the merged state mistagged as sha256.
 	state.DigestFunction = int32(fn.Value())
-	clog.Infof(ctx, "reconcile from journal %d entries (broken=%t) in %s", cnt, broken, time.Since(started))
+	slog.InfoContext(ctx, "reconcile from journal", "entries", cnt, "broken", broken, "elapsed", time.Since(started))
 	return true
 }
 
@@ -2248,7 +2332,7 @@ func (hfs *HashFS) journalEntry(ctx context.Context, fname string, e *entry) {
 	e.mu.Unlock()
 	err := JournalEntry(&hfs.journal, ent)
 	if err != nil {
-		clog.Warningf(ctx, "Failed to write journal entry %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to write journal entry", "path", fname, "err", err)
 	}
 }
 
@@ -2336,7 +2420,7 @@ func (hfs *HashFS) loadBuildLabels(ctx context.Context, state *pb.State, initial
 		}
 	}
 	if corrupted {
-		clog.Warningf(ctx, "corrupted LabelDictionary detected in state file, resetting build label masks")
+		slog.WarnContext(ctx, "corrupted LabelDictionary detected in state file, resetting build label masks")
 		hfs.buildLabelDictionary = make(map[uint32]*pb.BuildLabelMetadata)
 	}
 

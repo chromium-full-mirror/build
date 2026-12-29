@@ -46,7 +46,7 @@ func TestScanFileDoesNotCacheContextCancel(t *testing.T) {
 		dirs:    map[path.Path]bool{},
 		files:   map[path.Path]*scanResult{},
 	}
-	fv.reset(fsys, dir, nil, nil)
+	fv.reset(ctx, fsys, dir, nil, nil)
 
 	// Acquire CPPScanSema's full capacity so scanFile blocks in WaitAcquire;
 	// canceling then makes CPPScanSema.Do return Canceled.
@@ -235,7 +235,7 @@ func TestUseSearchListAbortsOnStaticGenChange(t *testing.T) {
 		dirs:    map[path.Path]bool{},
 		files:   map[path.Path]*scanResult{},
 	}
-	fv1.reset(fsys, root, nil, nil)
+	fv1.reset(ctx, fsys, root, nil, nil)
 	gen1 := fsys.staticGen.Load()
 	fv1.addDir(ctx, dir, includeSearchPath)
 
@@ -263,7 +263,7 @@ func TestUseSearchListAbortsOnStaticGenChange(t *testing.T) {
 			dirs:    map[path.Path]bool{},
 			files:   map[path.Path]*scanResult{},
 		}
-		fv.reset(fsys, root, nil, nil)
+		fv.reset(ctx, fsys, root, nil, nil)
 		return fv
 	}
 
@@ -325,7 +325,7 @@ func TestUseSearchListSkipsAllDynamicAndRespectsCap(t *testing.T) {
 			dirs:    map[path.Path]bool{},
 			files:   map[path.Path]*scanResult{},
 		}
-		fv.reset(fsys, root, nil, nil)
+		fv.reset(ctx, fsys, root, nil, nil)
 		return fv
 	}
 
@@ -505,7 +505,7 @@ func TestDirEntsResetReusedCapacity(t *testing.T) {
 		dirs:    map[path.Path]bool{},
 		files:   map[path.Path]*scanResult{},
 	}
-	fv.reset(fsys, root, nil, nil)
+	fv.reset(ctx, fsys, root, nil, nil)
 	fv.addDir(ctx, "d0", noSearchPath)
 	fv.addDir(ctx, "d1", noSearchPath)
 	if fv.dirCache(0) == nil || fv.dirCache(1) == nil {
@@ -513,7 +513,7 @@ func TestDirEntsResetReusedCapacity(t *testing.T) {
 	}
 	capBefore := cap(fv.read)
 
-	fv.reset(fsys, root, nil, nil)
+	fv.reset(ctx, fsys, root, nil, nil)
 	if got := fv.pt.Index("unread"); got != 0 {
 		t.Fatalf("pt.Index(unread)=%d; want 0", got)
 	}
@@ -562,7 +562,7 @@ func TestVisitDirCacheHit(t *testing.T) {
 		dirs:    map[path.Path]bool{},
 		files:   map[path.Path]*scanResult{},
 	}
-	fv.reset(fsys, root, nil, nil)
+	fv.reset(ctx, fsys, root, nil, nil)
 	fv.addDir(ctx, ".", noSearchPath)
 	fv.addDir(ctx, dir, noSearchPath)
 
@@ -613,7 +613,7 @@ func TestVisitDirMissRetryAfterError(t *testing.T) {
 		dirs:    map[path.Path]bool{},
 		files:   map[path.Path]*scanResult{},
 	}
-	fv.reset(fsys, root, nil, nil)
+	fv.reset(ctx, fsys, root, nil, nil)
 
 	d := dirRef{path: dir, idx: fv.pt.Index(string(dir))}
 	fv.visitDir(ctx, d)

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -30,7 +31,6 @@ import (
 	"go.chromium.org/build/hashigo/digest"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/iometrics"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/reapi/firstbyte"
@@ -128,7 +128,7 @@ func New(ctx context.Context, name string, opt Option) *OSFS {
 		digestXattrName = ""
 	}
 	if digestXattrName != "" {
-		clog.Infof(ctx, "use xattr %s for file digest", digestXattrName)
+		slog.InfoContext(ctx, "use xattr for file digest", "xattr", digestXattrName)
 	}
 	fn := opt.DigestFunction
 	if fn.IsZero() {
@@ -145,10 +145,17 @@ func New(ctx context.Context, name string, opt Option) *OSFS {
 	}
 }
 
-func logSlow(ctx context.Context, name string, dur time.Duration, err error) {
+func logSlow(ctx context.Context, name string, dur time.Duration, err error, attrs ...any) {
 	buf := make([]byte, 4*1024)
 	n := runtime.Stack(buf, false)
-	clog.Warningf(ctx, "slow op %s: %s %v\n%s", name, dur, err, buf[:n])
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "slow osfs op name=%q elapsed=%s err=%v", name, dur, err)
+	for i := 0; i+1 < len(attrs); i += 2 {
+		fmt.Fprintf(&sb, " %v=%v", attrs[i], attrs[i+1])
+	}
+	sb.WriteByte('\n')
+	sb.Write(buf[:n])
+	slog.WarnContext(ctx, sb.String())
 }
 
 // Chmod changes the mode of the named file to mode.
@@ -623,7 +630,7 @@ func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, sr
 				return
 			}
 			if ctx.Err() == nil {
-				clog.Infof(ctx, "slow first byte of %s after %s: kept, the link is shared", src, time.Since(started))
+				slog.InfoContext(ctx, "slow first byte, kept on shared link", "src", src, "elapsed", time.Since(started))
 			}
 		}()
 	}
@@ -694,7 +701,7 @@ func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, sr
 				}
 				continue
 			}
-			clog.Infof(ctx, "slow progress of %s, silent for over %s: kept, the link is shared", src, timeout)
+			slog.InfoContext(ctx, "slow progress, kept on shared link", "src", src, "timeout", timeout)
 			prevOps, prevBytes, _ = rd.stats()
 			wait = timeout
 		}
@@ -751,11 +758,16 @@ func (ofs *OSFS) WriteDigestDataTemp(ctx context.Context, dir, suffix string, sr
 		if name == "" {
 			name = dir
 		}
-		name = fmt.Sprintf("%s r:%.02fop/s %.02fb/s w:%.02fop/s %.02fb/s", name, rd.opsPerSec(), rd.bytesPerSec(), wr.opsPerSec(), wr.bytesPerSec())
-		if wr.waitDur > 0 {
-			name = fmt.Sprintf("%s w_wait:%s", name, wr.waitDur)
+		args := []any{
+			"read_ops_per_sec", rd.opsPerSec(),
+			"read_bytes_per_sec", rd.bytesPerSec(),
+			"write_ops_per_sec", wr.opsPerSec(),
+			"write_bytes_per_sec", wr.bytesPerSec(),
 		}
-		logSlow(ctx, name, dur, err)
+		if wr.waitDur > 0 {
+			args = append(args, "write_wait", wr.waitDur)
+		}
+		logSlow(ctx, name, dur, err, args...)
 	}
 	if err != nil {
 		if createdName != "" {

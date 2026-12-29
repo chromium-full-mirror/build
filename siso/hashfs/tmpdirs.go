@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -21,7 +22,6 @@ import (
 	"time"
 
 	"go.chromium.org/build/siso/hashfs/osfs"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 const tmpDirHeaderPrefix = "run="
@@ -78,7 +78,7 @@ func (l *tmpDirLog) record(ctx context.Context, dir string) {
 	if !filepath.IsAbs(dir) {
 		abs, err := filepath.Abs(dir)
 		if err != nil {
-			clog.Warningf(ctx, "tmp dirs: abs %s: %v", dir, err)
+			slog.WarnContext(ctx, "tmp dirs abs failed", "dir", dir, "err", err)
 			return
 		}
 		dir = abs
@@ -101,7 +101,7 @@ func (l *tmpDirLog) record(ctx context.Context, dir string) {
 	if l.f == nil {
 		f, err := openTempDirsFile(l.path)
 		if err != nil {
-			clog.Warningf(ctx, "tmp dirs: create %s: %v", l.path, err)
+			slog.WarnContext(ctx, "tmp dirs create failed", "path", l.path, "err", err)
 			l.disabled.Store(true)
 			return
 		}
@@ -112,7 +112,7 @@ func (l *tmpDirLog) record(ctx context.Context, dir string) {
 		payload = dir + "\x00"
 	}
 	if _, err := io.WriteString(l.f, payload); err != nil {
-		clog.Warningf(ctx, "tmp dirs: write %s: %v", l.path, err)
+		slog.WarnContext(ctx, "tmp dirs write failed", "path", l.path, "err", err)
 		_ = l.f.Close()
 		l.f = nil
 		l.disabled.Store(true)
@@ -134,13 +134,13 @@ func (l *tmpDirLog) close(ctx context.Context) {
 	l.disabled.Store(true)
 	if l.f != nil {
 		if err := l.f.Close(); err != nil {
-			clog.Warningf(ctx, "tmp dirs: close %s: %v", l.path, err)
+			slog.WarnContext(ctx, "tmp dirs close failed", "path", l.path, "err", err)
 		}
 		l.f = nil
 	}
 	if l.created {
 		if err := os.Remove(l.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			clog.Warningf(ctx, "tmp dirs: remove %s: %v", l.path, err)
+			slog.WarnContext(ctx, "tmp dirs remove failed", "path", l.path, "err", err)
 		}
 	}
 }
@@ -160,7 +160,7 @@ func sweepTempDirs(ctx context.Context, path string) bool {
 	started := time.Now()
 	data, ok, err := readRegularTempDirsFile(ctx, path)
 	if err != nil {
-		clog.Warningf(ctx, "sweep tmp dirs: read %s: %v", path, err)
+		slog.WarnContext(ctx, "sweep tmp dirs read failed", "path", path, "err", err)
 		return false
 	}
 	if !ok {
@@ -168,18 +168,18 @@ func sweepTempDirs(ctx context.Context, path string) bool {
 	}
 	removeLog := func() {
 		if rerr := os.Remove(path); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-			clog.Warningf(ctx, "sweep tmp dirs: remove %s: %v", path, rerr)
+			slog.WarnContext(ctx, "sweep tmp dirs remove failed", "path", path, "err", rerr)
 		}
 	}
 	parts := bytes.Split(data, []byte{0})
 	if len(parts) < 2 {
-		clog.Infof(ctx, "sweep tmp dirs: incomplete header in %s; removing", path)
+		slog.InfoContext(ctx, "sweep tmp dirs incomplete header, removing", "path", path)
 		removeLog()
 		return true
 	}
 	runID, ok := strings.CutPrefix(string(parts[0]), tmpDirHeaderPrefix)
 	if !ok || !osfs.IsTempRandHex(runID) {
-		clog.Warningf(ctx, "sweep tmp dirs: invalid header in %s; removing", path)
+		slog.WarnContext(ctx, "sweep tmp dirs invalid header, removing", "path", path)
 		removeLog()
 		return true
 	}
@@ -218,7 +218,7 @@ func sweepTempDirs(ctx context.Context, path string) bool {
 		}
 		wg.Wait()
 	}
-	clog.Infof(ctx, "sweep tmp dirs: removed %d stale files across %d dirs in %s", removed.Load(), len(dirs), time.Since(started))
+	slog.InfoContext(ctx, "sweep tmp dirs removed stale files", "removed", removed.Load(), "dirs", len(dirs), "elapsed", time.Since(started))
 	if ctx.Err() != nil {
 		return false
 	}
@@ -235,9 +235,9 @@ func readRegularTempDirsFile(ctx context.Context, path string) ([]byte, bool, er
 		return nil, false, err
 	}
 	if !fi.Mode().IsRegular() {
-		clog.Warningf(ctx, "sweep tmp dirs: %s is not a regular file (%s); removing", path, fi.Mode())
+		slog.WarnContext(ctx, "sweep tmp dirs not a regular file, removing", "path", path, "mode", fi.Mode())
 		if rerr := os.Remove(path); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-			clog.Warningf(ctx, "sweep tmp dirs: remove %s: %v", path, rerr)
+			slog.WarnContext(ctx, "sweep tmp dirs remove failed", "path", path, "err", rerr)
 		}
 		return nil, false, nil
 	}
@@ -254,7 +254,7 @@ func readRegularTempDirsFile(ctx context.Context, path string) ([]byte, bool, er
 		return nil, false, err
 	}
 	if !os.SameFile(fi, ffi) {
-		clog.Warningf(ctx, "sweep tmp dirs: %s changed before open; skipping", path)
+		slog.WarnContext(ctx, "sweep tmp dirs changed before open, skipping", "path", path)
 		return nil, false, nil
 	}
 	data, err := io.ReadAll(f)
@@ -268,14 +268,14 @@ func sweepTempDir(ctx context.Context, dir, suffix string) int64 {
 	f, err := os.Open(dir)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
-			clog.Warningf(ctx, "sweep tmp dir %s: %v", dir, err)
+			slog.WarnContext(ctx, "sweep tmp dir open failed", "dir", dir, "err", err)
 		}
 		return 0
 	}
 	names, err := f.Readdirnames(-1)
 	_ = f.Close()
 	if err != nil {
-		clog.Warningf(ctx, "sweep tmp dir %s: readdirnames: %v", dir, err)
+		slog.WarnContext(ctx, "sweep tmp dir readdirnames failed", "dir", dir, "err", err)
 		return 0
 	}
 	var removed int64
@@ -290,7 +290,7 @@ func sweepTempDir(ctx context.Context, dir, suffix string) int64 {
 		}
 		if err := os.Remove(p); err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
-				clog.Warningf(ctx, "sweep tmp file %s: %v", p, err)
+				slog.WarnContext(ctx, "sweep tmp file remove failed", "path", p, "err", err)
 			}
 			continue
 		}

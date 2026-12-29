@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"runtime"
 	"strings"
@@ -18,11 +19,6 @@ import (
 	"syscall"
 	"time"
 
-	log "github.com/golang/glog"
-
-	"go.chromium.org/build/hashigo/digest"
-
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 )
 
@@ -271,7 +267,7 @@ func (d *directory) lookup(ctx context.Context, fname path.Path) (*entry, path.P
 		}
 		if resolved != "" {
 			if !d.isRoot {
-				clog.Warningf(ctx, "hashfs directory lookup must be called from root directory")
+				slog.WarnContext(ctx, "hashfs directory lookup must be called from root directory")
 			}
 			fname = resolved
 			continue
@@ -324,8 +320,9 @@ func (d *directory) lookupEntry(ctx context.Context, fname path.Path, resolveSym
 				prefix = "//"
 			}
 			resolved := resolveSymlinkClean(prefix, target, s)
-			if log.V(1) {
-				clog.Infof(ctx, "resolve symlink -> %s", resolved)
+			if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				slog.LogAttrs(ctx, slog.LevelDebug, "resolve symlink",
+					slog.String("target", string(resolved)))
 			}
 			return nil, nil, resolved, false
 		case subdir != nil:
@@ -337,8 +334,9 @@ func (d *directory) lookupEntry(ctx context.Context, fname path.Path, resolveSym
 			return nil, nil, "", false
 		}
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "lookup %s fname empty", fname)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "lookup fname empty",
+			slog.String("path", string(fname)))
 	}
 	return nil, nil, "", false
 }
@@ -346,6 +344,7 @@ func (d *directory) lookupEntry(ctx context.Context, fname path.Path, resolveSym
 type storeOpts struct {
 	isProbe       bool
 	isMkdir       bool
+	v9            bool
 	hfs           *HashFS
 	origFname     path.Path
 	resolvedFname path.Path
@@ -491,38 +490,31 @@ func shouldKeep(ctx context.Context, origFname path.Path, ee, e *entry, opts sto
 	sameErr := (eeErr == nil && eErr == nil) || (!ee.diskProbe && errors.Is(eeErr, fs.ErrNotExist) && errors.Is(eErr, fs.ErrNotExist))
 	eeAbsentOnDisk := ee.isAbsentOnDisk()
 	if e.isSymlink() && ee.target != e.target {
-		if log.V(1) {
-			// lv is to reduce the number of memory allocations when variables are escaping to heap.
-			lv := struct {
-				origFname         path.Path
-				cmdchanged        bool
-				edgechanged       bool
-				eetarget, etarget string
-			}{origFname, cmdchanged, edgechanged, ee.target, e.target}
-			clog.Infof(ctx, "store %s: cmdchange:%t edgechanged:%t s:%q to %q", lv.origFname, lv.cmdchanged, lv.edgechanged, lv.eetarget, lv.etarget)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "store symlink changed",
+				slog.String("path", string(origFname)),
+				slog.Bool("cmdchange", cmdchanged),
+				slog.Bool("edgechanged", edgechanged),
+				slog.String("old_target", ee.target),
+				slog.String("new_target", e.target))
 		}
 	} else if !e.d.IsZero() && eed != e.d && eed.SizeBytes != 0 && e.d.SizeBytes != 0 {
-		if log.V(1) {
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
 			// don't log nil to digest of empty file (size=0)
-			// lv is to reduce the number of memory allocations when variables are escaping to heap.
-			lv := struct {
-				origFname   path.Path
-				cmdchanged  bool
-				edgechanged bool
-				eed, ed     digest.Digest
-			}{origFname, cmdchanged, edgechanged, eed, e.d}
-			clog.Infof(ctx, "store %s: cmdchange:%t edgechanged:%t d:%v to %v", lv.origFname, lv.cmdchanged, lv.edgechanged, lv.eed, lv.ed)
+			slog.LogAttrs(ctx, slog.LevelDebug, "store digest changed",
+				slog.String("path", string(origFname)),
+				slog.Bool("cmdchange", cmdchanged),
+				slog.Bool("edgechanged", edgechanged),
+				slog.Any("old_digest", eed),
+				slog.Any("new_digest", e.d))
 		}
 	} else if cmdchanged || edgechanged || actionchanged {
-		if log.V(1) {
-			// lv is to reduce the number of memory allocations when variables are escaping to heap.
-			lv := struct {
-				origFname     path.Path
-				cmdchanged    bool
-				edgechanged   bool
-				actionchanged bool
-			}{origFname, cmdchanged, edgechanged, actionchanged}
-			clog.Infof(ctx, "store %s: cmdchange:%t edgechanged:%t actionchange:%t", lv.origFname, lv.cmdchanged, lv.edgechanged, lv.actionchanged)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "store metadata changed",
+				slog.String("path", string(origFname)),
+				slog.Bool("cmdchange", cmdchanged),
+				slog.Bool("edgechanged", edgechanged),
+				slog.Bool("actionchange", actionchanged))
 		}
 	} else if !eeAbsentOnDisk && ee.target == e.target && ee.size == e.size &&
 		((ee.mode == e.mode && ee.local == e.local) || (opts.isMkdir && ee.getDir() != nil && e.getDir() != nil && (len(ee.cmdhash) == 0 || !hadNoCmdHash))) &&
@@ -536,14 +528,11 @@ func shouldKeep(ctx context.Context, origFname path.Path, ee, e *entry, opts sto
 			}
 			ne.isChanged = e.isChanged
 			ne.diskProbe = false
-			if log.V(1) {
-				// lv is to reduce the number of memory allocations when variables are escaping to heap.
-				lv := struct {
-					origFname   path.Path
-					mtime       time.Time
-					updatedTime time.Time
-				}{origFname, ne.mtime, ne.updatedTime}
-				clog.Infof(ctx, "store %s: mtime updated %v %v", lv.origFname, lv.mtime, lv.updatedTime)
+			if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				slog.LogAttrs(ctx, slog.LevelDebug, "store mtime updated",
+					slog.String("path", string(origFname)),
+					slog.Time("mtime", ne.mtime),
+					slog.Time("updated_time", ne.updatedTime))
 			}
 			return ne, false
 		}
@@ -630,8 +619,12 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, o
 	pe := pathElements{
 		origFname: fname,
 	}
-	if log.V(8) {
-		clog.Infof(ctx, "store %s %v", pe.origFname, e)
+	v8 := slog.Default().Enabled(ctx, slog.LevelDebug-7)
+	opts.v9 = v8 && slog.Default().Enabled(ctx, slog.LevelDebug-8)
+	if v8 {
+		slog.LogAttrs(ctx, slog.LevelDebug-7, "store entry",
+			slog.String("path", string(pe.origFname)),
+			slog.Any("entry", e))
 	}
 	entryErr := e.getErr()
 	notExist := errors.Is(entryErr, fs.ErrNotExist)
@@ -682,14 +675,11 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, o
 					}
 					markAncestorsDirty(ancestors, e)
 					markStoredDirPresent(localEntry, false, e, e, pe.origFname, opts)
-					if log.V(8) {
-						// lv is to reduce the number of memory allocations when variables are escaping to heap.
-						lv := struct {
-							origFname path.Path
-							d         *directory
-							fname     string
-						}{pe.origFname, d, s}
-						clog.Infof(ctx, "store %s -> %p %s", lv.origFname, lv.d, lv.fname)
+					if v8 {
+						slog.LogAttrs(ctx, slog.LevelDebug-7, "store child",
+							slog.String("path", string(pe.origFname)),
+							slog.Any("dir", d),
+							slog.String("name", s))
 					}
 					return e, "", nil
 				}
@@ -764,8 +754,9 @@ func (d *directory) storeEntry(ctx context.Context, fname path.Path, e *entry, o
 		}
 		if r.target != "" {
 			resolved := resolveSymlinkClean(pe.prefix, r.target, s)
-			if log.V(1) {
-				clog.Infof(ctx, "resolve symlink -> %s", resolved)
+			if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				slog.LogAttrs(ctx, slog.LevelDebug, "resolve symlink",
+					slog.String("target", string(resolved)))
 			}
 			return nil, resolved, nil
 		}
@@ -799,8 +790,10 @@ type nextDirResult struct {
 }
 
 func logNotRecorded(ctx context.Context, elem string, fname path.Path) {
-	if log.V(1) {
-		clog.Warningf(ctx, "resolve next %q not recorded yet for %q", elem, fname)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "resolve next not recorded yet",
+			slog.String("elem", elem),
+			slog.String("path", string(fname)))
 	}
 }
 
@@ -854,22 +847,20 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		if dent != nil && err == nil {
 			target := dent.target
 			subdir := dent.getDir()
-			if log.V(9) {
-				// lv is to reduce the number of memory allocations when variables are escaping to heap.
-				lv := struct {
-					origFname path.Path
-					elem      string
-					d         *directory
-					dent      *entry
-				}{pe.origFname, elem, d, dent}
-				clog.Infof(ctx, "store %s subdir0 %s -> %s (%v)", lv.origFname, lv.elem, lv.d, lv.dent)
+			if opts.v9 {
+				slog.LogAttrs(ctx, slog.LevelDebug-8, "store subdir existing",
+					slog.String("path", string(pe.origFname)),
+					slog.String("elem", elem),
+					slog.Any("dir", d),
+					slog.String("entry", fmt.Sprintf("%p", dent)))
 			}
 			if subdir == nil && target == "" {
 				if d.isDetached() {
 					return nextDirResult{evicted: true}
 				}
-				if log.V(9) {
-					clog.Infof(ctx, "store %s no dir, no symlink", pe.origFname)
+				if opts.v9 {
+					slog.LogAttrs(ctx, slog.LevelDebug-8, "store no dir, no symlink",
+						slog.String("path", string(pe.origFname)))
 				}
 				return nextDirResult{}
 			}
@@ -901,14 +892,11 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		if d.isDetached() {
 			return nextDirResult{evicted: true}
 		}
-		if log.V(9) {
-			// lv is to reduce the number of memory allocations when variables are escaping to heap.
-			lv := struct {
-				origFname path.Path
-				elem      string
-				deleted   bool
-			}{pe.origFname, elem, deleted}
-			clog.Infof(ctx, "store %s delete missing %s to create dir deleted: %t", lv.origFname, lv.elem, lv.deleted)
+		if opts.v9 {
+			slog.LogAttrs(ctx, slog.LevelDebug-8, "store delete missing to create dir",
+				slog.String("path", string(pe.origFname)),
+				slog.String("elem", elem),
+				slog.Bool("deleted", deleted))
 		}
 	}
 	// create intermediate dir of elem.
@@ -934,7 +922,7 @@ func storeNewIntermediateDir(ctx context.Context, d *directory, pe pathElements,
 		case dfi.Mode().Type() == fs.ModeSymlink:
 			target, err := os.Readlink(fullname)
 			if err != nil {
-				clog.Warningf(ctx, "readlink %s: %v", fullname, err)
+				slog.WarnContext(ctx, "readlink failed", "path", fullname, "err", err)
 				return nextDirResult{}
 			}
 			newDent := &entry{
@@ -949,11 +937,16 @@ func storeNewIntermediateDir(ctx context.Context, d *directory, pe pathElements,
 				return nextDirResult{evicted: true}
 			}
 			if dent.mode != newDent.mode || dent.target != newDent.target {
-				clog.Warningf(ctx, "store %s symlink dir: race? store %s %s / loaded %s %s", pe.origFname, newDent.mode, newDent.target, dent.mode, dent.target)
+				slog.WarnContext(ctx, "store symlink dir race",
+					"path", string(pe.origFname),
+					"store_mode", newDent.mode,
+					"store_target", newDent.target,
+					"loaded_mode", dent.mode,
+					"loaded_target", dent.target)
 			}
 			return nextDirResult{target: target, createdDent: dent}
 		default:
-			clog.Warningf(ctx, "unexpected mode %s: %s", fullname, dfi.Mode().Type())
+			slog.WarnContext(ctx, "unexpected mode", "path", fullname, "mode", dfi.Mode().Type())
 			return nextDirResult{}
 		}
 	}
@@ -1056,22 +1049,19 @@ func storeNewIntermediateDir(ctx context.Context, d *directory, pe pathElements,
 	} else if d.isDetached() {
 		return nextDirResult{evicted: true}
 	}
-	if log.V(9) {
-		// lv is to reduce the number of memory allocations when variables are escaping to heap.
-		lv := struct {
-			origFname path.Path
-			elem      string
-			subdir    *directory
-			dent      *entry
-		}{pe.origFname, elem, subdir, dent}
-		clog.Infof(ctx, "store %s subdir1 %s -> %s (%v)", lv.origFname, lv.elem, lv.subdir, lv.dent)
+	if opts.v9 {
+		slog.LogAttrs(ctx, slog.LevelDebug-8, "store subdir1",
+			slog.String("path", string(pe.origFname)),
+			slog.String("elem", elem),
+			slog.Any("subdir", subdir),
+			slog.String("dent", fmt.Sprintf("%p", dent)))
 	}
 	d = subdir
 	if d == nil && target == "" {
 		if notExistEntry && errors.Is(err, fs.ErrNotExist) {
 			return nextDirResult{missing: true, createdDent: dent}
 		}
-		clog.Warningf(ctx, "store %s no dir, no symlink", pe.origFname)
+		slog.WarnContext(ctx, "store no dir, no symlink", "path", string(pe.origFname))
 		return nextDirResult{}
 	}
 	return nextDirResult{dir: d, target: target, createdDent: dent}
@@ -1088,7 +1078,7 @@ func (d *directory) deleteNotGeneratedEntry(ctx context.Context, hfs *HashFS, e 
 	sub := e.getDir()
 	if sub == nil {
 		if !e.isGenerated() && dir != nil {
-			clog.Infof(ctx, "forget missing %s", fname)
+			slog.InfoContext(ctx, "forget missing", "path", string(fname))
 			dir.deleteChildIf(string(fname.Base()), e)
 		}
 		return

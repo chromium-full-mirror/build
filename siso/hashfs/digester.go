@@ -7,6 +7,7 @@ package hashfs
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"runtime"
 	"slices"
 	"sync"
@@ -17,7 +18,6 @@ import (
 	"go.chromium.org/build/hashigo/digest"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/sync/semaphore"
 	"go.chromium.org/build/siso/toolsupport/abfsutil"
@@ -58,7 +58,7 @@ func localDigest(ctx context.Context, fn digest.Function, src blob.Source, fname
 	started := time.Now()
 	d, err := blob.FromLocalFile(ctx, fn, src)
 	if dur := time.Since(started); dur >= 10*time.Second {
-		clog.Warningf(ctx, "too slow local digest %s %s in %s, err=%v", fname, d.Digest(), dur, err)
+		slog.WarnContext(ctx, "too slow local digest", "path", fname, "digest", d.Digest(), "elapsed", dur, "err", err)
 	}
 	return d, err
 }
@@ -153,7 +153,7 @@ func (d *digester) batchDigestForABFS(ctx context.Context, reqs []digestReq) {
 	err := d.sema.Do(ctx, func(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
-			clog.Warningf(ctx, "ignore batch digests: %v", context.Cause(ctx))
+			slog.WarnContext(ctx, "ignore batch digests", "err", context.Cause(ctx))
 			return context.Cause(ctx)
 		default:
 		}
@@ -183,13 +183,13 @@ func (d *digester) batchDigestForABFS(ctx context.Context, reqs []digestReq) {
 		return err
 	})
 	if err != nil {
-		clog.Warningf(ctx, "abfs batch digests %d in %s: %v", len(batchReqs), time.Since(started), err)
+		slog.WarnContext(ctx, "abfs batch digests failed", "files", len(batchReqs), "elapsed", time.Since(started), "err", err)
 		for _, req := range batchReqs {
 			d.computeReq(ctx, req)
 		}
 		return
 	}
-	clog.Infof(ctx, "abfs batch digests %d in %s", len(batchReqs), time.Since(started))
+	slog.InfoContext(ctx, "abfs batch digests", "files", len(batchReqs), "elapsed", time.Since(started))
 	for i, dg := range digests {
 		e := batchReqs[i].e
 		e.mu.Lock()
@@ -303,16 +303,16 @@ func (d *digester) worker(ctx context.Context) {
 
 func (d *digester) stop(ctx context.Context) {
 	close(d.quit)
-	clog.Infof(ctx, "wait for workers")
+	slog.InfoContext(ctx, "wait for workers")
 	<-d.done
 	d.mu.Lock()
 	q := d.q
 	d.q = nil
 	d.mu.Unlock()
 	close(q)
-	clog.Infof(ctx, "run pending digest chan:%d + queue:%d", len(q), len(d.queue))
+	slog.InfoContext(ctx, "run pending digest", "chan", len(q), "queue", len(d.queue))
 	if d.quitEarly {
-		clog.Infof(ctx, "finish digester early")
+		slog.InfoContext(ctx, "finish digester early")
 		return
 	}
 	eg, ctx := errgroup.WithContext(ctx)
@@ -337,7 +337,7 @@ func (d *digester) stop(ctx context.Context) {
 	}
 	eg.Wait()
 	d.queue = nil
-	clog.Infof(ctx, "finish digester")
+	slog.InfoContext(ctx, "finish digester")
 }
 
 func (d *digester) lazyCompute(ctx context.Context, fname string, e *entry) {
@@ -356,13 +356,13 @@ func (d *digester) lazyCompute(ctx context.Context, fname string, e *entry) {
 	}
 	select {
 	case <-ctx.Done():
-		clog.Warningf(ctx, "ignore lazyCompute %s: %v", fname, context.Cause(ctx))
+		slog.WarnContext(ctx, "ignore lazyCompute", "path", fname, "err", context.Cause(ctx))
 		return
 	default:
 	}
 	e.markReferenced()
 	if noLazy {
-		clog.Warningf(ctx, "no lazy for test: %s", fname)
+		slog.WarnContext(ctx, "no lazy for test", "path", fname)
 		return
 	}
 	req := digestReq{
@@ -413,14 +413,14 @@ func (d *digester) compute(ctx context.Context, fname string, e *entry) {
 	err := sema.Do(ctx, func(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
-			clog.Warningf(ctx, "ignore compute %s: %v", fname, context.Cause(ctx))
+			slog.WarnContext(ctx, "ignore compute", "path", fname, "err", context.Cause(ctx))
 			return context.Cause(ctx)
 		default:
 		}
 		return e.computeWith(ctx, d.fn, fname, skipFSDigest)
 	})
 	if err != nil {
-		clog.Warningf(ctx, "failed to compute digest %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to compute digest", "path", fname, "err", err)
 	}
 }
 

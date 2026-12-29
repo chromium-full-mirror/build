@@ -10,13 +10,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"syscall"
 
-	log "github.com/golang/glog"
-
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 )
 
@@ -111,8 +109,10 @@ func (fsys FileSystem) Open(name string) (fs.File, error) {
 			Err:  err,
 		}
 	}
-	if log.V(1) {
-		clog.Infof(fsys.ctx, "fsys open %q: %q", name, fi.(FileInfo).Path())
+	if slog.Default().Enabled(fsys.ctx, slog.LevelDebug) {
+		slog.LogAttrs(fsys.ctx, slog.LevelDebug, "fsys open",
+			slog.String("name", name),
+			slog.String("path", string(fi.(FileInfo).Path())))
 	}
 	if fi.IsDir() {
 		ents, err := fsys.hashFS.ReadDir(fsys.ctx, "", fi.(FileInfo).Path())
@@ -168,13 +168,16 @@ func resolveSymlinkPath(root, path, target string) string {
 // ReadDir reads directory at name.
 func (fsys FileSystem) ReadDir(name string) ([]fs.DirEntry, error) {
 	pathname := name
+	debug := slog.Default().Enabled(fsys.ctx, slog.LevelDebug)
 	for range maxSymlinks {
 		root := fsys.dir // abspath
 		if filepath.IsAbs(name) {
 			root = ""
 		}
-		if log.V(1) {
-			clog.Infof(fsys.ctx, "fsys readdir %q %q", root, name)
+		if debug {
+			slog.LogAttrs(fsys.ctx, slog.LevelDebug, "fsys readdir",
+				slog.String("root", root),
+				slog.String("name", name))
 		}
 		ents, err := fsys.hashFS.ReadDir(fsys.ctx, root, path.Path(name))
 		if err != nil {
@@ -204,13 +207,16 @@ func (fsys FileSystem) ReadDir(name string) ([]fs.DirEntry, error) {
 // ReadFile reads contents of name.
 func (fsys FileSystem) ReadFile(name string) ([]byte, error) {
 	pathname := name
+	debug := slog.Default().Enabled(fsys.ctx, slog.LevelDebug)
 	for range maxSymlinks {
 		root := fsys.dir // abspath
 		if filepath.IsAbs(name) {
 			root = ""
 		}
-		if log.V(1) {
-			clog.Infof(fsys.ctx, "fsys readfile %q %q", root, name)
+		if debug {
+			slog.LogAttrs(fsys.ctx, slog.LevelDebug, "fsys readfile",
+				slog.String("root", root),
+				slog.String("name", name))
 		}
 		buf, err := fsys.hashFS.ReadFile(fsys.ctx, root, path.Path(name))
 		if err != nil {
@@ -294,13 +300,16 @@ func (fsys FileSystem) StatMtime(name string) (fs.FileInfo, error) {
 func (fsys FileSystem) statWith(name string, statFn func(context.Context, string, path.Path) (FileInfo, error)) (fs.FileInfo, error) {
 	pathname := name
 	var fis []FileInfo
+	debug := slog.Default().Enabled(fsys.ctx, slog.LevelDebug)
 	for range maxSymlinks {
 		root := fsys.dir // abspath
 		if filepath.IsAbs(name) {
 			root = ""
 		}
-		if log.V(1) {
-			clog.Infof(fsys.ctx, "fsys stat %q %q", root, name)
+		if debug {
+			slog.LogAttrs(fsys.ctx, slog.LevelDebug, "fsys stat",
+				slog.String("root", root),
+				slog.String("name", name))
 		}
 		fi, err := statFn(fsys.ctx, root, path.Path(name))
 		if err != nil {
@@ -395,7 +404,7 @@ resolve:
 			pathname := strings.Join(elems[:i+1], "/")
 			fi, err := fsys.hashFS.StatIfExists(fsys.ctx, fsys.dir, path.Path(pathname))
 			if err != nil {
-				clog.Warningf(fsys.ctx, "no intermediate dir for %s: %s: %v", name, pathname, err)
+				slog.WarnContext(fsys.ctx, "no intermediate dir", "name", name, "path", pathname, "err", err)
 				break resolve
 			}
 			if target := fi.Target(); target != "" {
@@ -470,8 +479,9 @@ func (fsys FileSystem) Sub(dir string) (fs.FS, error) {
 	if !filepath.IsAbs(dir) {
 		dir = filepath.Join(fsys.dir, dir)
 	}
-	if log.V(1) {
-		clog.Infof(fsys.ctx, "fsys sub %q", dir)
+	if slog.Default().Enabled(fsys.ctx, slog.LevelDebug) {
+		slog.LogAttrs(fsys.ctx, slog.LevelDebug, "fsys sub",
+			slog.String("dir", dir))
 	}
 	return FileSystem{
 		hashFS: fsys.hashFS,

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"path"
 	"path/filepath"
 	"slices"
@@ -16,16 +17,17 @@ import (
 	"sync"
 	"time"
 
-	log "github.com/golang/glog"
 	"github.com/kelindar/bitmap"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	sisopath "go.chromium.org/build/siso/path"
 )
 
 // scanner is a C++ dependency scanner per request.
 type scanner struct {
 	fsview *fsview
+
+	// debug caches whether slog.LevelDebug is enabled, checked once per scan.
+	debug bool
 
 	// dir stack for #include "...", and the number of dirs pushed on it.
 	dirstack    []stackDir
@@ -142,8 +144,9 @@ func (s *scanner) state(name string) *nameState {
 	return ns
 }
 
-func (s *scanner) reset(fsys *filesystem, workspaceRoot string, inputDeps map[string][]string, precomputedTrees []sisopath.Path) {
-	s.fsview.reset(fsys, workspaceRoot, inputDeps, precomputedTrees)
+func (s *scanner) reset(ctx context.Context, fsys *filesystem, workspaceRoot string, inputDeps map[string][]string, precomputedTrees []sisopath.Path) {
+	s.fsview.reset(ctx, fsys, workspaceRoot, inputDeps, precomputedTrees)
+	s.debug = s.fsview.debug
 	s.dirstack = s.dirstack[:0]
 	s.maxDirstack = 0
 	s.pushes = 0
@@ -211,7 +214,7 @@ func (s *scanResult) String() string {
 
 func (fsys *filesystem) scanner(ctx context.Context, workspaceRoot string, inputDeps map[string][]string, precomputedTrees []sisopath.Path) *scanner {
 	s := scannerPool.Get().(*scanner)
-	s.reset(fsys, workspaceRoot, inputDeps, precomputedTrees)
+	s.reset(ctx, fsys, workspaceRoot, inputDeps, precomputedTrees)
 	for _, dir := range precomputedTrees {
 		s.fsview.addDir(ctx, dir, noSearchPath)
 	}
@@ -263,7 +266,7 @@ func (s *scanner) nextInputs(ctx context.Context) ([]string, error) {
 		}
 		s.names = s.names[:0]
 		var err error
-		s.names, err = cppExpandMacros(ctx, s.names, incname, s.macros)
+		s.names, err = cppExpandMacrosWithDebug(ctx, s.names, incname, s.macros, s.debug)
 		return s.names, err
 	}
 	return nil, nil
@@ -305,8 +308,8 @@ func (s *scanner) updateMacros(defs []macroDef) {
 func (s *scanner) addInclude(ctx context.Context, fname sisopath.Path) {
 	// -include or /FI is equivalent with `#include "filename"`
 	s.pushInputs(`"` + string(fname) + `"`)
-	if log.V(1) {
-		clog.Infof(ctx, "include %q", fname)
+	if s.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "add include", slog.String("path", string(fname)))
 	}
 }
 
@@ -314,8 +317,8 @@ func (s *scanner) addSource(ctx context.Context, fname sisopath.Path) {
 	// add dir and include as if #include "basename".
 	base := string(fname.Base())
 	s.pushInputsWithDir(ctx, fname.Dir(), `"`+base+`"`)
-	if log.V(1) {
-		clog.Infof(ctx, "source %q", fname)
+	if s.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "add source", slog.String("path", string(fname)))
 	}
 }
 
@@ -345,8 +348,8 @@ func (s *scanner) pushDir(ctx context.Context, dir sisopath.Path) {
 		s.maxDirstack = len(s.dirstack)
 	}
 	s.fsview.visitDir(ctx, d)
-	if log.V(1) {
-		clog.Infof(ctx, "push dir <- %s", dir)
+	if s.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "push dir", slog.String("dir", string(dir)))
 	}
 }
 
@@ -356,8 +359,8 @@ func (s *scanner) popDir(ctx context.Context) {
 	}
 	dir := s.dirstack[len(s.dirstack)-1].path
 	s.dirstack = s.dirstack[:len(s.dirstack)-1]
-	if log.V(1) {
-		clog.Infof(ctx, "pop dir -> %s", dir)
+	if s.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "pop dir", slog.String("dir", string(dir)))
 	}
 }
 
@@ -412,7 +415,7 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 	}
 	tail := s.fsview.searchPaths[ns.next:]
 	if ndirs+len(tail) > 0 {
-		if log.V(1) {
+		if s.debug {
 			var stack, quote []dirRef
 			if form == '"' {
 				for _, d := range slices.Backward(s.dirstack) {
@@ -420,8 +423,14 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 				}
 				quote = s.fsview.quotePaths
 			}
-			clog.Infof(ctx, "find %q dirs:%d", name, ndirs+len(tail))
-			clog.Infof(ctx, "dirs %q %q %q %q", dirPaths(stack), dirPaths(quote), dirPaths(ns.macroDirs), dirPaths(tail))
+			slog.LogAttrs(ctx, slog.LevelDebug, "find include",
+				slog.String("name", name),
+				slog.Int("dirs", ndirs+len(tail)))
+			slog.LogAttrs(ctx, slog.LevelDebug, "find search dirs",
+				slog.Any("stack", dirPaths(stack)),
+				slog.Any("quote", dirPaths(quote)),
+				slog.Any("macro", dirPaths(ns.macroDirs)),
+				slog.Any("search", dirPaths(tail)))
 		}
 		// TODO: lookup hmap appropriately.
 		if form == '"' {
@@ -479,8 +488,11 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 		if found {
 			// framework import "Foo/Bar.h" -> "Foo.framework/Headers/Bar.h"
 			fwname := path.Join(fwdir+".framework", "Headers", base)
-			if log.V(1) {
-				clog.Infof(ctx, "check framework %s -> %s : %s", name, fwname, dirPaths(s.fsview.frameworkPaths))
+			if s.debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "check framework",
+					slog.String("name", name),
+					slog.String("fwname", fwname),
+					slog.Any("framework_paths", dirPaths(s.fsview.frameworkPaths)))
 			}
 			for _, d := range s.fsview.frameworkPaths {
 				incpath, sr, ok := s.findIn(ctx, ns, d, fwname)
@@ -494,8 +506,10 @@ func (s *scanner) find(ctx context.Context, name string) (sisopath.Path, error) 
 			}
 		}
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "find %s %v", name, fs.ErrNotExist)
+	if s.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "find not found",
+			slog.String("name", name),
+			slog.Any("err", fs.ErrNotExist))
 	}
 	return "", fs.ErrNotExist
 }
@@ -544,19 +558,28 @@ func (s *scanner) findIn(ctx context.Context, ns *nameState, d dirRef, fname str
 		return "", nil, false
 	}
 	ns.tried.Set(d.idx)
-	if log.V(1) {
-		clog.Infof(ctx, "find check %s/%s", d.path, fname)
+	if s.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "find check",
+			slog.String("dir", string(d.path)),
+			slog.String("name", fname))
 	}
 	incpath, sr, err := s.fsview.get(ctx, d, fname)
-	if log.V(1) {
-		clog.Infof(ctx, "fsview get %s/%s -> %q: %v", d.path, fname, incpath, err)
+	if s.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "fsview get",
+			slog.String("dir", string(d.path)),
+			slog.String("name", fname),
+			slog.String("incpath", string(incpath)),
+			slog.Any("err", err))
 	}
 	if err != nil {
 		return "", nil, false
 	}
 	s.macroCheck(ctx, ns, d, incpath, sr.macros)
-	if log.V(1) {
-		clog.Infof(ctx, "find %s -> includes:%q defines:%q", incpath, sr.includes, sr.defines)
+	if s.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "find match",
+			slog.String("path", string(incpath)),
+			slog.Any("includes", sr.includes),
+			slog.Any("defines", sr.defines))
 	}
 	s.updateMacros(sr.defines)
 	return incpath, sr, true
@@ -601,8 +624,10 @@ func (s *scanner) macroAllUsed(ctx context.Context, macro string) bool {
 	allUsed := true
 	for _, v := range values {
 		if !s.macroUsed[macro][v] {
-			if log.V(1) {
-				clog.Infof(ctx, "macro %s=%s not used yet", macro, v)
+			if s.debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "macro value not used yet",
+					slog.String("macro", macro),
+					slog.String("value", v))
 			}
 			s.macroUsed[macro][v] = true
 			allUsed = false

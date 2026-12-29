@@ -9,14 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 )
@@ -56,7 +54,7 @@ func clangModeFromString(ctx context.Context, s string) clangMode {
 	case "scandeps-err":
 		return clangModeErr
 	default:
-		clog.Warningf(ctx, "unknown clangscandeps mode=%q", s)
+		slog.WarnContext(ctx, "unknown clangscandeps mode", "mode", s)
 		return clangModeUnspecified
 	}
 }
@@ -211,7 +209,7 @@ func (s *ScanDeps) Scan(ctx context.Context, workspaceRoot string, req Request) 
 
 	setupDur := time.Since(started)
 	if setupDur > 500*time.Millisecond {
-		clog.Infof(ctx, "scan setup dirs:%d %s", len(req.Dirs), setupDur)
+		slog.InfoContext(ctx, "scan setup", "dirs", len(req.Dirs), "elapsed", setupDur)
 	}
 	started = time.Now()
 
@@ -222,6 +220,8 @@ func (s *ScanDeps) Scan(ctx context.Context, workspaceRoot string, req Request) 
 	// it was introduced to mitigate scanning that does not terminate,
 	// but we see such scan recently, so set sufficient large timeout
 	// to avoid scan failure due to timed out.
+	debug := scanner.debug
+	v2 := debug && slog.Default().Enabled(ctx, slog.LevelDebug-1)
 	scanTimeout := max(req.Timeout, 60*time.Second)
 	var lastCtxCheck, last time.Duration
 	var lastName string
@@ -251,13 +251,14 @@ func (s *ScanDeps) Scan(ctx context.Context, workspaceRoot string, req Request) 
 		if len(names) > 0 {
 			lastName = names[0]
 		}
-		if log.V(1) {
-			logNames := names
-			clog.Infof(ctx, "try include %q: %v", logNames, err)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "try include",
+				slog.Any("names", names),
+				slog.Any("err", err))
 		}
 		if err != nil {
-			if log.V(1) {
-				clog.Infof(ctx, "nextInputs %v", err)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "nextInputs failed", slog.Any("err", err))
 			}
 			switch s.clangScandeps {
 			case clangModeUnspecified:
@@ -275,12 +276,10 @@ func (s *ScanDeps) Scan(ctx context.Context, workspaceRoot string, req Request) 
 		for _, name := range names {
 			incpath, err := scanner.find(ctx, name)
 			if err != nil {
-				if log.V(2) {
-					lv := struct {
-						name string
-						err  error
-					}{name, err}
-					clog.Infof(ctx, "name %s not found: %v", lv.name, lv.err)
+				if v2 {
+					slog.LogAttrs(ctx, slog.LevelDebug-1, "include name not found",
+						slog.String("name", name),
+						slog.Any("err", err))
 				}
 				continue
 			}
@@ -288,16 +287,17 @@ func (s *ScanDeps) Scan(ctx context.Context, workspaceRoot string, req Request) 
 				// already read?
 				continue
 			}
-			if log.V(1) {
-				clog.Infof(ctx, "include %s -> %s", name, incpath)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "include",
+					slog.String("name", name),
+					slog.String("path", string(incpath)))
 			}
 			if s.inputsRequiringClangScandeps[string(incpath)] {
 				return nil, ErrRequireClangScandeps
 			}
 			if deps, ok := s.inputDeps[string(incpath)]; ok {
-				if log.V(1) {
-					logDeps := deps
-					clog.Infof(ctx, "add inputDeps %q", logDeps)
+				if debug {
+					slog.LogAttrs(ctx, slog.LevelDebug, "add inputDeps", slog.Any("deps", deps))
 				}
 				scanner.addInputs(deps...)
 			}
@@ -306,8 +306,8 @@ func (s *ScanDeps) Scan(ctx context.Context, workspaceRoot string, req Request) 
 		}
 	}
 	results := scanner.results()
-	if log.V(1) {
-		clog.Infof(ctx, "results=%q", results)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "scan results", slog.Any("results", results))
 	}
 	return results, nil
 }

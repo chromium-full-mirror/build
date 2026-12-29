@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	log "github.com/golang/glog"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -25,7 +25,6 @@ import (
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs/osfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/retry"
@@ -234,14 +233,14 @@ var errNotRegular = errors.New("unexpected filetype not regular")
 func (e *entry) init(ctx context.Context, fname string, executables map[path.Path]bool, osfs *osfs.OSFS) {
 	fi, err := osfs.Lstat(ctx, fname)
 	if errors.Is(err, fs.ErrNotExist) {
-		if log.V(1) {
-			clog.Infof(ctx, "not exist %s", fname)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "not exist", slog.String("path", fname))
 		}
 		e.err = err
 		return
 	}
 	if err != nil {
-		clog.Warningf(ctx, "failed to lstat %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to lstat", "path", fname, "err", err)
 		e.err = err
 		return
 	}
@@ -252,8 +251,8 @@ func (e *entry) init(ctx context.Context, fname string, executables map[path.Pat
 	}
 	switch {
 	case fi.IsDir():
-		if log.V(1) {
-			clog.Infof(ctx, "tree entry %s: is dir", fname)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "tree entry is dir", slog.String("path", fname))
 		}
 		e.directory = &directory{}
 		e.mode = 0644 | fs.ModeDir
@@ -266,8 +265,11 @@ func (e *entry) init(ctx context.Context, fname string, executables map[path.Pat
 		} else if e.target != "" {
 			e.metaState.Store(metaReadySymlink)
 		}
-		if log.V(1) {
-			clog.Infof(ctx, "tree entry %s: symlink to %s: %v", fname, e.target, e.err)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "tree entry symlink",
+				slog.String("path", fname),
+				slog.String("target", e.target),
+				slog.Any("err", e.err))
 		}
 	case fi.Mode().IsRegular():
 		e.mode = 0644
@@ -280,7 +282,7 @@ func (e *entry) init(ctx context.Context, fname string, executables map[path.Pat
 		// e.g. fifo in chromiumos build tree?
 		// /build/amd64-generic/tmp/portage/chromeos-base/chromeos-chrome-139.0.7206.0_rc-r1/.ipc/in: unknown filetype prwxrwx---
 		e.err = fmt.Errorf("entry %s: %s: %w", fname, fi.Mode(), errNotRegular)
-		clog.Warningf(ctx, "tree entry %s: unknown filetype %s", fname, fi.Mode())
+		slog.WarnContext(ctx, "tree entry unknown filetype", "path", fname, "mode", fi.Mode())
 		return
 	}
 	if e.mtime.Before(fi.ModTime()) {
@@ -459,7 +461,7 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 		if isMissingDirOnDisk(lfi, err) {
 			markAbsent()
 		} else {
-			clog.Warningf(ctx, "updateDir %s: lstat %v", dname, err)
+			slog.WarnContext(ctx, "updateDir lstat failed", "dir", dname, "err", err)
 		}
 		return nil
 	}
@@ -468,18 +470,18 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 		if isNotExistOrNotDir(err) {
 			markAbsent()
 		} else {
-			clog.Warningf(ctx, "updateDir %s: open %v", dname, err)
+			slog.WarnContext(ctx, "updateDir open failed", "dir", dname, "err", err)
 		}
 		return nil
 	}
 	defer d.Close()
 	fi, err := d.Stat()
 	if err != nil {
-		clog.Warningf(ctx, "updateDir %s: stat %v", dname, err)
+		slog.WarnContext(ctx, "updateDir stat failed", "dir", dname, "err", err)
 		return nil
 	}
 	if !fi.IsDir() {
-		clog.Warningf(ctx, "updateDir %s: is not dir?", dname)
+		slog.WarnContext(ctx, "updateDir is not dir", "dir", dname)
 		markAbsent()
 		return nil
 	}
@@ -488,8 +490,10 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 		if hfs.hasAbsentTracking() {
 			hfs.clearAbsentAncestorsResolved(path.Path(dname), path.Path(origDname))
 		}
-		if log.V(1) {
-			clog.Infof(ctx, "updateDir %s: up-to-date %s", dname, e.getMtime())
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "updateDir up-to-date",
+				slog.String("dir", dname),
+				slog.Time("mtime", e.getMtime()))
 		}
 		return nil
 	}
@@ -500,7 +504,7 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 	started := time.Now()
 	names, err := d.Readdirnames(-1)
 	if err != nil {
-		clog.Warningf(ctx, "updateDir %s: readdirnames %v", dname, err)
+		slog.WarnContext(ctx, "updateDir readdirnames failed", "dir", dname, "err", err)
 		return nil
 	}
 	childOpts := statOpts{inReaddir: true, preserveGenerated: preserveGenerated}
@@ -523,7 +527,7 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 				// update entry in e.directory.
 				_, err := hfs.stat(ctx, dname, path.Path(name), childOpts)
 				if err != nil {
-					clog.Warningf(ctx, "updateDir stat %s: %v", name, err)
+					slog.WarnContext(ctx, "updateDir stat failed", "name", name, "err", err)
 				}
 			})
 		}
@@ -542,7 +546,7 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 			// update entry in e.directory.
 			_, err := hfs.stat(ctx, dname, path.Path(name), childOpts)
 			if err != nil {
-				clog.Warningf(ctx, "updateDir stat %s: %v", name, err)
+				slog.WarnContext(ctx, "updateDir stat failed", "name", name, "err", err)
 			}
 		}
 	}
@@ -571,7 +575,12 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname, origDname str
 		}
 	}
 	dirMtime := fi.ModTime()
-	clog.Infof(ctx, "updateDir mtime %s %d %s -> %s: %s", dname, len(names), prevMtime, dirMtime, time.Since(started))
+	slog.InfoContext(ctx, "updateDir mtime",
+		"dir", dname,
+		"entries", len(names),
+		"old_mtime", prevMtime,
+		"new_mtime", dirMtime,
+		"elapsed", time.Since(started))
 	if dir.setMtimeIfEpoch(epoch, dirMtime) {
 		// if local dir is updated after hashfs update, update hashfs mtime.
 		e.mu.Lock()
@@ -660,7 +669,7 @@ func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, tmpSuf
 	defer func() {
 		if retErr != nil {
 			// flush failed, so may need to flush again.
-			clog.Warningf(ctx, "failed to flush %s: %v", fname, retErr)
+			slog.WarnContext(ctx, "failed to flush", "path", fname, "err", retErr)
 			select {
 			case e.lready <- true:
 			default:
@@ -691,7 +700,7 @@ func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, tmpSuf
 // read holds the file open: openRead shares FILE_SHARE_DELETE on Windows.
 func (e *entry) flushRemove(ctx context.Context, fname string, osfs *osfs.OSFS) error {
 	err := osfs.Remove(ctx, fname)
-	clog.Infof(ctx, "flush remove %s: %v", fname, err)
+	slog.InfoContext(ctx, "flush remove", "path", fname, "err", err)
 	if errors.Is(err, fs.ErrNotExist) {
 		err = nil
 	}
@@ -701,7 +710,7 @@ func (e *entry) flushRemove(ctx context.Context, fname string, osfs *osfs.OSFS) 
 // removeStaleForFlush removes an on-disk entry whose type no longer matches
 // the recorded output. RemoveAll, not Remove: it may be a non-empty directory.
 func removeStaleForFlush(ctx context.Context, fname, desc string, osfs *osfs.OSFS) error {
-	clog.Warningf(ctx, "flush %s: was %s in a previous build; removing stale entry", fname, desc)
+	slog.WarnContext(ctx, "removing stale entry for flush", "path", fname, "kind", desc)
 	if err := osfs.RemoveAll(ctx, fname); err != nil {
 		return fmt.Errorf("flush %s: remove stale %s: %w", fname, desc, err)
 	}
@@ -802,17 +811,18 @@ func (e *entry) flushDir(ctx context.Context, fname string, osfs *osfs.OSFS) err
 	fi, err := osfs.Lstat(ctx, fname)
 	if err == nil && fi.IsDir() && fi.ModTime().Equal(mtime) {
 		e.directory.recordPresent()
-		if log.V(1) {
-			clog.Infof(ctx, "flush dir %s: already exist", fname)
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "flush dir already exists",
+				slog.String("path", fname))
 		}
 		return nil
 	}
 	err = ensureDirForFlush(ctx, fname, osfs)
 	if err != nil {
-		clog.Infof(ctx, "flush dir %s: %v", fname, err)
+		slog.InfoContext(ctx, "flush dir", "path", fname, "err", err)
 	} else {
 		err = osfs.Chtimes(ctx, fname, time.Time{}, mtime)
-		clog.Infof(ctx, "flush dir chtime %s %v: %v", fname, mtime, err)
+		slog.InfoContext(ctx, "flush dir chtime", "path", fname, "mtime", mtime, "err", err)
 		if err == nil {
 			e.directory.recordPresent()
 		}
@@ -840,7 +850,7 @@ func (e *entry) flushSymlink(ctx context.Context, fname string, osfs *osfs.OSFS)
 		// and symlink below would fail.
 		err = mkdirAllForFlush(ctx, filepath.Dir(fname), osfs)
 		if err != nil {
-			clog.Warningf(ctx, "flush %s: mkdir: %v", fname, err)
+			slog.WarnContext(ctx, "flush symlink mkdir failed", "path", fname, "err", err)
 			return fmt.Errorf("failed to create directory for %s: %w", fname, err)
 		}
 	}
@@ -855,7 +865,7 @@ func (e *entry) flushSymlink(ctx context.Context, fname string, osfs *osfs.OSFS)
 		}
 		err = osfs.Symlink(ctx, e.target, fname)
 	}
-	clog.Infof(ctx, "flush symlink %s -> %s: %v", fname, e.target, err)
+	slog.InfoContext(ctx, "flush symlink", "path", fname, "target", e.target, "err", err)
 	// don't change mtimes. it fails if target doesn't exist.
 	return err
 }
@@ -879,7 +889,7 @@ func (e *entry) flushRegularFile(ctx context.Context, fname string, osfs *osfs.O
 	if err == nil {
 		if e.matchesFileInfo(fi) {
 			// TODO: check hash, mode?
-			clog.Infof(ctx, "flush %s: already exist", fname)
+			slog.InfoContext(ctx, "flush already exists", "path", fname)
 			return nil
 		}
 		removeReason = flushRemoveReason(fi)
@@ -890,14 +900,14 @@ func (e *entry) flushRegularFile(ctx context.Context, fname string, osfs *osfs.O
 			if !isWritable(fi) {
 				// need to be writable. otherwise os.WriteFile fails with permission denied.
 				err = osfs.Chmod(ctx, fname, fi.Mode()|0200)
-				clog.Warningf(ctx, "flush %s: not writable? %s: %v", fname, fi.Mode(), err)
+				slog.WarnContext(ctx, "flush file not writable", "path", fname, "mode", fi.Mode(), "err", err)
 			}
 		}
 	}
 
 	err = mkdirAllForFlush(ctx, filepath.Dir(fname), osfs)
 	if err != nil {
-		clog.Warningf(ctx, "flush %s: mkdir: %v", fname, err)
+		slog.WarnContext(ctx, "flush mkdir failed", "path", fname, "err", err)
 		return fmt.Errorf("failed to create directory for %s: %w", fname, err)
 	}
 
@@ -905,16 +915,16 @@ func (e *entry) flushRegularFile(ctx context.Context, fname string, osfs *osfs.O
 	removeBeforeWrite := func() {
 		if removeReason != "" {
 			if err := osfs.Remove(ctx, fname); err != nil {
-				clog.Warningf(ctx, "flush %s: remove %s: %v", fname, removeReason, err)
+				slog.WarnContext(ctx, "flush remove failed", "path", fname, "reason", removeReason, "err", err)
 			} else {
-				clog.Infof(ctx, "flush %s: remove %s", fname, removeReason)
+				slog.InfoContext(ctx, "flush remove", "path", fname, "reason", removeReason)
 			}
 		}
 	}
 	switch {
 	case d.SizeBytes == 0:
 		removeBeforeWrite()
-		clog.Infof(ctx, "flush %s: empty file", fname)
+		slog.InfoContext(ctx, "flush empty file", "path", fname)
 		err = osfs.WriteFile(ctx, fname, nil, 0644)
 	case len(e.buf) > 0:
 		err = e.flushBuf(ctx, fname, osfs, tmpSuffix, removeReason)
@@ -957,17 +967,24 @@ func (e *entry) flushSkipMatchingDigest(ctx context.Context, fname string, fi os
 	src := osfs.FileSource(fname, fi.Size())
 	ld, err := localDigest(ctx, osfs.DigestFunction(), src, fname)
 	if err != nil {
-		clog.Warningf(ctx, "flush %s: digest error: %v", fname, err)
+		slog.WarnContext(ctx, "flush digest error", "path", fname, "err", err)
 		return false, nil
 	}
 	fileDigest := ld.Digest()
 	if fileDigest != d {
 		mtime := e.getMtime()
-		clog.Warningf(ctx, "flush %s: exists but mismatch size:%d!=%d mtime:%s!=%s d:%v!=%v", fname, fi.Size(), d.SizeBytes, fi.ModTime(), mtime, fileDigest, d)
+		slog.WarnContext(ctx, "flush exists with mismatch",
+			"path", fname,
+			"disk_size", fi.Size(),
+			"want_size", d.SizeBytes,
+			"disk_mtime", fi.ModTime(),
+			"want_mtime", mtime,
+			"disk_digest", fileDigest,
+			"want_digest", d)
 		return false, nil
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "flush %s: already exist - hash match", fname)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "flush already exists with matching hash", slog.String("path", fname))
 	}
 	mtime := e.getMtime()
 	if !fi.ModTime().Equal(mtime) {
@@ -1003,11 +1020,11 @@ func (e *entry) flushBuf(ctx context.Context, fname string, osfs *osfs.OSFS, tmp
 	if e.inPlace {
 		err := osfs.CreateFile(ctx, fname, e.buf, e.mode)
 		if !errors.Is(err, fs.ErrExist) {
-			clog.Infof(ctx, "flush %s from embedded buf in place: %v", fname, err)
+			slog.InfoContext(ctx, "flush from embedded buf in place", "path", fname, "err", err)
 			return err
 		}
 	}
-	clog.Infof(ctx, "flush %s from embedded buf", fname)
+	slog.InfoContext(ctx, "flush from embedded buf", "path", fname)
 	return writeFileAtomic(ctx, fname, osfs, tmpSuffix, e.buf, e.mode, removeReason)
 }
 
@@ -1015,7 +1032,7 @@ func renameTemp(ctx context.Context, osfs *osfs.OSFS, tmpname, fname string) err
 	err := osfs.Rename(ctx, tmpname, fname)
 	if err != nil {
 		if rerr := osfs.Remove(ctx, tmpname); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-			clog.Warningf(ctx, "flush %s: remove tmp %s: %v", fname, tmpname, rerr)
+			slog.WarnContext(ctx, "flush remove tmp failed", "path", fname, "tmp", tmpname, "err", rerr)
 		}
 	}
 	return err
@@ -1033,9 +1050,9 @@ func writeFileAtomic(ctx context.Context, fname string, osfs *osfs.OSFS, tmpSuff
 	}
 	if removeReason != "" {
 		if err := osfs.Remove(ctx, fname); err != nil {
-			clog.Warningf(ctx, "flush %s: remove %s: %v", fname, removeReason, err)
+			slog.WarnContext(ctx, "flush remove failed", "path", fname, "reason", removeReason, "err", err)
 		} else {
-			clog.Infof(ctx, "flush %s: remove %s", fname, removeReason)
+			slog.InfoContext(ctx, "flush remove", "path", fname, "reason", removeReason)
 		}
 	}
 	return renameTemp(ctx, osfs, tmpname, fname)
@@ -1057,17 +1074,17 @@ func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, t
 	if osfsc, cok := (any)(osfs).(clonefiler); ok && cok && lsrc.Fname != fname {
 		if removeReason != "" {
 			if err := osfs.Remove(ctx, fname); err != nil {
-				clog.Warningf(ctx, "flush %s: remove %s: %v", fname, removeReason, err)
+				slog.WarnContext(ctx, "flush remove failed", "path", fname, "reason", removeReason, "err", err)
 			} else {
-				clog.Infof(ctx, "flush %s: remove %s", fname, removeReason)
+				slog.InfoContext(ctx, "flush remove", "path", fname, "reason", removeReason)
 			}
 		}
-		clog.Infof(ctx, "flush %s %s clone from source %s", fname, d, lsrc.Fname)
+		slog.InfoContext(ctx, "flush clone from source", "path", fname, "digest", d, "src", lsrc.Fname)
 		err := osfsc.Clonefile(ctx, lsrc.Fname, fname)
 		if err == nil {
 			return osfs.Chmod(ctx, fname, e.mode)
 		}
-		clog.Warningf(ctx, "clonefile failed: %v", err)
+		slog.WarnContext(ctx, "clonefile failed", "err", err)
 	}
 
 	// Copy via tmp file and rename.
@@ -1109,11 +1126,11 @@ func (e *entry) flushWrite(ctx context.Context, fname string, osfs *osfs.OSFS, t
 	}
 	if removeReason != "" {
 		if err := osfs.Remove(ctx, fname); err != nil {
-			clog.Warningf(ctx, "flush %s: remove %s: %v", fname, removeReason, err)
+			slog.WarnContext(ctx, "flush remove failed", "path", fname, "reason", removeReason, "err", err)
 		} else {
-			clog.Infof(ctx, "flush %s: remove %s", fname, removeReason)
+			slog.InfoContext(ctx, "flush remove", "path", fname, "reason", removeReason)
 		}
 	}
-	clog.Infof(ctx, "flush %s %s from source %s", fname, d, srcname)
+	slog.InfoContext(ctx, "flush from source", "path", fname, "digest", d, "src", srcname)
 	return renameTemp(ctx, osfs, tmpname, fname)
 }

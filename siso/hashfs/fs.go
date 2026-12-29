@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"os"
 	stdpath "path"
@@ -25,7 +26,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	log "github.com/golang/glog"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc/codes"
@@ -36,7 +36,6 @@ import (
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs/osfs"
 	pb "go.chromium.org/build/siso/hashfs/proto"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/fetch"
@@ -269,15 +268,15 @@ func New(ctx context.Context, opt Option) (*HashFS, error) {
 
 		fstate, err := Load(ctx, opt)
 		if errors.Is(err, fs.ErrNotExist) {
-			clog.Infof(ctx, "missing fs state. new build? %v", err)
+			slog.InfoContext(ctx, "missing fs state, new build?", "err", err)
 			// missing .siso_fs_state is not considered as load error.
 			fstate = &pb.State{}
 		} else if err != nil {
-			clog.Warningf(ctx, "Failed to load fs state from %s: %v", opt.StateFile, err)
+			slog.WarnContext(ctx, "failed to load fs state", "path", opt.StateFile, "err", err)
 			fsys.loadErr = err
 			fstate = &pb.State{}
 		} else {
-			clog.Infof(ctx, "Load fs state from %s: %s", opt.StateFile, time.Since(start))
+			slog.InfoContext(ctx, "loaded fs state", "path", opt.StateFile, "elapsed", time.Since(start))
 		}
 
 		// If the build switched -reapi_digest_function since this out
@@ -302,21 +301,21 @@ func New(ctx context.Context, opt Option) (*HashFS, error) {
 			// Save fstate to make it base state for next journaling.
 			err := Save(ctx, fstate, opt)
 			if err != nil {
-				clog.Errorf(ctx, "Failed to save reconciled fs state in %s: %v", opt.StateFile, err)
+				slog.ErrorContext(ctx, "failed to save reconciled fs state", "path", opt.StateFile, "err", err)
 			}
 		}
 		err = os.Remove(journalFile)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			clog.Warningf(ctx, "Failed to remove journal: %v", err)
+			slog.WarnContext(ctx, "failed to remove journal", "err", err)
 		}
 
 		f, err := osfs.Create(journalFile)
 		if err != nil {
-			clog.Warningf(ctx, "Failed to create fs state journal: %v", err)
+			slog.WarnContext(ctx, "failed to create fs state journal", "err", err)
 		} else if err := writeJournalHeader(f, opt.DigestFunction); err != nil {
 			// Without the header a future load can't tell which digest
 			// function produced the entries, so don't journal at all.
-			clog.Warningf(ctx, "Failed to write fs state journal header: %v", err)
+			slog.WarnContext(ctx, "failed to write fs state journal header", "err", err)
 			f.Close()
 		} else {
 			fsys.journal.w = f
@@ -353,12 +352,12 @@ func (hfs *HashFS) WaitReady(ctx context.Context) error {
 	started := time.Now()
 	select {
 	case <-ctx.Done():
-		clog.Warningf(ctx, "hashfs does not become ready %s: %v", time.Since(started), context.Cause(ctx))
+		slog.WarnContext(ctx, "hashfs did not become ready", "elapsed", time.Since(started), "err", context.Cause(ctx))
 		return context.Cause(ctx)
 
 	case <-sl.done:
 		if sl.err != nil {
-			clog.Errorf(ctx, "hashfs does not become ready %s: %v", time.Since(started), sl.err)
+			slog.ErrorContext(ctx, "hashfs does not become ready", "elapsed", time.Since(started), "err", sl.err)
 			return sl.err
 		}
 		hfs.setStateMu.Lock()
@@ -366,7 +365,7 @@ func (hfs *HashFS) WaitReady(ctx context.Context) error {
 			hfs.stateLoad = nil
 		}
 		hfs.setStateMu.Unlock()
-		clog.Infof(ctx, "hashfs becomes ready: %v", time.Since(started))
+		slog.InfoContext(ctx, "hashfs becomes ready", "elapsed", time.Since(started))
 	}
 	return nil
 }
@@ -421,7 +420,7 @@ func (hfs *HashFS) applyExecutables(ctx context.Context, execs map[path.Path]boo
 			ne.mode |= 0111
 			ne.publishMetaState()
 			if dir.swapChild(entryBaseName(resolved), e, ne) {
-				clog.Infof(ctx, "set executable bit on %q", fname)
+				slog.InfoContext(ctx, "set executable bit", "path", string(fname))
 				if ne.src != nil && ne.digest().IsZero() {
 					hfs.digester.lazyCompute(context.WithoutCancel(ctx), string(resolved), ne)
 				}
@@ -435,12 +434,12 @@ func (hfs *HashFS) applyExecutables(ctx context.Context, execs map[path.Path]boo
 func (hfs *HashFS) SetBuildTargets(ctx context.Context, buildTargets []string, success bool) {
 	if !success {
 		hfs.buildTargets = nil
-		clog.Infof(ctx, "set no build targets")
+		slog.InfoContext(ctx, "set no build targets")
 		return
 	}
 	hfs.buildTargets = make([]string, len(buildTargets))
 	copy(hfs.buildTargets, buildTargets)
-	clog.Infof(ctx, "set build targets=%q", hfs.buildTargets)
+	slog.InfoContext(ctx, "set build targets", "targets", hfs.buildTargets)
 }
 
 // shouldSkipSave reports whether the current state should not be
@@ -474,19 +473,19 @@ func (hfs *HashFS) shouldSkipSave() bool {
 // Close closes the HashFS.
 // Persists current state in opt.StateFile.
 func (hfs *HashFS) Close(ctx context.Context) error {
-	clog.Infof(ctx, "fs close")
+	slog.InfoContext(ctx, "fs close")
 	hfs.digester.stop(ctx)
 	hfs.tmpDirs.close(ctx)
 	if hfs.opt.CartFS != nil {
 		cerr := hfs.opt.CartFS.Close()
 		if cerr != nil {
-			clog.Errorf(ctx, "close cartfs: %v", cerr)
+			slog.ErrorContext(ctx, "close cartfs", "err", cerr)
 		}
 	}
 	if hfs.opt.ABFS != nil {
 		cerr := hfs.opt.ABFS.Close()
 		if cerr != nil {
-			clog.Errorf(ctx, "close abfs: %v", cerr)
+			slog.ErrorContext(ctx, "close abfs", "err", cerr)
 		}
 	}
 	if hfs.opt.StateFile == "" {
@@ -494,22 +493,26 @@ func (hfs *HashFS) Close(ctx context.Context) error {
 	}
 	err := hfs.journal.Close()
 	if err != nil {
-		clog.Warningf(ctx, "Failed to close journal %v", err)
+		slog.WarnContext(ctx, "failed to close journal", "err", err)
 	}
-	clog.Infof(ctx, "close journal")
+	slog.InfoContext(ctx, "close journal")
 	if hfs.shouldSkipSave() {
-		clog.Warningf(ctx, "not save state clean=%t loaded=%t journal:%d tainted:%d", hfs.clean.Load(), hfs.loaded.Load(), hfs.journal.n, len(hfs.taintedFiles))
+		slog.WarnContext(ctx, "not saving state",
+			"clean", hfs.clean.Load(),
+			"loaded", hfs.loaded.Load(),
+			"journal", hfs.journal.n,
+			"tainted", len(hfs.taintedFiles))
 		return nil
 	}
 	err = Save(ctx, hfs.State(ctx), hfs.opt)
 	if err != nil {
-		clog.Errorf(ctx, "Failed to save fs state in %s: %v", hfs.opt.StateFile, err)
+		slog.ErrorContext(ctx, "failed to save fs state", "path", hfs.opt.StateFile, "err", err)
 		if rerr := os.Remove(hfs.opt.StateFile); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-			clog.Errorf(ctx, "Failed to remove stale fs state %s: %v", hfs.opt.StateFile, err)
+			slog.ErrorContext(ctx, "failed to remove stale fs state", "path", hfs.opt.StateFile, "err", rerr)
 		}
 		return err
 	}
-	clog.Infof(ctx, "Saved fs state in %s", hfs.opt.StateFile)
+	slog.InfoContext(ctx, "saved fs state", "path", hfs.opt.StateFile)
 	return nil
 }
 
@@ -768,13 +771,13 @@ func (hfs *HashFS) getOrCreateEntry(ctx context.Context, fname path.Path) (*entr
 		return hfs.getOrCreateEntry(ctx, origFname)
 	}
 	if err != nil {
-		clog.Warningf(ctx, "failed to store %s %s: %v", fname, e, err)
+		slog.WarnContext(ctx, "failed to store probe", "path", string(fname), "entry", e, "err", err)
 		return nil, fname, err
 	}
 	if err := e.getErr(); err != nil {
 		return nil, fname, err
 	}
-	clog.Infof(ctx, "stat new entry %s %s", fname, e)
+	slog.InfoContext(ctx, "stat new entry", "path", string(fname), "entry", e)
 	return e, fname, nil
 }
 
@@ -811,17 +814,21 @@ func (hfs *HashFS) StatMtime(ctx context.Context, root string, fname path.Path) 
 // stat looks up or creates the hashfs entry for root/fname.
 // See statOpts for the optional directory-Lstat short-circuits.
 func (hfs *HashFS) stat(ctx context.Context, root string, fname path.Path, opts statOpts) (FileInfo, error) {
-	verbose := log.V(1)
-	if verbose {
-		clog.Infof(ctx, "stat @%s %s", root, fname)
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "stat",
+			slog.String("root", root),
+			slog.String("path", string(fname)))
 	}
 	origFname := fname
 	initOrigFname := opts.origFname
 retry:
 	// fast path
 	e, fname, _, ok := hfs.dirLookup(ctx, root, fname)
-	if verbose {
-		clog.Infof(ctx, "stat @%s -> %s", root, fname)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "stat resolved",
+			slog.String("root", root),
+			slog.String("path", string(fname)))
 	}
 	if origFname != fname {
 		opts.origFname = origFname
@@ -843,14 +850,14 @@ retry:
 			if cerr := ctx.Err(); cerr != nil {
 				return FileInfo{}, cerr
 			}
-			clog.Warningf(ctx, "retry statNewEntry %q: %v", fullname, err)
+			slog.WarnContext(ctx, "retry statNewEntry", "path", string(fullname), "err", err)
 			fname = origFname
 			opts.origFname = initOrigFname
 			goto retry
 		}
 		if ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			// if singleflight one was canceled, but current ctx is still active, retry.
-			clog.Warningf(ctx, "retry statNewEntry %q: %v", fullname, err)
+			slog.WarnContext(ctx, "retry statNewEntry", "path", string(fullname), "err", err)
 			continue
 		}
 		if err != nil {
@@ -939,7 +946,7 @@ func (hfs *HashFS) statHit(ctx context.Context, root string, fname path.Path, e 
 				}
 			}
 			// virtually created dir in hashfs, so no need to update mtime.
-			clog.Infof(ctx, "stat hashfs dir %s. doesn't exist in local", fullname)
+			slog.InfoContext(ctx, "stat hashfs dir missing on local disk", "path", string(fullname))
 			return e, err
 		case errors.Is(err, context.Canceled):
 			// Context canceled is normal during shutdown
@@ -947,7 +954,7 @@ func (hfs *HashFS) statHit(ctx context.Context, root string, fname path.Path, e 
 			// unexpected.
 			return e, err
 		case err != nil:
-			clog.Warningf(ctx, "unexpected dir stat fail %s: %v", fullname, err)
+			slog.WarnContext(ctx, "unexpected dir stat fail", "path", string(fullname), "err", err)
 			return e, err
 		case !lfi.IsDir():
 			if e.isBuildWithoutBytes() {
@@ -975,7 +982,10 @@ func (hfs *HashFS) statHit(ctx context.Context, root string, fname path.Path, e 
 			if e.updatedTime.Before(mtime) {
 				// if no cmdhash, it may not be generated by any step, so keep updated_time with mtime silently.
 				if len(e.cmdhash) > 0 {
-					clog.Warningf(ctx, "unexpected update dir mtime %s %v; updated_time=%v", fullname, mtime, e.updatedTime)
+					slog.WarnContext(ctx, "unexpected update dir mtime",
+						"path", string(fullname),
+						"mtime", mtime,
+						"updated_time", e.updatedTime)
 				}
 				e.updatedTime = mtime
 			}
@@ -989,8 +999,11 @@ func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullnam
 	// check again for racing singlefight statNewEntry.
 	origFname := fname
 	e, fname, dir, ok := hfs.dirLookup(ctx, root, fname)
-	if log.V(1) {
-		clog.Infof(ctx, "stat @%s -> %s", root, fname)
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "stat resolved",
+			slog.String("root", root),
+			slog.String("path", string(fname)))
 	}
 	if origFname != fname && opts.origFname == "" {
 		opts.origFname = origFname
@@ -1007,8 +1020,10 @@ func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullnam
 		e.setUnreferenced()
 	}
 	e.init(ctx, string(resolvedFull), hfs.getExecutables(), hfs.OS)
-	if log.V(1) {
-		clog.Infof(ctx, "stat new entry %s %s", resolvedFull, e)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "stat new entry",
+			slog.String("path", string(resolvedFull)),
+			slog.Any("entry", e))
 	}
 	if errors.Is(e.err, context.Canceled) {
 		return e, e.err
@@ -1026,7 +1041,7 @@ func (hfs *HashFS) statNewEntry(ctx context.Context, root string, fname, fullnam
 			return e, probeErr
 		}
 		if !errors.Is(err, errDirEvicted) {
-			clog.Warningf(ctx, "failed to store %s %s in %s: %v", resolvedFull, e, dir, err)
+			slog.WarnContext(ctx, "failed to store entry", "path", string(resolvedFull), "entry", e, "dir", dir, "err", err)
 		}
 		return e, err
 	}
@@ -1069,10 +1084,17 @@ func (hfs *HashFS) ReadDir(ctx context.Context, root string, name path.Path) ([]
 func (hfs *HashFS) readDir(ctx context.Context, root string, name path.Path, preserveGenerated bool) (dents []DirEntry, err error) {
 	ctx, span := trace.NewSpan(ctx, "read-dir")
 	defer span.Close(nil)
-	if log.V(1) {
-		clog.Infof(ctx, "readdir @%s %s", root, name)
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "readdir",
+			slog.String("root", root),
+			slog.String("name", string(name)))
 		defer func() {
-			clog.Infof(ctx, "readdir @%s %s -> %d %v", root, name, len(dents), err)
+			slog.LogAttrs(ctx, slog.LevelDebug, "readdir done",
+				slog.String("root", root),
+				slog.String("name", string(name)),
+				slog.Int("entries", len(dents)),
+				slog.Any("err", err))
 		}()
 	}
 	origDname := makeFullpath(root, name)
@@ -1083,7 +1105,7 @@ func (hfs *HashFS) readDir(ctx context.Context, root string, name path.Path, pre
 	if e.isSymlink() {
 		relDname, err := filepath.Rel(root, string(dname))
 		if err != nil || !filepath.IsLocal(relDname) {
-			clog.Warningf(ctx, "read dir: symlink rel root %q: %v", dname, err)
+			slog.WarnContext(ctx, "read dir symlink rel root failed", "path", string(dname), "err", err)
 			return nil, SymlinkError{Path: string(dname), Target: e.target}
 		}
 		return nil, SymlinkError{Path: relDname, Target: e.target}
@@ -1093,8 +1115,10 @@ func (hfs *HashFS) readDir(ctx context.Context, root string, name path.Path, pre
 	}
 	// TODO(ukai): fix race in updateDir -> store.
 	names := e.updateDir(ctx, hfs, string(dname), string(origDname), preserveGenerated)
-	if log.V(1) {
-		clog.Infof(ctx, "update-dir %s -> %d", dname, len(names))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "update-dir",
+			slog.String("dir", string(dname)),
+			slog.Int("entries", len(names)))
 	}
 	if e.isAbsentDir() {
 		return nil, fmt.Errorf("read dir %s: %w", dname, fs.ErrNotExist)
@@ -1148,8 +1172,11 @@ func (hfs *HashFS) ReadFilePooled(ctx context.Context, root string, fname path.P
 func (hfs *HashFS) readFile(ctx context.Context, root string, fname path.Path, pooled bool) ([]byte, func(), error) {
 	ctx, span := trace.NewSpan(ctx, "read-file")
 	defer span.Close(nil)
-	if log.V(1) {
-		clog.Infof(ctx, "readfile @%s %s", root, fname)
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "readfile",
+			slog.String("root", root),
+			slog.String("path", string(fname)))
 	}
 	origFullname := makeFullpath(root, fname)
 	span.SetAttr("fname", string(origFullname))
@@ -1173,8 +1200,11 @@ func (hfs *HashFS) readFile(ctx context.Context, root string, fname path.Path, p
 		if err != nil || !e.getMtime().Equal(lfi.ModTime()) || ed.SizeBytes != lfi.Size() {
 			// not yet flushed, read from CAS
 			buf, err := blob.DataToBytes(ctx, blob.NewData(e.src, ed))
-			if log.V(1) {
-				clog.Infof(ctx, "readfile(%s) %s: %v", ed, fullname, err)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "readfile from cas",
+					slog.Any("digest", ed),
+					slog.String("path", string(fullname)),
+					slog.Any("err", err))
 			}
 			return buf, noopRelease, err
 		}
@@ -1183,7 +1213,7 @@ func (hfs *HashFS) readFile(ctx context.Context, root string, fname path.Path, p
 	if e.isSymlink() {
 		relFname, err := filepath.Rel(root, string(fullname))
 		if err != nil || !filepath.IsLocal(relFname) {
-			clog.Warningf(ctx, "readfile: symlink rel root %q: %v", fullname, err)
+			slog.WarnContext(ctx, "readfile: symlink rel root", "path", string(fullname), "err", err)
 			return nil, noopRelease, SymlinkError{Path: string(fullname), Target: e.target}
 		}
 		return nil, noopRelease, SymlinkError{Path: relFname, Target: e.target}
@@ -1213,8 +1243,10 @@ func (hfs *HashFS) readFile(ctx context.Context, root string, fname path.Path, p
 		buf = make([]byte, size)
 	}
 	_, err = io.ReadFull(rd, buf)
-	if log.V(1) {
-		clog.Infof(ctx, "readfile(disk) %s: %v", fullname, err)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "readfile from disk",
+			slog.String("path", string(fullname)),
+			slog.Any("err", err))
 	}
 	if err != nil {
 		hfs.digester.lazyCompute(ctx, string(fullname), e)
@@ -1313,8 +1345,12 @@ func (hfs *HashFS) WriteFileInPlace(ctx context.Context, root string, fname path
 func (hfs *HashFS) writeFile(ctx context.Context, root string, fname path.Path, b []byte, isExecutable bool, mtime time.Time, cmdhash, edgehash []byte, inPlace bool) error {
 	ctx, span := trace.NewSpan(ctx, "write-file")
 	defer span.Close(nil)
-	if log.V(1) {
-		clog.Infof(ctx, "writefile @%s %s x:%t mtime:%s", root, fname, isExecutable, mtime)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "writefile",
+			slog.String("root", root),
+			slog.String("path", string(fname)),
+			slog.Bool("executable", isExecutable),
+			slog.Time("mtime", mtime))
 	}
 	hfs.clean.Store(false)
 	data := blob.FromBytes(hfs.opt.DigestFunction, string(fname), b)
@@ -1355,14 +1391,21 @@ func (hfs *HashFS) writeFile(ctx context.Context, root string, fname path.Path, 
 	if err == nil {
 		hfs.invalidateDirInputCache(string(fullname))
 	}
-	clog.Infof(ctx, "writefile %s x:%t mtime:%s: %v", fullname, isExecutable, mtime, err)
+	slog.InfoContext(ctx, "writefile",
+		"path", string(fullname),
+		"executable", isExecutable,
+		"mtime", mtime,
+		"err", err)
 	return err
 }
 
 // Symlink creates a symlink to target at root/linkpath with mtime and cmdhash, edgehash.
 func (hfs *HashFS) Symlink(ctx context.Context, root, target string, linkpath path.Path, mtime time.Time, cmdhash, edgehash []byte) error {
-	if log.V(1) {
-		clog.Infof(ctx, "symlink @%s %s -> %s", root, linkpath, target)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "symlink",
+			slog.String("root", root),
+			slog.String("linkpath", string(linkpath)),
+			slog.String("target", target))
 	}
 	hfs.clean.Store(false)
 	linkfname := makeFullpath(root, linkpath)
@@ -1383,15 +1426,22 @@ func (hfs *HashFS) Symlink(ctx context.Context, root, target string, linkpath pa
 	if err == nil {
 		hfs.invalidateDirInputCache(string(linkfname))
 	}
-	clog.Infof(ctx, "symlink @%s %s -> %s: %v", root, linkpath, target, err)
+	slog.InfoContext(ctx, "symlink",
+		"root", root,
+		"linkpath", string(linkpath),
+		"target", target,
+		"err", err)
 	return err
 }
 
 // Copy copies a file from root/src to root/dst with mtime and cmdhash, edgehash.
 // if src is dir, returns error.
 func (hfs *HashFS) Copy(ctx context.Context, root string, src, dst path.Path, mtime time.Time, cmdhash, edgehash []byte) error {
-	if log.V(1) {
-		clog.Infof(ctx, "copy @%s %s to %s", root, src, dst)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "copy",
+			slog.String("root", root),
+			slog.String("src", string(src)),
+			slog.String("dst", string(dst)))
 	}
 	hfs.clean.Store(false)
 	srcfname := makeFullpath(root, src)
@@ -1468,14 +1518,16 @@ func (hfs *HashFS) Copy(ctx context.Context, root string, src, dst path.Path, mt
 	if err == nil {
 		hfs.invalidateDirInputCache(string(dstfname))
 	}
-	clog.Infof(ctx, "copy %s to %s: %v", srcfname, dstfname, err)
+	slog.InfoContext(ctx, "copy", "src", string(srcfname), "dst", string(dstfname), "err", err)
 	return err
 }
 
 // Mkdir makes a directory at root/dirname.
 func (hfs *HashFS) Mkdir(ctx context.Context, root string, dirname path.Path, cmdhash, edgehash []byte) error {
-	if log.V(1) {
-		clog.Infof(ctx, "mkdir @%s %s", root, dirname)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "mkdir",
+			slog.String("root", root),
+			slog.String("dir", string(dirname)))
 	}
 	hfs.clean.Store(false)
 	dirname = makeFullpath(root, dirname)
@@ -1484,7 +1536,7 @@ func (hfs *HashFS) Mkdir(ctx context.Context, root string, dirname path.Path, cm
 	if err == nil && fi.IsDir() {
 		err := hfs.OS.Chtimes(ctx, string(dirname), time.Time{}, mtime)
 		if err != nil {
-			clog.Warningf(ctx, "failed to set dir mtime %s: %v: %v", dirname, mtime, err)
+			slog.WarnContext(ctx, "failed to set dir mtime", "dir", string(dirname), "mtime", mtime, "err", err)
 		} else if lfi, lerr := hfs.OS.Lstat(ctx, string(dirname)); lerr == nil {
 			mtime = lfi.ModTime()
 		}
@@ -1537,7 +1589,7 @@ func (hfs *HashFS) Mkdir(ctx context.Context, root string, dirname path.Path, cm
 			}
 		}
 	}
-	clog.Infof(ctx, "mkdir %s %s: %v", dirname, mtime, err)
+	slog.InfoContext(ctx, "mkdir", "dir", string(dirname), "mtime", mtime, "err", err)
 	if err != nil {
 		return err
 	}
@@ -1556,8 +1608,10 @@ func (hfs *HashFS) Mkdir(ctx context.Context, root string, dirname path.Path, cm
 
 // Remove removes a file at root/fname.
 func (hfs *HashFS) Remove(ctx context.Context, root string, fname path.Path) error {
-	if log.V(1) {
-		clog.Infof(ctx, "remove @%s %s", root, fname)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "remove",
+			slog.String("root", root),
+			slog.String("path", string(fname)))
 	}
 	hfs.clean.Store(false)
 	fname = makeFullpath(root, fname)
@@ -1573,7 +1627,7 @@ func (hfs *HashFS) Remove(ctx context.Context, root string, fname path.Path) err
 	}
 	_, _, err := hfs.directory.store(ctx, fname, e)
 	hfs.invalidateDirInputCache(string(fname))
-	clog.Infof(ctx, "remove %s: %v", fname, err)
+	slog.InfoContext(ctx, "remove", "path", string(fname), "err", err)
 	return err
 }
 
@@ -1598,8 +1652,10 @@ func (hfs *HashFS) RemoveAll(ctx context.Context, root string, name path.Path) e
 // forget drops the record on success instead of recording the path absent: a
 // not-exist entry is authoritative and would shadow a recreated tree.
 func (hfs *HashFS) removeAll(ctx context.Context, root string, name path.Path, forget bool) error {
-	if log.V(1) {
-		clog.Infof(ctx, "removeAll @%s %s", root, name)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "removeAll",
+			slog.String("root", root),
+			slog.String("path", string(name)))
 	}
 	hfs.clean.Store(false)
 	name = makeFullpath(root, name)
@@ -1620,13 +1676,13 @@ func (hfs *HashFS) removeAll(ctx context.Context, root string, name path.Path, f
 		// must go: a stale entry would satisfy Stat for a missing path.
 		hfs.dropRemovedChildren(ctx, name)
 		hfs.invalidateDirInputCache(string(name))
-		clog.Warningf(ctx, "removeAll %q: %v", name, err)
+		slog.WarnContext(ctx, "removeAll failed", "path", string(name), "err", err)
 		return err
 	}
 	if forget {
 		hfs.directory.deleteForce(ctx, name)
 		hfs.invalidateDirInputCache(string(name))
-		clog.Infof(ctx, "removeAll %q: forget", name)
+		slog.InfoContext(ctx, "removeAll forget", "path", string(name))
 		return nil
 	}
 	lready := make(chan bool, 1)
@@ -1637,7 +1693,7 @@ func (hfs *HashFS) removeAll(ctx context.Context, root string, name path.Path, f
 	}
 	_, _, storeErr := hfs.directory.store(ctx, name, e)
 	hfs.invalidateDirInputCache(string(name))
-	clog.Infof(ctx, "removeAll %q", name)
+	slog.InfoContext(ctx, "removeAll", "path", string(name))
 	return storeErr
 }
 
@@ -1665,7 +1721,7 @@ func (hfs *HashFS) dropRemovedChildrenIn(ctx context.Context, dirname path.Path,
 		case errors.Is(err, fs.ErrNotExist):
 			// Use CompareAndDelete so a concurrent re-store is never clobbered.
 			d.deleteChildIf(base, child)
-			clog.Infof(ctx, "removeAll: drop removed child %q", fname)
+			slog.InfoContext(ctx, "removeAll drop removed child", "path", string(fname))
 		case err == nil:
 			hfs.dropRemovedChildrenIn(ctx, fname, child.getDir())
 		}
@@ -1756,7 +1812,7 @@ func (hfs *HashFS) RemoveStaleDirMembers(ctx context.Context, root, dir string) 
 		// forget drops the record rather than recording the path absent, as
 		// ResetDirOutput does: a later build may recreate it.
 		if rmErr := hfs.removeAll(ctx, root, fname, true); rmErr != nil {
-			clog.Warningf(ctx, "prune stale dir member %s: %v", p, rmErr)
+			slog.WarnContext(ctx, "prune stale dir member failed", "path", p, "err", rmErr)
 		}
 		if d.IsDir() {
 			return fs.SkipDir
@@ -1812,7 +1868,7 @@ func (hfs *HashFS) ClearStaleFileForDirOutput(ctx context.Context, root, name st
 	if !stale {
 		return nil
 	}
-	clog.Warningf(ctx, "directory output %s was a file in a previous build; removing stale file", name)
+	slog.WarnContext(ctx, "directory output was a file in a previous build, removing stale file", "path", name)
 	return hfs.RemoveAll(ctx, root, path.New(name))
 }
 
@@ -2475,7 +2531,7 @@ func (hfs *HashFS) ForgetMissingsInDir(ctx context.Context, root string, dir pat
 				// disk, which this reconcile must prune (b/350662100).
 				dents, err := hfs.readDir(ctx, root, fname, true)
 				if err != nil {
-					clog.Warningf(ctx, "readdir failed for %q: %v", fname, err)
+					slog.WarnContext(ctx, "readdir failed", "path", string(fname), "err", err)
 					needCheck = append(needCheck, fname)
 					continue
 				}
@@ -2501,7 +2557,7 @@ func (hfs *HashFS) ForgetMissingsInDir(ctx context.Context, root string, dir pat
 			}
 			_, err := hfs.OS.Lstat(ctx, osPathFromSlashPrefix(trimTrailingSlash(string(resolved))))
 			if isNotExistOrNotDir(err) {
-				clog.Infof(ctx, "forget missing %s", resolved)
+				slog.InfoContext(ctx, "forget missing", "path", resolved)
 				// Proven gone on disk: prune stale non-generated entries,
 				// keeping directory nodes anchored for concurrent child stores.
 				hfs.directory.deleteNotGeneratedEntry(ctx, hfs, e, dir, resolved)
@@ -2512,7 +2568,7 @@ func (hfs *HashFS) ForgetMissingsInDir(ctx context.Context, root string, dir pat
 		return nil
 	})
 	if err != nil {
-		clog.Warningf(ctx, "forget missings in dir: %v", err)
+		slog.WarnContext(ctx, "forget missings in dir failed", "err", err)
 	}
 }
 
@@ -2528,7 +2584,7 @@ func (hfs *HashFS) ForgetMissings(ctx context.Context, root string, inputs []pat
 		if errors.Is(err, fs.ErrNotExist) {
 			// If it doesn't exist in hashfs,
 			// no need to check with os.Lstat.
-			clog.Infof(ctx, "remove from inputs %s: %v", fname, err)
+			slog.InfoContext(ctx, "remove from inputs", "path", string(fname), "err", err)
 			continue
 		}
 		if err == nil && (fi.IsChanged() || fi.IsMissingChecked()) {
@@ -2545,7 +2601,7 @@ func (hfs *HashFS) ForgetMissings(ctx context.Context, root string, inputs []pat
 			fullname := makeFullpath(root, fname)
 			_, err := hfs.OS.Lstat(ctx, string(fullname))
 			if errors.Is(err, fs.ErrNotExist) {
-				clog.Infof(ctx, "forget missing %s", fullname)
+				slog.InfoContext(ctx, "forget missing", "path", string(fullname))
 				// Proven gone on disk (Lstat ErrNotExist): drop the whole stale
 				// subtree. The child-preserving delete never evicts a directory
 				// node, so it would leave a removed populated dir's children
@@ -2565,7 +2621,7 @@ func (hfs *HashFS) ForgetMissings(ctx context.Context, root string, inputs []pat
 		return nil
 	})
 	if err != nil {
-		clog.Warningf(ctx, "forget missings: %v", err)
+		slog.WarnContext(ctx, "forget missings failed", "err", err)
 	}
 	return availables
 }
@@ -2584,7 +2640,7 @@ func (hfs *HashFS) Availables(ctx context.Context, root string, inputs []path.Pa
 		if errors.Is(err, fs.ErrNotExist) {
 			// If it doesn't exist in hashfs,
 			// no need to check with os.Lstat.
-			clog.Infof(ctx, "remove from inputs %s: %v", fname, err)
+			slog.InfoContext(ctx, "remove from inputs", "path", string(fname), "err", err)
 			continue
 		}
 		availables = append(availables, fname)
@@ -2604,25 +2660,31 @@ func escapesRoot(root, path string) bool {
 // symlink whose target, resolved from the input name, escapes the root.
 // name is where e is stored, with intermediate symlinks resolved.
 func (hfs *HashFS) resolveEscapingSymlink(ctx context.Context, name path.Path, e *entry, me merkletree.Entry) (merkletree.Entry, bool, error) {
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
+	v2 := v1 && slog.Default().Enabled(ctx, slog.LevelDebug-1)
 	elink := e
 	for symlinks := 0; symlinks < maxSymlinks; {
 		prevLink, prevName := elink, name
 		tname := makeFullpath(filepath.Dir(string(name)), path.Path(elink.target))
-		if log.V(1) {
-			clog.Infof(ctx, "symlink %s -> %s", name, tname)
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "follow escaping symlink",
+				slog.String("from", string(name)),
+				slog.String("to", string(tname)))
 		}
 		origName := tname
 		var ok bool
 		elink, name, _, ok = hfs.directory.lookup(ctx, origName)
 		if ok {
-			if log.V(2) {
-				clog.Infof(ctx, "tree cache hit %s", name)
+			if v2 {
+				slog.LogAttrs(ctx, slog.LevelDebug-1, "tree cache hit",
+					slog.String("path", string(name)))
 			}
 		} else {
 			elink = newLocalEntry()
 			elink.init(ctx, string(name), hfs.getExecutables(), hfs.OS)
-			if log.V(1) {
-				clog.Infof(ctx, "tree new entry %s", name)
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "tree new entry",
+					slog.String("path", string(name)))
 			}
 			var err error
 			elink, name, err = hfs.storeProbeEntry(ctx, nil, origName, name, name, elink)
@@ -2649,7 +2711,7 @@ func (hfs *HashFS) resolveEscapingSymlink(ctx context.Context, name path.Path, e
 	if elink.isAbsentDir() {
 		return merkletree.Entry{}, false, nil
 	}
-	clog.Infof(ctx, "resolve symlink %s to %s", me.Name, name)
+	slog.InfoContext(ctx, "resolve symlink", "from", me.Name, "to", name)
 	hfs.digester.compute(ctx, string(name), elink)
 	d := elink.digest()
 	me.Data = blob.NewData(elink.src, d)
@@ -2683,8 +2745,9 @@ func (hfs *HashFS) RawEntries(ctx context.Context, root string, inputs []path.Pa
 }
 
 func (hfs *HashFS) entries(ctx context.Context, dst []merkletree.Entry, root string, inputs []path.Path, resolveEscapedSymlinks bool) ([]merkletree.Entry, error) {
-	if log.V(1) {
-		clog.Infof(ctx, "entries resolveEscapedSymlinks=%t", resolveEscapedSymlinks)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "entries",
+			slog.Bool("resolve_escaped_symlinks", resolveEscapedSymlinks))
 	}
 	inputs, err := hfs.expandDirInputs(ctx, root, inputs)
 	if err != nil {
@@ -2768,7 +2831,7 @@ func (hfs *HashFS) expandDirInputs(ctx context.Context, root string, inputs []pa
 			}
 			// Fall back to the directory path so resolveInputEntries surfaces
 			// the missing/erroring entry.
-			clog.Warningf(ctx, "expand dir input %s: %v", input, err)
+			slog.WarnContext(ctx, "expand dir input failed", "path", string(input), "err", err)
 			expanded = append(expanded, path.Path(dir))
 			continue
 		}
@@ -2845,6 +2908,8 @@ func (hfs *HashFS) invalidateDirInputCache(fullpaths ...string) {
 // It also returns where each entry is stored, with intermediate
 // symlinks resolved, relative to root unless absolute.
 func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs []path.Path) ([]*entry, []path.Path, error) {
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
+	v2 := v1 && slog.Default().Enabled(ctx, slog.LevelDebug-1)
 	ents := make([]*entry, 0, len(inputs))
 	names := make([]path.Path, 0, len(inputs))
 	batch := hfs.batchDigester()
@@ -2852,8 +2917,9 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 		input := inputs[i]
 		e, name, _, ok := hfs.dirLookup(ctx, root, input)
 		if ok {
-			if log.V(2) {
-				clog.Infof(ctx, "tree cache hit %s", makeFullpath(root, input))
+			if v2 {
+				slog.LogAttrs(ctx, slog.LevelDebug-1, "tree cache hit",
+					slog.String("path", string(makeFullpath(root, input))))
 			}
 			ents = append(ents, e)
 			names = append(names, name)
@@ -2874,8 +2940,9 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 		if errors.Is(e.err, context.Canceled) {
 			return nil, nil, e.err
 		}
-		if log.V(1) {
-			clog.Infof(ctx, "tree new entry %s", resolvedName)
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "tree new entry",
+				slog.String("path", string(resolvedName)))
 		}
 		ee, fname, err := hfs.storeProbeEntry(ctx, nil, origFname, resolvedName, resolvedName, e)
 		if errors.Is(err, errDirEvicted) {
@@ -2887,7 +2954,7 @@ func (hfs *HashFS) resolveInputEntries(ctx context.Context, root string, inputs 
 		}
 		if err != nil {
 			// store may fail for missing dir. b/468142748
-			clog.Warningf(ctx, "entry %s %v: %v", fname, e.err, err)
+			slog.WarnContext(ctx, "failed to store entry", "path", string(fname), "entry_err", e.err, "err", err)
 			if e.err == nil {
 				e = &entry{err: err}
 			}
@@ -2927,7 +2994,11 @@ func (hfs *HashFS) buildMerkletreeEntries(ctx context.Context, dst []merkletree.
 		if err != nil || e.isAbsentDir() || (d.IsZero() && !e.isSymlink() && !e.isDirectory()) {
 			// TODO(b/435555841): hard fail instead
 			if e.entryErrLogged.CompareAndSwap(false, true) {
-				clog.Warningf(ctx, "missing %s data:%v target:%q: %v", fname, d, e.target, err)
+				slog.WarnContext(ctx, "missing input entry",
+					"path", string(fname),
+					"digest", d,
+					"target", e.target,
+					"err", err)
 			}
 			continue
 		}
@@ -3071,10 +3142,12 @@ func (hfs *HashFS) Update(ctx context.Context, workspaceRoot string, entries []U
 		hfs.abfsRegister(ctx, workspaceRoot, entries)
 	}
 
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	committed := make([]string, 0, len(entries))
 	for i, ent := range entries {
-		if log.V(1) {
-			clog.Infof(ctx, "update %v", ent)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "update",
+				slog.Any("entry", ent))
 		}
 		fname := path.JoinRoot(workspaceRoot, ent.Name)
 		e, resolvedFname, restoreMtime, published, err := hfs.resolveUpdateEntry(ctx, workspaceRoot, fname, ent, fromLocal[i])
@@ -3115,8 +3188,11 @@ func (hfs *HashFS) cartfsRegister(ctx context.Context, workspaceRoot string, ent
 	start := time.Now()
 	var numUpdates int
 	defer func() {
-		clog.Infof(ctx, "cartfsRegister took %v for %d entries (registered=%d, urgency=%v)",
-			time.Since(start), len(entries), numUpdates, urgency)
+		slog.InfoContext(ctx, "cartfsRegister",
+			"elapsed", time.Since(start),
+			"entries", len(entries),
+			"registered", numUpdates,
+			"urgency", urgency)
 	}()
 
 	// TODO: pass UpdateEntry so artfs can set mtime?
@@ -3145,21 +3221,21 @@ func (hfs *HashFS) cartfsRegister(ctx context.Context, workspaceRoot string, ent
 		numUpdates = len(updates)
 		err := hfs.opt.CartFS.RegisterFiles(ctx, workspaceRoot, updates)
 		if err != nil {
-			clog.Warningf(ctx, "cartfs register %d under %s: %v", len(updates), workspaceRoot, err)
+			slog.WarnContext(ctx, "cartfs register failed", "count", len(updates), "root", workspaceRoot, "err", err)
 		} else {
-			clog.Infof(ctx, "cartfs register %d under %s", len(updates), workspaceRoot)
+			slog.InfoContext(ctx, "cartfs register", "count", len(updates), "root", workspaceRoot)
 			// cartfsfs registered the update, so we can assume
 			// these files exist locally.
 			for ui, ei := range updateIdx {
 				if updates[ui].Err != nil {
-					clog.Warningf(ctx, "cartfs register %q: %v", updates[ui].Entry.Name, updates[ui].Err)
+					slog.WarnContext(ctx, "cartfs register entry failed", "name", string(updates[ui].Entry.Name), "err", updates[ui].Err)
 					continue
 				}
 				entries[ei].IsLocal = true
 			}
 		}
 	} else {
-		clog.Warningf(ctx, "cartfs register 0 from_local=%d not_file=%d", nFromLocals, nNonFiles)
+		slog.WarnContext(ctx, "cartfs register empty", "from_local", nFromLocals, "not_file", nNonFiles)
 	}
 }
 
@@ -3169,8 +3245,10 @@ func (hfs *HashFS) abfsRegister(ctx context.Context, workspaceRoot string, entri
 	start := time.Now()
 	var numUpdates int
 	defer func() {
-		clog.Infof(ctx, "abfsRegister took %v for %d entries (registered=%d)",
-			time.Since(start), len(entries), numUpdates)
+		slog.InfoContext(ctx, "abfsRegister",
+			"elapsed", time.Since(start),
+			"entries", len(entries),
+			"registered", numUpdates)
 	}()
 
 	var updates []*abfsutil.Registration
@@ -3197,21 +3275,21 @@ func (hfs *HashFS) abfsRegister(ctx context.Context, workspaceRoot string, entri
 		numUpdates = len(updates)
 		err := hfs.opt.ABFS.RegisterFiles(ctx, workspaceRoot, updates)
 		if err != nil {
-			clog.Warningf(ctx, "abfs register %d under %s: %v", len(updates), workspaceRoot, err)
+			slog.WarnContext(ctx, "abfs register failed", "count", len(updates), "root", workspaceRoot, "err", err)
 		} else {
-			clog.Infof(ctx, "abfs register %d under %s", len(updates), workspaceRoot)
+			slog.InfoContext(ctx, "abfs register", "count", len(updates), "root", workspaceRoot)
 			// abfs registered the update, so we can assume
 			// these files exist locally.
 			for ui, ei := range updateIdx {
 				if updates[ui].Err != nil {
-					clog.Warningf(ctx, "abfs register %q: %v", updates[ui].Entry.Name, updates[ui].Err)
+					slog.WarnContext(ctx, "abfs register entry failed", "name", string(updates[ui].Entry.Name), "err", updates[ui].Err)
 					continue
 				}
 				entries[ei].IsLocal = true
 			}
 		}
 	} else {
-		clog.Warningf(ctx, "abfs register 0 from_local=%d not_file=%d", nFromLocals, nNonFiles)
+		slog.WarnContext(ctx, "abfs register empty", "from_local", nFromLocals, "not_file", nNonFiles)
 	}
 }
 
@@ -3247,7 +3325,7 @@ func (hfs *HashFS) resolveUpdateEntry(ctx context.Context, workspaceRoot string,
 	for {
 		cur, resolved, parentDir, ok := hfs.directory.lookup(ctx, fname)
 		if !ok {
-			clog.Warningf(ctx, "failed to update: no entry %s", ent.Name)
+			slog.WarnContext(ctx, "failed to update: no entry", "path", string(ent.Name))
 			return nil, "", false, false, nil
 		}
 		if parentDir != nil {
@@ -3290,7 +3368,7 @@ func (hfs *HashFS) updateMtimeIfNeeded(ctx context.Context, fname string, e *ent
 	if e.isDirectory() {
 		err := hfs.OS.Chtimes(ctx, fname, time.Time{}, ent.ModTime)
 		if err != nil {
-			clog.Warningf(ctx, "failed to update dir mtime %s: %v", fname, err)
+			slog.WarnContext(ctx, "failed to update dir mtime", "path", fname, "err", err)
 		}
 		return nil
 	}
@@ -3299,7 +3377,7 @@ func (hfs *HashFS) updateMtimeIfNeeded(ctx context.Context, fname string, e *ent
 	}
 	err := hfs.OS.Chtimes(ctx, fname, time.Time{}, e.getMtime())
 	if errors.Is(err, fs.ErrNotExist) {
-		clog.Warningf(ctx, "failed to update mtime of %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to update mtime", "path", fname, "err", err)
 		return nil
 	}
 	if err != nil {
@@ -3338,13 +3416,13 @@ func (hfs *HashFS) RetrieveUpdateEntries(ctx context.Context, root string, fname
 	}
 	ents, err := hfs.Entries(ctx, root, existing)
 	if err != nil {
-		clog.Warningf(ctx, "failed to get entries: %v", err)
+		slog.WarnContext(ctx, "failed to get entries", "err", err)
 	}
 	entries := make([]UpdateEntry, 0, len(ents))
 	for _, ent := range ents {
 		fi, err := hfs.Stat(ctx, root, ent.Name)
 		if err != nil {
-			clog.Warningf(ctx, "failed to stat %s: %v", ent.Name, err)
+			slog.WarnContext(ctx, "failed to stat", "path", string(ent.Name), "err", err)
 			continue
 		}
 		entries = append(entries, UpdateEntry{
@@ -3387,7 +3465,7 @@ func (hfs *HashFS) RetrieveUpdateEntriesFromLocal(ctx context.Context, root stri
 		lfi, err := hfs.OS.Lstat(ctx, osPathFromSlashPrefix(string(fullname)))
 		missing := isNotExistOrNotDir(err)
 		if err != nil && !missing {
-			clog.Warningf(ctx, "failed to access local %s: %v", fname, err)
+			slog.WarnContext(ctx, "failed to access local", "path", string(fname), "err", err)
 			continue
 		}
 		res := hfs.invalidateStaleSymlinkAncestorsWith(ctx, root, fullname, verifiedDirs, !missing)
@@ -3412,7 +3490,7 @@ func (hfs *HashFS) RetrieveUpdateEntriesFromLocal(ctx context.Context, root stri
 		}
 		invalidatePaths = append(invalidatePaths, string(res.resolved), string(fullname))
 		if missing {
-			clog.Warningf(ctx, "missing local %s: %v", fname, err)
+			slog.WarnContext(ctx, "missing local", "path", string(fname), "err", err)
 			continue
 		}
 		hfs.clearAbsentAncestorsPair(fullname, res.resolved)
@@ -3437,7 +3515,7 @@ func (hfs *HashFS) RetrieveUpdateEntriesFromLocal(ctx context.Context, root stri
 		}
 		fi, err := hfs.stat(ctx, root, ent.Name, statOpts{needCompute: false})
 		if err != nil {
-			clog.Warningf(ctx, "failed to stat after invalidate %s: %v", ent.Name, err)
+			slog.WarnContext(ctx, "failed to stat after invalidate", "path", string(ent.Name), "err", err)
 		} else {
 			ent.CmdHash = fi.CmdHash()
 			ent.EdgeHash = fi.EdgeHash()
@@ -3514,7 +3592,7 @@ func (hfs *HashFS) expandFlushDirs(ctx context.Context, workspaceRoot string, fi
 		add(rel)
 		dents, err := hfs.ReadDir(ctx, workspaceRoot, path.New(rel))
 		if err != nil {
-			clog.Warningf(ctx, "expand flush dir %s: %v", rel, err)
+			slog.WarnContext(ctx, "expand flush dir failed", "dir", rel, "err", err)
 			return
 		}
 		for _, de := range dents {
@@ -3560,9 +3638,9 @@ func isDirArtifact(file string) bool {
 // flushLocalReady restores the mtime of the entry e of root/fname, which
 // needs no download, if the entry changed it. It reports whether e is a
 // generated directory.
-func (hfs *HashFS) flushLocalReady(ctx context.Context, root string, fname path.Path, e *entry) (generatedDir bool, err error) {
-	if log.V(1) {
-		clog.Infof(ctx, "flush %s local ready", makeFullpath(root, fname))
+func (hfs *HashFS) flushLocalReady(ctx context.Context, root string, fname path.Path, e *entry, debug bool) (generatedDir bool, err error) {
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "flush local ready", slog.String("path", string(makeFullpath(root, fname))))
 	}
 	absentDir := e.isAbsentOnDisk()
 	e.mu.Lock()
@@ -3586,7 +3664,7 @@ func (hfs *HashFS) flushLocalReady(ctx context.Context, root string, fname path.
 			e.mu.Unlock()
 			return false, fmt.Errorf("flush %s local-ready: %w", fullname, err)
 		}
-		clog.Infof(ctx, "flush %s local ready mtime update: %v", fullname, err)
+		slog.InfoContext(ctx, "flush local ready mtime update", "path", string(fullname), "err", err)
 		if err == nil {
 			e.mtimeUpdated = false
 		}
@@ -3596,7 +3674,7 @@ func (hfs *HashFS) flushLocalReady(ctx context.Context, root string, fname path.
 	e.markReferenced()
 	e.mu.Unlock()
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotRegular) {
-		clog.Warningf(ctx, "flush %s local-ready: %v", makeFullpath(root, fname), err)
+		slog.WarnContext(ctx, "flush local-ready skipped", "path", string(makeFullpath(root, fname)), "err", err)
 		return false, nil
 	}
 	if err != nil {
@@ -3631,6 +3709,7 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 	flushCtx := ctx
 	eg, ctx := errgroup.WithContext(ctx)
 	var flushedDirs []flushedDirEntry
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for _, file := range files {
 		e, resolved, _, ok := hfs.dirLookup(ctx, workspaceRoot, file)
 		if !ok {
@@ -3648,7 +3727,7 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 					if err := ensureDirForFlush(ctx, osPathFromSlashPrefix(trimTrailingSlash(string(resolvedFull))), hfs.OS); err != nil {
 						cancel()
 						if werr := eg.Wait(); werr != nil {
-							clog.Warningf(ctx, "flush: drained pending flushes: %v", werr)
+							slog.WarnContext(ctx, "flush: drained pending flushes", "err", werr)
 						}
 						return fmt.Errorf("flush dir %s: %w", fname, err)
 					}
@@ -3657,7 +3736,7 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 					}
 					hfs.clearAbsentAncestorsPair(fname, resolvedFull)
 				}
-				generatedDir, err := hfs.flushLocalReady(ctx, workspaceRoot, file, e)
+				generatedDir, err := hfs.flushLocalReady(ctx, workspaceRoot, file, e, debug)
 				if err != nil {
 					return err
 				}
@@ -3702,7 +3781,7 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 				// goroutine keeps mutating outputs after Flush reports failure.
 				cancel()
 				if werr := eg.Wait(); werr != nil {
-					clog.Warningf(ctx, "flush: drained pending flushes: %v", werr)
+					slog.WarnContext(ctx, "flush: drained pending flushes", "err", werr)
 				}
 				return fmt.Errorf("flush dir %s: %w", fname, err)
 			}
@@ -3730,7 +3809,7 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 			// but if it failed, current recorded digest should
 			// be wrong, so should delete from the hashfs.
 			if code := status.Code(err); code == codes.NotFound {
-				clog.Warningf(ctx, "flush failed. delete %s from hashfs: %v", fname, err)
+				slog.WarnContext(ctx, "flush failed, deleting from hashfs", "path", string(fname), "err", err)
 				hfs.directory.delete(ctx, fname)
 			}
 			return err
@@ -3747,7 +3826,7 @@ func (hfs *HashFS) Flush(ctx context.Context, workspaceRoot string, files []path
 	for _, d := range flushedDirs {
 		mtime := d.e.getMtime()
 		if err := hfs.OS.Chtimes(flushCtx, d.fname, time.Time{}, mtime); err != nil {
-			clog.Warningf(flushCtx, "flush restore dir mtime %q: %v", d.fname, err)
+			slog.WarnContext(flushCtx, "flush restore dir mtime failed", "dir", d.fname, "err", err)
 		}
 	}
 	return nil
@@ -4032,7 +4111,7 @@ func waitUntilModTime(ctx context.Context, fullname string, mtime time.Time) err
 	}
 	// report error as it implies that broken time synchronization
 	// so unreliable build.
-	clog.Errorf(ctx, "waiting for future mtime on %s: mtime=%s now=%s", fullname, mtime, now)
+	slog.ErrorContext(ctx, "waiting for future mtime", "path", fullname, "mtime", mtime, "now", now)
 	started := now
 	for time.Since(started) < 5*time.Second {
 		select {
@@ -4042,7 +4121,7 @@ func waitUntilModTime(ctx context.Context, fullname string, mtime time.Time) err
 		}
 		now = time.Now()
 		if !mtime.After(now) {
-			clog.Warningf(ctx, "future mtime corrected for %s in %s", fullname, time.Since(started))
+			slog.WarnContext(ctx, "future mtime corrected", "path", fullname, "elapsed", time.Since(started))
 			return nil
 		}
 	}

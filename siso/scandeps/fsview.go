@@ -9,14 +9,12 @@ import (
 	"errors"
 	"hash/maphash"
 	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 
-	log "github.com/golang/glog"
-
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/sync/semaphore"
@@ -30,6 +28,9 @@ type fsview struct {
 	fs            *filesystem
 	workspaceRoot string
 	inputDeps     map[string][]string
+
+	// debug caches whether slog.LevelDebug is enabled, checked once per scan.
+	debug bool
 
 	// precomputed trees for this include dirs (framework, sysroots).
 	precomputedTrees []path.Path
@@ -80,7 +81,7 @@ type fsview struct {
 	unvisited bool
 }
 
-func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[string][]string, precomputedTrees []path.Path) {
+func (fv *fsview) reset(ctx context.Context, fs *filesystem, workspaceRoot string, inputDeps map[string][]string, precomputedTrees []path.Path) {
 	fv.fs = fs
 	fv.workspaceRoot = workspaceRoot
 	fv.rootFiles = nil
@@ -90,6 +91,7 @@ func (fv *fsview) reset(fs *filesystem, workspaceRoot string, inputDeps map[stri
 	fv.list = nil
 	fv.readDirErr = false
 	fv.inputDeps = inputDeps
+	fv.debug = slog.Default().Enabled(ctx, slog.LevelDebug)
 	fv.precomputedTrees = precomputedTrees
 	fv.pt.Reset()
 	fv.searchPaths = fv.searchPaths[:0]
@@ -157,30 +159,36 @@ func (fv *fsview) addDir(ctx context.Context, dir path.Path, searchPath searchPa
 		if added {
 			fv.list = nil
 		}
-		if added && bool(log.V(1)) {
-			clog.Infof(ctx, "add dir:%d %s", len(fv.searchPaths), dir)
+		if added && fv.debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "add dir",
+				slog.Int("count", len(fv.searchPaths)),
+				slog.String("dir", string(dir)))
 		}
 	case quoteSearchPath:
 		var added bool
 		fv.quotePaths, idx, added = fv.appendDir(fv.quotePaths, dir)
-		if added && bool(log.V(1)) {
-			clog.Infof(ctx, "add dir[quote]:%d %s", len(fv.quotePaths), dir)
+		if added && fv.debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "add quote dir",
+				slog.Int("count", len(fv.quotePaths)),
+				slog.String("dir", string(dir)))
 		}
 	case frameworkSearchPath:
 		var added bool
 		fv.frameworkPaths, idx, added = fv.appendDir(fv.frameworkPaths, dir)
-		if added && bool(log.V(1)) {
-			clog.Infof(ctx, "add dir[framework]:%d %s", len(fv.frameworkPaths), dir)
+		if added && fv.debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "add framework dir",
+				slog.Int("count", len(fv.frameworkPaths)),
+				slog.String("dir", string(dir)))
 		}
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "add dir readdir %s", dir)
+	if fv.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "add dir readdir", slog.String("dir", string(dir)))
 	}
 	dc, err := fv.fs.ReadDir(ctx, fv.workspaceRoot, dir)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			fv.readDirErr = true
-			clog.Warningf(ctx, "failed in readdir %s: %v", dir, err)
+			slog.WarnContext(ctx, "failed in readdir", "dir", string(dir), "err", err)
 		}
 		return
 	}
@@ -363,39 +371,49 @@ func (fv *fsview) get(ctx context.Context, d dirRef, name string) (path.Path, *s
 	if top != ".." && !strings.HasSuffix(string(dir), ".framework/Headers") {
 		dc = fv.dirCache(d.idx)
 		if dc == nil {
-			if log.V(1) {
-				clog.Infof(ctx, "no dir %s for top:%s", dir, top)
+			if fv.debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "no dir for top",
+					slog.String("dir", string(dir)),
+					slog.String("top", top))
 			}
 			return "", nil, fs.ErrNotExist
 		}
 		if !dc.has(top) {
-			if log.V(1) {
-				clog.Infof(ctx, "not found in %s for top:%s", dir, top)
+			if fv.debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "top not found in dir",
+					slog.String("dir", string(dir)),
+					slog.String("top", top))
 			}
 			return "", nil, fs.ErrNotExist
 		}
 	}
 	incpath, local := joinCached(dc, dir, name)
-	if log.V(1) {
-		clog.Infof(ctx, "find path %s/%s -> %s", dir, name, incpath)
+	if fv.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "find path",
+			slog.String("dir", string(dir)),
+			slog.String("name", name),
+			slog.String("incpath", string(incpath)))
 	}
 	if !local {
 		// out of exxecroot?
-		if log.V(1) {
-			clog.Infof(ctx, "find not local")
+		if fv.debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "find not local")
 		}
 		return "", nil, fs.ErrNotExist
 	}
 	visited, seen := fv.visited[incpath]
 	if seen && !visited {
-		if log.V(1) {
-			clog.Infof(ctx, "find visited not found")
+		if fv.debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "find visited not found")
 		}
 		return "", nil, fs.ErrNotExist
 	}
 	sr, err := fv.scanFile(ctx, incpath)
-	if log.V(1) {
-		clog.Infof(ctx, "scanFile %q %v: %v", incpath, sr, err)
+	if fv.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "scanFile",
+			slog.String("path", string(incpath)),
+			slog.Any("result", sr),
+			slog.Any("err", err))
 	}
 	if err != nil {
 		if visited {
@@ -441,8 +459,11 @@ func (fv *fsview) scanFile(ctx context.Context, fname path.Path) (*scanResult, e
 	defer span.Close(nil)
 
 	buf, visited, err := fv.fs.readFile(ctx, fv.workspaceRoot, fname)
-	if log.V(1) {
-		clog.Infof(ctx, "scanFile readfile: %s %s %v", fname, visited, err)
+	if fv.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "scanFile readfile",
+			slog.String("path", string(fname)),
+			slog.Any("visited", visited),
+			slog.Any("err", err))
 	}
 	if err != nil {
 		// Return an isolated empty result, not the shared un-done sr: a
@@ -487,8 +508,10 @@ func (fv *fsview) scanFile(ctx context.Context, fname path.Path) (*scanResult, e
 func (fv *fsview) scanResult(ctx context.Context, incpath path.Path) (*scanResult, error) {
 	sr, ok := fv.getFile(incpath)
 	if ok {
-		if log.V(1) {
-			clog.Infof(ctx, "scanResult getFile %q %v", incpath, sr)
+		if fv.debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "scanResult getFile",
+				slog.String("path", string(incpath)),
+				slog.Any("result", sr))
 		}
 		if sr == nil {
 			return nil, fs.ErrNotExist
@@ -498,8 +521,8 @@ func (fv *fsview) scanResult(ctx context.Context, incpath path.Path) (*scanResul
 	if strings.Contains(string(incpath), ".framework/Headers/") {
 		// framework headers are symlinks to the framework bundle.
 		// so we don't need to check the directory existence.
-		if log.V(1) {
-			clog.Infof(ctx, "scanResult for framework %q", incpath)
+		if fv.debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "scanResult for framework", slog.String("path", string(incpath)))
 		}
 	} else {
 		s := string(incpath)
@@ -516,23 +539,30 @@ func (fv *fsview) scanResult(ctx context.Context, incpath path.Path) (*scanResul
 				if exist {
 					continue
 				}
-				if log.V(1) {
-					clog.Infof(ctx, "scanResult %q checkDir=%q not exist", incpath, dirname)
+				if fv.debug {
+					slog.LogAttrs(ctx, slog.LevelDebug, "scanResult checkDir not exist",
+						slog.String("path", string(incpath)),
+						slog.String("dir", string(dirname)))
 				}
 				return nil, fs.ErrNotExist
 			}
 			fi, err := fv.fs.statFollowSymlink(ctx, fv.workspaceRoot, dirname)
 			if err != nil {
 				fv.setDir(dirname, false)
-				if log.V(1) {
-					clog.Infof(ctx, "scanResult %q stat dir=%q not exist", incpath, dirname)
+				if fv.debug {
+					slog.LogAttrs(ctx, slog.LevelDebug, "scanResult stat dir not exist",
+						slog.String("path", string(incpath)),
+						slog.String("dir", string(dirname)))
 				}
 				return nil, fs.ErrNotExist
 			}
 			if !fi.IsDir() {
 				fv.setDir(dirname, false)
-				if log.V(1) {
-					clog.Infof(ctx, "scanResult %q dir=%q mode=%s", incpath, dirname, fi.Mode())
+				if fv.debug {
+					slog.LogAttrs(ctx, slog.LevelDebug, "scanResult dir not a directory",
+						slog.String("path", string(incpath)),
+						slog.String("dir", string(dirname)),
+						slog.String("mode", fi.Mode().String()))
 				}
 				return nil, fs.ErrNotExist
 			}
@@ -540,15 +570,19 @@ func (fv *fsview) scanResult(ctx context.Context, incpath path.Path) (*scanResul
 		}
 	}
 	fi, err := fv.fs.statFollowSymlink(ctx, fv.workspaceRoot, incpath)
-	if log.V(1) {
-		clog.Infof(ctx, "scanResult stat %q: %v", incpath, err)
+	if fv.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "scanResult stat",
+			slog.String("path", string(incpath)),
+			slog.Any("err", err))
 	}
 	if err != nil {
 		fv.setFile(incpath, nil)
 		return nil, fs.ErrNotExist
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "scanResult stat %q mode=%s", incpath, fi.Mode())
+	if fv.debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "scanResult stat mode",
+			slog.String("path", string(incpath)),
+			slog.String("mode", fi.Mode().String()))
 	}
 	if fi.Mode().IsDir() {
 		fv.setDir(incpath, true)
@@ -754,7 +788,7 @@ func (fv *fsview) getHmap(ctx context.Context, hmap path.Path) (map[string]strin
 		if filepath.IsAbs(v) {
 			rel, err := filepath.Rel(fv.workspaceRoot, v)
 			if err != nil || !filepath.IsLocal(rel) {
-				clog.Warningf(ctx, "unacceptable dir for %s in hmap %s: %s: %v", k, hmap, v, err)
+				slog.WarnContext(ctx, "unacceptable dir in hmap", "key", k, "hmap", string(hmap), "value", v, "err", err)
 				continue
 			}
 			v = rel

@@ -7,13 +7,12 @@ package hashfs
 import (
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
-
-	log "github.com/golang/glog"
 
 	"go.chromium.org/build/hashigo/digest"
 
@@ -151,7 +150,7 @@ func TestDirectoryLookup(t *testing.T) {
 
 	t.Run("miss", func(t *testing.T) {
 		num := 1000
-		if log.V(1) {
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
 			num = 1
 		}
 		avg := testing.AllocsPerRun(num, func() {
@@ -169,7 +168,7 @@ func TestDirectoryLookup(t *testing.T) {
 	root.store(ctx, fname, e)
 	t.Run("ok", func(t *testing.T) {
 		num := 1000
-		if log.V(1) {
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
 			num = 1
 		}
 		avg := testing.AllocsPerRun(num, func() {

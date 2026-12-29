@@ -1801,7 +1801,7 @@ func TestRecordGroup(t *testing.T) {
 	if got := s.stats(); got != wantStats {
 		t.Errorf("stats()=%q; want %q", got, wantStats)
 	}
-	s.reset(nil, "", nil, nil)
+	s.reset(t.Context(), nil, "", nil, nil)
 	if s.groupDurs != ([6]int{}) || s.slowest != "" || s.slowestDur != 0 {
 		t.Errorf("after reset: groupDurs=%v slowest=%q %s; want zero", s.groupDurs, s.slowest, s.slowestDur)
 	}
@@ -1861,7 +1861,7 @@ func TestScannerResetNameStates(t *testing.T) {
 	orig := slices.Clone(s.states)
 
 	// Run 2 (shrink): reset and use only 1 nameState.
-	s.reset(nil, "", nil, nil)
+	s.reset(t.Context(), nil, "", nil, nil)
 	if s.nstates != 0 || len(s.nameStates) != 0 || len(s.states) != 3 || s.pushes != 0 {
 		t.Fatalf("after reset 1: nstates=%d len(nameStates)=%d len(states)=%d pushes=%d; want 0, 0, 3, 0", s.nstates, len(s.nameStates), len(s.states), s.pushes)
 	}
@@ -1879,7 +1879,7 @@ func TestScannerResetNameStates(t *testing.T) {
 	ns0.stackTried = 3
 
 	// Run 3 (regrow past previous high-water mark): all entries must start clean.
-	s.reset(nil, "", nil, nil)
+	s.reset(t.Context(), nil, "", nil, nil)
 	if s.pushes != 0 {
 		t.Errorf("after reset 2: pushes=%d; want 0", s.pushes)
 	}
@@ -2230,7 +2230,7 @@ func TestFSViewResultsUnvisitedAndReset(t *testing.T) {
 
 	// Run 1: visit src/foo, drop it via #include "foo", then revisit it via foo/y.h.
 	s := scannerPool.New().(*scanner)
-	s.reset(sd.fs, dir, nil, nil)
+	s.reset(ctx, sd.fs, dir, nil, nil)
 	got := scanSource(s, "src/a.cc")
 	if !s.fsview.unvisited {
 		t.Fatalf("run 1: unvisited=false; want true")
@@ -2250,7 +2250,7 @@ func TestFSViewResultsUnvisitedAndReset(t *testing.T) {
 	}
 
 	// Reset must clear unvisited and order before the next scan reuses s.
-	s.reset(sd.fs, dir, nil, nil)
+	s.reset(ctx, sd.fs, dir, nil, nil)
 	if s.fsview.unvisited {
 		t.Errorf("after reset: unvisited=true; want false")
 	}

@@ -8,14 +8,12 @@ import (
 	"context"
 	"fmt"
 	"hash/maphash"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/sync/readmap"
 	"go.chromium.org/build/siso/sync/shardmap"
@@ -198,8 +196,10 @@ func (fsys *filesystem) update(ctx context.Context, fi *hashfs.FileInfo) {
 
 // updatePath updates cached state after fname is created or modified.
 func (fsys *filesystem) updatePath(ctx context.Context, fname path.Path, isDir bool) {
-	if log.V(1) {
-		clog.Infof(ctx, "update %s dir:%t", fname, isDir)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "scandeps fs update",
+			slog.String("path", string(fname)),
+			slog.Bool("dir", isDir))
 	}
 	touchedStatic := fsys.isStatic(fname)
 	var dname path.Path
@@ -223,7 +223,7 @@ func (fsys *filesystem) updatePath(ctx context.Context, fname path.Path, isDir b
 		select {
 		case <-dc.wait:
 		default:
-			clog.Infof(ctx, "update race ReadDir&update %s", fname)
+			slog.InfoContext(ctx, "update race with ReadDir", "path", string(fname))
 			fsys.dircache.Delete(dname)
 			if fsys.isStatic(dname) {
 				touchedStatic = true
@@ -234,7 +234,7 @@ func (fsys *filesystem) updatePath(ctx context.Context, fname path.Path, isDir b
 		}
 		if dc.err != nil {
 			// negative cache?
-			clog.Infof(ctx, "update clear negative cache %s %v", fname, dc.err)
+			slog.InfoContext(ctx, "update clear negative cache", "path", string(fname), "err", dc.err)
 			fsys.dircache.Delete(dname)
 			if fsys.isStatic(dname) {
 				touchedStatic = true
@@ -332,8 +332,9 @@ func (fsys *filesystem) ReadDir(ctx context.Context, workspaceRoot string, dname
 	dc := dv.(*dircache)
 	if !loaded {
 		go func() {
-			if log.V(1) {
-				clog.Infof(ctx, "fsys readdir %s", dname)
+			debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "fsys readdir", slog.String("dir", string(dname)))
 			}
 			var dents []hashfs.DirEntry
 			var visited []string
@@ -357,8 +358,10 @@ func (fsys *filesystem) ReadDir(ctx context.Context, workspaceRoot string, dname
 			if len(dents) > 0 {
 				m := make(map[string]struct{}, len(dents))
 				for _, de := range dents {
-					if log.V(1) {
-						clog.Infof(ctx, "dirent %q %q", fullpath, de.Name())
+					if debug {
+						slog.LogAttrs(ctx, slog.LevelDebug, "dirent",
+							slog.String("dir", string(fullpath)),
+							slog.String("name", de.Name()))
 					}
 					m[fsys.pathIntern(de.Name())] = struct{}{}
 				}
@@ -484,27 +487,27 @@ type hmapresult struct {
 // getHmap returns hmap and success flag.
 // If the same hamp has been computed, the results are returned from cache.
 func (fsys *filesystem) getHmap(ctx context.Context, workspaceRoot string, fname path.Path) (map[string]string, bool) {
-	clog.Infof(ctx, "check hmap %s", fname)
+	slog.InfoContext(ctx, "check hmap", "path", string(fname))
 	v, _ := fsys.hmaps.LoadOrStore(path.JoinRoot(workspaceRoot, fname), new(hmapresult))
 	hr := v.(*hmapresult)
 	hr.mu.Lock()
 	defer hr.mu.Unlock()
 	defer func() { hr.done = true }()
 	if hr.done {
-		clog.Infof(ctx, "check hmap %s: reuse ok=%t", fname, hr.ok)
+		slog.InfoContext(ctx, "reuse cached hmap", "path", string(fname), "ok", hr.ok)
 		return hr.m, hr.ok
 	}
 	buf, err := fsys.hashfs.ReadFile(ctx, workspaceRoot, fname)
 	if err != nil {
-		clog.Warningf(ctx, "missing hmap %s: %v", fname, err)
+		slog.WarnContext(ctx, "missing hmap", "path", string(fname), "err", err)
 		return nil, false
 	}
 	m, err := ParseHeaderMap(ctx, buf)
 	if err != nil {
-		clog.Warningf(ctx, "failed to parse hmap %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to parse hmap", "path", string(fname), "err", err)
 		return nil, false
 	}
-	clog.Infof(ctx, "hmap %s %d => %v", fname, len(buf), m)
+	slog.InfoContext(ctx, "parsed hmap", "path", string(fname), "bytes", len(buf), "entries", m)
 	hr.m = m
 	hr.ok = true
 	return hr.m, hr.ok

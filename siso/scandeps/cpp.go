@@ -9,12 +9,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
-	log "github.com/golang/glog"
-
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 )
 
@@ -24,6 +22,9 @@ func CPPScan(ctx context.Context, fname string, buf []byte) ([]string, map[strin
 	defer span.Close(nil)
 
 	started := time.Now()
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
+	v2 := v1 && slog.Default().Enabled(ctx, slog.LevelDebug-1)
+	v3 := v2 && slog.Default().Enabled(ctx, slog.LevelDebug-2)
 
 	var includes []string
 	defines := make(map[string][]string)
@@ -48,9 +49,9 @@ func CPPScan(ctx context.Context, fname string, buf []byte) ([]string, map[strin
 		}
 		if line[0] != '#' {
 			// not directive line
-			if log.V(3) {
-				logLine := line
-				clog.Infof(ctx, "skip %q", logLine)
+			if v3 {
+				slog.LogAttrs(ctx, slog.LevelDebug-2, "skip non-directive line",
+					slog.String("line", string(line)))
 			}
 			continue
 		}
@@ -62,27 +63,27 @@ func CPPScan(ctx context.Context, fname string, buf []byte) ([]string, map[strin
 		case bytes.HasPrefix(line, []byte("include")):
 			line = bytes.TrimPrefix(line, []byte("include"))
 			if len(line) == 0 {
-				if log.V(2) {
-					logLineStart := lineStart
-					clog.Infof(ctx, "skip %q", logLineStart)
+				if v2 {
+					slog.LogAttrs(ctx, slog.LevelDebug-1, "skip directive",
+						slog.String("line", string(lineStart)))
 				}
 				continue
 			}
 			// for #include_next
 			line = bytes.TrimPrefix(line, []byte("_next"))
 			if len(line) == 0 {
-				if log.V(2) {
-					logLineStart := lineStart
-					clog.Infof(ctx, "skip %q", logLineStart)
+				if v2 {
+					slog.LogAttrs(ctx, slog.LevelDebug-1, "skip directive",
+						slog.String("line", string(lineStart)))
 				}
 				continue
 			}
 			switch line[0] {
 			case ' ', '\t', '"', '<':
 			default:
-				if log.V(2) {
-					logLineStart := lineStart
-					clog.Infof(ctx, "skip %q", logLineStart)
+				if v2 {
+					slog.LogAttrs(ctx, slog.LevelDebug-1, "skip directive",
+						slog.String("line", string(lineStart)))
 				}
 				continue
 			}
@@ -90,18 +91,18 @@ func CPPScan(ctx context.Context, fname string, buf []byte) ([]string, map[strin
 		case bytes.HasPrefix(line, []byte("import")):
 			line = bytes.TrimPrefix(line, []byte("import"))
 			if len(line) == 0 {
-				if log.V(2) {
-					logLineStart := lineStart
-					clog.Infof(ctx, "skip %q", logLineStart)
+				if v2 {
+					slog.LogAttrs(ctx, slog.LevelDebug-1, "skip directive",
+						slog.String("line", string(lineStart)))
 				}
 				continue
 			}
 			switch line[0] {
 			case ' ', '\t', '"', '<':
 			default:
-				if log.V(2) {
-					logLineStart := lineStart
-					clog.Infof(ctx, "skip %q", logLineStart)
+				if v2 {
+					slog.LogAttrs(ctx, slog.LevelDebug-1, "skip directive",
+						slog.String("line", string(lineStart)))
 				}
 				continue
 			}
@@ -109,9 +110,9 @@ func CPPScan(ctx context.Context, fname string, buf []byte) ([]string, map[strin
 		case bytes.HasPrefix(line, []byte("define")):
 			line = bytes.TrimPrefix(line, []byte("define"))
 			if len(line) == 0 {
-				if log.V(2) {
-					logLineStart := lineStart
-					clog.Infof(ctx, "skip %q", logLineStart)
+				if v2 {
+					slog.LogAttrs(ctx, slog.LevelDebug-1, "skip directive",
+						slog.String("line", string(lineStart)))
 				}
 				continue
 			}
@@ -119,37 +120,37 @@ func CPPScan(ctx context.Context, fname string, buf []byte) ([]string, map[strin
 			case ' ', '\t':
 			default:
 				// not '#define '
-				if log.V(2) {
-					logLineStart := lineStart
-					clog.Infof(ctx, "skip %q", logLineStart)
+				if v2 {
+					slog.LogAttrs(ctx, slog.LevelDebug-1, "skip directive",
+						slog.String("line", string(lineStart)))
 				}
 				continue
 			}
 			line = bytes.TrimSpace(line)
-			addDefine(ctx, defines, line)
+			addDefineWithDebug(ctx, defines, line, v1, v2)
 			continue
 		default:
 			// ignore other directives
-			if log.V(3) {
-				logLineStart := lineStart
-				clog.Infof(ctx, "skip %q", logLineStart)
+			if v3 {
+				slog.LogAttrs(ctx, slog.LevelDebug-2, "skip directive",
+					slog.String("line", string(lineStart)))
 			}
 			continue
 		}
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			// no path for #include?
-			if log.V(2) {
-				logLineStart := lineStart
-				clog.Infof(ctx, "skip %q", logLineStart)
+			if v2 {
+				slog.LogAttrs(ctx, slog.LevelDebug-1, "skip directive",
+					slog.String("line", string(lineStart)))
 			}
 			continue
 		}
-		includes = addInclude(ctx, includes, line)
+		includes = addIncludeWithDebug(ctx, includes, line, v1)
 	}
 	dur := time.Since(started)
 	if dur > time.Second {
-		clog.Infof(ctx, "slow cppScan %s %s", fname, dur)
+		slog.InfoContext(ctx, "slow cppScan", "path", fname, "elapsed", dur)
 	}
 	return includes, defines, nil
 }
@@ -158,6 +159,12 @@ func CPPScan(ctx context.Context, fname string, buf []byte) ([]string, map[strin
 var errUnsupportedMacro = errors.New("unsupported macro")
 
 func cppExpandMacros(ctx context.Context, paths []string, incname string, macros map[string][]string) ([]string, error) {
+	return cppExpandMacrosWithDebug(ctx, paths, incname, macros, slog.Default().Enabled(ctx, slog.LevelDebug))
+}
+
+// cppExpandMacrosWithDebug expands incname using macros, reusing a prechecked
+// debug flag to avoid per-include slog.Enabled checks in hot scan loops.
+func cppExpandMacrosWithDebug(ctx context.Context, paths []string, incname string, macros map[string][]string, debug bool) ([]string, error) {
 	if incname == "" {
 		return nil, nil
 	}
@@ -170,7 +177,7 @@ func cppExpandMacros(ctx context.Context, paths []string, incname string, macros
 	}
 	values, ok := macros[incname]
 	if !ok {
-		clog.Infof(ctx, "missing macro %q", incname)
+		slog.InfoContext(ctx, "missing macro", "macro", incname)
 		return paths, nil
 	}
 	// TODO: it would be ok to fail to expand some variant,
@@ -179,21 +186,28 @@ func cppExpandMacros(ctx context.Context, paths []string, incname string, macros
 	var retErr error
 	for _, v := range values {
 		var err error
-		paths, err = cppExpandMacros(ctx, paths, v, macros)
+		paths, err = cppExpandMacrosWithDebug(ctx, paths, v, macros, debug)
 		if err != nil {
 			retErr = err
 		}
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "expand %q -> %q", incname, paths)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "expand macro",
+			slog.String("macro", incname),
+			slog.Any("paths", paths))
 	}
 	return paths, retErr
 }
 
 func addInclude(ctx context.Context, paths []string, incpath []byte) []string {
-	if log.V(1) {
-		logIncpath := incpath
-		clog.Infof(ctx, "addInclude %q", logIncpath)
+	return addIncludeWithDebug(ctx, paths, incpath, slog.Default().Enabled(ctx, slog.LevelDebug))
+}
+
+// addIncludeWithDebug parses an include directive argument using a prechecked
+// debug flag to avoid per-line slog.Enabled calls during CPPScan.
+func addIncludeWithDebug(ctx context.Context, paths []string, incpath []byte, debug bool) []string {
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "addInclude", slog.String("incpath", string(incpath)))
 	}
 	delim := string(incpath[0])
 	switch delim {
@@ -207,9 +221,8 @@ func addInclude(ctx context.Context, paths []string, incpath []byte) []string {
 	if i < 0 {
 		if delim == ">" || delim == `"` {
 			// unclosed path?
-			if log.V(1) {
-				logIncpath := incpath
-				clog.Infof(ctx, "unclosed path? %q", logIncpath)
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "unclosed include path", slog.String("incpath", string(incpath)))
 			}
 			return paths
 		}
@@ -223,39 +236,43 @@ func addInclude(ctx context.Context, paths []string, incpath []byte) []string {
 		// not <>, "", nor upper macros?
 		return paths
 	}
-	if log.V(1) {
-		logIncpath := incpath
-		clog.Infof(ctx, "include %q", logIncpath)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "include", slog.String("incpath", string(incpath)))
 	}
 	return append(paths, strings.Clone(string(incpath)))
 }
 
 func addDefine(ctx context.Context, defines map[string][]string, line []byte) {
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
+	v2 := v1 && slog.Default().Enabled(ctx, slog.LevelDebug-1)
+	addDefineWithDebug(ctx, defines, line, v1, v2)
+}
+
+// addDefineWithDebug parses a #define directive line using prechecked debug
+// flags to avoid per-line slog.Enabled calls during CPPScan.
+func addDefineWithDebug(ctx context.Context, defines map[string][]string, line []byte, v1, v2 bool) {
 	// line
 	//  MACRO "path.h"
 	//  MACRO <path.h>
 	i := bytes.IndexAny(line, " \t")
 	if i < 0 {
 		// no macro name
-		if log.V(1) {
-			logLine := line
-			clog.Infof(ctx, "no macro name: %q", logLine)
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "no macro name", slog.String("line", string(line)))
 		}
 		return
 	}
 	macro := strings.Clone(string(line[:i]))
 	if strings.Contains(macro, "(") {
-		if log.V(1) {
-			logMacro := macro
-			clog.Infof(ctx, "ignore func maro: %q", logMacro)
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "ignore func macro", slog.String("macro", macro))
 		}
 		return
 	}
 	line = bytes.TrimSpace(line[i+1:])
 	if len(line) == 0 {
-		if log.V(1) {
-			logMacro := macro
-			clog.Infof(ctx, "no macro value for %q?", logMacro)
+		if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "no macro value", slog.String("macro", macro))
 		}
 		return
 	}
@@ -268,12 +285,10 @@ func addDefine(ctx context.Context, defines map[string][]string, line []byte) {
 		i = bytes.IndexByte(line[1:], delim)
 		if i < 0 {
 			// unclosed path?
-			if log.V(1) {
-				lv := struct {
-					macro string
-					line  []byte
-				}{macro: macro, line: line}
-				clog.Infof(ctx, "unclosed path for macro %q: %q", lv.macro, lv.line)
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "unclosed path for macro",
+					slog.String("macro", macro),
+					slog.String("line", string(line)))
 			}
 			return
 		}
@@ -294,19 +309,16 @@ func addDefine(ctx context.Context, defines map[string][]string, line []byte) {
 			value = value[:i]
 		}
 		if len(value) == 0 {
-			if log.V(2) {
-				logMacro := macro
-				clog.Infof(ctx, "just define macro %s?", logMacro)
+			if v2 {
+				slog.LogAttrs(ctx, slog.LevelDebug-1, "define macro without value", slog.String("macro", macro))
 			}
 			return
 		}
 		if bytes.IndexByte(value, '(') >= 0 {
-			if log.V(1) {
-				lv := struct {
-					macro string
-					value []byte
-				}{macro: macro, value: value}
-				clog.Infof(ctx, "ignore func maro: %q=%q", lv.macro, lv.value)
+			if v1 {
+				slog.LogAttrs(ctx, slog.LevelDebug, "ignore func macro value",
+					slog.String("macro", macro),
+					slog.String("value", string(value)))
 			}
 			// TODO: record func macro for
 			//  #define FOO BAR(x, foo.h)
@@ -316,12 +328,10 @@ func addDefine(ctx context.Context, defines map[string][]string, line []byte) {
 		}
 		if value[0] >= 'A' && value[0] <= 'Z' {
 			defines[macro] = append(defines[macro], strings.Clone(string(value)))
-		} else if log.V(1) {
-			lv := struct {
-				macro string
-				line  []byte
-			}{macro: macro, line: line}
-			clog.Infof(ctx, "ignore macro %s=%s", lv.macro, lv.line)
+		} else if v1 {
+			slog.LogAttrs(ctx, slog.LevelDebug, "ignore macro",
+				slog.String("macro", macro),
+				slog.String("line", string(line)))
 		}
 	}
 }

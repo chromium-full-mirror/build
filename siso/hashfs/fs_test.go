@@ -13,17 +13,18 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
-	log "github.com/golang/glog"
 	"github.com/google/go-cmp/cmp"
 	"golang.org/x/sync/errgroup"
 
@@ -32,6 +33,7 @@ import (
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/hashfs/osfs"
+	pb "go.chromium.org/build/siso/hashfs/proto"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
 	"go.chromium.org/build/siso/resource"
@@ -502,7 +504,7 @@ func TestStatAllocs(t *testing.T) {
 	fname := "base.o.d"
 	t.Run("not_exist", func(t *testing.T) {
 		num := 1000
-		if log.V(1) {
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
 			num = 1
 		}
 		stat := func() {
@@ -524,7 +526,7 @@ func TestStatAllocs(t *testing.T) {
 
 	t.Run("emptyfile", func(t *testing.T) {
 		num := 1000
-		if log.V(1) {
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
 			num = 1
 		}
 		stat := func() {
@@ -3720,5 +3722,66 @@ func TestFlush_CachedDirReplaced(t *testing.T) {
 	}
 	if !fi.ModTime().Equal(mtime) {
 		t.Errorf("mtime=%v; want %v", fi.ModTime(), mtime)
+	}
+}
+
+type setStateSyncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *setStateSyncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *setStateSyncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestSetStateLoggerMirrorsSlog verifies that HashFS.SetState mirrors its
+// slog output to Option.SetStateLogger via sisolog.WithWriter while excluding
+// background goroutine logs (which use the original context).
+func TestSetStateLoggerMirrorsSlog(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+
+	var logBuf setStateSyncBuffer
+	hfs, err := hashfs.New(ctx, hashfs.Option{
+		SetStateLogger: &logBuf,
+	})
+	if err != nil {
+		t.Fatalf("hashfs.New: %v", err)
+	}
+	defer hfs.Close(ctx)
+
+	st := &pb.State{
+		Entries: []*pb.Entry{
+			{
+				Name:   filepath.ToSlash(filepath.Join(dir, "missing_generated.txt")),
+				Id:     &pb.FileID{ModTime: time.Now().UnixNano()},
+				Digest: &pb.Digest{Hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", SizeBytes: 0},
+				Action: &pb.Digest{Hash: "deadbeef", SizeBytes: 1},
+			},
+		},
+	}
+	if err := hfs.SetState(ctx, st); err != nil {
+		t.Fatalf("hfs.SetState: %v", err)
+	}
+	if err := hfs.WaitReady(ctx); err != nil {
+		t.Fatalf("hfs.WaitReady: %v", err)
+	}
+
+	got := logBuf.String()
+	for _, want := range []string{"hashfs.SetState\n", "load state done", "hashfs.SetState done\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("SetStateLogger output missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "set state done") {
+		t.Errorf("SetStateLogger unexpectedly received background goroutine log:\n%s", got)
 	}
 }
