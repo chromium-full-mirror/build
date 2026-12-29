@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -20,7 +21,7 @@ import (
 
 	"go.chromium.org/build/hashigo/digest"
 
-	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/sisolog"
 )
 
 // testDigestStr123 is the digest string for []byte{1, 2, 3}.
@@ -143,42 +144,43 @@ func TestFromLocalFile_FileDigester(t *testing.T) {
 	fsDigest := digest.SHA256.FromBytes([]byte{4, 5, 6})
 	fileDigest := digest.SHA256.FromBytes(b)
 	tests := []struct {
-		name       string
-		fsDigest   digest.Digest
-		fsErr      error
-		wantDigest digest.Digest
-		wantLog    string
+		name         string
+		fsDigest     digest.Digest
+		fsErr        error
+		wantDigest   digest.Digest
+		wantLogParts []string
 	}{
 		{
 			name:       "digest_from_fs",
 			fsDigest:   fsDigest,
 			wantDigest: fsDigest,
-			wantLog:    "",
 		},
 		{
 			name:       "unsupported_falls_back_silently",
 			fsErr:      errors.ErrUnsupported,
 			wantDigest: fileDigest,
-			wantLog:    "",
 		},
 		{
 			name:       "wrapped_unsupported_falls_back_silently",
 			fsErr:      fmt.Errorf("no xattr: %w", errors.ErrUnsupported),
 			wantDigest: fileDigest,
-			wantLog:    "",
 		},
 		{
 			name:       "unexpected_error_logs_warning_and_falls_back",
 			fsErr:      errors.New("io failure"),
 			wantDigest: fileDigest,
-			wantLog:    fmt.Sprintf("failed to get digest from FS for %q: io failure\n", fmt.Sprintf("file://%s", fname)),
+			wantLogParts: []string{
+				"failed to get digest from FS src=",
+				filepath.Base(fname),
+				`err="io failure"`,
+			},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var logBuf bytes.Buffer
-			ctx := clog.NewContext(t.Context(), clog.FromContext(t.Context()).WithWriter(&logBuf))
+			ctx := sisolog.WithWriter(t.Context(), &logBuf)
 			src := localFileDigesterSource{
 				name:     fname,
 				fsDigest: tc.fsDigest,
@@ -192,8 +194,17 @@ func TestFromLocalFile_FileDigester(t *testing.T) {
 			if got.Digest() != tc.wantDigest {
 				t.Errorf("FromLocalFile(ctx, SHA256, %q).Digest() = %v, want %v", src, got.Digest(), tc.wantDigest)
 			}
-			if gotLog := logBuf.String(); gotLog != tc.wantLog {
-				t.Errorf("FromLocalFile(ctx, SHA256, %q) log = %q, want %q", src, gotLog, tc.wantLog)
+			gotLog := logBuf.String()
+			if len(tc.wantLogParts) == 0 {
+				if gotLog != "" {
+					t.Errorf("FromLocalFile(ctx, SHA256, %q) log = %q, want empty", src, gotLog)
+				}
+				return
+			}
+			for _, part := range tc.wantLogParts {
+				if !strings.Contains(gotLog, part) {
+					t.Errorf("FromLocalFile(ctx, SHA256, %q) log = %q, missing %q", src, gotLog, part)
+				}
 			}
 		})
 	}

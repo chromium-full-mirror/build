@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"log/slog"
 	"maps"
 	"path"
 	"runtime"
@@ -24,7 +25,6 @@ import (
 	"time"
 	"uuid"
 
-	log "github.com/golang/glog"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 	xsemaphore "golang.org/x/sync/semaphore"
@@ -37,7 +37,6 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi/bytestreamio"
@@ -621,8 +620,8 @@ func (c *Client) Get(ctx context.Context, d digest.Digest, name string) ([]byte,
 // getWithBatchReadBlobs fetches the content of blob using BatchReadBlobs rpc of CAS.
 func (c *Client) getWithBatchReadBlobs(ctx context.Context, d digest.Digest, name string) ([]byte, error) {
 	started := time.Now()
-	if log.V(1) {
-		clog.Infof(ctx, "getWithBatchReadBlobs %s", d)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "getWithBatchReadBlobs", slog.Any("digest", d))
 	}
 	if c.opt.LocalCache != nil && c.opt.LocalCache.HasContent(ctx, d) {
 		return c.opt.LocalCache.GetContent(ctx, d, name)
@@ -661,7 +660,7 @@ func (c *Client) getWithBatchReadBlobs(ctx context.Context, d digest.Digest, nam
 	if c.opt.LocalCache != nil {
 		err := c.opt.LocalCache.SetContent(ctx, d, name, data)
 		if err != nil {
-			clog.Warningf(ctx, "failed to write digest %s to local cache: %v", d, err)
+			slog.WarnContext(ctx, "failed to write digest to local cache", "digest", d, "err", err)
 		}
 	}
 	return data, nil
@@ -713,7 +712,7 @@ func (c *Client) bytestreamioOpen(ctx context.Context, d digest.Digest, fname st
 			if err == nil {
 				return r, nil
 			}
-			clog.Warningf(ctx, "failed chunkReader %s %q: %v", d, fname, err)
+			slog.WarnContext(ctx, "failed chunkReader", "digest", d, "path", fname, "err", err)
 		}
 		// not supported, or chunkReader failed. fallback.
 	}
@@ -727,7 +726,7 @@ func (c *Client) bytestreamioOpen(ctx context.Context, d digest.Digest, fname st
 	if c.opt.LocalCache != nil {
 		w, err := c.opt.LocalCache.ContentSink(ctx, d, fname)
 		if err != nil {
-			clog.Warningf(ctx, "failed to write digest %s to local cache: %v", d, err)
+			slog.WarnContext(ctx, "failed to write digest to local cache", "digest", d, "err", err)
 		} else if w != nil {
 			tr := io.TeeReader(rd, w)
 			return &multiReadCloser{r: tr, first: rd, second: w}, nil
@@ -757,9 +756,10 @@ func (r *multiReadCloser) Close() error {
 // getWithByteStream fetches the content of blob using the ByteStream API
 func (c *Client) getWithByteStream(ctx context.Context, d digest.Digest, name string) ([]byte, error) {
 	started := time.Now()
-	resourceName := c.resourceName(d)
-	if log.V(1) {
-		clog.Infof(ctx, "getWithByteStream %s resourceName=%s", d, resourceName)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "getWithByteStream",
+			slog.Any("digest", d),
+			slog.String("resource", c.resourceName(d)))
 	}
 	buf := make([]byte, d.SizeBytes)
 	err := retry.Do(ctx, func() error {
@@ -777,7 +777,7 @@ func (c *Client) getWithByteStream(ctx context.Context, d digest.Digest, name st
 			return err
 		}
 		if err := expectEOF(r); err != nil {
-			clog.Warningf(ctx, "blob %s for %s: %v", d, name, err)
+			slog.WarnContext(ctx, "expected EOF after blob", "digest", d, "name", name, "err", err)
 		}
 		return nil
 	})
@@ -935,10 +935,13 @@ func (c *Client) uploadAll(ctx context.Context, ds *blob.Store, detach bool) (nu
 		}
 		durWaitPending = time.Since(t)
 	}
-	clog.Infof(ctx, "upload all: blobs=%d -> {uploaded=%d, pending=%d, skipped=%d}, wait_upload=%s wait_pending=%s",
-		len(blobs), numUploaded, len(pendingBlobs), skippedBlobs,
-		durWaitUpload.Round(time.Microsecond),
-		durWaitPending.Round(time.Microsecond))
+	slog.InfoContext(ctx, "upload all",
+		"blobs", len(blobs),
+		"uploaded", numUploaded,
+		"pending", len(pendingBlobs),
+		"skipped", skippedBlobs,
+		"wait_upload", durWaitUpload.Round(time.Microsecond),
+		"wait_pending", durWaitPending.Round(time.Microsecond))
 
 	return numUploaded, nil
 }
@@ -954,11 +957,14 @@ func (c *Client) uploadNewBlobs(ctx context.Context, ds *blob.Store, newBlobs ma
 		for _, uop := range newBlobs {
 			uop.done(ctx, ds, cmp.Or(err, errUploadNotFinished))
 		}
-		clog.Infof(ctx, "upload new blobs: new=%d -> {uploaded=%d, missing=%d, found=%d}, timing: {find_missing=%s, upload=%s}: %v",
-			len(newBlobs), numUploaded, len(missingBlobs), len(foundBlobs),
-			durFindMissing.Round(time.Microsecond),
-			durUpload.Round(time.Microsecond),
-			err)
+		slog.InfoContext(ctx, "upload new blobs",
+			"new", len(newBlobs),
+			"uploaded", numUploaded,
+			"missing", len(missingBlobs),
+			"found", len(foundBlobs),
+			"find_missing", durFindMissing.Round(time.Microsecond),
+			"upload", durUpload.Round(time.Microsecond),
+			"err", err)
 	}()
 
 	// For all "new" blobs, use FindMissingBlobs to ask the remote CAS which of them are
@@ -1098,7 +1104,7 @@ func (c *Client) upload(ctx context.Context, ds *blob.Store, blobs []digest.Dige
 
 	// Separate small blobs and large blobs because they are going to use different RPCs.
 	smalls, larges := separateBlobs(c.opt.Instance, c.digestFn, blobs, byteLimit)
-	clog.Infof(ctx, "upload by batch %d out of %d", len(smalls), len(blobs))
+	slog.InfoContext(ctx, "upload by batch", "small", len(smalls), "total", len(blobs))
 	span.SetAttr("small", len(smalls))
 	span.SetAttr("large", len(larges))
 
@@ -1239,7 +1245,7 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 			delete(checkBlobs, blob)
 			data, ok := ds.Get(blob)
 			if !ok {
-				clog.Warningf(ctx, "Not found %s in store", blob)
+				slog.WarnContext(ctx, "blob not found in store", "digest", blob)
 				missingBlobs.append(missingBlob{
 					Digest: blob,
 					Err:    errBlobNotInReq,
@@ -1247,18 +1253,18 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 				continue
 			}
 			if !inReq {
-				clog.Warningf(ctx, "Unexpected/duplicate batch-update response for %s", blob)
+				slog.WarnContext(ctx, "unexpected or duplicate batch-update response", "digest", blob)
 				continue
 			}
 			st := status.FromProto(res.GetStatus())
 			if st.Code() != codes.OK {
 				err := status.Errorf(st.Code(), "batch update blobs: %v", res.Status)
 				if retry.RetriableCode(st.Code()) {
-					clog.Warningf(ctx, "Transient failure to batch-update %s (will retry): %v", data, st)
+					slog.WarnContext(ctx, "transient failure to batch-update blob (will retry)", "data", data, "status", st)
 					addRetry(blob, req, err, err)
 					continue
 				}
-				clog.Warningf(ctx, "Failed to batch-update %s: %v", data, st)
+				slog.WarnContext(ctx, "failed to batch-update blob", "data", data, "status", st)
 				missingBlobs.append(missingBlob{
 					Digest: blob,
 					Err:    err,
@@ -1267,24 +1273,29 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 				uploads[blob].done(ctx, ds, err)
 				continue
 			}
-			clog.Infof(ctx, "uploaded in batch: %s", data)
+			slog.InfoContext(ctx, "uploaded in batch", "data", data)
 			c.m.WriteDone(int(blob.SizeBytes), nil)
 			uploads[blob].done(ctx, ds, nil)
 		}
-		clog.Infof(ctx, "upload by batch %d->%d blobs (noresp:%d) (retry:%d) (missing:%d)", len(curReq.Requests), len(batchResp.GetResponses()), len(checkBlobs), len(retryReqs), missingBlobs.Size())
+		slog.InfoContext(ctx, "upload by batch done",
+			"requested", len(curReq.Requests),
+			"responses", len(batchResp.GetResponses()),
+			"noresp", len(checkBlobs),
+			"retry", len(retryReqs),
+			"missing", missingBlobs.Size())
 		if len(checkBlobs) > 0 {
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
 			}
 			// check again if digest is missing in batchResp.
 			checks := slices.Collect(maps.Keys(checkBlobs))
-			clog.Warningf(ctx, "batch no response for %s", checks)
+			slog.WarnContext(ctx, "batch no response", "digests", checks)
 			missings, err := c.Missing(ctx, checks)
 			if err != nil {
 				if ctx.Err() != nil {
 					return context.Cause(ctx)
 				}
-				clog.Warningf(ctx, "recheck missing %s: %v", checks, err)
+				slog.WarnContext(ctx, "recheck missing failed", "digests", checks, "err", err)
 				for _, d := range checks {
 					c.m.WriteDone(int(d.SizeBytes), err)
 					uploads[d].done(ctx, ds, err)
@@ -1302,7 +1313,7 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 					if !ok {
 						continue
 					}
-					clog.Warningf(ctx, "recheck missing %s: not uploaded (will retry)", d)
+					slog.WarnContext(ctx, "recheck missing: not uploaded (will retry)", "digest", d)
 					addRetry(d, req, errUploadNoResponse, errUploadNoResponse)
 					delete(checkBlobs, d)
 				}
@@ -1310,7 +1321,7 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 				// but not reported as missing by FindMissing, so we can believe them
 				// exists in CAS.
 				for d := range checkBlobs {
-					clog.Warningf(ctx, "recheck missing %s: exists", d)
+					slog.WarnContext(ctx, "recheck missing: exists", "digest", d)
 					c.m.WriteDone(int(d.SizeBytes), nil)
 					uploads[d].done(ctx, ds, nil)
 				}
@@ -1346,7 +1357,7 @@ func (c *Client) processBatchUpdateBlobsReq(ctx context.Context, casClient rpb.C
 			if berr == nil {
 				berr = err
 			}
-			clog.Warningf(ctx, "Failed to batch-update %s (%v): %v", blob, err, berr)
+			slog.WarnContext(ctx, "failed to batch-update blob", "digest", blob, "err", err, "blob_err", berr)
 			missingBlobs.append(missingBlob{
 				Digest: blob,
 				Err:    berr,
@@ -1378,7 +1389,7 @@ func (c *Client) blobsToUpload(ctx context.Context, blobs []digest.Digest, ds *b
 					Digest: blob,
 					Err:    err,
 				})
-				clog.Warningf(ctx, "failed to acquire %d: %v", blob.SizeBytes, err)
+				slog.WarnContext(ctx, "failed to acquire upload semaphore", "size", blob.SizeBytes, "err", err)
 				continue
 			}
 			wg.Go(func() {
@@ -1389,7 +1400,7 @@ func (c *Client) blobsToUpload(ctx context.Context, blobs []digest.Digest, ds *b
 						Digest: blob,
 						Err:    errBlobNotInReq,
 					})
-					clog.Warningf(ctx, "missing %s to upload: %v", blob, errBlobNotInReq)
+					slog.WarnContext(ctx, "missing blob to upload", "digest", blob, "err", errBlobNotInReq)
 					return
 				}
 				var req *rpb.BatchUpdateBlobsRequest_Request
@@ -1403,7 +1414,7 @@ func (c *Client) blobsToUpload(ctx context.Context, blobs []digest.Digest, ds *b
 						Digest: blob,
 						Err:    err,
 					})
-					clog.Warningf(ctx, "read %s to upload: %v", blob, err)
+					slog.WarnContext(ctx, "failed to read blob to upload", "digest", blob, "err", err)
 					return
 				}
 				select {
@@ -1518,7 +1529,7 @@ func createBatchUpdateBlobsRequests(instance string, fn digest.Function, blobReq
 }
 
 func (c *Client) uploadWithByteStream(ctx context.Context, digests []digest.Digest, uploads map[digest.Digest]*uploadOp, ds *blob.Store) ([]missingBlob, error) {
-	clog.Infof(ctx, "upload by streaming %d", len(digests))
+	slog.InfoContext(ctx, "upload by streaming", "count", len(digests))
 
 	var (
 		mu      sync.Mutex
@@ -1546,7 +1557,7 @@ func (c *Client) uploadWithByteStream(ctx context.Context, digests []digest.Dige
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
 	}
-	clog.Infof(ctx, "uploaded by streaming %d blobs (missing:%d)", len(digests), len(missing))
+	slog.InfoContext(ctx, "uploaded by streaming", "count", len(digests), "missing", len(missing))
 	return missing, nil
 }
 
@@ -1563,7 +1574,7 @@ func (c *Client) bytestreamioUpload(ctx context.Context, d digest.Digest, fname 
 			if _, ok := errors.AsType[LookupError](err); ok {
 				return err
 			}
-			clog.Warningf(ctx, "failed chunkUpload %s %q: %v", d, fname, err)
+			slog.WarnContext(ctx, "failed chunkUpload", "digest", d, "path", fname, "err", err)
 		}
 		// not supported, or chunkUpload failed, fallback.
 
@@ -1602,7 +1613,7 @@ func (c *Client) streamOneBlob(ctx context.Context, d digest.Digest, uploads map
 	started := time.Now()
 	data, ok := ds.Get(d)
 	if !ok {
-		clog.Warningf(ctx, "Not found %s in store", d)
+		slog.WarnContext(ctx, "blob not found in store", "digest", d)
 		addMissing(missingBlob{Digest: d, Err: errBlobNotInReq})
 		return nil
 	}
@@ -1614,8 +1625,8 @@ func (c *Client) streamOneBlob(ctx context.Context, d digest.Digest, uploads map
 			return err
 		}
 		defer rd.Close()
-		if log.V(1) {
-			clog.Infof(ctx, "put %s", c.uploadResourceName(d))
+		if slog.Default().Enabled(ctx, slog.LevelDebug) {
+			slog.LogAttrs(ctx, slog.LevelDebug, "bytestream put", slog.String("resource", c.uploadResourceName(d)))
 		}
 		err = c.bytestreamioUpload(ctx, d, data.String(), rd)
 		if err != nil {
@@ -1628,10 +1639,10 @@ func (c *Client) streamOneBlob(ctx context.Context, d digest.Digest, uploads map
 			// the blob is already uploaded or not.
 			ds, merr := c.Missing(ctx, []digest.Digest{d})
 			if merr == nil && len(ds) == 0 {
-				clog.Infof(ctx, "bytestreamioUpload: %v -> %v exists in CAS", err, d)
+				slog.InfoContext(ctx, "bytestreamioUpload failed but blob exists in CAS", "digest", d, "err", err)
 				return nil
 			}
-			clog.Warningf(ctx, "bytestreamioUpload: %v -> missing %v, %v", err, ds, merr)
+			slog.WarnContext(ctx, "bytestreamioUpload failed", "err", err, "missing", ds, "missing_err", merr)
 			if _, ok := errors.AsType[LookupError](merr); ok {
 				// The CAS didn't respond; don't retry the upload.
 				return merr
@@ -1643,14 +1654,14 @@ func (c *Client) streamOneBlob(ctx context.Context, d digest.Digest, uploads map
 	c.m.WriteDone(int(d.SizeBytes), err)
 	uploads[d].done(ctx, ds, err)
 	if err != nil {
-		clog.Warningf(ctx, "Failed to stream %s in %s: %v", data, time.Since(started), err)
+		slog.WarnContext(ctx, "failed to stream blob", "data", data, "elapsed", time.Since(started), "err", err)
 		if _, ok := errors.AsType[LookupError](err); ok {
 			return err
 		}
 		addMissing(missingBlob{Digest: d, Err: err})
 		return nil
 	}
-	clog.Infof(ctx, "uploaded streaming %s in %s", data, time.Since(started))
+	slog.InfoContext(ctx, "uploaded streaming", "data", data, "elapsed", time.Since(started))
 	return nil
 }
 

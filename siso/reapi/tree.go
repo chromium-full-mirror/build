@@ -7,6 +7,7 @@ package reapi
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"google.golang.org/protobuf/proto"
 
@@ -14,7 +15,6 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // FetchTree fetches trees at dirname identified by digest into digest store and returns its root directory.
@@ -35,7 +35,7 @@ func ParseTree(ctx context.Context, fn digest.Function, b []byte, ds *blob.Store
 	for _, c := range tree.Children {
 		d, err := blob.FromProtoMessage(fn, c)
 		if err != nil {
-			clog.Errorf(ctx, "digest for children %s: %v", c, err)
+			slog.ErrorContext(ctx, "failed to compute digest for child directory", "child", c, "err", err)
 			continue
 		}
 		ds.Set(d)

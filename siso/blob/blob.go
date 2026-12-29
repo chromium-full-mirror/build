@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"sync"
 
@@ -21,7 +22,6 @@ import (
 
 	"go.chromium.org/build/hashigo/digest"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi/retry"
 )
 
@@ -183,7 +183,7 @@ func FromLocalFile(ctx context.Context, fn digest.Function, src Source) (Data, e
 			}, nil
 		}
 		if !errors.Is(err, errors.ErrUnsupported) {
-			clog.Warningf(ctx, "failed to get digest from FS for %q: %v", src, err)
+			slog.WarnContext(ctx, "failed to get digest from FS", "src", src.String(), "err", err)
 		}
 	}
 	_, ok = src.(LocalFileSource)

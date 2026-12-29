@@ -9,13 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // ErrTooManyRetries is returned by ExponentialBackoff.Next when retries
@@ -155,7 +154,7 @@ func (b ExponentialBackoff) Do(ctx context.Context, f func() error) error {
 		if delay == 0 {
 			return err
 		}
-		clog.Warningf(ctx, "retry backoff=%s: %v", delay, err)
+		slog.WarnContext(ctx, "retry backoff", "delay", delay, "err", err)
 		select {
 		case <-time.After(delay):
 		case <-ctx.Done():

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"runtime/metrics"
@@ -18,7 +19,6 @@ import (
 	"time"
 
 	"go.chromium.org/build/siso/build/metadata"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/iometrics"
 )
 
@@ -120,7 +120,7 @@ func NewTracer(ctx context.Context, fname string) (*Tracer, error) {
 	if te.fname != "" {
 		f, err := os.Create(te.fname)
 		if err != nil {
-			clog.Warningf(ctx, "Failed to create %s: %v", te.fname, err)
+			slog.WarnContext(ctx, "failed to create trace file", "path", te.fname, "err", err)
 			return nil, err
 		}
 		te.w = bufio.NewWriterSize(f, 256*1024)
@@ -241,7 +241,7 @@ func (te *Tracer) Stop() {
 }
 
 func (te *Tracer) loop(ctx context.Context) {
-	clog.Infof(ctx, "trace loop start")
+	slog.InfoContext(ctx, "trace loop start")
 	defer close(te.done)
 	te.rusage.get()
 	te.sys.get(ctx)
@@ -253,7 +253,7 @@ func (te *Tracer) loop(ctx context.Context) {
 		teq := te.getQ()
 		select {
 		case <-te.quit:
-			clog.Infof(ctx, "trace loop quit len=%d", len(teq))
+			slog.InfoContext(ctx, "trace loop quit", "len", len(teq))
 			var timeout = time.After(1 * time.Second)
 		quit:
 			for len(teq) > 0 {
@@ -261,11 +261,11 @@ func (te *Tracer) loop(ctx context.Context) {
 				case obj := <-teq:
 					te.write(ctx, obj)
 				case <-timeout:
-					clog.Warningf(ctx, "timed out")
+					slog.WarnContext(ctx, "trace loop quit timed out")
 					break quit
 				}
 			}
-			clog.Infof(ctx, "trace loop quit done")
+			slog.InfoContext(ctx, "trace loop quit done")
 			return
 
 		case t := <-ticker.C:
@@ -553,7 +553,7 @@ func (te *Tracer) traceIOMetrics(t time.Time, pid int64, m *iometrics.IOMetrics,
 func (te *Tracer) write(ctx context.Context, obj Event) {
 	buf, err := json.Marshal(obj)
 	if err != nil {
-		clog.Warningf(ctx, "Failed to marshal %v: %v", obj, err)
+		slog.WarnContext(ctx, "failed to marshal trace event", "event", obj, "err", err)
 		return
 	}
 	te.wmu.Lock()
@@ -665,23 +665,23 @@ func (te *Tracer) Record(events []Event) {
 // Close closes tracer.
 func (te *Tracer) Close(ctx context.Context) {
 	te.Stop()
-	clog.Infof(ctx, "trace finalize")
+	slog.InfoContext(ctx, "trace finalize")
 	te.wmu.Lock()
 	defer te.wmu.Unlock()
 	te.writeTraceFooter(ctx)
 	if b, ok := te.w.(*bufio.Writer); ok {
 		if err := b.Flush(); err != nil {
-			clog.Warningf(ctx, "Failed to flush: %v", err)
+			slog.WarnContext(ctx, "failed to flush trace", "err", err)
 		}
 	}
 	if te.f != nil {
 		if err := te.f.Close(); err != nil {
-			clog.Warningf(ctx, "Failed to close trace: %v", err)
+			slog.WarnContext(ctx, "failed to close trace", "err", err)
 		}
 		te.f = nil
 	}
 	te.w = io.Discard
-	clog.Infof(ctx, "trace closed")
+	slog.InfoContext(ctx, "trace closed")
 }
 
 func (te *Tracer) writeTraceFooter(ctx context.Context) {
@@ -689,12 +689,12 @@ func (te *Tracer) writeTraceFooter(ctx context.Context) {
 	for _, key := range te.metadata.Keys() {
 		keyJSON, err := json.Marshal(key)
 		if err != nil {
-			clog.Warningf(ctx, "Failed to marshal metadata key %s: %v", key, err)
+			slog.WarnContext(ctx, "failed to marshal metadata key", "key", key, "err", err)
 			continue
 		}
 		valJSON, err := json.Marshal(te.metadata.Get(key))
 		if err != nil {
-			clog.Warningf(ctx, "Failed to marshal metadata value for %s: %v", key, err)
+			slog.WarnContext(ctx, "failed to marshal metadata value", "key", key, "err", err)
 			continue
 		}
 		fmt.Fprintf(te.w, ",\n%s:%s", keyJSON, valJSON)

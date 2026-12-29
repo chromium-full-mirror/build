@@ -11,11 +11,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strconv"
 	"time"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 type sysRecord struct {
@@ -69,14 +68,14 @@ func (s *sysRecord) get(ctx context.Context) {
 	var err error
 	s.psiMemory, err = readProcPressureMemorySome()
 	if err != nil {
-		clog.Warningf(ctx, "failed to read /proc/pressure/memory: %v", err)
+		slog.WarnContext(ctx, "failed to read /proc/pressure/memory", "err", err)
 	}
 }
 
 func (s *sysRecord) sample(ctx context.Context, pid int64, t time.Time) []Event {
 	psiMemory, err := readProcPressureMemorySome()
 	if err != nil {
-		clog.Warningf(ctx, "failed to read /proc/pressure/memory: %v", err)
+		slog.WarnContext(ctx, "failed to read /proc/pressure/memory", "err", err)
 		return nil
 	}
 	m := psiMemory - s.psiMemory
@@ -86,13 +85,13 @@ func (s *sysRecord) sample(ctx context.Context, pid int64, t time.Time) []Event 
 	switch {
 	case m > 500*1000: // 500ms stalled
 		if time.Since(s.errReported) >= 1*time.Minute {
-			clog.Errorf(ctx, "memory stall %s/s", time.Duration(m*1000))
+			slog.ErrorContext(ctx, "memory stall", "stall_per_sec", time.Duration(m*1000))
 			s.errReported = time.Now()
 		} else {
-			clog.Warningf(ctx, "memory stall %s/s", time.Duration(m*1000))
+			slog.WarnContext(ctx, "memory stall", "stall_per_sec", time.Duration(m*1000))
 		}
 	case m > 100*1000: // 100ms stalled
-		clog.Infof(ctx, "memory stall %s/s", time.Duration(m*1000))
+		slog.InfoContext(ctx, "memory stall", "stall_per_sec", time.Duration(m*1000))
 	}
 	s.psiMemory = psiMemory
 	return []Event{

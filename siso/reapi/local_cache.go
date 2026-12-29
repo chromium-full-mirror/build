@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,7 +30,6 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/iometrics"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/sync/semaphore"
@@ -117,7 +117,7 @@ func (c *LocalCache) GetActionResult(ctx context.Context, d digest.Digest) (*rpb
 			return status.Errorf(codes.NotFound, "failed to unmarshal %s: %v", fname, err)
 		}
 		if err := os.Chtimes(fname, c.timestamp, c.timestamp); err != nil {
-			clog.Warningf(ctx, "Failed to update mtime for %s: %v", fname, err)
+			slog.WarnContext(ctx, "failed to update mtime", "path", fname, "err", err)
 		}
 		return nil
 	})
@@ -326,7 +326,7 @@ func (c *LocalCache) GetContent(ctx context.Context, d digest.Digest, _ string) 
 			return err
 		}
 		if err := os.Chtimes(cname, c.timestamp, c.timestamp); err != nil {
-			clog.Warningf(ctx, "Failed to update mtime for %s: %v", cname, err)
+			slog.WarnContext(ctx, "failed to update mtime", "path", cname, "err", err)
 		}
 		return nil
 	})
@@ -397,7 +397,7 @@ func (c *LocalCache) SetContent(ctx context.Context, d digest.Digest, fname stri
 		})
 		return nil, err
 	})
-	clog.Infof(ctx, "write cache content %s for %s shared:%t: %v", d, fname, shared, err)
+	slog.InfoContext(ctx, "write cache content", "digest", d, "path", fname, "shared", shared, "err", err)
 	return err
 }
 
@@ -463,7 +463,7 @@ func (c *LocalCache) ContentSink(ctx context.Context, d digest.Digest, fname str
 	if err != nil {
 		return nil, err
 	}
-	clog.Infof(ctx, "write cache content %s for %s", d, fname)
+	slog.InfoContext(ctx, "write cache content", "digest", d, "path", fname)
 	zw, err := zstd.NewWriter(f)
 	if err != nil {
 		f.Close()
@@ -484,7 +484,7 @@ func (c *LocalCache) HasContent(ctx context.Context, d digest.Digest) bool {
 func garbageCollect(ctx context.Context, dir string, threshold time.Time) (nFiles int, spaceReclaimed int64) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		clog.Warningf(ctx, "Failed to read %s: %v", dir, err)
+		slog.WarnContext(ctx, "failed to read dir", "dir", dir, "err", err)
 		return 0, 0
 	}
 
@@ -499,12 +499,12 @@ func garbageCollect(ctx context.Context, dir string, threshold time.Time) (nFile
 			// ensure that when we read a file we also update the mtime.
 			info, err := os.Stat(path)
 			if err != nil {
-				clog.Warningf(ctx, "Failed to stat file %s: %v", path, err)
+				slog.WarnContext(ctx, "failed to stat file", "path", path, "err", err)
 				continue
 			}
 			if info.ModTime().Before(threshold) {
-				if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
-					clog.Warningf(ctx, "Failed to delete %s: %v", filepath.Join(dir, entry.Name()), err)
+				if err := os.Remove(path); err != nil {
+					slog.WarnContext(ctx, "failed to delete file", "path", path, "err", err)
 				}
 				nFiles += 1
 				spaceReclaimed += info.Size()
@@ -539,7 +539,7 @@ func (c *LocalCache) garbageCollect(ctx context.Context, ttl time.Duration) {
 	spin := ui.Default.NewSpinner()
 	spin.Start("Performing garbage collection on the local cache")
 
-	clog.Infof(ctx, "Performing garbage collection on the local cache")
+	slog.InfoContext(ctx, "performing garbage collection on local cache")
 	// God this is gross. time.Sub only takes in times, and time.Add only takes
 	// in durations.
 	threshold := c.timestamp.Add(-ttl)
@@ -549,11 +549,11 @@ func (c *LocalCache) garbageCollect(ctx context.Context, ttl time.Duration) {
 	nFiles += nActions + nLookups
 	spaceReclaimed += sActions + sLookups
 	if nFiles > 0 {
-		clog.Infof(ctx, "Garbage collected local cache: Removed %d files totalling %d MB", nFiles, spaceReclaimed/1000000)
+		slog.InfoContext(ctx, "garbage collected local cache", "removed_files", nFiles, "reclaimed_mb", spaceReclaimed/1000000)
 	}
 
 	if err := os.WriteFile(filepath.Join(c.dir, "lastgc"), fmt.Append(nil, c.timestamp.UnixNano()), 0644); err != nil {
-		clog.Warningf(ctx, "Failed to record last garbage collection event: %v", err)
+		slog.WarnContext(ctx, "failed to record last garbage collection event", "err", err)
 	}
 	spin.Stop(nil)
 }
@@ -613,14 +613,14 @@ func (s dataSource) Open(ctx context.Context) (io.ReadCloser, error) {
 	cname := filepath.Join(s.c.dir, "contents", name[:2], name[2:])
 	r, err := os.Open(cname)
 	if err != nil {
-		clog.Warningf(ctx, "failed to open cached-digest data %s for %s: %v", s.d, s.fname, err)
+		slog.WarnContext(ctx, "failed to open cached-digest data", "digest", s.d, "path", s.fname, "err", err)
 		s.m.ReadDone(0, err)
 		return nil, err
 	}
 	zr, err := zstd.NewReader(r)
 	if err != nil {
 		r.Close()
-		clog.Warningf(ctx, "failed to decompress cached-digest data %s for %s: %v", s.d, s.fname, err)
+		slog.WarnContext(ctx, "failed to decompress cached-digest data", "digest", s.d, "path", s.fname, "err", err)
 		s.m.ReadDone(0, err)
 		return nil, err
 	}

@@ -6,16 +6,14 @@ package trace
 
 import (
 	"context"
+	"log/slog"
 	"path"
 	"sync"
 	"time"
 
 	trace "cloud.google.com/go/trace/apiv2"
 	"cloud.google.com/go/trace/apiv2/tracepb"
-	log "github.com/golang/glog"
 	"google.golang.org/api/option"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // Options is options for trace exporter.
@@ -68,7 +66,7 @@ func NewExporter(ctx context.Context, opts Options) (*Exporter, error) {
 			select {
 			case batch, ok := <-e.q:
 				if !ok {
-					clog.Infof(ctx, "trace exporter terminated")
+					slog.InfoContext(ctx, "trace exporter terminated")
 					return
 				}
 				if len(batch) == 0 {
@@ -79,10 +77,10 @@ func NewExporter(ctx context.Context, opts Options) (*Exporter, error) {
 					Spans: batch,
 				})
 				if err != nil {
-					clog.Warningf(ctx, "failed to export spans: %v\n%v", err, batch)
+					slog.WarnContext(ctx, "failed to export spans", "err", err, "batch", batch)
 				}
 			case <-ctx.Done():
-				clog.Infof(ctx, "trace exporter finishes: %v", context.Cause(ctx))
+				slog.InfoContext(ctx, "trace exporter finishes", "cause", context.Cause(ctx))
 				return
 			}
 		}
@@ -94,7 +92,7 @@ func NewExporter(ctx context.Context, opts Options) (*Exporter, error) {
 func (e *Exporter) Close(ctx context.Context) {
 	done := make(chan struct{})
 	go func() {
-		clog.Infof(ctx, "exporter close. last batch=%d q=%d", len(e.batches), len(e.q))
+		slog.InfoContext(ctx, "exporter close", "last_batch", len(e.batches), "queue", len(e.q))
 		e.mu.Lock()
 		e.closed = true
 		e.mu.Unlock()
@@ -102,15 +100,15 @@ func (e *Exporter) Close(ctx context.Context) {
 		close(e.q)
 		t := time.Now()
 		e.wg.Wait()
-		clog.Infof(ctx, "exporter finish: %s", time.Since(t))
+		slog.InfoContext(ctx, "exporter finish", "elapsed", time.Since(t))
 		e.client.Close()
 		close(done)
 	}()
 	select {
 	case <-time.After(1 * time.Second):
-		clog.Warningf(ctx, "close not finished in 1sec")
+		slog.WarnContext(ctx, "close not finished", "timeout", time.Second)
 	case <-done:
-		clog.Infof(ctx, "exporter closed.")
+		slog.InfoContext(ctx, "exporter closed")
 	}
 }
 
@@ -122,6 +120,7 @@ func (e *Exporter) Export(ctx context.Context, tc *Context) {
 	if len(tc.spans) == 0 {
 		return
 	}
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	var spans []*tracepb.Span
 	var ndropped int
 	for _, s := range tc.spans {
@@ -132,8 +131,10 @@ func (e *Exporter) Export(ctx context.Context, tc *Context) {
 		end := span.EndTime.AsTime()
 		start := span.StartTime.AsTime()
 		if end.Sub(start) < e.spanThreshold {
-			if log.V(1) {
-				clog.Infof(ctx, "drop short span %s: %v", span.DisplayName, end.Sub(start))
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "drop short span",
+					slog.String("span", span.DisplayName.GetValue()),
+					slog.Duration("dur", end.Sub(start)))
 			}
 			ndropped++
 			continue
@@ -152,8 +153,11 @@ func (e *Exporter) Export(ctx context.Context, tc *Context) {
 		}
 		spans = append(spans, span)
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "export %d -> %d traces in %s", len(tc.spans), len(spans), e.ProjectID)
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "export traces",
+			slog.Int("total", len(tc.spans)),
+			slog.Int("exported", len(spans)),
+			slog.String("project", e.ProjectID))
 	}
 	if len(spans) == 0 {
 		return
@@ -162,7 +166,7 @@ func (e *Exporter) Export(ctx context.Context, tc *Context) {
 	end := spans[0].EndTime.AsTime()
 	start := spans[0].StartTime.AsTime()
 	if end.Sub(start) < e.stepThreshold {
-		clog.Infof(ctx, "ignore %d (dropped:%d) traces %s: %s", len(spans), ndropped, spans[0].Name, end.Sub(start))
+		slog.InfoContext(ctx, "ignore traces", "count", len(spans), "dropped", ndropped, "name", spans[0].Name, "dur", end.Sub(start))
 		return
 	}
 	e.mu.Lock()

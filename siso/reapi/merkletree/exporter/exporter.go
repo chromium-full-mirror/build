@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,7 +23,6 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi/merkletree"
 	"go.chromium.org/build/siso/sync/semaphore"
 )
@@ -84,7 +84,7 @@ func (e *Exporter) Export(ctx context.Context, dir string, d digest.Digest, w io
 }
 
 func (e *Exporter) exportDir(ctx context.Context, dir string, d digest.Digest, w io.Writer, stats *statsCollector) error {
-	clog.Infof(ctx, "export dir: %s %s", dir, d)
+	slog.InfoContext(ctx, "export dir", "dir", dir, "digest", d)
 	stats.numDirs.Add(1)
 	if w == nil {
 		err := os.MkdirAll(dir, 0755)
@@ -122,7 +122,7 @@ func (e *Exporter) exportDir(ctx context.Context, dir string, d digest.Digest, w
 	}
 	for _, s := range curdir.Symlinks {
 		fname := filepath.Join(dir, s.Name)
-		clog.Infof(ctx, "symlink %s -> %s", fname, s.Target)
+		slog.InfoContext(ctx, "export symlink", "path", fname, "target", s.Target)
 		stats.numSymlinks.Add(1)
 		if w == nil {
 			err := os.Symlink(s.Target, fname)
@@ -137,7 +137,7 @@ func (e *Exporter) exportDir(ctx context.Context, dir string, d digest.Digest, w
 }
 
 func (e *Exporter) exportFile(ctx context.Context, fname string, d digest.Digest, isExecutable bool, w io.Writer, stats *statsCollector) error {
-	clog.Infof(ctx, "file:%s %s x:%t", fname, d, isExecutable)
+	slog.InfoContext(ctx, "export file", "path", fname, "digest", d, "executable", isExecutable)
 	stats.numFiles.Add(1)
 	stats.totalBytes.Add(d.SizeBytes)
 	if w != nil {

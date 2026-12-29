@@ -10,12 +10,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // CacheStore provides a thin wrapper around REAPI client that gets and uploads blobs and action results.
@@ -69,7 +69,7 @@ func (c CacheStore) HasContent(ctx context.Context, d digest.Digest) bool {
 	}
 	missing, err := c.client.Missing(ctx, []digest.Digest{d})
 	if err != nil {
-		clog.Warningf(ctx, "failed to call missing [%s]: %v", d, err)
+		slog.WarnContext(ctx, "failed to call missing", "digest", d, "err", err)
 		return false
 	}
 	return len(missing) != 1

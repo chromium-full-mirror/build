@@ -9,11 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"time"
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
-	log "github.com/golang/glog"
 	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -22,7 +22,6 @@ import (
 
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi/retry"
 )
 
@@ -31,7 +30,7 @@ var ErrBadPlatformContainerImage = errors.New("reapi: bad platform container ima
 
 // ExecuteAndWait executes a cmd and waits for the result.
 func (c *Client) ExecuteAndWait(ctx context.Context, req *rpb.ExecuteRequest, opts ...grpc.CallOption) (string, *rpb.ExecuteResponse, error) {
-	clog.Infof(ctx, "execute action")
+	slog.InfoContext(ctx, "execute action")
 
 	if req.InstanceName == "" {
 		req.InstanceName = c.opt.Instance
@@ -90,7 +89,7 @@ retryLoop:
 				}
 				if opName == "" {
 					opName = op.GetName()
-					clog.Infof(ctx, "operation starts: %s", opName)
+					slog.InfoContext(ctx, "operation starts", "op", opName)
 				}
 				if !op.GetDone() {
 					waitReq = &rpb.WaitExecutionRequest{
@@ -100,24 +99,29 @@ retryLoop:
 					metadata := &rpb.ExecuteOperationMetadata{}
 					err = op.GetMetadata().UnmarshalTo(metadata)
 					if err != nil {
-						clog.Warningf(ctx, "failed to unmarshal metadata: %v", err)
+						slog.WarnContext(ctx, "failed to unmarshal metadata", "err", err)
 					} else {
 						lastStage := lastExecOpMetadata.GetStage()
 						stage := metadata.GetStage()
-						clog.Infof(ctx, "operation stage: %v -> %v %s", lastStage, stage, ongoingDetails(metadata.GetPartialExecutionMetadata()))
+						if slog.Default().Enabled(ctx, slog.LevelInfo) {
+							slog.LogAttrs(ctx, slog.LevelInfo, "operation stage",
+								slog.Any("from", lastStage),
+								slog.Any("to", stage),
+								slog.String("details", ongoingDetails(metadata.GetPartialExecutionMetadata())))
+						}
 						lastExecOpMetadata = metadata
-						if log.V(1) {
-							clog.Infof(ctx, "operation metadata: %v", metadata)
+						if slog.Default().Enabled(ctx, slog.LevelDebug) {
+							slog.LogAttrs(ctx, slog.LevelDebug, "operation metadata", slog.Any("metadata", metadata))
 						}
 					}
 					continue
 				}
-				clog.Infof(ctx, "operation done: %s", opName)
+				slog.InfoContext(ctx, "operation done", "op", opName)
 				waitReq = nil
 				err = op.GetResponse().UnmarshalTo(resp)
 				if err != nil {
 					err = status.Errorf(codes.Internal, "op %s response bad type %T: %v", op.GetName(), op.GetResponse(), err)
-					clog.Warningf(ctx, "action digest: %s failed %v", req.ActionDigest, err)
+					slog.WarnContext(ctx, "action failed", "digest", req.ActionDigest, "err", err)
 					return err
 				}
 				// Drain the stream so grpc observes the server's
@@ -132,10 +136,10 @@ retryLoop:
 						break
 					}
 					if rerr != nil {
-						clog.Warningf(ctx, "unexpected error draining exec stream for %s: %v", opName, rerr)
+						slog.WarnContext(ctx, "unexpected error draining exec stream", "op", opName, "err", rerr)
 						break
 					}
-					clog.Warningf(ctx, "unexpected message draining exec stream for %s after op done", opName)
+					slog.WarnContext(ctx, "unexpected message draining exec stream after op done", "op", opName)
 				}
 				return erespErr(ctx, resp)
 			}
@@ -167,22 +171,22 @@ retryLoop:
 		}
 		select {
 		case <-pctx.Done():
-			clog.Warningf(pctx, "pctx done: %v", context.Cause(pctx))
+			slog.WarnContext(pctx, "pctx done", "cause", context.Cause(pctx))
 			break retryLoop
 		default:
 			if unknownErr {
-				clog.Infof(pctx, "pctx is not done: ctx=%v: %v", context.Cause(ctx), err)
+				slog.InfoContext(pctx, "pctx is not done", "ctx_cause", context.Cause(ctx), "err", err)
 			}
 		}
 		if status.Code(err) == codes.DeadlineExceeded {
 			s, ok := status.FromError(err)
 			if ok && s.Message() == "execution timeout exceeded" {
 				// action timed out. no retry.
-				clog.Warningf(pctx, "action timed out: %v", err)
+				slog.WarnContext(pctx, "action timed out", "err", err)
 				return opName, resp, err
 			}
 			// no need to backoff for deadline exceeded
-			clog.Infof(pctx, "retry exec call again: %v", err)
+			slog.InfoContext(pctx, "retry exec call again", "err", err)
 			continue retryLoop
 		}
 		var delay time.Duration
@@ -190,7 +194,7 @@ retryLoop:
 		if delay == 0 {
 			break
 		}
-		clog.Infof(pctx, "backoff %s for %v", delay, err)
+		slog.InfoContext(pctx, "backoff exec call", "delay", delay, "err", err)
 		select {
 		case <-pctx.Done():
 			return opName, resp, context.Cause(pctx)
@@ -221,23 +225,23 @@ retryLoop:
 func erespErr(ctx context.Context, eresp *rpb.ExecuteResponse) error {
 	st := eresp.GetStatus()
 	if codes.Code(st.GetCode()) != codes.OK && len(st.GetDetails()) > 0 {
-		clog.Warningf(ctx, "error details for %v: %v", codes.Code(st.GetCode()), st.GetDetails())
+		slog.WarnContext(ctx, "execute response error details", "code", codes.Code(st.GetCode()), "details", st.GetDetails())
 	}
 	if rmsg := eresp.GetMessage(); rmsg != "" {
 		if codes.Code(st.GetCode()) != codes.OK && st.GetMessage() == "" {
 			st.Message = rmsg
 		} else {
-			clog.Warningf(ctx, "response message: %s", rmsg)
+			slog.WarnContext(ctx, "execute response message", "msg", rmsg)
 		}
 	}
 	switch codes.Code(st.GetCode()) {
 	case codes.OK:
 	case codes.ResourceExhausted, codes.FailedPrecondition, codes.DeadlineExceeded:
-		clog.Warningf(ctx, "execute response: status=%s", st)
+		slog.WarnContext(ctx, "execute response", "status", st)
 		return status.FromProto(st).Err()
 
 	case codes.Internal:
-		clog.Warningf(ctx, "execute response: status=%s", st)
+		slog.WarnContext(ctx, "execute response", "status", st)
 		if strings.Contains(st.GetMessage(), "CreateProcess: failure in a Windows system call") {
 			return status.FromProto(st).Err()
 		}
@@ -260,7 +264,7 @@ func erespErr(ctx context.Context, eresp *rpb.ExecuteResponse) error {
 		return status.FromProto(st).Err()
 
 	case codes.Unauthenticated:
-		clog.Warningf(ctx, "execute response: status=%s", st)
+		slog.WarnContext(ctx, "execute response", "status", st)
 		if strings.Contains(st.GetMessage(), "Request had invalid authentication credentials.") {
 			// may expire access token?
 			st = proto.Clone(st).(*spb.Status)
@@ -274,7 +278,7 @@ func erespErr(ctx context.Context, eresp *rpb.ExecuteResponse) error {
 			// ctx is not canceled, but returned
 			// code = Aborted, context canceled
 			// in this case, it would be retriable.
-			clog.Warningf(ctx, "execute response: aborted %s, but ctx is still active", st)
+			slog.WarnContext(ctx, "execute response aborted while ctx is active", "status", st)
 			if st.GetMessage() == "context canceled" {
 				st = proto.Clone(st).(*spb.Status)
 				// codes.Unavailable, so that rpc.Retry will retry.
@@ -286,7 +290,7 @@ func erespErr(ctx context.Context, eresp *rpb.ExecuteResponse) error {
 		}
 		fallthrough
 	default:
-		clog.Errorf(ctx, "execute response: status %s", st)
+		slog.ErrorContext(ctx, "execute response", "status", st)
 		return status.FromProto(st).Err()
 	}
 	return nil

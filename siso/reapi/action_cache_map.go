@@ -7,12 +7,12 @@ package reapi
 import (
 	"context"
 	"iter"
+	"log/slog"
 
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // ActionCacheMap is action cache map used in two phase caching.
@@ -33,7 +33,7 @@ func (m ActionCacheMap) Add(ctx context.Context, lookupKey string, action digest
 	if m.c.opt.LocalCache != nil {
 		err := m.c.opt.LocalCache.AddActionLookup(ctx, lookupKey, action)
 		if err != nil {
-			clog.Warningf(ctx, "local addActionLookup %q %s: %v", lookupKey, action, err)
+			slog.WarnContext(ctx, "local addActionLookup failed", "key", lookupKey, "digest", action, "err", err)
 		}
 	}
 	if m.c.opt.DisableTwoPhaseCachingMethods {
@@ -71,7 +71,7 @@ func (m ActionCacheMap) List(ctx context.Context, lookupKey string, max int) ite
 					}
 					continue
 				}
-				clog.Warningf(ctx, "invalid action %s: %v", d, err)
+				slog.WarnContext(ctx, "invalid action", "digest", d, "err", err)
 			}
 		}
 		if m.c.opt.DisableTwoPhaseCachingMethods {
@@ -100,7 +100,7 @@ func (m ActionCacheMap) List(ctx context.Context, lookupKey string, max int) ite
 		for _, action := range resp.Actions {
 			actionData, err := blob.FromProtoMessage(m.c.digestFn, action)
 			if err != nil {
-				clog.Warningf(ctx, "invalid action %s: %v", action, err)
+				slog.WarnContext(ctx, "invalid action", "action", action, "err", err)
 				continue
 			}
 			d := actionData.Digest()
@@ -110,11 +110,11 @@ func (m ActionCacheMap) List(ctx context.Context, lookupKey string, max int) ite
 			seen[d] = struct{}{}
 			err = m.c.opt.LocalCache.SetProto(ctx, d, action)
 			if err != nil {
-				clog.Warningf(ctx, "store action %s: %v", d, err)
+				slog.WarnContext(ctx, "failed to store action", "digest", d, "err", err)
 			}
 			err = m.c.opt.LocalCache.AddActionLookup(ctx, lookupKey, d)
 			if err != nil {
-				clog.Warningf(ctx, "add action map %q -> %s: %v", lookupKey, d, err)
+				slog.WarnContext(ctx, "failed to add action map", "key", lookupKey, "digest", d, "err", err)
 			}
 			if !yield(action, nil) {
 				return

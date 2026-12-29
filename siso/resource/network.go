@@ -14,13 +14,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/status"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/sync/semaphore"
 )
@@ -156,7 +156,7 @@ func (g *Network) Acquire(ctx context.Context) (context.Context, func(error), er
 			servCtx, servSpan := trace.NewSpan(ctx, g.servSpanName)
 			waitDur := time.Since(start)
 			if waitDur > 1*time.Second {
-				clog.Infof(ctx, "wait %s for %s", g.name, waitDur)
+				slog.InfoContext(ctx, "wait", "name", g.name, "dur", waitDur)
 			}
 			grantedAt := time.Now()
 			return servCtx, func(err error) {

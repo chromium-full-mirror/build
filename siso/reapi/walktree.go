@@ -9,11 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
 
-	log "github.com/golang/glog"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -22,7 +22,6 @@ import (
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi/retry"
 	"go.chromium.org/build/siso/sync/clockcache"
@@ -64,8 +63,9 @@ func WalkTreeSkip[S any](ctx context.Context, c *Client, d digest.Digest, rootSt
 
 	var stats walkDirStats
 	var err error
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	if rootDir, ok := c.loadWalkdir(ctx, d); ok {
-		if log.V(1) {
+		if v1 {
 			stats.nhit++
 		}
 		var ancBuf [64]digest.Digest
@@ -82,11 +82,11 @@ func WalkTreeSkip[S any](ctx context.Context, c *Client, d digest.Digest, rootSt
 				childStates = stateStack[base : base+ndirs : base+ndirs]
 			}
 			var started time.Time
-			if log.V(1) {
+			if v1 {
 				started = time.Now()
 			}
 			err := visit(state, dd, dir, childStates)
-			if log.V(1) {
+			if v1 {
 				stats.cbDur += time.Since(started)
 				stats.ndirs++
 			}
@@ -114,12 +114,12 @@ func WalkTreeSkip[S any](ctx context.Context, c *Client, d digest.Digest, rootSt
 				if childDir == nil {
 					if cd, h, ok := c.loadWalkdirHandle(ctx, sd); ok {
 						childDir = cd
-						if log.V(1) {
+						if v1 {
 							stats.nhit++
 						}
 						dir.storeChildDir(i, h)
 					}
-				} else if log.V(1) {
+				} else if v1 {
 					stats.nhit++
 				}
 				if childDir != nil {
@@ -156,8 +156,10 @@ func WalkTreeSkip[S any](ctx context.Context, c *Client, d digest.Digest, rootSt
 		seeds := []walkSeed[S]{{digest: d, item: walkWaitItem[S]{state: rootState}}}
 		err = walkTreeStream(ctx, c, d, seeds, &stats, shouldSkip, visit)
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "walkdir %s %s", d, stats.String())
+	if v1 {
+		slog.LogAttrs(ctx, slog.LevelDebug, "walkdir",
+			slog.Any("digest", d),
+			slog.String("stats", stats.String()))
 	}
 	return err
 }
@@ -235,6 +237,7 @@ func walkTreeStream[S any](
 	stateStack := stackBuf[:0]
 	var ancBuf [64]digest.Digest
 	ancStack := ancBuf[:0]
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 
 	var handleOne func(dd digest.Digest, dir *Dir, state S) error
 	handleOne = func(dd digest.Digest, dir *Dir, state S) error {
@@ -247,11 +250,11 @@ func walkTreeStream[S any](
 			childStates = stateStack[base : base+ndirs : base+ndirs]
 		}
 		var started time.Time
-		if log.V(1) {
+		if v1 {
 			started = time.Now()
 		}
 		err := visit(state, dd, dir, childStates)
-		if log.V(1) {
+		if v1 {
 			stats.cbDur += time.Since(started)
 			stats.ndirs++
 		}
@@ -287,11 +290,11 @@ func walkTreeStream[S any](
 			if childDir == nil {
 				if cd, h, ok := c.loadWalkdirHandle(ctx, sd); ok {
 					childDir, childHandle = cd, h
-					if log.V(1) {
+					if v1 {
 						stats.nhit++
 					}
 				}
-			} else if log.V(1) {
+			} else if v1 {
 				stats.nhit++
 			}
 			if childDir != nil {
@@ -358,7 +361,7 @@ func walkTreeStream[S any](
 			var cachedHits []digest.Digest
 			for sd := range waitingOne {
 				if dir, h, ok := c.loadWalkdirHandle(ctx, sd); ok {
-					if log.V(1) {
+					if v1 {
 						stats.nhit++
 					}
 					known[sd] = cachedDir{dir: dir, handle: h}
@@ -444,16 +447,19 @@ func walkTreeGetTree[S any](
 		resp.free()
 		rawTreeRespPool.Put(resp)
 	}()
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for len(waitingOne) > 0 {
 		var started time.Time
-		if log.V(1) {
+		if v1 {
 			started = time.Now()
 		}
 		err = recvRawTree(stream, resp)
-		if log.V(1) {
+		if v1 {
 			stats.apiDur += time.Since(started)
 			stats.nrecvs++
-			clog.Infof(ctx, "recv %d %v", len(resp.dirs), err)
+			slog.LogAttrs(ctx, slog.LevelDebug, "getTree recv",
+				slog.Int("dirs", len(resp.dirs)),
+				slog.Any("err", err))
 		}
 		if errors.Is(err, io.EOF) {
 			break
@@ -533,6 +539,7 @@ func walkTreeBatchRead[S any](
 	stats *walkDirStats,
 	resolveWaiting func(dd digest.Digest, cd cachedDir) error,
 ) error {
+	v1 := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for len(waitingOne) > 0 {
 		req := &rpb.BatchReadBlobsRequest{
 			InstanceName:   c.opt.Instance,
@@ -541,7 +548,7 @@ func walkTreeBatchRead[S any](
 		var cachedHits []digest.Digest
 		for sd := range waitingOne {
 			if dir, h, ok := c.loadWalkdirHandle(ctx, sd); ok {
-				if log.V(1) {
+				if v1 {
 					stats.nhit++
 				}
 				known[sd] = cachedDir{dir: dir, handle: h}
@@ -559,11 +566,11 @@ func walkTreeBatchRead[S any](
 			continue
 		}
 		var started time.Time
-		if log.V(1) {
+		if v1 {
 			started = time.Now()
 		}
 		resp, err := casClient.BatchReadBlobs(ctx, req)
-		if log.V(1) {
+		if v1 {
 			stats.apiDur += time.Since(started)
 			stats.nrecvs++
 		}

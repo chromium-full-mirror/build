@@ -12,6 +12,7 @@ import (
 	"hash"
 	"io"
 	"iter"
+	"log/slog"
 	"slices"
 
 	"google.golang.org/grpc/codes"
@@ -23,7 +24,6 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 func (c *Client) chunkReader(ctx context.Context, d digest.Digest, fname string) (*chunkReader, error) {
@@ -354,7 +354,7 @@ func (c *Client) chunkUpload(ctx context.Context, d digest.Digest, fname string,
 	// Upload inline: chunkUpload already runs inside an upload operation
 	// (or a caller that owns ctx), so don't detach again.
 	n, err := c.uploadAll(ctx, bs, false)
-	clog.Infof(ctx, "upload chunks %d out of %d: %v", n, len(spliceReq.ChunkDigests), err)
+	slog.InfoContext(ctx, "upload chunks", "uploaded", n, "total", len(spliceReq.ChunkDigests), "err", err)
 	if err != nil {
 		return err
 	}

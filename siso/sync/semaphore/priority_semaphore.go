@@ -8,13 +8,13 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/status"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 )
 
@@ -151,7 +151,7 @@ func (s *Prioritized) WaitAcquire(ctx context.Context, weight int) (context.Cont
 		s.reqs.Add(1)
 		dur := time.Since(now)
 		if dur > 1*time.Second {
-			clog.Infof(ctx, "wait-priority %s for %s (weight: %d)", s.name, dur, weight)
+			slog.InfoContext(ctx, "wait-priority", "name", s.name, "dur", dur, "weight", weight)
 		}
 		s.waitStat.update(dur, false)
 		ctx, servSpan := trace.NewSpan(ctx, s.servSpanName)

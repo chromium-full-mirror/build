@@ -8,6 +8,7 @@ package monitoring
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"runtime"
 	"sync"
 	"time"
@@ -22,8 +23,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 var (
@@ -67,7 +66,7 @@ type MetricConfig struct {
 
 func otelHandleError(ctx context.Context) otel.ErrorHandlerFunc {
 	return func(err error) {
-		clog.Warningf(ctx, "failed to export to OpenTelemetry: %v", err)
+		slog.WarnContext(ctx, "failed to export to OpenTelemetry", "err", err)
 	}
 }
 
@@ -89,7 +88,7 @@ func Setup(ctx context.Context, version string, labels map[string]string) (*Metr
 	for k, v := range labels {
 		staticLabels = append(staticLabels, attribute.String(k, v))
 	}
-	clog.Infof(ctx, "static labels for monitoring were set. %v", staticLabels)
+	slog.InfoContext(ctx, "static labels for monitoring were set", "labels", staticLabels)
 
 	var err error
 	actionCount, err = meter.Int64Counter(

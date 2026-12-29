@@ -6,6 +6,7 @@ package reapi
 
 import (
 	"context"
+	"log/slog"
 	"runtime"
 	"sync"
 
@@ -15,7 +16,6 @@ import (
 	"go.chromium.org/build/hashigo/digest"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/sync/semaphore"
 )
@@ -151,7 +151,7 @@ func (u *uploader) submit(ctx context.Context, ds *blob.Store, newBlobs map[dige
 // process runs one upload request.
 func (u *uploader) process(ctx context.Context, req *uploadRequest) {
 	if len(req.md) == 0 {
-		clog.Errorf(ctx, "no metadata in uploadRequest")
+		slog.ErrorContext(ctx, "no metadata in uploadRequest")
 	}
 	ctx = setMetadata(ctx, req.md, req.spanCtx)
 	ctx = WithLookupPriority(ctx, req.priority)

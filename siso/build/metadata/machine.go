@@ -6,12 +6,12 @@ package metadata
 
 import (
 	"context"
+	"log/slog"
 	"runtime"
 
 	"github.com/klauspost/cpuid/v2"
 
 	"go.chromium.org/build/siso/build/metadata/host"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // MachineInfo represents information about the machine that the build was invoked on.
@@ -28,15 +28,15 @@ type MachineInfo struct {
 func GatherMachineInfo(ctx context.Context) MachineInfo {
 	total, err := host.MemoryTotal()
 	if err != nil {
-		clog.Warningf(ctx, "failed to get machine memory: %v", err)
+		slog.WarnContext(ctx, "failed to get machine memory", "err", err)
 	}
 	osVersion, err := host.OSVersion()
 	if err != nil {
-		clog.Warningf(ctx, "failed to get os version: %v", err)
+		slog.WarnContext(ctx, "failed to get os version", "err", err)
 	}
 	physicalCores, logicalCores, err := host.CPUCores()
 	if err != nil {
-		clog.Warningf(ctx, "failed to get cpu cores: %v", err)
+		slog.WarnContext(ctx, "failed to get cpu cores", "err", err)
 	}
 
 	return MachineInfo{

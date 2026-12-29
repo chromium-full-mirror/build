@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"path"
 	"strconv"
 	"strings"
@@ -22,8 +23,6 @@ import (
 	"google.golang.org/grpc/mem"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // Exists checks for the existence of a resource by its resourceName.
@@ -217,7 +216,7 @@ func (w *Writer) Write(buf []byte) (int, error) {
 		if errors.Is(err, io.EOF) {
 			// the blob already stored in CAS.
 			w.ok = true
-			clog.Infof(w.wr.Context(), "bytestream write %s for %s got EOF at %d: %v", w.resname, w.name, w.offset, err)
+			slog.InfoContext(w.wr.Context(), "bytestream write got EOF", "resource", w.resname, "name", w.name, "offset", w.offset, "err", err)
 			return n, nil
 		}
 		if err != nil {
@@ -247,7 +246,7 @@ func (w *Writer) Close() error {
 		if errors.Is(err, io.EOF) {
 			// The server ended the stream, for example because another
 			// upload of the blob completed. CloseAndRecv gets its response.
-			clog.Infof(w.wr.Context(), "bytestream write %s for %s got EOF at finish: %v", w.resname, w.name, err)
+			slog.InfoContext(w.wr.Context(), "bytestream write got EOF at finish", "resource", w.resname, "name", w.name, "err", err)
 		} else if err != nil {
 			return fmt.Errorf("failed to finish for %s: %w", w.name, err)
 		}

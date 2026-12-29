@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/golang/glog"
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/testing/protocmp"
 
@@ -22,7 +21,6 @@ import (
 
 func TestTraverse(t *testing.T) {
 	ctx := t.Context()
-	defer glog.Flush()
 
 	ds := blob.NewStore()
 	mt := merkletree.New(digest.SHA256, ds)

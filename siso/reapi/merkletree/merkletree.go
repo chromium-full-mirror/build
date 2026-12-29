@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -24,7 +25,6 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 )
 
@@ -284,6 +284,47 @@ func (e Entry) IsSymlink() bool {
 	return e.Data.IsZero() && e.Target != ""
 }
 
+// LogValue formats e as a structured slog group preserving field names.
+func (e Entry) LogValue() slog.Value {
+	var attrs [4]slog.Attr
+	n := 0
+	attrs[n] = slog.String("name", string(e.Name))
+	n++
+	if !e.Data.IsZero() {
+		attrs[n] = slog.String("digest", e.Data.Digest().String())
+		n++
+	}
+	if e.IsExecutable {
+		attrs[n] = slog.Bool("executable", true)
+		n++
+	}
+	if e.Target != "" {
+		attrs[n] = slog.String("target", e.Target)
+		n++
+	}
+	return slog.GroupValue(attrs[:n]...)
+}
+
+// String formats e with named fields for slice and debug logging.
+func (e Entry) String() string {
+	var b strings.Builder
+	b.WriteString("{name:")
+	b.WriteString(string(e.Name))
+	if !e.Data.IsZero() {
+		b.WriteString(" digest:")
+		b.WriteString(e.Data.Digest().String())
+	}
+	if e.IsExecutable {
+		b.WriteString(" executable:true")
+	}
+	if e.Target != "" {
+		b.WriteString(" target:")
+		b.WriteString(e.Target)
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
 var (
 	// ErrAbsPath indicates name in Entry is absolute path.
 	ErrAbsPath = errors.New("merkletree: absolute path name")
@@ -475,6 +516,20 @@ type TreeEntry struct {
 	Store *blob.Store
 }
 
+// LogValue formats t as a structured slog group without dumping raw Store pointers.
+func (t TreeEntry) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("name", string(t.Name)),
+		slog.String("digest", t.Digest.String()),
+		slog.Bool("has_store", t.Store != nil),
+	)
+}
+
+// String formats t with named fields without dumping raw Store pointers.
+func (t TreeEntry) String() string {
+	return fmt.Sprintf("{name:%s digest:%s has_store:%t}", t.Name, t.Digest, t.Store != nil)
+}
+
 // SetTree sets a subtree entry.
 // It may return ErrAbsPath/ErrBadPath/ErrBadTree as error.
 func (m *MerkleTree) SetTree(tentry TreeEntry) error {
@@ -644,7 +699,7 @@ func (m *MerkleTree) mergeDir(ctx context.Context, dirname string, dir *rpb.Dire
 			if err != nil {
 				if errors.Is(err, ErrPrecomputedSubTree) {
 					// build/mac_files/SDKs/MacOSX.sdk will hit this.
-					clog.Warningf(ctx, "mergeDir set %s: %v", dirname, err)
+					slog.WarnContext(ctx, "mergeDir set failed", "dir", dirname, "err", err)
 					return nil
 				}
 				return fmt.Errorf("mergeDir: set %s: %w", dirname, err)
@@ -660,7 +715,7 @@ func (m *MerkleTree) mergeDir(ctx context.Context, dirname string, dir *rpb.Dire
 		if err != nil {
 			if errors.Is(err, ErrPrecomputedSubTree) {
 				// files under this dir should exist in precomputed tree.
-				clog.Warningf(ctx, "mergeDir set %s: %v", dirname, err)
+				slog.WarnContext(ctx, "mergeDir set failed", "dir", dirname, "err", err)
 				return nil
 			}
 			return fmt.Errorf("mergeDir: set %s: %w", dirname, err)
@@ -688,7 +743,7 @@ func (m *MerkleTree) buildTree(ctx context.Context, curdir *rpb.Directory, dirna
 			// Siso might send duplicate entries such as
 			//   dir/subdir/../otherdir/name
 			//   dir/otherdir/name
-			clog.Infof(ctx, "duplicate file %s in %s: %s", f.Name, dirname, f)
+			slog.InfoContext(ctx, "duplicate file", "name", f.Name, "dir", dirname, "file", f)
 			continue
 		}
 		names[f.Name] = f
@@ -706,7 +761,7 @@ func (m *MerkleTree) buildTree(ctx context.Context, curdir *rpb.Directory, dirna
 			if !proto.Equal(s, p) {
 				return nil, fmt.Errorf("duplicate symlink %s in %s: %s != %s", s.Name, dirname, s, p)
 			}
-			clog.Infof(ctx, "duplicate symlink %s in %s: %s", s.Name, dirname, s)
+			slog.InfoContext(ctx, "duplicate symlink", "name", s.Name, "dir", dirname, "symlink", s)
 			continue
 		}
 		names[s.Name] = s
@@ -728,7 +783,7 @@ func (m *MerkleTree) buildTree(ctx context.Context, curdir *rpb.Directory, dirna
 		if found {
 			switch p.(type) {
 			case *rpb.SymlinkNode:
-				clog.Infof(ctx, "use symlink for dir: %s", subdirname)
+				slog.InfoContext(ctx, "use symlink for dir", "dir", subdirname)
 				continue
 			}
 			// other checks later.
@@ -744,7 +799,7 @@ func (m *MerkleTree) buildTree(ctx context.Context, curdir *rpb.Directory, dirna
 			if !proto.Equal(subdir, p) {
 				return nil, fmt.Errorf("duplicate dir %s in %s: %s != %s", subdir.Name, dirname, subdir, p)
 			}
-			clog.Infof(ctx, "duplicate dir %s in %s: %s", subdir.Name, dirname, subdir)
+			slog.InfoContext(ctx, "duplicate dir", "name", subdir.Name, "dir", dirname, "subdir", subdir)
 			continue
 		}
 		names[subdir.Name] = subdir

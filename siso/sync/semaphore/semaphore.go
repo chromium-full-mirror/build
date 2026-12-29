@@ -9,12 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/status"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	// Sets GOMAXPROCS before importers size package-level vars from it.
 	_ "go.chromium.org/build/siso/runtimex"
@@ -83,7 +83,7 @@ func (s *Semaphore) WaitAcquire(ctx context.Context) (context.Context, func(erro
 		span.SetTid(tid)
 		dur := time.Since(now)
 		if dur > 1*time.Second {
-			clog.Infof(ctx, "wait %s for %s", s.name, dur)
+			slog.InfoContext(ctx, "wait", "name", s.name, "dur", dur)
 		}
 		s.waitStat.update(dur, false)
 		now = time.Now()

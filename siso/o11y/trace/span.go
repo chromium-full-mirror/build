@@ -9,6 +9,8 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"path"
 	"sort"
@@ -18,11 +20,8 @@ import (
 	"uuid"
 
 	"cloud.google.com/go/trace/apiv2/tracepb"
-	log "github.com/golang/glog"
 	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // Context is a trace context.
@@ -40,12 +39,12 @@ type Context struct {
 
 // New creates a new context for id (uuid).
 func New(ctx context.Context, id string) *Context {
-	if log.V(2) {
-		clog.Infof(ctx, "new trace context for %s", id)
+	if slog.Default().Enabled(ctx, slog.LevelDebug-1) {
+		slog.LogAttrs(ctx, slog.LevelDebug-1, "new trace context", slog.String("id", id))
 	}
 	u, err := uuid.Parse(id)
 	if err != nil {
-		clog.Errorf(ctx, "bad id %q: %v", id, err)
+		slog.ErrorContext(ctx, "bad trace id", "id", id, "err", err)
 	}
 	return &Context{
 		traceID: u,
@@ -117,8 +116,15 @@ func (t *Context) newSpan(ctx context.Context, name string, parent *Span) *Span 
 	t.spans = append(t.spans, span)
 	t.mu.Unlock()
 
-	if log.V(2) {
-		clog.Infof(ctx, "new span %s %q<%v", name, span.spanID, span.parent)
+	if slog.Default().Enabled(ctx, slog.LevelDebug-1) {
+		var parentID string
+		if span.parent != nil {
+			parentID = hex.EncodeToString(span.parent.spanID[:])
+		}
+		slog.LogAttrs(ctx, slog.LevelDebug-1, "new span",
+			slog.String("name", name),
+			slog.String("span_id", hex.EncodeToString(span.spanID[:])),
+			slog.String("parent_id", parentID))
 	}
 	return span
 }
@@ -343,7 +349,13 @@ func (s *Span) proto(ctx context.Context, projectID string) *tracepb.Span {
 	if s.parent != nil {
 		parent = hex.EncodeToString(s.parent.spanID[:])
 		if spanID == parent {
-			clog.Fatalf(ctx, "spanID == parent? %q span=%p[%q] parent=%p[%q]", spanID, s, s.displayName, s.parent, s.parent.displayName)
+			slog.ErrorContext(ctx, "spanID equals parent",
+				"span_id", spanID,
+				"span", fmt.Sprintf("%p", s),
+				"span_name", s.displayName,
+				"parent", fmt.Sprintf("%p", s.parent),
+				"parent_name", s.parent.displayName)
+			panic(fmt.Sprintf("spanID == parent: %q span=%p[%q] parent=%p[%q]", spanID, s, s.displayName, s.parent, s.parent.displayName))
 		}
 	}
 	s.mu.Lock()

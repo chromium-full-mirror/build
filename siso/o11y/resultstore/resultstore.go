@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -28,7 +29,6 @@ import (
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi"
 )
 
@@ -109,7 +109,7 @@ func New(ctx context.Context, opts Options) (*Uploader, error) {
 	if err != nil {
 		cerr := conn.Close()
 		if err != nil {
-			clog.Warningf(ctx, "close conn: %v", cerr)
+			slog.WarnContext(ctx, "close conn", "err", cerr)
 		}
 		return nil, err
 	}
@@ -119,10 +119,10 @@ func New(ctx context.Context, opts Options) (*Uploader, error) {
 
 // Close closes resultstore uploader to finish invocation with exitCode.
 func (u *Uploader) Close(ctx context.Context, exitCode int) error {
-	clog.Infof(ctx, "quit resultstore exit_code=%d", exitCode)
+	slog.InfoContext(ctx, "quit resultstore", "exit_code", exitCode)
 	u.quit <- exitCode
 	<-u.done
-	clog.Infof(ctx, "resultstore done")
+	slog.InfoContext(ctx, "resultstore done")
 	if u.conn == nil {
 		return nil
 	}
@@ -157,7 +157,7 @@ loop:
 	for {
 		select {
 		case exitCode = <-u.quit:
-			clog.Infof(ctx, "quit upload resultstore exit_code=%d", exitCode)
+			slog.InfoContext(ctx, "quit upload resultstore", "exit_code", exitCode)
 			break loop
 		case x := <-u.q:
 			switch req := x.(type) {
@@ -168,10 +168,10 @@ loop:
 				}
 				// remove last req to fit in proto size limit.
 				batchReq.UploadRequests = slices.Delete(batchReq.UploadRequests, len(batchReq.UploadRequests)-1, len(batchReq.UploadRequests))
-				clog.Infof(ctx, "upload resultstore %d reqs", len(batchReq.UploadRequests))
+				slog.InfoContext(ctx, "upload resultstore", "reqs", len(batchReq.UploadRequests))
 				err := u.uploadBatch(ctx, batchReq)
 				if err != nil {
-					clog.Warningf(ctx, "failed to upload resultstore: %v", err)
+					slog.WarnContext(ctx, "failed to upload resultstore", "err", err)
 				}
 				batchReq.UploadRequests = append(batchReq.UploadRequests, req)
 
@@ -182,31 +182,31 @@ loop:
 				})
 				n, err := u.reapiClient.UploadAll(rctx, req)
 				if err != nil {
-					clog.Warningf(ctx, "failed to upload files: n=%d, %s: %v", n, time.Since(started), err)
+					slog.WarnContext(ctx, "failed to upload files", "count", n, "elapsed", time.Since(started), "err", err)
 				} else {
-					clog.Infof(ctx, "upload files: n=%d, %s", n, time.Since(started))
+					slog.InfoContext(ctx, "upload files", "count", n, "elapsed", time.Since(started))
 				}
 
 			default:
-				clog.Warningf(ctx, "unknown request type: %T", x)
+				slog.WarnContext(ctx, "unknown request type", "type", fmt.Sprintf("%T", x))
 			}
 
 		case <-time.After(1 * time.Minute):
 			// flush batchReq
 			if len(batchReq.UploadRequests) == 0 {
-				clog.Infof(ctx, "no upload resultstore reqs")
+				slog.InfoContext(ctx, "no upload resultstore reqs")
 				continue
 			}
-			clog.Infof(ctx, "upload resultstore %d reqs", len(batchReq.UploadRequests))
+			slog.InfoContext(ctx, "upload resultstore", "reqs", len(batchReq.UploadRequests))
 			err := u.uploadBatch(ctx, batchReq)
 			if err != nil {
-				clog.Warningf(ctx, "failed to upload resultstore: %v", err)
+				slog.WarnContext(ctx, "failed to upload resultstore", "err", err)
 			}
 		}
 	}
 	err := u.uploadBatch(ctx, batchReq)
 	if err != nil {
-		clog.Warningf(ctx, "failed to upload resultstore: %v", err)
+		slog.WarnContext(ctx, "failed to upload resultstore", "err", err)
 	}
 
 	status := rspb.Status_BUILT
@@ -247,7 +247,7 @@ loop:
 	)
 	err = u.uploadBatch(ctx, batchReq)
 	if err != nil {
-		clog.Warningf(ctx, "failed to upload resultstore finalize: %v", err)
+		slog.WarnContext(ctx, "failed to upload resultstore finalize", "err", err)
 	}
 }
 
@@ -259,7 +259,7 @@ func newResumeToken() string {
 func (u *Uploader) uploadBatch(ctx context.Context, req *rspb.UploadBatchRequest) error {
 	_, err := u.client.UploadBatch(ctx, req)
 	if err != nil {
-		clog.Warningf(ctx, "upload failed for %s: %v", req, err)
+		slog.WarnContext(ctx, "upload failed", "req", req, "err", err)
 	}
 	req.UploadRequests = slices.Delete(req.UploadRequests, 0, len(req.UploadRequests))
 	req.ResumeToken = req.NextResumeToken

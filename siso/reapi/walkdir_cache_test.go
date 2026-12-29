@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -18,7 +19,7 @@ import (
 	"go.chromium.org/build/hashigo/digest"
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
-	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/reapitest"
 	"go.chromium.org/build/siso/sync/clockcache"
@@ -220,12 +221,30 @@ func TestWalkDirCacheFlagParse(t *testing.T) {
 	}
 }
 
+// syncBuffer guards a bytes.Buffer for concurrent context-writer log capture.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // TestWalkDirCacheStats checks WalkDirCacheStats for a bounded and an
 // unbounded cache.
 func TestWalkDirCacheStats(t *testing.T) {
 	t.Run("bounded", func(t *testing.T) {
-		var logBuf bytes.Buffer
-		ctx := clog.NewContext(t.Context(), clog.FromContext(t.Context()).WithWriter(&logBuf))
+		var logBuf syncBuffer
+		ctx := sisolog.WithWriter(t.Context(), &logBuf)
 		cl := reapitest.NewWithOption(ctx, t, &reapitest.Fake{}, reapi.Option{
 			WalkDirStream:     true,
 			WalkDirCacheBytes: 2048,
@@ -242,7 +261,7 @@ func TestWalkDirCacheStats(t *testing.T) {
 		if st.CapBytes != 2048 || st.Bytes <= 0 || st.Bytes > 2048 || st.Entries == 0 || st.Evictions == 0 || st.Oversized != 0 {
 			t.Errorf("WalkDirCacheStats()=%+v; want CapBytes=2048, Bytes in (0, 2048], Entries > 0, Evictions > 0, Oversized=0", st)
 		}
-		const wantLog = "walkdir cache limit: 2048 bytes"
+		const wantLog = "walkdir cache limit bytes=2048"
 		if logs := logBuf.String(); strings.Count(logs, wantLog) != 1 {
 			t.Errorf("logs have %q %d times; want 1\nlogs:\n%s", wantLog, strings.Count(logs, wantLog), logs)
 		}

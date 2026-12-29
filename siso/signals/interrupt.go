@@ -11,7 +11,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/sisolog"
 )
 
 // HandleInterrupt calls fn in a separate goroutine on interrupt
@@ -29,7 +29,7 @@ func HandleInterrupt(ctx context.Context, fn func()) func() {
 		handled := false
 		for range ch {
 			if handled {
-				clog.Exitf(ctx, "Got second interrupt signal. Aborting.")
+				sisolog.ExitContext(ctx, "Got second interrupt signal. Aborting.")
 			}
 			handled = true
 			go fn()

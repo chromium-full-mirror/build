@@ -8,13 +8,13 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/status"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 )
 
@@ -436,7 +436,7 @@ func (s *ResourceSemaphore) WaitAcquire(ctx context.Context, priority int, req R
 		tid := s.allocTidLocked()
 		s.mu.Unlock()
 		if warnMsg != "" {
-			clog.Warningf(ctx, "%s", warnMsg)
+			slog.WarnContext(ctx, warnMsg)
 		}
 		serveCtx, done := s.beginServe(ctx, priority, clamped, tid, time.Since(now))
 		return serveCtx, done, nil
@@ -454,7 +454,7 @@ func (s *ResourceSemaphore) WaitAcquire(ctx context.Context, priority int, req R
 	s.dispatchLocked()
 	s.mu.Unlock()
 	if warnMsg != "" {
-		clog.Warningf(ctx, "%s", warnMsg)
+		slog.WarnContext(ctx, warnMsg)
 	}
 
 	select {

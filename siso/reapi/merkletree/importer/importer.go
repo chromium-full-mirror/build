@@ -8,17 +8,15 @@ package importer
 import (
 	"context"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-
-	log "github.com/golang/glog"
 
 	"go.chromium.org/build/hashigo/digest"
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs/osfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
 )
@@ -35,6 +33,7 @@ func (im Importer) Import(ctx context.Context, dir string, ds *blob.Store) (dige
 	if fn.IsZero() {
 		fn = digest.SHA256
 	}
+	v3 := slog.Default().Enabled(ctx, slog.LevelDebug-2)
 	var entries []merkletree.Entry
 	// TODO: pass osfs from subcommand?
 	osfs := osfs.New(ctx, "fs", osfs.Option{DigestFunction: fn})
@@ -47,8 +46,8 @@ func (im Importer) Import(ctx context.Context, dir string, ds *blob.Store) (dige
 		}
 		name := strings.TrimPrefix(filepath.ToSlash(fpath), dir+"/")
 		if d.IsDir() {
-			if log.V(3) {
-				clog.Infof(ctx, "add dir %s", name)
+			if v3 {
+				slog.LogAttrs(ctx, slog.LevelDebug-2, "add dir", slog.String("path", name))
 			}
 			entries = append(entries, merkletree.Entry{
 				Name: path.Path(name),
@@ -60,8 +59,10 @@ func (im Importer) Import(ctx context.Context, dir string, ds *blob.Store) (dige
 			if err != nil {
 				return err
 			}
-			if log.V(3) {
-				clog.Infof(ctx, "add symlink %s ->%s", name, target)
+			if v3 {
+				slog.LogAttrs(ctx, slog.LevelDebug-2, "add symlink",
+					slog.String("path", name),
+					slog.String("target", target))
 			}
 			entries = append(entries, merkletree.Entry{
 				Name:   path.Path(name),
@@ -80,8 +81,10 @@ func (im Importer) Import(ctx context.Context, dir string, ds *blob.Store) (dige
 		if err != nil {
 			return err
 		}
-		if log.V(3) {
-			clog.Infof(ctx, "add file %s %v", name, data.Digest())
+		if v3 {
+			slog.LogAttrs(ctx, slog.LevelDebug-2, "add file",
+				slog.String("path", name),
+				slog.Any("digest", data.Digest()))
 		}
 		entries = append(entries, merkletree.Entry{
 			Name:         path.Path(name),
@@ -96,7 +99,9 @@ func (im Importer) Import(ctx context.Context, dir string, ds *blob.Store) (dige
 
 	inputTree := merkletree.New(fn, ds)
 	for _, ent := range entries {
-		log.V(3).Infof("set %s", ent.Name)
+		if v3 {
+			slog.LogAttrs(ctx, slog.LevelDebug-2, "set entry", slog.String("name", string(ent.Name)))
+		}
 		err = inputTree.Set(ent)
 		if err != nil {
 			return digest.Digest{}, err

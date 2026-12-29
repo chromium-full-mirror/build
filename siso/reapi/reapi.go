@@ -14,6 +14,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"runtime/debug"
@@ -46,7 +47,6 @@ import (
 	semverpb "go.chromium.org/build/remote-apis/build/bazel/semver"
 
 	"go.chromium.org/build/siso/auth/cred"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/iometrics"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/o11y/trace"
@@ -500,10 +500,10 @@ func New(ctx context.Context, cred cred.Cred, opt Option) (*Client, error) {
 	if opt.EnableGRPCCompression && (opt.CompressedBlob != 0 || opt.BatchCompressedBlob != 0) {
 		opt.CompressedBlob = 0
 		opt.BatchCompressedBlob = 0
-		clog.Warningf(ctx, "disabling blob compression because grpc compression is enabled")
+		slog.WarnContext(ctx, "disabling blob compression because grpc compression is enabled")
 	}
 	address := opt.Address
-	clog.Infof(ctx, "address: %q (%d) instance: %q", address, opt.ConnPool, opt.Instance)
+	slog.InfoContext(ctx, "dial reapi", "address", address, "pool", opt.ConnPool, "instance", opt.Instance)
 	conn, err := newConn(ctx, address, cred, opt.ConnPool, opt)
 	if err != nil {
 		return nil, DialError{Err: err}
@@ -511,7 +511,7 @@ func New(ctx context.Context, cred cred.Cred, opt Option) (*Client, error) {
 	casConn := conn
 	if opt.CASAddress != "" {
 		address = opt.CASAddress
-		clog.Infof(ctx, "cas address: %q (%d)", address, opt.ConnPool)
+		slog.InfoContext(ctx, "dial cas", "address", address, "pool", opt.ConnPool)
 		casConn, err = newConn(ctx, address, cred, opt.ConnPool, opt)
 		if err != nil {
 			conn.Close()
@@ -520,7 +520,7 @@ func New(ctx context.Context, cred cred.Cred, opt Option) (*Client, error) {
 	}
 	casDataConn := casConn
 	if opt.DataConnPool > 0 {
-		clog.Infof(ctx, "data address: %q (%d)", address, opt.DataConnPool)
+		slog.InfoContext(ctx, "dial cas data", "address", address, "pool", opt.DataConnPool)
 		casDataConn, err = newConn(ctx, address, cred, opt.DataConnPool, opt)
 		if err != nil {
 			conn.Close()
@@ -562,7 +562,7 @@ func newConn(ctx context.Context, addr string, cred cred.Cred, pool int, opt Opt
 		// Disconnects are signaled immediately by the OS via EOF/POLLHUP, and there
 		// are no NAT middleboxes or firewalls. Disabling gRPC keepalive on UDS
 		// prevents false-positive PING ACK timeouts under high local build load.
-		clog.Infof(ctx, "disabling keepalive on unix domain socket: %q", addr)
+		slog.InfoContext(ctx, "disabling keepalive on unix domain socket", "address", addr)
 		keepAliveParams = keepalive.ClientParameters{}
 	}
 	dopts := DialOptions(keepAliveParams)
@@ -590,7 +590,7 @@ func newConn(ctx context.Context, addr string, cred cred.Cred, pool int, opt Opt
 		if strings.HasSuffix(addr, ".googleapis.com:443") {
 			return nil, errors.New("insecure mode is not supported for RBE")
 		}
-		clog.Warningf(ctx, "insecure mode")
+		slog.WarnContext(ctx, "reapi insecure mode")
 		copts = append(copts, option.WithoutAuthentication())
 		dopts = append(dopts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		for _, dopt := range dopts {
@@ -606,7 +606,7 @@ func newConn(ctx context.Context, addr string, cred cred.Cred, pool int, opt Opt
 	copts = append(copts, cred.ClientOptions()...)
 
 	if opt.TLSCACert != "" {
-		clog.Infof(ctx, "using TLS CA certificates=%q", opt.TLSCACert)
+		slog.InfoContext(ctx, "using TLS CA certificates", "path", opt.TLSCACert)
 		certPool := x509.NewCertPool()
 		ca, err := os.ReadFile(opt.TLSCACert)
 		if err != nil {
@@ -623,7 +623,7 @@ func newConn(ctx context.Context, addr string, cred cred.Cred, pool int, opt Opt
 
 	if opt.TLSClientAuthCert != "" && opt.TLSClientAuthKey != "" {
 		// use mTLS certificates for authentication.
-		clog.Infof(ctx, "using mTLS: cert=%q key=%q", opt.TLSClientAuthCert, opt.TLSClientAuthKey)
+		slog.InfoContext(ctx, "using mTLS", "cert", opt.TLSClientAuthCert, "key", opt.TLSClientAuthKey)
 		cert, err := tls.LoadX509KeyPair(opt.TLSClientAuthCert, opt.TLSClientAuthKey)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read mTLS cert pair (%q, %q): %w", opt.TLSClientAuthCert, opt.TLSClientAuthKey, err)
@@ -656,7 +656,7 @@ func NewFromConn(ctx context.Context, opt Option, cred cred.Cred, conn, casConn,
 	zstdDecoderPool.New = func() any {
 		d, err := zstd.NewReader(nil, zstdDecoderOpts...)
 		if err != nil {
-			clog.Fatalf(ctx, "failed to create zstd.Decoder: %v", err)
+			panic(fmt.Errorf("failed to create zstd.Decoder: %w", err))
 		}
 		pd := &pooledDecoder{
 			Decoder: d,
@@ -692,7 +692,7 @@ func NewFromConn(ctx context.Context, opt Option, cred cred.Cred, conn, casConn,
 	}
 	if capBytes := clockcache.ResolveBytes(opt.WalkDirCacheBytes, debug.SetMemoryLimit(-1), walkdirCacheMemLimitDivisor); capBytes > 0 {
 		c.walkdirCache.Init(capBytes, walkdirEntryBytes)
-		clog.Infof(ctx, "walkdir cache limit: %d bytes", capBytes)
+		slog.InfoContext(ctx, "walkdir cache limit", "bytes", capBytes)
 	}
 	c.knownDigests.Store(c.digestFn.Empty(), true)
 	c.uploader = newUploader(ctx, c, opt.UploadLimit)
@@ -740,7 +740,7 @@ func (c *Client) Init(ctx context.Context) error {
 		c.Close()
 		return fmt.Errorf("failed to get capabilities: %w", err)
 	}
-	clog.Infof(ctx, "capabilities of %s: %s", c.opt.Instance, capa)
+	slog.InfoContext(ctx, "reapi capabilities", "instance", c.opt.Instance, "capabilities", capa)
 	if err := validateDigestFunction(c.digestFn, capa); err != nil {
 		c.Close()
 		return err
@@ -750,9 +750,9 @@ func (c *Client) Init(ctx context.Context) error {
 	if c.opt.CompressedBlob > 0 {
 		compressor = selectCompressor(capa.GetCacheCapabilities().GetSupportedCompressors())
 		if compressor != rpb.Compressor_IDENTITY {
-			clog.Infof(ctx, "compressed-blobs/%s for > %d", strings.ToLower(compressor.String()), c.opt.CompressedBlob)
+			slog.InfoContext(ctx, "compressed-blobs enabled", "compressor", strings.ToLower(compressor.String()), "threshold", c.opt.CompressedBlob)
 		} else {
-			clog.Infof(ctx, "compressed-blobs is not supported")
+			slog.InfoContext(ctx, "compressed-blobs is not supported")
 			compressedBlob = 0
 		}
 	}
@@ -761,13 +761,13 @@ func (c *Client) Init(ctx context.Context) error {
 	if c.opt.BatchCompressedBlob > 0 {
 		compressorForBatchUpdateBlobs = selectCompressor(capa.GetCacheCapabilities().GetSupportedBatchUpdateCompressors())
 		if compressorForBatchUpdateBlobs != rpb.Compressor_IDENTITY {
-			clog.Infof(ctx, "batch-update-blobs/%s for > %d", strings.ToLower(compressorForBatchUpdateBlobs.String()), c.opt.BatchCompressedBlob)
+			slog.InfoContext(ctx, "batch-update-blobs compression enabled", "compressor", strings.ToLower(compressorForBatchUpdateBlobs.String()), "threshold", c.opt.BatchCompressedBlob)
 		} else {
-			clog.Infof(ctx, "batch-update-blobs compression is not supported")
+			slog.InfoContext(ctx, "batch-update-blobs compression is not supported")
 			batchCompressedBlob = 0
 		}
 	}
-	clog.Infof(ctx, "byte stream read threshold: %d", c.opt.ByteStreamReadThreshold)
+	slog.InfoContext(ctx, "byte stream read threshold", "bytes", c.opt.ByteStreamReadThreshold)
 	apiVersion, err := negotiateAPIVersion(capa, c.opt.REAPIVersion)
 	if err != nil {
 		c.Close()
@@ -908,7 +908,7 @@ func (c *Client) Proto(ctx context.Context, d digest.Digest, p proto.Message) er
 	if c != nil && c.opt.LocalCache != nil {
 		err = c.opt.LocalCache.SetProto(ctx, d, p)
 		if err != nil {
-			clog.Warningf(ctx, "store proto %s: %v", d, err)
+			slog.WarnContext(ctx, "failed to store proto in local cache", "digest", d, "err", err)
 		}
 	}
 	return nil
@@ -990,7 +990,7 @@ func (c *Client) GetActionResult(ctx context.Context, d digest.Digest) (*rpb.Act
 	}
 	if result != nil && result.ExitCode == 0 && ValidateActionResult(result) && c.opt.LocalCache != nil {
 		if werr := c.opt.LocalCache.SetActionResult(ctx, d, result); werr != nil {
-			clog.Warningf(ctx, "failed to write action result with digest %s to local cache: %v", d.String(), werr)
+			slog.WarnContext(ctx, "failed to write action result to local cache", "digest", d, "err", werr)
 		}
 	}
 	return result, nil
@@ -1216,7 +1216,7 @@ func NewContext(ctx context.Context, rmd *rpb.RequestMetadata) context.Context {
 	// https://github.com/bazelbuild/remote-apis/blob/8f539af4b407a4f649707f9632fc2b715c9aa065/build/bazel/remote/execution/v2/remote_execution.proto#L2034-L2045
 	b, err := proto.Marshal(rmd)
 	if err != nil {
-		clog.Warningf(ctx, "marshal %v: %v", rmd, err)
+		slog.WarnContext(ctx, "failed to marshal request metadata", "metadata", rmd, "err", err)
 		return ctx
 	}
 	md, ok := metadata.FromOutgoingContext(ctx)

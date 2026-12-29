@@ -7,6 +7,7 @@ package merkletree
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -17,7 +18,6 @@ import (
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
 
 	"go.chromium.org/build/siso/blob"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // ValidateDirectoryEntries reports an error wrapping ErrBadPath if any entry
@@ -118,14 +118,14 @@ func traverse(ctx context.Context, fn digest.Function, base string, dir *rpb.Dir
 		db, found := ds.Get(dg)
 		if !found {
 			// TODO(b/269199873): revisit error handling.
-			clog.Errorf(ctx, "blob.Store doesn't have a directory: %s %s", subdirname, dg)
+			slog.ErrorContext(ctx, "blob.Store missing directory", "dir", subdirname, "digest", dg)
 			continue
 		}
 		subdir := &rpb.Directory{}
 		err := readProto(ctx, db, subdir)
 		if err != nil {
 			// TODO(b/269199873): revisit error handling.
-			clog.Errorf(ctx, "invalid rpb.Directory proto:%s %s", subdirname, dg)
+			slog.ErrorContext(ctx, "invalid rpb.Directory proto", "dir", subdirname, "digest", dg, "err", err)
 			continue
 		}
 		dirs = append(dirs, &rpb.OutputDirectory{

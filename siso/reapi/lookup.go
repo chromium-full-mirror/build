@@ -8,9 +8,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi/retry"
 )
 
@@ -132,7 +132,7 @@ func (c *Client) lookup(ctx context.Context, service string, attempt func(ctx co
 					Elapsed:  time.Since(start),
 					Err:      err,
 				}
-				clog.Warningf(ctx, "%v", lerr)
+				slog.WarnContext(ctx, "lookup failed", "err", lerr)
 				return lerr
 			}
 		}
@@ -149,7 +149,7 @@ func (c *Client) lookup(ctx context.Context, service string, attempt func(ctx co
 		if delay == 0 && !errors.Is(berr, retry.ErrTooManyRetries) {
 			return err
 		}
-		clog.Infof(ctx, "%s lookup: attempt %d failed: %v", service, n, err)
+		slog.InfoContext(ctx, "lookup attempt failed", "service", service, "attempt", n, "err", err)
 		if delay > 0 && sleep(lctx, delay) {
 			continue
 		}
@@ -163,7 +163,7 @@ func (c *Client) lookup(ctx context.Context, service string, attempt func(ctx co
 			Elapsed:  time.Since(start),
 			Err:      err,
 		}
-		clog.Warningf(ctx, "%v", lerr)
+		slog.WarnContext(ctx, "lookup failed", "err", lerr)
 		return lerr
 	}
 }
