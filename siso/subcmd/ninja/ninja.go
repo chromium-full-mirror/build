@@ -161,7 +161,7 @@ func (c *Command) Execute(ctx context.Context, flagSet *flag.FlagSet, _ ...any) 
 				const size = 64 << 10
 				buf := make([]byte, size)
 				buf = buf[:runtime.Stack(buf, false)]
-				slog.ErrorContext(ctx, "ninja panic", "panic", r, "stack", string(buf))
+				sisolog.LogPanicContext(ctx, fmt.Sprintf("ninja panic: %v\n%s", r, buf))
 			}
 			if finishLogAndLock != nil {
 				finishLogAndLock()

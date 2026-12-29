@@ -91,6 +91,12 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 // (as emitted by FatalContext and ExitContext, slog.Level(12) and above) flush
 // all sinks and terminate the process.
 func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
+	return h.handle(ctx, r, false)
+}
+
+// handle formats and dispatches r. When openFileOnly is true, local output is
+// restricted to an already-open log file (no stderr or startup buffering).
+func (h *Handler) handle(ctx context.Context, r slog.Record, openFileOnly bool) error {
 	src := lookupSource(r.PC)
 	step := stepFromContext(ctx)
 	sink := h.localSink()
@@ -104,7 +110,7 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 	}
 
 	// Write to any context io.Writer and enqueue the compact local log line.
-	writeLocalRecord(sink, writerFromContext(ctx), r, src, step.StepID, h.attrs, h.groupPrefix, r.Level >= levelError)
+	writeLocalRecord(sink, writerFromContext(ctx), r, src, step.StepID, h.attrs, h.groupPrefix, r.Level >= levelError, openFileOnly)
 
 	// Capture a stack trace only when needed for Cloud Error Reporting or levelFatal stderr.
 	remote := remoteFromContext(ctx)
@@ -157,6 +163,30 @@ func ExitContext(ctx context.Context, msg string, args ...any) {
 	logTerminalWithPC(ctx, levelExit, callerPC(3), msg, args...)
 }
 
+// LogPanicContext records an escaping panic at slog.LevelError directly to any
+// already-open local log file (flushed synchronously) and any context
+// RemoteLogger, bypassing the minimum log-level filter so -log_level=fatal does
+// not drop it. It skips stderr, startup buffering, and process termination so
+// callers can close logs/locks and re-panic to a top-level fatal handler
+// without duplicating stderr output.
+func LogPanicContext(ctx context.Context, msg string, args ...any) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r := slog.NewRecord(time.Now(), levelError, msg, callerPC(3))
+	r.Add(args...)
+	_ = defaultHandler().handle(ctx, r, true)
+}
+
+// defaultHandler returns slog.Default's handler when it is a *Handler, or a
+// fresh Handler backed by the process-wide local sink otherwise.
+func defaultHandler() *Handler {
+	if h, ok := slog.Default().Handler().(*Handler); ok {
+		return h
+	}
+	return NewHandler()
+}
+
 // wrapGroups nests attrs inside each group name in groups from outermost to innermost.
 func wrapGroups(groups []string, attrs []slog.Attr) []slog.Attr {
 	for _, g := range slices.Backward(groups) {
@@ -167,13 +197,17 @@ func wrapGroups(groups []string, attrs []slog.Attr) []slog.Attr {
 
 // writeLocalRecord formats r once into a pooled buffer, mirrors the plain
 // body (without header or stepID) to w if non-nil, and enqueues the full line.
-func writeLocalRecord(sink *localSink, w io.Writer, r slog.Record, src cachedSource, stepID string, preAttrs []slog.Attr, groupPrefix string, syncFlush bool) {
+func writeLocalRecord(sink *localSink, w io.Writer, r slog.Record, src cachedSource, stepID string, preAttrs []slog.Attr, groupPrefix string, syncFlush, openFileOnly bool) {
 	bp := getLineBuf()
 	*bp = appendHeader(*bp, r.Time, r.Level, src, stepID)
 	bodyStart := len(*bp)
 	*bp = appendPlainLine(*bp, r.Message, preAttrs, groupPrefix, r)
 	if w != nil {
 		_, _ = w.Write((*bp)[bodyStart:])
+	}
+	if openFileOnly {
+		sink.enqueueOpenFileOnly(bp, syncFlush)
+		return
 	}
 	sink.enqueue(bp, r.Level, syncFlush)
 }
@@ -186,11 +220,7 @@ func logTerminalWithPC(ctx context.Context, level slog.Level, pc uintptr, msg st
 	}
 	r := slog.NewRecord(time.Now(), level, msg, pc)
 	r.Add(args...)
-	h, ok := slog.Default().Handler().(*Handler)
-	if !ok {
-		h = NewHandler()
-	}
-	_ = h.Handle(ctx, r)
+	_ = defaultHandler().handle(ctx, r, false)
 }
 
 // logLocal emits an internal diagnostic message solely to the local sink
@@ -205,5 +235,5 @@ func logLocal(level slog.Level, msg string) {
 // logLocalWithSink emits an internal diagnostic message directly to sink.
 func logLocalWithSink(sink *localSink, level slog.Level, pc uintptr, msg string) {
 	r := slog.NewRecord(time.Now(), level, msg, pc)
-	writeLocalRecord(sink, nil, r, lookupSource(pc), "", nil, "", level >= levelError)
+	writeLocalRecord(sink, nil, r, lookupSource(pc), "", nil, "", level >= levelError, false)
 }

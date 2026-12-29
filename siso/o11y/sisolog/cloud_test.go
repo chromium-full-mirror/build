@@ -380,6 +380,40 @@ func TestSwitchableGRPCLoggerRemote(t *testing.T) {
 	}
 }
 
+func TestLogPanicContextRemote(t *testing.T) {
+	resetGlobals(t)
+	var stderr syncbuf.Buffer
+	local.setStderr(&stderr)
+
+	ctx := t.Context()
+	addr, fake := startFakeOTLPServer(t)
+	remote, err := NewRemote(ctx, nil, "siso.log", "siso.step", nil, addr)
+	if err != nil {
+		t.Fatalf("NewRemote: %v", err)
+	}
+
+	minLevel.Store(int32(levelFatal))
+	SetLogToStderr(true)
+	LogPanicContext(WithRemote(ctx, remote), "isolate panic", "panic", "boom")
+	if err := remote.Close(); err != nil {
+		t.Fatalf("remote.Close: %v", err)
+	}
+	if got := stderr.String(); got != "" {
+		t.Errorf("stderr unexpectedly received remote panic log:\n%s", got)
+	}
+	var saw bool
+	for _, rec := range fake.snapshot() {
+		if kv := rec.GetBody().GetKvlistValue(); kv != nil {
+			if kvListMap(kv)["message"].GetStringValue() == "isolate panic" {
+				saw = true
+			}
+		}
+	}
+	if !saw {
+		t.Error("OTLP did not receive LogPanicContext record under -log_level=fatal")
+	}
+}
+
 func TestOTLPExportEndToEnd(t *testing.T) {
 	resetGlobals(t)
 	ctx := t.Context()

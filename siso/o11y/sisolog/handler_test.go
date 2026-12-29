@@ -518,3 +518,83 @@ func TestNewDefaultGRPCLoggerSeverity(t *testing.T) {
 		})
 	}
 }
+
+func TestLogPanicContext(t *testing.T) {
+	resetGlobals(t)
+	origSlog := slog.Default()
+	origLogWriter := log.Writer()
+	origLogFlags := log.Flags()
+	t.Cleanup(func() {
+		slog.SetDefault(origSlog)
+		log.SetOutput(origLogWriter)
+		log.SetFlags(origLogFlags)
+	})
+
+	var exitCount int
+	exitFunc = func(int) { exitCount++ }
+
+	// Without an open local log file, LogPanicContext writes nothing to stderr
+	// and does not buffer into s.pending even under -logtostderr,
+	// -alsologtostderr, -stderrthreshold=error, and -log_level=fatal.
+	var noFileStderr syncbuf.Buffer
+	noFileSink := newLocalSink(&noFileStderr)
+	t.Cleanup(func() { _ = noFileSink.stop() })
+	slog.SetDefault(slog.New(&Handler{sink: noFileSink}))
+
+	minLevel.Store(int32(levelFatal))
+	stderrThreshold.Store(int32(levelError))
+	alsoLogToStderr.Store(true)
+	SetLogToStderr(true)
+	LogPanicContext(t.Context(), "panic without file", "panic", "boom")
+	noFileSink.flushForExit()
+	laterPath := filepath.Join(t.TempDir(), "later.INFO")
+	closeLater, err := noFileSink.setFile(laterPath)
+	if err != nil {
+		t.Fatalf("setFile: %v", err)
+	}
+	if err := closeLater(); err != nil {
+		t.Fatalf("closeLater: %v", err)
+	}
+	if got := noFileStderr.String(); got != "" {
+		t.Errorf("no-file stderr unexpectedly received output:\n%s", got)
+	}
+	laterData, err := os.ReadFile(laterPath)
+	if err != nil {
+		t.Fatalf("ReadFile(later): %v", err)
+	}
+	if strings.Contains(string(laterData), "panic without file") {
+		t.Errorf("later log file unexpectedly received unbuffered panic:\n%s", laterData)
+	}
+
+	// With an open local log file, LogPanicContext bypasses -log_level=fatal,
+	// flushes synchronously to the file, captures the caller line, does not
+	// write to stderr, and does not terminate the process.
+	var stderr syncbuf.Buffer
+	sink := newLocalSink(&stderr)
+	t.Cleanup(func() { _ = sink.stop() })
+	slog.SetDefault(slog.New(&Handler{sink: sink}))
+	logPath := filepath.Join(t.TempDir(), "panic.INFO")
+	closeFile, err := sink.setFile(logPath)
+	if err != nil {
+		t.Fatalf("setFile: %v", err)
+	}
+	defer func() { _ = closeFile() }()
+
+	SetLogToStderr(false)
+	_, _, callLine, _ := runtime.Caller(0)
+	LogPanicContext(t.Context(), "panic with file", "panic", "kaboom") // Must stay right after runtime.Caller(0).
+	if exitCount != 0 {
+		t.Errorf("LogPanicContext called exitFunc %d times, want 0", exitCount)
+	}
+	if got := stderr.String(); got != "" {
+		t.Errorf("stderr unexpectedly received panic output:\n%s", got)
+	}
+	fileData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("ReadFile(panic): %v", err)
+	}
+	wantSite := fmt.Sprintf("handler_test.go:%d] panic with file panic=kaboom", callLine+1)
+	if !strings.Contains(string(fileData), wantSite) {
+		t.Errorf("panic.INFO missing %q:\n%s", wantSite, fileData)
+	}
+}

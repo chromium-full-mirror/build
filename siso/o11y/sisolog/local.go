@@ -131,12 +131,13 @@ func (a cmdAck) release(pool chan chan error) {
 // synchronous control callback executed on localSink's writer goroutine.
 // When fn == nil and ack.active(), the writer flushes s.bw and signals ack.
 type writeCmd struct {
-	buf         *[]byte
-	toFile      bool
-	toStderr    bool
-	errFallback bool
-	fn          func(*localSink) error
-	ack         cmdAck
+	buf          *[]byte
+	toFile       bool
+	toStderr     bool
+	errFallback  bool
+	openFileOnly bool
+	fn           func(*localSink) error
+	ack          cmdAck
 }
 
 // pendingRecord holds an early startup line buffered before a local log file
@@ -260,7 +261,7 @@ func (s *localSink) handleCmd(cmd writeCmd) {
 		if s.bw != nil {
 			_, _ = s.bw.Write(data)
 			s.dirty = true
-		} else if !s.hadFile && len(s.pending) < maxPendingRecords {
+		} else if !cmd.openFileOnly && !s.hadFile && len(s.pending) < maxPendingRecords {
 			// Retain early startup messages until SetLocalLogFile opens siso.INFO.
 			s.pending = append(s.pending, pendingRecord{
 				data:        bytes.Clone(data),
@@ -351,17 +352,32 @@ func (s *localSink) do(fn func(*localSink) error) error {
 // enqueue sends a formatted line buffer to the background writer goroutine.
 // When syncFlush is true, it waits until the line is flushed to the OS.
 func (s *localSink) enqueue(bp *[]byte, level slog.Level, syncFlush bool) {
-	if s.isStopping() {
-		putLineBuf(bp)
-		return
-	}
 	lts := logToStderr.Load()
 	toStderr := lts || alsoLogToStderr.Load() || level >= slog.Level(stderrThreshold.Load())
-	cmd := writeCmd{
+	s.enqueueCmd(writeCmd{
 		buf:         bp,
 		toFile:      !lts,
 		toStderr:    toStderr,
 		errFallback: !lts && !toStderr && level >= levelError,
+	}, syncFlush)
+}
+
+// enqueueOpenFileOnly sends a formatted line buffer solely to an already-open
+// local log file, skipping stderr, error fallback, and startup buffering.
+func (s *localSink) enqueueOpenFileOnly(bp *[]byte, syncFlush bool) {
+	s.enqueueCmd(writeCmd{
+		buf:          bp,
+		toFile:       true,
+		openFileOnly: true,
+	}, syncFlush)
+}
+
+// enqueueCmd pushes a formatted line command onto s.ch and optionally waits for
+// the writer goroutine to flush and acknowledge it.
+func (s *localSink) enqueueCmd(cmd writeCmd, syncFlush bool) {
+	if s.isStopping() {
+		putLineBuf(cmd.buf)
+		return
 	}
 	if syncFlush {
 		cmd.ack = s.acquireAck()
@@ -375,7 +391,7 @@ func (s *localSink) enqueue(bp *[]byte, level slog.Level, syncFlush bool) {
 		select {
 		case s.ch <- cmd:
 		case <-s.stopping:
-			putLineBuf(bp)
+			putLineBuf(cmd.buf)
 			cmd.ack.release(s.ackPool)
 			return
 		}

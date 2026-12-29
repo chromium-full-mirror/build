@@ -157,7 +157,7 @@ func (c *Command) run(ctx context.Context) error {
 				const size = 64 << 10
 				buf := make([]byte, size)
 				buf = buf[:runtime.Stack(buf, false)]
-				slog.ErrorContext(ctx, "isolate panic", "panic", r, "stack", string(buf))
+				sisolog.LogPanicContext(ctx, fmt.Sprintf("isolate panic: %v\n%s", r, buf))
 			}
 			if closeCloudLog != nil {
 				closeCloudLog()
