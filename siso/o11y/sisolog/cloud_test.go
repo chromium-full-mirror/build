@@ -414,6 +414,104 @@ func TestLogPanicContextRemote(t *testing.T) {
 	}
 }
 
+func TestLogStepEndErrorLogLevel(t *testing.T) {
+	resetGlobals(t)
+	ctx := t.Context()
+
+	logFile := filepath.Join(t.TempDir(), "step-err.INFO")
+	closeFile, err := SetLocalLogFile(logFile)
+	if err != nil {
+		t.Fatalf("SetLocalLogFile: %v", err)
+	}
+	defer func() { _ = closeFile() }()
+
+	client, fakeCloud := startFakeCloudLoggingServer(t)
+	directRemote, err := NewRemote(ctx, client, "siso.log", "siso.step", nil, "")
+	if err != nil {
+		t.Fatalf("NewRemote direct: %v", err)
+	}
+	addr, fakeOTLP := startFakeOTLPServer(t)
+	otelRemote, err := NewRemote(ctx, nil, "siso.log", "siso.step", nil, addr)
+	if err != nil {
+		t.Fatalf("NewRemote OTLP: %v", err)
+	}
+
+	minLevel.Store(int32(levelError))
+	var writerBuf syncbuf.Buffer
+	for _, r := range []*RemoteLogger{directRemote, otelRemote} {
+		rctx := WithWriter(WithRemote(ctx, r), &writerBuf)
+		LogStepEnd(rctx, StepEndEvent{StepID: "ok", Description: "CXX ok.o", Action: "cxx", Output0: "ok.o"})
+		LogStepEnd(rctx, StepEndEvent{StepID: "cancel", Description: "CXX cancel.o", Action: "cxx", Output0: "cancel.o", Canceled: true, Err: context.Canceled})
+		LogStepEnd(rctx, StepEndEvent{StepID: "fail", Description: "CXX fail.o", Action: "cxx", Output0: "fail.o", Err: errors.New("exit status 1")})
+	}
+	if err := directRemote.Close(); err != nil {
+		t.Fatalf("directRemote.Close: %v", err)
+	}
+	if err := otelRemote.Close(); err != nil {
+		t.Fatalf("otelRemote.Close: %v", err)
+	}
+	if err := closeFile(); err != nil {
+		t.Fatalf("closeFile: %v", err)
+	}
+
+	// Local output and context writer must stay empty because local step logs stay at Warn/Info.
+	if got := writerBuf.String(); got != "" {
+		t.Errorf("writer unexpectedly received step logs under -log_level=error:\n%s", got)
+	}
+	localData, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	for _, forbidden := range []string{"CXX ok.o", "CXX cancel.o", "CXX fail.o"} {
+		if strings.Contains(string(localData), forbidden) {
+			t.Errorf("local log unexpectedly contained %q under -log_level=error:\n%s", forbidden, localData)
+		}
+	}
+
+	// Direct Cloud Logging must receive only the promoted failed (400) step at ERROR.
+	var directFail bool
+	for _, ent := range fakeCloud.snapshot() {
+		if !strings.HasSuffix(ent.GetLogName(), "/logs/siso.step") {
+			continue
+		}
+		id := ent.GetLabels()["id"]
+		if id == "ok" || id == "cancel" {
+			t.Errorf("direct Cloud Logging unexpectedly received step %q under -log_level=error", id)
+		}
+		if id == "fail" {
+			directFail = true
+			if ent.GetSeverity() != ltypepb.LogSeverity_ERROR {
+				t.Errorf("direct failed step severity = %v, want ERROR", ent.GetSeverity())
+			}
+		}
+	}
+	if !directFail {
+		t.Error("direct Cloud Logging missed promoted failed step under -log_level=error")
+	}
+
+	// OTLP must receive only the promoted failed (400) step at ERROR.
+	var otlpFail bool
+	for _, rec := range fakeOTLP.snapshot() {
+		attrs := otlpAttrMap(rec)
+		if attrs["gcp.log_name"].GetStringValue() != "siso.step" {
+			continue
+		}
+		id := attrs["id"].GetStringValue()
+		if id == "ok" || id == "cancel" {
+			t.Errorf("OTLP unexpectedly received step %q under -log_level=error", id)
+		}
+		if id == "fail" {
+			otlpFail = true
+			if rec.GetSeverityNumber() != logspb.SeverityNumber_SEVERITY_NUMBER_ERROR {
+				t.Errorf("OTLP failed step severity = %v, want ERROR", rec.GetSeverityNumber())
+			}
+		}
+	}
+	if !otlpFail {
+		t.Error("OTLP missed promoted failed step under -log_level=error")
+	}
+}
+
 func TestOTLPExportEndToEnd(t *testing.T) {
 	resetGlobals(t)
 	ctx := t.Context()
