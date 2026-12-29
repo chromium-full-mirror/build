@@ -1276,6 +1276,157 @@ func (s *ptrStringer) String() string {
 	return "ptr:" + s.label
 }
 
+func TestDirectAndOTLPInvalidUTF8TextAndLabels(t *testing.T) {
+	resetGlobals(t)
+	ctx := t.Context()
+
+	// Verify sanitizeLabels stays zero-alloc on valid UTF-8 and copies on dirty input.
+	if got := sanitizeLabels(nil); got != nil {
+		t.Errorf("sanitizeLabels(nil) = %v, want nil", got)
+	}
+	valid := map[string]string{"id": "step-1", "command": "clang foo.cc"}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = sanitizeLabels(valid)
+	}); allocs != 0 {
+		t.Errorf("sanitizeLabels(valid) allocs = %v, want 0", allocs)
+	}
+	if got := sanitizeLabels(valid); len(got) != 2 || got["id"] != "step-1" || got["command"] != "clang foo.cc" {
+		t.Errorf("sanitizeLabels(valid) = %v, want %v", got, valid)
+	}
+	dirty := map[string]string{"ok": "val", "bad\xffkey": "bad\xfeval"}
+	cleaned := sanitizeLabels(dirty)
+	if cleaned["ok"] != "val" || cleaned["bad\ufffdkey"] != "bad\ufffdval" || len(cleaned) != 2 {
+		t.Errorf("sanitizeLabels(dirty) = %v, want sanitized copy", cleaned)
+	}
+	if dirty["bad\xffkey"] != "bad\xfeval" {
+		t.Errorf("sanitizeLabels(dirty) mutated input map: %v", dirty)
+	}
+
+	// Set up both a direct Cloud Logging server and an OTLP collector.
+	client, fakeCloud := startFakeCloudLoggingServer(t)
+	directRemote, err := NewRemote(ctx, client, "siso.log", "siso.step", nil, "")
+	if err != nil {
+		t.Fatalf("NewRemote direct: %v", err)
+	}
+	addr, fakeOTLP := startFakeOTLPServer(t)
+	otelRemote, err := NewRemote(ctx, nil, "siso.log", "siso.step", nil, addr)
+	if err != nil {
+		t.Fatalf("NewRemote OTLP: %v", err)
+	}
+
+	// Emit a 0-attr message with a dirty step ID, a valid sibling entry in the
+	// same bundle, and step start/end events containing invalid UTF-8 bytes.
+	logger := slog.New(NewHandler())
+	for _, r := range []*RemoteLogger{directRemote, otelRemote} {
+		rctx := WithRemote(ctx, r)
+		stepCtx := WithStep(rctx, "step\xffid", "", "")
+		logger.InfoContext(stepCtx, "plain \xff msg")
+		logger.InfoContext(rctx, "plain sibling ok")
+		LogStepStart(rctx, StepStartEvent{
+			StepID:      "start\xffid",
+			Description: "CXX bad\xff.o",
+			Command:     "clang bad\xfe.cc",
+			Action:      "cxx",
+			SpanName:    "span",
+			Output0:     "bad\xfd.o",
+		})
+		LogStepEnd(rctx, StepEndEvent{
+			StepID:      "end\xffid",
+			Description: "CXX bad\xff.o",
+			Action:      "cxx",
+			Output0:     "bad\xfd.o",
+			Output:      "out\xfc.o",
+			Err:         errors.New("boom\xfb"),
+		})
+	}
+	if err := directRemote.Close(); err != nil {
+		t.Fatalf("directRemote.Close: %v", err)
+	}
+	if err := otelRemote.Close(); err != nil {
+		t.Fatalf("otelRemote.Close: %v", err)
+	}
+
+	// Verify direct Cloud Logging received all sanitized entries without dropping the bundle.
+	var sawDirectPlain, sawDirectSibling, sawDirectStart, sawDirectEnd bool
+	for _, ent := range fakeCloud.snapshot() {
+		labels := ent.GetLabels()
+		switch ent.GetTextPayload() {
+		case "plain \ufffd msg":
+			sawDirectPlain = true
+			if got := labels["id"]; got != "step\ufffdid" {
+				t.Errorf("direct plain label id = %q, want %q", got, "step\ufffdid")
+			}
+		case "plain sibling ok":
+			sawDirectSibling = true
+		case "CXX bad\ufffd.o":
+			sawDirectStart = true
+			wantLabels := map[string]string{
+				"id":          "start\ufffdid",
+				"command":     "clang bad\ufffd.cc",
+				"description": "CXX bad\ufffd.o",
+				"output0":     "bad\ufffd.o",
+			}
+			for k, want := range wantLabels {
+				if got := labels[k]; got != want {
+					t.Errorf("direct start label %s = %q, want %q", k, got, want)
+				}
+			}
+		case "CXX bad\ufffd.o -> boom\ufffd":
+			sawDirectEnd = true
+			if !strings.HasSuffix(ent.GetLogName(), "/logs/siso.step") {
+				t.Errorf("direct end logName = %q, want suffix /logs/siso.step", ent.GetLogName())
+			}
+			if got := labels["id"]; got != "end\ufffdid" {
+				t.Errorf("direct end label id = %q, want %q", got, "end\ufffdid")
+			}
+			if got := labels["output"]; got != "out\ufffd.o" {
+				t.Errorf("direct end label output = %q, want %q", got, "out\ufffd.o")
+			}
+		}
+	}
+	if !sawDirectPlain || !sawDirectSibling || !sawDirectStart || !sawDirectEnd {
+		t.Errorf("direct missing entries: plain=%v sibling=%v start=%v end=%v", sawDirectPlain, sawDirectSibling, sawDirectStart, sawDirectEnd)
+	}
+
+	// Verify OTLP received the same sanitized StringValue bodies and attributes.
+	wantOTLPString := func(name string, av *commonpb.AnyValue, want string) {
+		t.Helper()
+		sv, ok := av.GetValue().(*commonpb.AnyValue_StringValue)
+		if !ok || sv.StringValue != want {
+			t.Errorf("otlp %s = %v (%T), want StringValue(%q)", name, av, av.GetValue(), want)
+		}
+	}
+	var sawOTLPPlain, sawOTLPSibling, sawOTLPStart, sawOTLPEnd bool
+	for _, rec := range fakeOTLP.snapshot() {
+		sv, ok := rec.GetBody().GetValue().(*commonpb.AnyValue_StringValue)
+		if !ok {
+			continue
+		}
+		attrs := otlpAttrMap(rec)
+		switch sv.StringValue {
+		case "plain \ufffd msg":
+			sawOTLPPlain = true
+			wantOTLPString("plain.id", attrs["id"], "step\ufffdid")
+		case "plain sibling ok":
+			sawOTLPSibling = true
+		case "CXX bad\ufffd.o":
+			sawOTLPStart = true
+			wantOTLPString("start.id", attrs["id"], "start\ufffdid")
+			wantOTLPString("start.command", attrs["command"], "clang bad\ufffd.cc")
+			wantOTLPString("start.description", attrs["description"], "CXX bad\ufffd.o")
+			wantOTLPString("start.output0", attrs["output0"], "bad\ufffd.o")
+		case "CXX bad\ufffd.o -> boom\ufffd":
+			sawOTLPEnd = true
+			wantOTLPString("end.log_name", attrs["gcp.log_name"], "siso.step")
+			wantOTLPString("end.id", attrs["id"], "end\ufffdid")
+			wantOTLPString("end.output", attrs["output"], "out\ufffd.o")
+		}
+	}
+	if !sawOTLPPlain || !sawOTLPSibling || !sawOTLPStart || !sawOTLPEnd {
+		t.Errorf("otlp missing entries: plain=%v sibling=%v start=%v end=%v", sawOTLPPlain, sawOTLPSibling, sawOTLPStart, sawOTLPEnd)
+	}
+}
+
 func TestAttrSerializationDirectAndOTLP(t *testing.T) {
 	resetGlobals(t)
 	ctx := t.Context()
@@ -1310,6 +1461,20 @@ func TestAttrSerializationDirectAndOTLP(t *testing.T) {
 			"ninf", math.Inf(-1),
 			"intmap", map[int]string{1: "a"},
 			"floats", []float64{1.5, math.NaN()},
+			"nil_bytes", []byte(nil),
+			"nil_strs", []string(nil),
+			"nil_bools", []bool(nil),
+			"nil_ints", []int(nil),
+			"nil_int64s", []int64(nil),
+			"nil_floats", []float64(nil),
+			"empty_bytes", []byte{},
+			"empty_strs", []string{},
+			"empty_bools", []bool{},
+			"empty_ints", []int{},
+			"empty_int64s", []int64{},
+			"empty_floats", []float64{},
+			"bad_utf8", "a\xffb",
+			"bad_utf8_slice", []string{"ok", "x\xfey"},
 			"nested", map[string]any{
 				"mode":  fs.FileMode(0o755),
 				"nan32": float32(math.NaN()),
@@ -1397,6 +1562,25 @@ func TestAttrSerializationDirectAndOTLP(t *testing.T) {
 			if got := nested["u32"].GetNumberValue(); got != 42 {
 				t.Errorf("direct nested.u32 = %v, want 42", got)
 			}
+			for _, k := range []string{"nil_bytes", "nil_strs", "nil_bools", "nil_ints", "nil_int64s", "nil_floats"} {
+				if _, ok := fields[k].GetKind().(*structpb.Value_NullValue); !ok {
+					t.Errorf("direct %s kind = %T, want NullValue", k, fields[k].GetKind())
+				}
+			}
+			if sv, ok := fields["empty_bytes"].GetKind().(*structpb.Value_StringValue); !ok || sv.StringValue != "" {
+				t.Errorf("direct empty_bytes = %v, want empty StringValue", fields["empty_bytes"])
+			}
+			for _, k := range []string{"empty_strs", "empty_bools", "empty_ints", "empty_int64s", "empty_floats"} {
+				if lv, ok := fields[k].GetKind().(*structpb.Value_ListValue); !ok || len(lv.ListValue.GetValues()) != 0 {
+					t.Errorf("direct %s = %v, want empty ListValue", k, fields[k])
+				}
+			}
+			if got := fields["bad_utf8"].GetStringValue(); got != "a\ufffdb" {
+				t.Errorf("direct bad_utf8 = %q, want %q", got, "a\ufffdb")
+			}
+			if vals := fields["bad_utf8_slice"].GetListValue().GetValues(); len(vals) != 2 || vals[0].GetStringValue() != "ok" || vals[1].GetStringValue() != "x\ufffdy" {
+				t.Errorf("direct bad_utf8_slice = %v, want [ok x\\ufffdy]", vals)
+			}
 		case "panic error report":
 			sawDirectErr = true
 			if got := fields["@type"].GetStringValue(); got != errorReportType {
@@ -1446,6 +1630,25 @@ func TestAttrSerializationDirectAndOTLP(t *testing.T) {
 			}
 			if got := nested["u32"].GetIntValue(); got != 42 {
 				t.Errorf("otlp nested.u32 = %v, want 42", got)
+			}
+			for _, k := range []string{"nil_bytes", "nil_strs", "nil_bools", "nil_ints", "nil_int64s", "nil_floats"} {
+				if got := fields[k]; got == nil || got.GetValue() != nil {
+					t.Errorf("otlp %s = %v, want empty/null AnyValue", k, got)
+				}
+			}
+			if bv, ok := fields["empty_bytes"].GetValue().(*commonpb.AnyValue_BytesValue); !ok || len(bv.BytesValue) != 0 {
+				t.Errorf("otlp empty_bytes = %v, want empty BytesValue", fields["empty_bytes"])
+			}
+			for _, k := range []string{"empty_strs", "empty_bools", "empty_ints", "empty_int64s", "empty_floats"} {
+				if av, ok := fields[k].GetValue().(*commonpb.AnyValue_ArrayValue); !ok || len(av.ArrayValue.GetValues()) != 0 {
+					t.Errorf("otlp %s = %v, want empty ArrayValue", k, fields[k])
+				}
+			}
+			if sv, ok := fields["bad_utf8"].GetValue().(*commonpb.AnyValue_StringValue); !ok || sv.StringValue != "a\ufffdb" {
+				t.Errorf("otlp bad_utf8 = %v (%T), want StringValue(%q)", fields["bad_utf8"], fields["bad_utf8"].GetValue(), "a\ufffdb")
+			}
+			if vals := fields["bad_utf8_slice"].GetArrayValue().GetValues(); len(vals) != 2 || vals[0].GetStringValue() != "ok" || vals[1].GetStringValue() != "x\ufffdy" {
+				t.Errorf("otlp bad_utf8_slice = %v, want [ok x\\ufffdy]", vals)
 			}
 		case "panic error report":
 			sawOtelErr = true

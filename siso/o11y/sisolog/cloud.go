@@ -88,7 +88,7 @@ func NewRemote(ctx context.Context, client *logging.Client, logID, accessLogID s
 	if res != nil && len(res.Labels) > 0 {
 		r.resAttrs = make([]attribute.KeyValue, 0, len(res.Labels))
 		for k, v := range res.Labels {
-			r.resAttrs = append(r.resAttrs, attribute.String(k, v))
+			r.resAttrs = append(r.resAttrs, attribute.String(k, validUTF8(v)))
 		}
 	}
 
@@ -157,14 +157,14 @@ func (r *RemoteLogger) initOTLP(ctx context.Context, collectorAddr string) error
 		resourceAttrs = make([]attribute.KeyValue, 0, 5)
 		if pid := r.res.Labels["project_id"]; pid != "" {
 			// Manually set project: https://github.com/GoogleCloudPlatform/opentelemetry-operations-go/blob/94a7f44c3457d9e6583824b74eefc4610381238a/exporter/collector/config.go#L46C2-L46C72
-			resourceAttrs = append(resourceAttrs, attribute.String("gcp.project.id", pid))
+			resourceAttrs = append(resourceAttrs, attribute.String("gcp.project.id", validUTF8(pid)))
 		}
 		resourceAttrs = append(resourceAttrs,
-			semconv.ServiceName(r.res.Labels["job"]),
-			semconv.ServiceInstanceID(r.res.Labels["task_id"]),
-			semconv.ServiceNamespace(r.res.Labels["namespace"]),
+			semconv.ServiceName(validUTF8(r.res.Labels["job"])),
+			semconv.ServiceInstanceID(validUTF8(r.res.Labels["task_id"])),
+			semconv.ServiceNamespace(validUTF8(r.res.Labels["namespace"])),
 			// https://github.com/GoogleCloudPlatform/opentelemetry-operations-go/blob/b50231bb7ac2630d764dea1fe6dc269121eab82f/internal/resourcemapping/resourcemapping.go#L147C21-L147C35
-			semconv.CloudRegion(r.res.Labels["location"]),
+			semconv.CloudRegion(validUTF8(r.res.Labels["location"])),
 		)
 	}
 	otelResource, err := sdkresource.New(ctx, sdkresource.WithAttributes(resourceAttrs...))
@@ -321,18 +321,18 @@ func (r *RemoteLogger) emitRecord(ctx context.Context, rec slog.Record, src cach
 	if r.otelLogger != nil {
 		var body attribute.Value
 		if !hasAttrs && rec.Level < levelError {
-			body = attribute.StringValue(rec.Message)
+			body = otelStringValue(rec.Message)
 		} else {
 			kvs := make([]attribute.KeyValue, 0, len(preAttrs)+rec.NumAttrs()+3)
 			if hasAttrs {
 				addRecordAttrsToOTelKVs(&kvs, preAttrs, groups, rec)
 			}
 			// Write reserved keys last so user attrs cannot overwrite them.
-			setOTelKV(&kvs, "message", attribute.StringValue(rec.Message))
+			setOTelKV(&kvs, "message", otelStringValue(rec.Message))
 			if rec.Level >= levelError {
 				// https://github.com/googleapis/google-cloud-go/blob/errorreporting/v0.4.0/errorreporting/errors.go#L180
 				setOTelKV(&kvs, "@type", attribute.StringValue(errorReportType))
-				setOTelKV(&kvs, "stack_trace", attribute.StringValue(r.buildErrorStackTrace(rec, preAttrs, groups, stack, hasAttrs)))
+				setOTelKV(&kvs, "stack_trace", otelStringValue(r.buildErrorStackTrace(rec, preAttrs, groups, stack, hasAttrs)))
 			}
 			body = attribute.MapValue(kvs...)
 		}
@@ -408,6 +408,10 @@ func (r *RemoteLogger) emitEntry(ctx context.Context, e logging.Entry, src cache
 	if src.pbLoc != nil {
 		e.SourceLocation = src.pbLoc
 	}
+	if s, ok := e.Payload.(string); ok && !utf8.ValidString(s) {
+		e.Payload = validUTF8(s)
+	}
+	e.Labels = sanitizeLabels(e.Labels)
 	if !sync && !checkDirectEntrySize(e) {
 		return nil
 	}
@@ -472,10 +476,10 @@ func (r *RemoteLogger) emitOtelCommon(ts time.Time, sev logging.Severity, body a
 	}
 	attrs := make([]attribute.KeyValue, 0, extra+len(r.resAttrs)+3)
 	if stepID != "" {
-		attrs = append(attrs, attribute.String("id", stepID))
+		attrs = append(attrs, attribute.String("id", validUTF8(stepID)))
 	}
 	for k, v := range labels {
-		attrs = append(attrs, attribute.String(k, v))
+		attrs = append(attrs, attribute.String(k, validUTF8(v)))
 	}
 	attrs = append(attrs, r.resAttrs...)
 	if len(src.jsonLoc) > 0 {
@@ -495,7 +499,7 @@ func (r *RemoteLogger) emitOtelCommon(ts time.Time, sev logging.Severity, body a
 			attrs = append(attrs, attribute.ByteSlice("gcp.http_request", hrBytes))
 		}
 	}
-	attrs = append(attrs, attribute.String("gcp.log_name", logName))
+	attrs = append(attrs, attribute.String("gcp.log_name", validUTF8(logName)))
 	rec.AddAttributes(attrs...)
 	r.otelLogger.Emit(emitCtx, rec)
 }
@@ -507,11 +511,11 @@ func anyToOtelValue(v any, depth int) attribute.Value {
 		return attribute.Value{}
 	}
 	if depth >= maxPayloadDepth {
-		return attribute.StringValue(fmt.Sprint(v))
+		return otelStringValue(fmt.Sprint(v))
 	}
 	switch val := v.(type) {
 	case string:
-		return attribute.StringValue(val)
+		return otelStringValue(val)
 	case bool:
 		return attribute.BoolValue(val)
 	case int:
@@ -545,16 +549,41 @@ func anyToOtelValue(v any, depth int) attribute.Value {
 	case time.Duration:
 		return attribute.StringValue(val.String())
 	case []byte:
+		if val == nil {
+			return attribute.Value{}
+		}
 		return attribute.ByteSliceValue(val)
 	case []string:
+		if val == nil {
+			return attribute.Value{}
+		}
+		if slices.ContainsFunc(val, func(s string) bool { return !utf8.ValidString(s) }) {
+			sanitized := make([]string, len(val))
+			for i, s := range val {
+				sanitized[i] = validUTF8(s)
+			}
+			return attribute.StringSliceValue(sanitized)
+		}
 		return attribute.StringSliceValue(val)
 	case []bool:
+		if val == nil {
+			return attribute.Value{}
+		}
 		return attribute.BoolSliceValue(val)
 	case []int:
+		if val == nil {
+			return attribute.Value{}
+		}
 		return attribute.IntSliceValue(val)
 	case []int64:
+		if val == nil {
+			return attribute.Value{}
+		}
 		return attribute.Int64SliceValue(val)
 	case []float64:
+		if val == nil {
+			return attribute.Value{}
+		}
 		if slices.ContainsFunc(val, isNonFinite) {
 			elems := make([]attribute.Value, len(val))
 			for i, elem := range val {
@@ -582,7 +611,7 @@ func anyToOtelValue(v any, depth int) attribute.Value {
 		}
 		return attribute.MapValue(kvs...)
 	default:
-		return attribute.StringValue(fmt.Sprint(val))
+		return otelStringValue(fmt.Sprint(val))
 	}
 }
 
@@ -929,7 +958,7 @@ func insertOTelAttr(dst *[]attribute.KeyValue, a slog.Attr) {
 	}
 	switch a.Value.Kind() {
 	case slog.KindString:
-		setOTelKV(dst, a.Key, attribute.StringValue(a.Value.String()))
+		setOTelKV(dst, a.Key, otelStringValue(a.Value.String()))
 	case slog.KindInt64:
 		setOTelKV(dst, a.Key, attribute.Int64Value(a.Value.Int64()))
 	case slog.KindUint64:
@@ -995,9 +1024,30 @@ func validUTF8(s string) string {
 	return strings.ToValidUTF8(s, "\ufffd")
 }
 
+// sanitizeLabels returns labels unchanged when all keys and values are valid
+// UTF-8, or a copy with invalid byte sequences replaced by U+FFFD.
+func sanitizeLabels(labels map[string]string) map[string]string {
+	for k, v := range labels {
+		if !utf8.ValidString(k) || !utf8.ValidString(v) {
+			sanitized := make(map[string]string, len(labels))
+			for lk, lv := range labels {
+				sanitized[validUTF8(lk)] = validUTF8(lv)
+			}
+			return sanitized
+		}
+	}
+	return labels
+}
+
 // structpbStringValue builds a protobuf StringValue with valid UTF-8.
 func structpbStringValue(s string) *structpb.Value {
 	return structpb.NewStringValue(validUTF8(s))
+}
+
+// otelStringValue builds an OTel StringValue with valid UTF-8 so otlploggrpc
+// does not convert invalid byte sequences into bytes_value (base64).
+func otelStringValue(s string) attribute.Value {
+	return attribute.StringValue(validUTF8(s))
 }
 
 // float64ToStructValue preserves finite floats and stringifies NaN/Inf.
