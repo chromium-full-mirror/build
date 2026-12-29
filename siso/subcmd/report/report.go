@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
@@ -23,7 +24,6 @@ import (
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs/osfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/signals"
 	"go.chromium.org/build/siso/ui"
 )
@@ -124,28 +124,33 @@ func (c *Command) collect(ctx context.Context) (map[string]blob.Data, error) {
 			if fi.IsDir() {
 				err = rc.collectInDir(ctx, fname)
 				if err != nil {
-					clog.Errorf(ctx, "failed to collect in dir %s: %v", fname, err)
+					slog.ErrorContext(ctx, "failed to collect in dir", "dir", fname, "err", err)
 				}
 				continue
 			}
 			ui.Default.PrintLines(fmt.Sprintf("reading %s", fname))
 			localFname := fname
-			if strings.HasSuffix(fname, ".redirected") {
+			if base, ok := strings.CutSuffix(fname, ".redirected"); ok {
+				// Skip stale .redirected pointers when the live base file was already collected.
+				if _, exists := report[base]; exists {
+					slog.InfoContext(ctx, "skip stale redirected file", "file", fname, "base", base)
+					continue
+				}
 				buf, err := os.ReadFile(fname)
 				if err != nil {
-					clog.Warningf(ctx, "failed to read %s: %v", fname, err)
+					slog.WarnContext(ctx, "failed to read redirected file", "file", fname, "err", err)
 					continue
 				}
 				localFname = string(buf)
-				fname = strings.TrimSuffix(fname, ".redirected")
-				clog.Infof(ctx, "%s -> %s", fname, localFname)
+				fname = base
+				slog.InfoContext(ctx, "resolved redirected file", "file", fname, "target", localFname)
 			}
 			src := osfs.FileSource(localFname, -1)
 			data, err := blob.FromLocalFile(ctx, osfs.DigestFunction(), src)
 			if err != nil {
-				clog.Errorf(ctx, "Error to calculate digest %s: %v", fname, err)
+				slog.ErrorContext(ctx, "failed to calculate digest", "file", fname, "err", err)
 			} else {
-				clog.Infof(ctx, "add %s %s", fname, data.Digest())
+				slog.InfoContext(ctx, "add file to report", "file", fname, "digest", data.Digest())
 				report[fname] = data
 			}
 		}
@@ -158,12 +163,12 @@ func (c *Command) collect(ctx context.Context) (map[string]blob.Data, error) {
 	// .reproxy_tmp/cache may exist, but must not collect reproxy.creds.
 	_, err = os.Stat(".reproxy_tmp/logs")
 	if err != nil {
-		clog.Infof(ctx, "no .reproxy_tmp/logs: %v", err)
+		slog.InfoContext(ctx, "no .reproxy_tmp/logs", "err", err)
 		return report, nil
 	}
 	err = rc.collectInDir(ctx, ".reproxy_tmp/logs")
 	if err != nil {
-		clog.Errorf(ctx, "failed to collect in .reproxy_tmp/logs: %v", err)
+		slog.ErrorContext(ctx, "failed to collect in .reproxy_tmp/logs", "err", err)
 	}
 	return report, nil
 }
@@ -181,7 +186,7 @@ func (rc *reportCollector) collectInDir(ctx context.Context, dname string) error
 			return err
 		}
 		if d.IsDir() {
-			clog.Infof(ctx, "skip dir %s", fname)
+			slog.InfoContext(ctx, "skip dir", "path", fname)
 			return nil
 		}
 		fi, err := os.Stat(fname)
@@ -189,17 +194,17 @@ func (rc *reportCollector) collectInDir(ctx context.Context, dname string) error
 			return err
 		}
 		if fi.IsDir() {
-			clog.Infof(ctx, "symlink to dir %s", fname)
+			slog.InfoContext(ctx, "symlink to dir", "path", fname)
 			return rc.collectInDir(ctx, fname)
 		}
 		ui.Default.PrintLines(fmt.Sprintf("reading %s", fname))
 		src := rc.osfs.FileSource(fname, -1)
 		data, err := blob.FromLocalFile(ctx, rc.osfs.DigestFunction(), src)
 		if err != nil {
-			clog.Errorf(ctx, "Error to calculate digest %s: %v", fname, err)
+			slog.ErrorContext(ctx, "failed to calculate digest", "file", fname, "err", err)
 			return nil
 		}
-		clog.Infof(ctx, "add %s %s", fname, data.Digest())
+		slog.InfoContext(ctx, "add file to report", "file", fname, "digest", data.Digest())
 		rc.report[fname] = data
 		return nil
 	})

@@ -40,7 +40,6 @@ import (
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/metadata/host"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/o11y/resultstore"
 	"go.chromium.org/build/siso/o11y/sisolog"
@@ -139,7 +138,7 @@ func (c *Command) initCloudLogging(ctx context.Context, projectID, namespace str
 }
 
 func (c *Command) initCloudProfiler(ctx context.Context, projectID string, credential cred.Cred) {
-	clog.Infof(ctx, "enable cloud profiler %q in %s", c.cloudProfilerServiceName, projectID)
+	slog.InfoContext(ctx, "enable cloud profiler", "service", c.cloudProfilerServiceName, "project", projectID)
 	config := profiler.Config{
 		Service:        c.cloudProfilerServiceName,
 		ServiceVersion: fmt.Sprintf("%s/%s", c.version, runtime.GOOS),
@@ -152,23 +151,23 @@ func (c *Command) initCloudProfiler(ctx context.Context, projectID string, crede
 		var err error
 		config.Zone, err = metadata.ZoneWithContext(ctx)
 		if err != nil {
-			clog.Warningf(ctx, "failed to get zone from metadata: %v", err)
+			slog.WarnContext(ctx, "failed to get zone from metadata", "err", err)
 			config.Zone = "us-central1-a"
 		}
 		config.Instance, err = metadata.InstanceNameWithContext(ctx)
 		if err != nil {
-			clog.Warningf(ctx, "failed to get instnace from metadata: %v", err)
+			slog.WarnContext(ctx, "failed to get instance from metadata", "err", err)
 			config.Instance = "non-gce-instance"
 		}
 	}
 	err := profiler.Start(config, credential.ClientOptions()...)
 	if err != nil {
-		clog.Errorf(ctx, "failed to start cloud profiler: %v", err)
+		slog.ErrorContext(ctx, "failed to start cloud profiler", "err", err)
 	}
 }
 
 func (c *Command) initCloudTrace(ctx context.Context, projectID string, credential cred.Cred) *trace.Exporter {
-	clog.Infof(ctx, "enable trace in %s [trace > %s]", projectID, c.traceThreshold)
+	slog.InfoContext(ctx, "enable trace", "project", projectID, "threshold", c.traceThreshold)
 	traceExporter, err := trace.NewExporter(ctx, trace.Options{
 		ProjectID:     projectID,
 		ServiceName:   fmt.Sprintf("siso/%s/%s", c.version, runtime.GOOS),
@@ -177,7 +176,7 @@ func (c *Command) initCloudTrace(ctx context.Context, projectID string, credenti
 		ClientOptions: slices.Clone(credential.ClientOptions()),
 	})
 	if err != nil {
-		clog.Errorf(ctx, "failed to start trace exporter: %v", err)
+		slog.ErrorContext(ctx, "failed to start trace exporter", "err", err)
 	}
 	return traceExporter
 }
@@ -185,7 +184,7 @@ func (c *Command) initCloudTrace(ctx context.Context, projectID string, credenti
 // initCloudMonitoring initializes cloud monitoring.
 // It returns a meter provider and any error that occurred.
 func (c *Command) initCloudMonitoring(ctx context.Context, credential cred.Cred, metricsProject, rbeProjectID string, labels map[string]string) (*smetric.MeterProvider, error) {
-	clog.Infof(ctx, "enable cloud monitoring in %s", metricsProject)
+	slog.InfoContext(ctx, "enable cloud monitoring", "project", metricsProject)
 	metricConfig, err := monitoring.Setup(ctx, c.version, labels)
 	if err != nil {
 		return nil, err
@@ -194,7 +193,7 @@ func (c *Command) initCloudMonitoring(ctx context.Context, credential cred.Cred,
 	if c.collectorAddress != "" {
 		exporter, err = newOTELMetricsExporter(ctx, c.collectorAddress)
 		if err != nil {
-			clog.Warningf(ctx, "failed to create OTEL metrics exporter, falling back to Cloud Monitoring: %v", err)
+			slog.WarnContext(ctx, "failed to create OTEL metrics exporter, falling back to Cloud Monitoring", "err", err)
 		}
 	}
 	if exporter == nil {
@@ -215,7 +214,7 @@ func (c *Command) initCloudMonitoring(ctx context.Context, credential cred.Cred,
 		return nil, err
 	}
 	otel.SetMeterProvider(mp)
-	clog.Infof(ctx, "OpenTelemetry exporter has started in %q for RBE project %q", metricsProject, rbeProjectID)
+	slog.InfoContext(ctx, "OpenTelemetry exporter started", "metrics_project", metricsProject, "rbe_project", rbeProjectID)
 	return mp, nil
 }
 
@@ -229,7 +228,7 @@ func newOTELMetricsExporter(ctx context.Context, collectorAddr string) (smetric.
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("create OTLP metric exporter: %w", err), conn.Close())
 	}
-	clog.Infof(ctx, "OTEL metrics exporter to %s", collectorAddr)
+	slog.InfoContext(ctx, "OTEL metrics exporter configured", "addr", collectorAddr)
 	return exporter, nil
 }
 
@@ -245,7 +244,7 @@ func (c *Command) buildProperties(ctx context.Context, buildPath *build.Path) re
 
 	ver, err := version.Current()
 	if err != nil {
-		clog.Warningf(ctx, "version err: %v", err)
+		slog.WarnContext(ctx, "failed to get current version", "err", err)
 	} else if ver.IsProdCIPD() {
 		properties.Add("cipd_package_name", ver.CIPD.PackageName)
 		properties.Add("cipd_instance_id", ver.CIPD.InstanceID)
@@ -291,7 +290,7 @@ func (c *Command) setupResultStore(ctx context.Context, projectID string, buildP
 			var entsErr error
 			ents, entsErr = hashFS.Entries(ctx, buildPath.AbsBase(), sisopath.Paths(files))
 			if entsErr != nil {
-				clog.Warningf(ctx, "failed to get entries for %q: %v", files, entsErr)
+				slog.WarnContext(ctx, "failed to get entries for resultstore", "files", files, "err", entsErr)
 			}
 		}
 		if resultstoreUploader != nil {
@@ -305,7 +304,7 @@ func (c *Command) setupResultStore(ctx context.Context, projectID string, buildP
 		spin.Start("uploading to resultstore")
 		uerr := resultstoreUploader.UploadFiles(ctx, ents)
 		if uerr != nil {
-			clog.Warningf(ctx, "failed to upload results: %v", uerr)
+			slog.WarnContext(ctx, "failed to upload results", "err", uerr)
 		}
 		spin.Stop(uerr)
 
@@ -316,7 +315,7 @@ func (c *Command) setupResultStore(ctx context.Context, projectID string, buildP
 		}
 		cerr := resultstoreUploader.Close(ctx, exitCode)
 		if cerr != nil {
-			clog.Warningf(ctx, "failed to close resultstore: %v", cerr)
+			slog.WarnContext(ctx, "failed to close resultstore", "err", cerr)
 		}
 		spin.Stop(cerr)
 	}
@@ -328,7 +327,7 @@ func (c *Command) setupResultStore(ctx context.Context, projectID string, buildP
 func cpuinfo(ctx context.Context) string {
 	physicalCores, logicalCores, err := host.CPUCores()
 	if err != nil {
-		clog.Warningf(ctx, "failed to get cpu cores: %v", err)
+		slog.WarnContext(ctx, "failed to get cpu cores", "err", err)
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "cpu family=%d model=%d stepping=%d ", cpuid.CPU.Family, cpuid.CPU.Model, cpuid.CPU.Stepping)
@@ -370,14 +369,14 @@ func (c *Command) invocation(ctx context.Context, buildID, projectID, workspaceR
 	var username string
 	currentUser, err := user.Current()
 	if err != nil {
-		clog.Warningf(ctx, "failed to get current user: %v", err)
+		slog.WarnContext(ctx, "failed to get current user", "err", err)
 		username = "unknownuser"
 	} else {
 		username = currentUser.Username
 	}
 	hostname, err := os.Hostname()
 	if err != nil {
-		clog.Warningf(ctx, "failed to get hostname: %v", err)
+		slog.WarnContext(ctx, "failed to get hostname", "err", err)
 		hostname = "unknownhost"
 	}
 

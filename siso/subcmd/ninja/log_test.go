@@ -27,7 +27,6 @@ import (
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/resultstore"
 	"go.chromium.org/build/siso/o11y/sisolog"
 	sisopath "go.chromium.org/build/siso/path"
@@ -211,7 +210,7 @@ func TestInitLogWriters_CloseMetricsIdempotent(t *testing.T) {
 
 func TestInitLogWriters_WriteErrorDoesNotFailBuild(t *testing.T) {
 	var logBuf bytes.Buffer
-	ctx := clog.NewContext(t.Context(), clog.FromContext(t.Context()).WithWriter(&logBuf))
+	ctx := sisolog.WithWriter(t.Context(), &logBuf)
 	dir := t.TempDir()
 	buildPath := build.NewPath(dir, ".")
 
@@ -242,7 +241,7 @@ func TestInitLogWriters_WriteErrorDoesNotFailBuild(t *testing.T) {
 	gotLog := logBuf.String()
 	for _, want := range []string{"failed to write", "siso_localexec", "siso_metrics.json", "disk full"} {
 		if !strings.Contains(gotLog, want) {
-			t.Errorf("clog output %q missing %q", gotLog, want)
+			t.Errorf("log output %q missing %q", gotLog, want)
 		}
 	}
 }
@@ -285,7 +284,7 @@ func TestSaveFailedTargetsAndCommand_EmptyFailedCommands(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logBuf bytes.Buffer
-			ctx := clog.NewContext(t.Context(), clog.FromContext(t.Context()).WithWriter(&logBuf))
+			ctx := sisolog.WithWriter(t.Context(), &logBuf)
 			dir := t.TempDir()
 			c := &Command{
 				logDir:             dir,
@@ -472,7 +471,7 @@ build out.txt: stamp
 }
 
 // TestInitLogDir verifies initLogDir creates siso.INFO directly as a regular
-// file (not a symlink), rotates previous logs, and captures clog and slog output.
+// file (not a symlink), rotates previous logs, and captures slog output.
 func TestInitLogDir(t *testing.T) {
 	origLogToStderr := sisolog.LogToStderr()
 	sisolog.SetLogToStderr(false)
@@ -499,8 +498,8 @@ func TestInitLogDir(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = closeInfoLog() })
 
-	clog.Infof(ctx, "hello from clog")
 	slog.InfoContext(ctx, "hello from slog", "step", "compile")
+	slog.WarnContext(ctx, "warn from slog", "code", 42)
 
 	if err := closeInfoLog(); err != nil {
 		t.Fatalf("closeInfoLog: %v", err)
@@ -532,36 +531,45 @@ func TestInitLogDir(t *testing.T) {
 		t.Errorf("rotated log = %q, want %q", rotated, "previous build\n")
 	}
 
-	// Verify current siso.INFO captured both clog and slog lines.
+	// Verify current siso.INFO captured slog lines.
 	got, err := os.ReadFile(infoPath)
 	if err != nil {
 		t.Fatalf("ReadFile(%s): %v", infoPath, err)
 	}
-	for _, want := range []string{"hello from clog", "hello from slog step=compile"} {
+	for _, want := range []string{"hello from slog step=compile", "warn from slog code=42"} {
 		if !strings.Contains(string(got), want) {
 			t.Errorf("%s missing %q:\n%s", infoPath, want, got)
 		}
 	}
 
-	// Dry-run invocations do not hold .siso_lock and must not rotate or
-	// truncate an existing siso.INFO in the outdir.
+	// Dry-run invocations rotate and write siso.INFO just like the other
+	// siso_* logs so confirm no-op does not re-upload a stale siso.INFO.
 	dryCmd := &Command{logDir: dir, dryRun: true}
 	closeDry, err := dryCmd.initLogDir(ctx)
 	if err != nil {
 		t.Fatalf("initLogDir(dryRun): %v", err)
 	}
+	t.Cleanup(func() { _ = closeDry() })
+	slog.InfoContext(ctx, "dry-run diagnostic")
 	if err := closeDry(); err != nil {
 		t.Fatalf("closeDry: %v", err)
 	}
-	if dryCmd.sisoInfoLog != "" {
-		t.Errorf("dryCmd.sisoInfoLog = %q, want empty", dryCmd.sisoInfoLog)
+	if dryCmd.sisoInfoLog != filepath.Base(infoPath) {
+		t.Errorf("dryCmd.sisoInfoLog = %q, want %q", dryCmd.sisoInfoLog, filepath.Base(infoPath))
 	}
 	afterDry, err := os.ReadFile(infoPath)
 	if err != nil {
 		t.Fatalf("ReadFile(%s) after dryRun: %v", infoPath, err)
 	}
-	if string(afterDry) != string(got) {
-		t.Errorf("dryRun modified %s:\ngot:  %q\nwant: %q", infoPath, afterDry, got)
+	if !strings.Contains(string(afterDry), "dry-run diagnostic") {
+		t.Errorf("%s after dryRun missing expected line:\n%s", infoPath, afterDry)
+	}
+	rotatedAfterDry, err := os.ReadFile(rotatedPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) after dryRun: %v", rotatedPath, err)
+	}
+	if string(rotatedAfterDry) != string(got) {
+		t.Errorf("rotated %s after dryRun did not preserve prior log:\ngot:  %q\nwant: %q", rotatedPath, rotatedAfterDry, got)
 	}
 }
 

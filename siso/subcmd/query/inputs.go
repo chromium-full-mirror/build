@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,7 +17,6 @@ import (
 	"github.com/google/subcommands"
 
 	"go.chromium.org/build/siso/build/ninjabuild"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
 )
 
@@ -179,7 +179,7 @@ func (g *inputsGraph) Traverse(ctx context.Context, target string) error {
 	for _, dep := range deps {
 		err := g.Traverse(ctx, dep)
 		if _, ok := errors.AsType[targetNotFoundError](err); ok {
-			clog.Infof(ctx, "target for deps %q: implicit header?", dep)
+			slog.InfoContext(ctx, "target for deps not found: implicit header?", "dep", dep)
 			continue
 		}
 		if err != nil {

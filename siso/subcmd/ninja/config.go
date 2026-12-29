@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"math"
 	"os"
 	"os/exec"
@@ -21,14 +22,12 @@ import (
 	"time"
 	"uuid"
 
-	log "github.com/golang/glog"
 	"golang.org/x/term"
 
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/buildconfig"
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/resultstore"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi"
@@ -192,7 +191,7 @@ func (c *Command) SetFlags(flagSet *flag.FlagSet) {
 		if s := os.Getenv("RBE_remote_disabled"); s != "" {
 			err := f.Value.Set(s)
 			if err != nil {
-				log.Errorf("invalid RBE_remote_disabled=%q: %v", s, err)
+				slog.Error("invalid RBE_remote_disabled", "value", s, "err", err)
 			}
 		}
 	}
@@ -328,7 +327,7 @@ func (c *Command) initConfig(ctx context.Context, workspaceRoot string, targets 
 	}
 	configRepoDir := filepath.Join(workspaceRoot, c.outDir.ConfigRepoDir)
 	if _, err := os.Stat(configRepoDir); errors.Is(err, fs.ErrNotExist) {
-		clog.Infof(ctx, "no config repo dir %s, using default config", configRepoDir)
+		slog.InfoContext(ctx, "no config repo dir, using default config", "dir", configRepoDir)
 		return buildconfig.NewDefault(flags), nil
 	}
 	cfgrepos := map[string]fs.FS{
@@ -345,7 +344,7 @@ func (c *Command) initConfig(ctx context.Context, workspaceRoot string, targets 
 			return nil, err
 		}
 	} else if errors.Is(err, fs.ErrNotExist) {
-		clog.Warningf(ctx, "no args.gn: %v", err)
+		slog.WarnContext(ctx, "no args.gn", "err", err)
 	} else {
 		return nil, err
 	}
@@ -370,7 +369,7 @@ func (c *Command) changeToWorkdir(ctx context.Context) (*build.Path, error) {
 		return nil, err
 	}
 	c.startDir = startDir
-	clog.Infof(ctx, "working directory in workspace: %s", dir)
+	slog.InfoContext(ctx, "working directory in workspace", "dir", dir)
 	if c.startDir != workspaceRoot {
 		ui.Default.Printf("workspace=%s dir=%s\n", workspaceRoot, dir)
 	}
@@ -433,7 +432,7 @@ func (c *Command) resolveFlags() error {
 
 func (c *Command) enableOfflineMode(ctx context.Context) {
 	ui.Default.Warningf("%s", ui.SGR(ui.Red, "offline mode\n"))
-	clog.Warningf(ctx, "offline mode")
+	slog.WarnContext(ctx, "offline mode")
 	// Keep -reapi_digest_function across the reset: offline builds still
 	// hash and interpret the persisted fs state under it.
 	digestFunction := c.reopt.DigestFunction
@@ -457,12 +456,12 @@ func initDepsLog(ctx context.Context, stateDir string, depsLogFile string) (*nin
 	depsLogPath := filepath.Join(stateDir, depsLogFile)
 	err := os.MkdirAll(filepath.Dir(depsLogPath), 0755)
 	if err != nil {
-		clog.Warningf(ctx, "failed to mkdir for deps log: %v", err)
+		slog.WarnContext(ctx, "failed to mkdir for deps log", "err", err)
 		return nil, err
 	}
 	depsLog, err := ninjabuild.NewDepsLog(ctx, depsLogPath)
 	if err != nil {
-		clog.Warningf(ctx, "failed to load deps log: %v", err)
+		slog.WarnContext(ctx, "failed to load deps log", "err", err)
 		return nil, err
 	}
 	return depsLog, nil
@@ -486,7 +485,7 @@ func (c *Command) initBuildOpts(ctx context.Context, projectID string, buildPath
 		EnableRead: c.cacheEnableRead,
 	})
 	if err != nil {
-		clog.Warningf(ctx, "no cache enabled: %v", err)
+		slog.WarnContext(ctx, "no cache enabled", "err", err)
 	}
 	var resultSink build.ResultSink
 	if resultstoreUploader != nil {
@@ -547,7 +546,7 @@ func (c *Command) resolveWeightsFlag(buildPath *build.Path) string {
 func defaultCacheDir() string {
 	d, err := os.UserCacheDir()
 	if err != nil {
-		log.Warningf("Failed to get user cache dir: %v", err)
+		slog.Warn("failed to get user cache dir", "err", err)
 		return ""
 	}
 	return filepath.Join(d, "siso")
@@ -692,7 +691,7 @@ func initLock(ctx context.Context, dryRun bool, stateDir string) (func(), error)
 	lock, err := lockfile.New(lockFilename)
 	switch {
 	case errors.Is(err, errors.ErrUnsupported):
-		clog.Warningf(ctx, "lockfile is not supported")
+		slog.WarnContext(ctx, "lockfile is not supported")
 		return func() {}, nil
 	case err != nil:
 		return nil, err
@@ -750,7 +749,7 @@ func initFSMonitor(ctx context.Context, workspaceRoot string) hashfs.FSMonitor {
 	if !filepath.IsAbs(fsmonitor) {
 		fsmonitorPath, err = exec.LookPath(fsmonitor)
 		if err != nil {
-			clog.Warningf(ctx, "failed to find fsmonitor %q: %v", fsmonitor, err)
+			slog.WarnContext(ctx, "failed to find fsmonitor", "fsmonitor", fsmonitor, "err", err)
 			ui.Default.Warningf("%s", ui.SGR(ui.BackgroundRed, fmt.Sprintf("SISO_FSMONITOR=%q: failed %v\n", fsmonitor, err)))
 			return nil
 		}
@@ -762,7 +761,7 @@ func initFSMonitor(ctx context.Context, workspaceRoot string) hashfs.FSMonitor {
 	case "watchman":
 		wm, err := watchmanutil.New(ctx, fsmonitorPath, workspaceRoot)
 		if err != nil {
-			clog.Warningf(ctx, "failed to initialize watchman: %v", err)
+			slog.WarnContext(ctx, "failed to initialize watchman", "err", err)
 			ui.Default.Errorf("%s", ui.SGR(ui.BackgroundRed, fmt.Sprintf("SISO_FSMONITOR=watchman: failed %v\n", err)))
 			return nil
 		}

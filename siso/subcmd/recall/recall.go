@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +20,6 @@ import (
 	"time"
 	"uuid"
 
-	log "github.com/golang/glog"
 	"github.com/google/subcommands"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -228,7 +228,7 @@ func (c *Command) run(ctx context.Context) error {
 			return err
 		}
 		fmt.Printf("cache=true\n")
-		printActionResult(result)
+		printActionResult(ctx, result)
 
 	case codes.NotFound:
 	default:
@@ -279,10 +279,10 @@ func (c *Command) call(ctx context.Context, reopt reapi.Option, credential cred.
 		if err != nil {
 			return err
 		}
-		log.Infof("inputRoot: %s", inputRootDigest)
+		slog.InfoContext(ctx, "imported input root", "digest", inputRootDigest)
 		fmt.Printf("%s\n", inputRootDigest)
 	} else {
-		log.Infof("no root directory: %v", err)
+		slog.InfoContext(ctx, "no root directory", "err", err)
 	}
 
 	var commandDigest digest.Digest
@@ -301,11 +301,11 @@ func (c *Command) call(ctx context.Context, reopt reapi.Option, credential cred.
 			return err
 		}
 		commandDigest = data.Digest()
-		log.Infof("command: %s", commandDigest)
+		slog.InfoContext(ctx, "loaded command", "digest", commandDigest)
 		fmt.Printf("%s\n", commandDigest)
 		ds.Set(data)
 	} else {
-		log.Infof("failed to access command.txt: %v", err)
+		slog.InfoContext(ctx, "failed to access command.txt", "err", err)
 	}
 
 	action := &rpb.Action{}
@@ -322,13 +322,13 @@ func (c *Command) call(ctx context.Context, reopt reapi.Option, credential cred.
 	if !inputRootDigest.IsZero() {
 		action.InputRootDigest = inputRootDigest.Proto()
 	}
-	log.Infof("action: %s", action)
+	slog.InfoContext(ctx, "prepared action", "action", action)
 	data, err := blob.FromProtoMessage(client.DigestFunction(), action)
 	if err != nil {
 		return err
 	}
 	actionDigest := data.Digest()
-	log.Infof("action: %s", actionDigest)
+	slog.InfoContext(ctx, "action digest", "digest", actionDigest)
 	fmt.Printf("Action: %s\n", actionDigest)
 	ds.Set(data)
 
@@ -336,9 +336,9 @@ func (c *Command) call(ctx context.Context, reopt reapi.Option, credential cred.
 	if err != nil {
 		return err
 	}
-	log.Infof("upload %d/%d", n, len(ds.List()))
+	slog.InfoContext(ctx, "uploaded blobs", "uploaded", n, "total", len(ds.List()))
 	executeReq.ActionDigest = actionDigest.Proto()
-	log.Infof("execute req: %s", executeReq)
+	slog.InfoContext(ctx, "execute request", "req", executeReq)
 	if c.execTimeout > 0 {
 		var cancel func()
 		ctx, cancel = context.WithTimeout(ctx, c.execTimeout)
@@ -346,17 +346,17 @@ func (c *Command) call(ctx context.Context, reopt reapi.Option, credential cred.
 		fmt.Printf("exec_timeout: %s\n", c.execTimeout)
 	}
 	opName, resp, err := client.ExecuteAndWait(ctx, executeReq)
-	log.Infof("operation: %s", opName)
-	log.Infof("response: %s", resp)
+	slog.InfoContext(ctx, "execute operation", "name", opName)
+	slog.InfoContext(ctx, "execute response", "resp", resp)
 	if err != nil {
-		log.Errorf("err: %v", err)
+		slog.ErrorContext(ctx, "execute failed", "err", err)
 	}
 	fmt.Printf("cache=%t\n", resp.GetCachedResult())
-	printActionResult(resp.GetResult())
+	printActionResult(ctx, resp.GetResult())
 	return err
 }
 
-func printActionResult(result *rpb.ActionResult) {
+func printActionResult(ctx context.Context, result *rpb.ActionResult) {
 	fmt.Printf("exit=%d\n", result.GetExitCode())
 	if len(result.GetOutputFiles()) > 0 {
 		fmt.Printf("output_files\n")
@@ -399,12 +399,11 @@ func printActionResult(result *rpb.ActionResult) {
 			fmt.Printf("   %s\n", aux.GetTypeUrl())
 			any, err := aux.UnmarshalNew()
 			if err != nil {
-				log.Errorf("failed to unmarshal aux %s: %v", aux, err)
+				slog.ErrorContext(ctx, "failed to unmarshal aux", "aux", aux, "err", err)
 				continue
 			}
-			switch m := any.(type) {
-			case *rbepb.AuxiliaryMetadata:
-				log.Infof("metadata %T: %s", m, m)
+			slog.InfoContext(ctx, "auxiliary metadata", "type", fmt.Sprintf("%T", any), "metadata", any)
+			if m, ok := any.(*rbepb.AuxiliaryMetadata); ok {
 				fmt.Printf("    version: %s\n", m.GetVersions())
 				fmt.Printf("    pool: %s\n", m.GetPool())
 				fmt.Printf("    resource_usage:\n")
@@ -413,8 +412,6 @@ func printActionResult(result *rpb.ActionResult) {
 				fmt.Printf("      cpu avg : %4.2f%%\n", ru.GetCpuPercentageAverage())
 				fmt.Printf("      mem peak: %4.2f%%\n", ru.GetMemoryPercentagePeak())
 				fmt.Printf("      mem avg : %4.2f%%\n", ru.GetMemoryPercentageAverage())
-			default:
-				log.Infof("metadata %T: %s", m, m)
 			}
 		}
 	}

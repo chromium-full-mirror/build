@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	stdpath "path"
 	"path/filepath"
@@ -27,7 +28,6 @@ import (
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
 	pb "go.chromium.org/build/siso/hashfs/proto"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/signals"
 )
@@ -204,7 +204,7 @@ func findLocalMissingEntries(ctx context.Context, entries []*pb.Entry) ([]int, e
 				if errors.Is(err, fs.ErrNotExist) {
 					missing = append(missing, i)
 				} else if err != nil {
-					clog.Warningf(egCtx, "failed to lstat %q: %v", ent.Name, err)
+					slog.WarnContext(egCtx, "failed to lstat", "path", ent.Name, "err", err)
 					missing = append(missing, i)
 				} else if len(ent.CmdHash) > 0 && time.Unix(0, ent.GetId().GetModTime()).After(fi.ModTime()) {
 					// Stale local file:
@@ -317,7 +317,7 @@ func discardMissingEntries(ctx context.Context, st *pb.State, candidates []int, 
 		}
 		discard[idx] = true
 		res.discardedFiles++
-		clog.Warningf(ctx, "not exist in RBE CAS: %q (%s)", ent.Name, d)
+		slog.WarnContext(ctx, "not exist in RBE CAS", "path", ent.Name, "digest", d)
 		if missingParentDirs == nil {
 			missingParentDirs = make(map[dirKey]struct{})
 		}
@@ -340,7 +340,7 @@ func discardMissingEntries(ctx context.Context, st *pb.State, candidates []int, 
 			_, matchCmd := missingParentDirs[dirKey{dir: dir, cmdHash: string(ent.CmdHash)}]
 			_, matchAny := missingParentDirs[dirKey{dir: dir}]
 			if matchCmd || matchAny {
-				clog.Warningf(ctx, "invalidate dir output due to missing blob: %q", ent.Name)
+				slog.WarnContext(ctx, "invalidate dir output due to missing blob", "path", ent.Name)
 				discard[i] = true
 				res.discardedDirs++
 			}

@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,8 +24,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/oauth"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // 3 minutes and 45 seconds before expiration.
@@ -309,18 +308,18 @@ func (c Cred) AuthorizationHeader(ctx context.Context) string {
 	if tokenSource != nil && c.Type == "google-application-default" {
 		adc, err := google.FindDefaultCredentials(ctx, "https://www.googleapis.com/auth/cloud-platform")
 		if err != nil {
-			clog.Warningf(ctx, "failed to get adc: %v", err)
+			slog.WarnContext(ctx, "failed to get adc", "err", err)
 			return ""
 		}
 		tokenSource = adc.TokenSource
 	}
 	if tokenSource == nil {
-		clog.Warningf(ctx, "no tokenSource %q", c.Type)
+		slog.WarnContext(ctx, "no tokenSource", "type", c.Type)
 		return ""
 	}
 	token, err := tokenSource.Token()
 	if err != nil {
-		clog.Warningf(ctx, "failed to get token: %v", err)
+		slog.WarnContext(ctx, "failed to get token", "err", err)
 		return ""
 	}
 	return fmt.Sprintf("Bearer %s", token.AccessToken)
@@ -353,7 +352,7 @@ func (c *lazyCredWrapper) init(ctx context.Context) {
 			c.tokenSource = c.opts.TokenSource
 			return
 		}
-		clog.Warningf(ctx, "failed to get perRPCCredentials for %q: %v", c.uri, err)
+		slog.WarnContext(ctx, "failed to get perRPCCredentials", "uri", c.uri, "err", err)
 	}
 	var t string
 	var email string
@@ -381,16 +380,15 @@ func (c *lazyCredWrapper) init(ctx context.Context) {
 		if errors.Is(err, errNoAuthorization) {
 			if ch, ok := ts.(*credHelperGoogle); ok {
 				t = ch.h.path
-				clog.Warningf(ctx, "use auth %s, no token source %v", ch.h.path, err)
 			} else {
 				t = fmt.Sprintf("%T", ts)
-				clog.Warningf(ctx, "use auth %T, no token source: %v", ts, err)
 			}
+			slog.WarnContext(ctx, "use auth with no token source", "auth", t, "err", err)
 			ts = nil
 		} else {
 			switch c.opts.Type {
 			case "luci-auth", "gcloud", "":
-				clog.Warningf(ctx, "auth %s: %v", c.opts.Type, err)
+				slog.WarnContext(ctx, "auth failed", "type", c.opts.Type, "err", err)
 				c.err = AuthError{Err: errors.New("need to run `siso login`")}
 				return
 			default:
@@ -401,7 +399,7 @@ func (c *lazyCredWrapper) init(ctx context.Context) {
 	} else {
 		t, _ = tok.Extra("x-token-source").(string)
 		email, _ = tok.Extra("x-token-email").(string)
-		clog.Infof(ctx, "use auth %v email: %s", t, email)
+		slog.InfoContext(ctx, "use auth", "type", t, "email", email)
 		switch ts.(type) {
 		case *credHelperGoogle:
 			// credHelper caches credentials with refreshAt.

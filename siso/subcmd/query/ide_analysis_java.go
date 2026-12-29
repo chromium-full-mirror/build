@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	sisopath "go.chromium.org/build/siso/path"
 	pb "go.chromium.org/build/siso/toolsupport/ciderutil/proto"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
@@ -24,7 +24,7 @@ import (
 )
 
 func (a *ideAnalyzer) analyzeJava(ctx context.Context, edge *ninjautil.Edge, result *pb.AnalysisResult) (*pb.AnalysisResult, map[string]*pb.BuildableUnit) {
-	clog.Infof(ctx, "analyze java %s", result.SourceFilePath)
+	slog.InfoContext(ctx, "analyze java", "path", result.SourceFilePath)
 	started := time.Now()
 	deps := map[string]*pb.BuildableUnit{}
 	seen := make(map[string]bool)
@@ -57,7 +57,7 @@ func (a *ideAnalyzer) appendIndirectJavaBuildableUnits(ctx context.Context, edge
 		return nil, nil
 	}
 	seen[edge.Outputs()[0].Path()] = true
-	clog.Infof(ctx, "check edge for %q", edge.Outputs()[0].Path())
+	slog.InfoContext(ctx, "check edge", "output", edge.Outputs()[0].Path())
 	isFinalCommand := len(buildableUnits) == 0
 	var nextEdges []*ninjautil.Edge
 	depIDseen := map[string]bool{}
@@ -140,11 +140,11 @@ func (a *ideAnalyzer) appendIndirectJavaBuildableUnits(ctx context.Context, edge
 				tempdir := filepath.Dir(rspfile)
 				buf, err := os.ReadFile(rspfile)
 				if err != nil {
-					clog.Warningf(ctx, "failed to read javac rsp file %q: %v", rspfile, err)
+					slog.WarnContext(ctx, "failed to read javac rsp file", "path", rspfile, "err", err)
 				}
 				err = os.RemoveAll(tempdir)
 				if err != nil {
-					clog.Warningf(ctx, "failed to remove tempdir %q: %v", tempdir, err)
+					slog.WarnContext(ctx, "failed to remove tempdir", "dir", tempdir, "err", err)
 				}
 				generatedFiles = append(generatedFiles, &pb.GeneratedFile{
 					Path:     rspfile,
@@ -191,7 +191,7 @@ func (a *ideAnalyzer) appendIndirectJavaBuildableUnits(ctx context.Context, edge
 			case ".jar":
 				buf, err := a.hashFS.ReadFile(ctx, a.path.WorkspaceRoot, sisopath.New(a.path.MaybeFromRelative(ctx, path)))
 				if err != nil {
-					clog.Warningf(ctx, "not exist generated file %q: %v", path, err)
+					slog.WarnContext(ctx, "generated file does not exist", "path", path, "err", err)
 					continue
 				}
 				generatedFiles = append(generatedFiles, &pb.GeneratedFile{
@@ -210,7 +210,7 @@ func (a *ideAnalyzer) appendIndirectJavaBuildableUnits(ctx context.Context, edge
 			case ".java", ".jar", ".class":
 				buf, err := a.hashFS.ReadFile(ctx, a.path.WorkspaceRoot, sisopath.New(a.path.MaybeFromRelative(ctx, path)))
 				if err != nil {
-					clog.Warningf(ctx, "not exist generated file %q: %v", path, err)
+					slog.WarnContext(ctx, "generated file does not exist", "path", path, "err", err)
 					continue
 				}
 				generatedFiles = append(generatedFiles, &pb.GeneratedFile{

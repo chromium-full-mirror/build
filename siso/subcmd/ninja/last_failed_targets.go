@@ -10,11 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 const (
@@ -37,7 +36,7 @@ func removeLastFailedTargets(ctx context.Context, stateDir string) {
 	targetsFile := filepath.Join(stateDir, failedTargetsFile)
 	err := os.Remove(targetsFile)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		clog.Warningf(ctx, "failed to remove %s: %v", targetsFile, err)
+		slog.WarnContext(ctx, "failed to remove last failed targets", "file", targetsFile, "err", err)
 	}
 
 }
@@ -64,13 +63,13 @@ func loadLastFailedTargets(ctx context.Context, stateDir string, targets []strin
 	targetsFile := filepath.Join(stateDir, failedTargetsFile)
 	buf, err := os.ReadFile(targetsFile)
 	if err != nil {
-		clog.Warningf(ctx, "loadLastFailedTargets: %v", err)
+		slog.WarnContext(ctx, "loadLastFailedTargets failed to read", "file", targetsFile, "err", err)
 		return nil
 	}
 	var last lastTargets
 	err = json.Unmarshal(buf, &last)
 	if err != nil {
-		clog.Warningf(ctx, "loadLastFailedTargets: %v", err)
+		slog.WarnContext(ctx, "loadLastFailedTargets failed to unmarshal", "file", targetsFile, "err", err)
 		return nil
 	}
 	if len(targets) != len(last.Targets) {

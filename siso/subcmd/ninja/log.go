@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -26,7 +27,6 @@ import (
 
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/metadata"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/toolsupport/reclientutil"
 )
@@ -226,7 +226,7 @@ func rotateFiles(ctx context.Context, fname string) {
 				target = filepath.Join(filepath.Dir(oldestFilename), target)
 			}
 			err = os.Remove(target)
-			clog.Infof(ctx, "remove oldest log %s: %v", target, err)
+			slog.InfoContext(ctx, "remove oldest log", "target", target, "err", err)
 		}
 	}
 	// oldestFilename itself will be replaced with <base>.8<ext>.
@@ -235,12 +235,12 @@ func rotateFiles(ctx context.Context, fname string) {
 			fmt.Sprintf("%s.%d%s", fnameBase, i, ext),
 			fmt.Sprintf("%s.%d%s", fnameBase, i+1, ext))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			clog.Warningf(ctx, "rotate %s %d->%d failed: %v", fname, i, i+1, err)
+			slog.WarnContext(ctx, "rotate log failed", "file", fname, "from", i, "to", i+1, "err", err)
 		}
 	}
 	err = os.Rename(fname, fmt.Sprintf("%s.0%s", fnameBase, ext))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		clog.Warningf(ctx, "rotate %s ->0 failed: %v", fname, err)
+		slog.WarnContext(ctx, "rotate log to .0 failed", "file", fname, "err", err)
 	}
 }
 
@@ -259,14 +259,9 @@ func (c *Command) initInfoLog(ctx context.Context) (func() error, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to create log file in %s: %w", c.infoLogDir, err)
 		}
-		clog.Infof(ctx, "logfile: %q", logFilename)
+		slog.InfoContext(ctx, "logfile initialized", "file", logFilename)
 		c.sisoInfoLog = logFilename
 		return closeLog, nil
-	}
-	// Dry-run invocations do not acquire .siso_lock; avoid rotating or
-	// truncating an active build's siso.INFO in the outdir.
-	if c.dryRun {
-		return func() error { return nil }, nil
 	}
 	logFilename := c.infoLogFilename()
 	if err := os.MkdirAll(filepath.Dir(logFilename), 0755); err != nil {
@@ -275,14 +270,14 @@ func (c *Command) initInfoLog(ctx context.Context) (func() error, error) {
 	// Remove any stale pre-upgrade Windows .redirected pointer so siso report
 	// does not shadow the live regular siso.exe.INFO file.
 	if err := os.Remove(logFilename + ".redirected"); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		clog.Warningf(ctx, "remove stale redirected log %s.redirected failed: %v", logFilename, err)
+		slog.WarnContext(ctx, "remove stale redirected log failed", "file", logFilename+".redirected", "err", err)
 	}
 	rotateFiles(ctx, logFilename)
 	closeLog, err := sisolog.SetLocalLogFile(logFilename)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create %s: %w", logFilename, err)
 	}
-	clog.Infof(ctx, "logfile: %q", logFilename)
+	slog.InfoContext(ctx, "logfile initialized", "file", logFilename)
 	c.sisoInfoLog = filepath.Base(logFilename)
 	return closeLog, nil
 }
@@ -316,7 +311,7 @@ func (c *Command) logWriter(ctx context.Context, fname string) (io.Writer, func(
 		return nil, func(*error) {}, err
 	}
 	return f, func(errp *error) {
-		clog.Infof(ctx, "close %s", fname)
+		slog.InfoContext(ctx, "close log writer", "file", fname)
 		cerr := f.Close()
 		if *errp == nil {
 			*errp = cerr
@@ -335,7 +330,7 @@ func (c *Command) asyncLogWriter(ctx context.Context, fname string) (io.Writer, 
 	aw := newAsyncWriter(w, maxPendingLog)
 	return aw, func(errp *error) {
 		if err := aw.Close(); err != nil {
-			clog.Warningf(ctx, "failed to write %s: %v", logPath, err)
+			slog.WarnContext(ctx, "failed to write log", "file", logPath, "err", err)
 		}
 		done(errp)
 	}, nil
@@ -393,12 +388,12 @@ func (c *Command) cleanupReclientMetrics(ctx context.Context) {
 		file := path.Join(c.logDir, f)
 		err := os.Remove(file)
 		if err == nil {
-			clog.Infof(ctx, "removed %q", file)
+			slog.InfoContext(ctx, "removed reclient metrics", "file", file)
 		} else {
 			if errors.Is(err, os.ErrNotExist) {
-				clog.Infof(ctx, "%q does not exit", file)
+				slog.InfoContext(ctx, "reclient metrics file does not exist", "file", file)
 			} else {
-				clog.Warningf(ctx, "failed to remove %q. %v", f, err)
+				slog.WarnContext(ctx, "failed to remove reclient metrics", "file", file, "err", err)
 			}
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"os"
@@ -21,7 +22,6 @@ import (
 
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/metadata"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
 )
 
@@ -417,7 +417,7 @@ func (s *WebuiServer) handleAPIInvocationStep(w http.ResponseWriter, r *http.Req
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(data); err != nil {
-		clog.Warningf(r.Context(), "failed to encode JSON for %s: %v", r.URL, err)
+		slog.WarnContext(r.Context(), "failed to encode JSON", "url", r.URL, "err", err)
 	}
 }
 
@@ -527,7 +527,7 @@ func (s *WebuiServer) handleAPIInvocationSteps(w http.ResponseWriter, r *http.Re
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(data); err != nil {
-		clog.Warningf(r.Context(), "failed to encode JSON for %s: %v", r.URL, err)
+		slog.WarnContext(r.Context(), "failed to encode JSON", "url", r.URL, "err", err)
 	}
 }
 
@@ -578,7 +578,7 @@ func (s *WebuiServer) handleAPIInvocation(w http.ResponseWriter, r *http.Request
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(data); err != nil {
-		clog.Warningf(r.Context(), "failed to encode JSON for %s: %v", r.URL, err)
+		slog.WarnContext(r.Context(), "failed to encode JSON", "url", r.URL, "err", err)
 	}
 }
 

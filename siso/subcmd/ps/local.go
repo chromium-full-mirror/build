@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,7 +19,6 @@ import (
 
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/ninjabuild"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 type localSource struct {
@@ -80,7 +80,7 @@ func fetchJSON[T any](ctx context.Context, url, portFilename string) (T, int, er
 	defer func() {
 		err := resp.Body.Close()
 		if err != nil {
-			clog.Warningf(ctx, "close %v", err)
+			slog.WarnContext(ctx, "close response body", "err", err)
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {

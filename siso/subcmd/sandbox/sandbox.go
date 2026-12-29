@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 
 	"github.com/google/subcommands"
@@ -21,7 +22,6 @@ import (
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/execute/localexec"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	sisopath "go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/toolsupport/nsjailutil"
 )
@@ -111,7 +111,11 @@ func (c *Command) run(ctx context.Context) error {
 	req.WorkspaceRoot = workspaceRoot
 	req.WorkDir = outDir
 	req.Inputs = hashFS.FileSystem(ctx, workspaceRoot).ExpandInputs(req.Inputs)
-	clog.Infof(ctx, "req: %#v", req)
+	if reqJSON, jerr := json.Marshal(req); jerr == nil {
+		slog.InfoContext(ctx, "nsjail request", "req", string(reqJSON))
+	} else {
+		slog.InfoContext(ctx, "nsjail request", "req", fmt.Sprintf("%+v", req))
+	}
 	fsys := hashFS.FileSystem(ctx, "/")
 	jail, err := nsjailutil.New(ctx, fsys, req)
 	if err != nil {
@@ -133,7 +137,7 @@ func (c *Command) run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	clog.Infof(ctx, "args=%q", cmd.Args)
+	slog.InfoContext(ctx, "nsjail args", "args", cmd.Args)
 	cmd.InitOutputs()
 	fmt.Printf("run %q in jail %q\n", c.cmdline, jail.Dir())
 	err = localexec.Run(ctx, cmd)

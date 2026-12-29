@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -27,7 +28,6 @@ import (
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
 	fspb "go.chromium.org/build/siso/hashfs/proto"
-	"go.chromium.org/build/siso/o11y/clog"
 	sisopath "go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/scandeps"
 	pb "go.chromium.org/build/siso/toolsupport/ciderutil/proto"
@@ -165,7 +165,7 @@ func (c *ideAnalysisCommand) analyze(ctx context.Context, buildPath *build.Path,
 	eg.Go(func() (finalErr error) {
 		started := time.Now()
 		defer func() {
-			clog.Infof(gctx, "hashfs in %s: %v", time.Since(started), finalErr)
+			slog.InfoContext(gctx, "load hashfs", "duration", time.Since(started), "err", finalErr)
 		}()
 		fsstate, err := hashfs.Load(gctx, hashfs.Option{StateFile: c.fsopt.StateFile})
 		if err != nil {
@@ -188,7 +188,7 @@ func (c *ideAnalysisCommand) analyze(ctx context.Context, buildPath *build.Path,
 		analyzer.state = ninjautil.NewState()
 		p := ninjautil.NewManifestParser(analyzer.state)
 		err := p.Load(gctx, c.fname)
-		clog.Infof(gctx, "ninja build in %s: %v", time.Since(started), err)
+		slog.InfoContext(gctx, "load ninja build", "duration", time.Since(started), "err", err)
 		fmt.Fprintf(os.Stderr, "load ninja build in %s\n", ui.FormatDuration(time.Since(started)))
 		return err
 	})
@@ -223,10 +223,10 @@ type ideAnalyzer struct {
 }
 
 func (a *ideAnalyzer) Close(ctx context.Context) {
-	clog.Infof(ctx, "close ideAnalys")
+	slog.InfoContext(ctx, "close ideAnalyzer")
 	err := a.hashFS.Close(ctx)
 	if err != nil {
-		clog.Warningf(ctx, "close hashFS: %v", err)
+		slog.WarnContext(ctx, "close hashFS", "err", err)
 	}
 }
 
@@ -321,7 +321,7 @@ func (a *ideAnalyzer) analyzeTarget(ctx context.Context, target string) (*pb.Ana
 	case ".java":
 		return a.analyzeJava(ctx, inEdge, result)
 	default:
-		clog.Infof(ctx, "analyze unknown %s", result.SourceFilePath)
+		slog.InfoContext(ctx, "analyze unknown source", "path", result.SourceFilePath)
 	}
 	// TODO: what should we return?
 	return result, nil
@@ -339,18 +339,18 @@ func (a *ideAnalyzer) targetForCPP(ctx context.Context, target string) ([]*ninja
 		hname := strings.TrimSuffix(target, "^")
 		_, serr := os.Stat(hname)
 		if serr != nil {
-			clog.Warningf(ctx, "file not exist: %v", serr)
+			slog.WarnContext(ctx, "file does not exist", "path", hname, "err", serr)
 			return nil, err
 		}
 		// fallback to any *.cc file in the directory.
 		// language service need to know include directories and
 		// flags that affects compiler's behavior, but doesn't care
 		// *.cc includes given header.
-		clog.Infof(ctx, "fallback. target not found: %v", err)
+		slog.InfoContext(ctx, "fallback: target not found", "target", target, "err", err)
 		dirname := filepath.Dir(target)
 		dirents, derr := os.ReadDir(dirname)
 		if derr != nil {
-			clog.Warningf(ctx, "readdir %q: %v", dirname, derr)
+			slog.WarnContext(ctx, "readdir failed", "dir", dirname, "err", derr)
 			return nil, err
 		}
 		files := make(map[string]*ninjautil.Node)
@@ -364,7 +364,7 @@ func (a *ideAnalyzer) targetForCPP(ctx context.Context, target string) ([]*ninja
 					continue
 				}
 				files[fpath] = nodes[0]
-				clog.Infof(ctx, "candidate: %s", fpath)
+				slog.InfoContext(ctx, "fallback candidate", "path", fpath)
 			}
 		}
 		if len(files) == 0 {
@@ -391,7 +391,7 @@ func selectNodeByExt(nodes []*ninjautil.Node, exts ...string) *ninjautil.Node {
 }
 
 func (a *ideAnalyzer) analyzeCPP(ctx context.Context, edge *ninjautil.Edge, result *pb.AnalysisResult) (*pb.AnalysisResult, map[string]*pb.BuildableUnit) {
-	clog.Infof(ctx, "analyze cpp %s", result.SourceFilePath)
+	slog.InfoContext(ctx, "analyze cpp", "path", result.SourceFilePath)
 	deps := map[string]*pb.BuildableUnit{}
 
 	// get command line from edge
@@ -433,7 +433,11 @@ func (a *ideAnalyzer) analyzeCPP(ctx context.Context, edge *ninjautil.Edge, resu
 		Sysroots:   canonicalizeAll(params.Sysroots),
 	}
 	started := time.Now()
-	clog.Infof(ctx, "scandeps %#v", req)
+	if reqJSON, jerr := json.Marshal(req); jerr == nil {
+		slog.InfoContext(ctx, "scandeps", "req", string(reqJSON))
+	} else {
+		slog.InfoContext(ctx, "scandeps", "req", fmt.Sprintf("%+v", req))
+	}
 	incs, err := a.scanDeps.Scan(ctx, a.path.WorkspaceRoot, req)
 	if err != nil {
 		result.Status = &pb.AnalysisResult_Status{
@@ -442,7 +446,7 @@ func (a *ideAnalyzer) analyzeCPP(ctx context.Context, edge *ninjautil.Edge, resu
 		}
 		return result, nil
 	}
-	clog.Infof(ctx, "scandeps results: %q", incs)
+	slog.InfoContext(ctx, "scandeps results", "includes", incs)
 	fmt.Fprintf(os.Stderr, "%s scandeps in %s\n", result.SourceFilePath, ui.FormatDuration(time.Since(started)))
 	started = time.Now()
 
@@ -450,12 +454,12 @@ func (a *ideAnalyzer) analyzeCPP(ctx context.Context, edge *ninjautil.Edge, resu
 		incTarget := a.path.MaybeToRelative(ctx, string(inc))
 		node, ok := a.state.LookupNodeByPath(incTarget)
 		if !ok {
-			clog.Infof(ctx, "not in build graph: %s", incTarget)
+			slog.InfoContext(ctx, "not in build graph", "path", incTarget)
 			continue
 		}
 		inEdge, ok := node.InEdge()
 		if !ok {
-			clog.Infof(ctx, "not generated file: %s", incTarget)
+			slog.InfoContext(ctx, "not generated file", "path", incTarget)
 			continue
 		}
 		// for each generated files
@@ -464,7 +468,7 @@ func (a *ideAnalyzer) analyzeCPP(ctx context.Context, edge *ninjautil.Edge, resu
 			path := out.Path()
 			buf, err := a.hashFS.ReadFile(ctx, a.path.WorkspaceRoot, sisopath.New(a.path.MaybeFromRelative(ctx, path)))
 			if err != nil {
-				clog.Infof(ctx, "not exist generated file %q: %v", path, err)
+				slog.InfoContext(ctx, "generated file does not exist", "path", path, "err", err)
 				continue
 			}
 			generatedFiles = append(generatedFiles, &pb.GeneratedFile{
@@ -504,7 +508,7 @@ func edgeCmdArgs(edge *ninjautil.Edge) []string {
 
 func (a *ideAnalyzer) buildableUnit(ctx context.Context, edge *ninjautil.Edge, language pb.Language, cmdArgs []string, outputs []*pb.GeneratedFile, depIDs []string) *pb.BuildableUnit {
 	outPath := edge.Outputs()[0].Path()
-	clog.Infof(ctx, "buildableUnit for %s: lang=%s", outPath, language)
+	slog.InfoContext(ctx, "buildableUnit", "path", outPath, "lang", language)
 
 	seen := make(map[string]bool)
 	var sourceFiles []string
@@ -515,7 +519,7 @@ func (a *ideAnalyzer) buildableUnit(ctx context.Context, edge *ninjautil.Edge, l
 		seen[in.Path()] = true
 		_, ok := in.InEdge()
 		if ok {
-			clog.Infof(ctx, "generated source file: %s", in.Path())
+			slog.InfoContext(ctx, "generated source file", "path", in.Path())
 			continue
 		}
 		switch language {
@@ -528,7 +532,7 @@ func (a *ideAnalyzer) buildableUnit(ctx context.Context, edge *ninjautil.Edge, l
 				// of computed index b/392977625
 				continue
 			default:
-				clog.Infof(ctx, "ignore non java source: %s", in.Path())
+				slog.InfoContext(ctx, "ignore non java source", "path", in.Path())
 				continue
 			}
 		}
@@ -560,12 +564,12 @@ func (a *ideAnalyzer) invalidation(ctx context.Context) *pb.Invalidation {
 	}
 	buf, err := a.hashFS.ReadFile(ctx, a.path.WorkspaceRoot, sisopath.New(a.path.MaybeFromRelative(ctx, "build.ninja.d")))
 	if err != nil {
-		clog.Warningf(ctx, "failed to read build.ninja.d: %v", err)
+		slog.WarnContext(ctx, "failed to read build.ninja.d", "err", err)
 		return inv
 	}
 	bdeps, err := makeutil.ParseDeps(ctx, buf)
 	if err != nil {
-		clog.Warningf(ctx, "failed to parse build.ninja.d: %v", err)
+		slog.WarnContext(ctx, "failed to parse build.ninja.d", "err", err)
 		return inv
 	}
 	for _, d := range bdeps {

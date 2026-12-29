@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"text/template"
@@ -19,7 +20,6 @@ import (
 	"github.com/google/subcommands"
 	"google.golang.org/protobuf/proto"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/signals"
 	pb "go.chromium.org/build/siso/toolsupport/soongutil/proto"
 )
@@ -102,7 +102,7 @@ func (c *Command) run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("reading size of %d: %w", n, err)
 		}
-		clog.Infof(ctx, "entry %d size=%d", n, size)
+		slog.InfoContext(ctx, "entry", "index", n, "size", size)
 		buf := make([]byte, size)
 		_, err = io.ReadFull(r, buf)
 		if err != nil {

@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os/exec"
 	"sort"
@@ -18,7 +19,6 @@ import (
 	"time"
 
 	"go.chromium.org/build/siso/build"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/ui"
 )
 
@@ -43,12 +43,12 @@ func newStdoutURLSource(ctx context.Context, stdoutURL string) (*stdoutURLSource
 		cmd := exec.Command("luci-auth", "token")
 		out, err := cmd.Output()
 		if err != nil {
-			clog.Warningf(ctx, "failed to get credential by 'luch-auth token': %v", err)
+			slog.WarnContext(ctx, "failed to get credential by luci-auth token", "err", err)
 		} else {
 			authorization = "Bearer " + strings.TrimSpace(string(out))
 		}
 	}
-	clog.Infof(ctx, "check %s", stdoutURL)
+	slog.InfoContext(ctx, "check stdout URL", "url", stdoutURL)
 	req, err := http.NewRequestWithContext(ctx, "GET", stdoutURL, nil)
 	if err != nil {
 		return nil, err
@@ -83,14 +83,14 @@ func (s *stdoutURLSource) run(ctx context.Context, body io.ReadCloser) {
 	defer func() {
 		err := body.Close()
 		if err != nil {
-			clog.Warningf(ctx, "close %v", err)
+			slog.WarnContext(ctx, "close response body", "err", err)
 		}
 	}()
 	rd := bufio.NewReader(body)
 	for {
 		buf, err := rd.ReadBytes('\n')
 		if err != nil {
-			clog.Errorf(ctx, "read %v", err)
+			slog.ErrorContext(ctx, "read response body", "err", err)
 			close(s.done)
 			return
 		}
@@ -118,7 +118,7 @@ func (s *stdoutURLSource) run(ctx context.Context, body io.ReadCloser) {
 		}
 		dur, err := time.ParseDuration(fields[1])
 		if err != nil {
-			clog.Warningf(ctx, "%s: dur=%q: %v", fields[3], fields[1], err)
+			slog.WarnContext(ctx, "parse duration failed", "step", fields[3], "dur", fields[1], "err", err)
 		}
 		s.mu.Lock()
 		started := time.Now().Add(-dur)
@@ -132,7 +132,7 @@ func (s *stdoutURLSource) run(ctx context.Context, body io.ReadCloser) {
 		case "F", "c":
 			s.steps.Delete(fields[3])
 		default:
-			clog.Warningf(ctx, "%s: unknown state=%s", fields[3], fields[2])
+			slog.WarnContext(ctx, "unknown state", "step", fields[3], "state", fields[2])
 		}
 	}
 }

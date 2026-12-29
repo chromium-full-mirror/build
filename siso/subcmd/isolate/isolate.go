@@ -33,7 +33,6 @@ import (
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
@@ -280,7 +279,7 @@ func (c *Command) run(ctx context.Context) error {
 	defer func() {
 		err := client.Close()
 		if err != nil {
-			clog.Errorf(ctx, "close reapi client for src cas: %v", err)
+			slog.ErrorContext(ctx, "close reapi client for src cas", "err", err)
 		}
 	}()
 	artifactStore := client.CacheStore()
@@ -305,7 +304,7 @@ func (c *Command) run(ctx context.Context) error {
 	defer func() {
 		err := casClient.Close()
 		if err != nil {
-			clog.Errorf(ctx, "close reapi client dst cas: %v", err)
+			slog.ErrorContext(ctx, "close reapi client dst cas", "err", err)
 		}
 	}()
 
@@ -346,7 +345,7 @@ func (c *Command) run(ctx context.Context) error {
 			mu.Lock()
 			result[target] = d.String()
 			mu.Unlock()
-			clog.Infof(ectx, "uploaded digest for %s: %s in %s", target, d, duration)
+			slog.InfoContext(ectx, "uploaded digest", "target", target, "digest", d, "duration", duration)
 			ui.Default.PrintLines(fmt.Sprintf("uploaded digest for %s: %s in %s\n", target, d, duration))
 			return nil
 		})
@@ -374,8 +373,8 @@ func (c *Command) initWorkdirs(ctx context.Context) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	clog.Infof(ctx, "workspace root: %s", workspaceRoot)
-	clog.Infof(ctx, "output directory in workspace: %s", outDir)
+	slog.InfoContext(ctx, "workspace root", "dir", workspaceRoot)
+	slog.InfoContext(ctx, "output directory in workspace", "dir", outDir)
 	return workspaceRoot, outDir, err
 }
 
@@ -437,7 +436,7 @@ func upload(ctx context.Context, workspaceRoot, outDir string, hashFS *hashfs.Ha
 			fnames = append(fnames, fname)
 			continue
 		}
-		clog.Infof(ctx, "expand dir %s", pathname)
+		slog.InfoContext(ctx, "expand dir", "path", pathname)
 		fsys := hashFS.FileSystem(ctx, filepath.Join(workspaceRoot, pathname))
 		err = fs.WalkDir(fsys, ".", func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -485,13 +484,13 @@ func upload(ctx context.Context, workspaceRoot, outDir string, hashFS *hashfs.Ha
 	if err != nil {
 		return digest.Digest{}, err
 	}
-	clog.Infof(ctx, "upload %s for %s", d, target)
+	slog.InfoContext(ctx, "upload", "digest", d, "target", target)
 	started := time.Now()
 	n, err := casClient.UploadAll(ctx, ds)
 	if err != nil {
 		return digest.Digest{}, err
 	}
-	clog.Infof(ctx, "uploaded %d for %s in %s", n, target, time.Since(started))
+	slog.InfoContext(ctx, "uploaded", "count", n, "target", target, "duration", time.Since(started))
 	return d, nil
 }
 

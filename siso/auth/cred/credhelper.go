@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"strings"
 	"sync"
@@ -17,8 +18,6 @@ import (
 
 	"golang.org/x/oauth2"
 	"google.golang.org/grpc/credentials"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 var errNoAuthorization = errors.New("no authrozation header")
@@ -142,7 +141,7 @@ func (h *credHelper) get(ctx context.Context, endpoint string) (credHelperPerRPC
 		cce.cred.expires = expires
 		cce.cred.refreshAt = refreshAt
 		cce.cred.stdout = resp.stdout
-		clog.Infof(ctx, "cred %s %s valid %s (refresh in %s)", endpoint, time.Since(started), expires.Sub(now), refreshAt.Sub(now))
+		slog.InfoContext(ctx, "cred fetched", "endpoint", endpoint, "duration", time.Since(started), "valid", expires.Sub(now), "refresh_in", refreshAt.Sub(now))
 	}
 	return cce.cred, nil
 }

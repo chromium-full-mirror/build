@@ -33,7 +33,6 @@ import (
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/execute/localexec"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/o11y/resultstore"
 	"go.chromium.org/build/siso/o11y/sisolog"
@@ -236,7 +235,7 @@ func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock fu
 		doneLock()
 		return nil, nil, nil, nil, err
 	}
-	clog.Infof(ctx, "siso log dir=%s", c.logDir)
+	slog.InfoContext(ctx, "siso log", "dir", c.logDir)
 	if c.buildPprof != "" && !filepath.IsAbs(c.buildPprof) {
 		c.buildPprof = filepath.Join(c.logDir, c.buildPprof)
 	}
@@ -290,7 +289,7 @@ func (c *Command) computeLimits(ctx context.Context) build.Limits {
 			ui.Default.Warningf("%s", ui.SGR(ui.Yellow, fmt.Sprintf("disable fast local for non-interactive: %s\n use `--fast_local` to enable fast local with non-interactive mode\n",
 				strings.Join(changes, " "))))
 		}
-		clog.Infof(ctx, "disable fastlocal, startlocal")
+		slog.InfoContext(ctx, "disable fastlocal, startlocal")
 		limits.FastLocal = 0
 		limits.StartLocal = 0
 	}
@@ -332,14 +331,13 @@ func (c *Command) enableAdaptiveFlushGate(ctx context.Context) func() {
 			gate.SetTraceWriter(f)
 			traceCSV = f
 		} else {
-			clog.Warningf(ctx, "network gate trace: create: %v", err)
+			slog.WarnContext(ctx, "network gate trace create failed", "err", err)
 		}
 	}
 
 	return func() {
 		gate.Close() // stop the controller before closing the trace sinks
-		clog.Infof(ctx, "flush gate %q: final cap=%d peak in-flight=%d requests=%d",
-			gate.Name(), gate.Capacity(), gate.MaxInFlight(), gate.NumRequests())
+		slog.InfoContext(ctx, "flush gate stats", "name", gate.Name(), "final_cap", gate.Capacity(), "peak_in_flight", gate.MaxInFlight(), "requests", gate.NumRequests())
 		if traceCSV != nil {
 			traceCSV.Close()
 			dumpFlushGate(ctx, gate)
@@ -351,7 +349,7 @@ func (c *Command) enableAdaptiveFlushGate(ctx context.Context) func() {
 func dumpFlushGate(ctx context.Context, gate *resource.Network) {
 	f, err := os.Create("/tmp/siso_flush_gate.txt")
 	if err != nil {
-		clog.Warningf(ctx, "dump flush gate stats: create: %v", err)
+		slog.WarnContext(ctx, "dump flush gate stats create failed", "err", err)
 		return
 	}
 	defer f.Close()
@@ -465,18 +463,16 @@ func (c *Command) run(ctx context.Context, holdCleanup *func()) (stats build.Sta
 			ctx = logCtx
 		}
 	}
-	clog.Infof(ctx, "siso version %s", c.version)
+	slog.InfoContext(ctx, "siso version", "version", c.version)
 	// logging is ready.
 	properties := c.buildProperties(ctx, buildPath)
 	// log build properties
 	for _, p := range properties {
-		clog.Infof(ctx, "%s: %q", p.Key, p.Value)
+		slog.InfoContext(ctx, "build property", "key", p.Key, "value", p.Value)
 	}
-	clog.Infof(ctx, "job id: %q", c.jobID)
-	clog.Infof(ctx, "build id: %q", c.buildID)
-	clog.Infof(ctx, "project id: %q", projectID)
-	clog.Infof(ctx, "commandline %q", os.Args)
-	clog.Infof(ctx, "is_terminal=%t fast_nop=%t fast_local=%t fast_last_failure=%t fast_exit=%t", ui.IsTerminal(), c.fastNop, c.fastLocal, c.fastLastFailure, c.fastExit)
+	slog.InfoContext(ctx, "build ids", "job_id", c.jobID, "build_id", c.buildID, "project_id", projectID)
+	slog.InfoContext(ctx, "commandline", "args", os.Args)
+	slog.InfoContext(ctx, "build mode flags", "is_terminal", ui.IsTerminal(), "fast_nop", c.fastNop, "fast_local", c.fastLocal, "fast_last_failure", c.fastLastFailure, "fast_exit", c.fastExit)
 
 	spin := ui.Default.NewSpinner()
 	if c.enableCloudProfiler {
@@ -486,7 +482,7 @@ func (c *Command) run(ctx context.Context, holdCleanup *func()) (stats build.Sta
 	for l := range strings.SplitSeq(c.metricsLabels, ",") {
 		kv := strings.Split(l, "=")
 		if len(kv) != 2 {
-			clog.Warningf(ctx, "metrics label must be in the form key=value. got %q", l)
+			slog.WarnContext(ctx, "metrics label must be in the form key=value", "label", l)
 			continue
 		}
 		metricsLabels[kv[0]] = kv[1]
@@ -532,7 +528,7 @@ func (c *Command) run(ctx context.Context, holdCleanup *func()) (stats build.Sta
 			closeStart := time.Now()
 			traceExporter.Close(ctx)
 			closeDuration := time.Since(closeStart)
-			clog.Infof(ctx, "cloud trace shutdown took: %s", closeDuration)
+			slog.InfoContext(ctx, "cloud trace shutdown", "duration", closeDuration)
 		}()
 		// reapi (set below) uses this provider to propagate trace context to
 		// RBE via grpc-trace-bin. Always sample so every RBE RPC is recorded
@@ -604,21 +600,21 @@ func (c *Command) run(ctx context.Context, holdCleanup *func()) (stats build.Sta
 		if err != nil {
 			return err
 		}
-		clog.Infof(ctx, "check manifest done")
+		slog.InfoContext(ctx, "check manifest done")
 		return nil
 	})
 	defer func() {
 		// check checkManifestDone when early return before initBuildOpts.
 		err := checkeg.Wait()
 		if err != nil {
-			clog.Warningf(ctx, "checkManifest: %v", err)
+			slog.WarnContext(ctx, "checkManifest failed", "err", err)
 			if finalErr == nil || errors.Is(finalErr, errNothingToDo) {
 				finalErr = err
 			}
 		}
 		if closer, ok := ninjaLogWriter.(io.Closer); ok {
 			cerr := closer.Close()
-			clog.Infof(ctx, "close .ninja_log: %v", cerr)
+			slog.InfoContext(ctx, "close .ninja_log", "err", cerr)
 		}
 	}()
 	var localDepsLog *ninjabuild.DepsLog
@@ -634,14 +630,14 @@ func (c *Command) run(ctx context.Context, holdCleanup *func()) (stats build.Sta
 	defer func() {
 		err := eg.Wait()
 		if err != nil {
-			clog.Warningf(ctx, "initDepsLog: %v", err)
+			slog.WarnContext(ctx, "initDepsLog failed", "err", err)
 			if finalErr == nil || errors.Is(finalErr, errNothingToDo) {
 				finalErr = err
 			}
 		}
 		if localDepsLog != nil {
 			cerr := localDepsLog.Close()
-			clog.Infof(ctx, "close .siso_deps: %v", cerr)
+			slog.InfoContext(ctx, "close .siso_deps", "err", cerr)
 		}
 	}()
 
@@ -712,9 +708,9 @@ func (c *Command) run(ctx context.Context, holdCleanup *func()) (stats build.Sta
 				}
 			}
 			if isCanceled {
-				clog.Infof(ctx, "close datasource: %v", err)
+				slog.InfoContext(ctx, "close datasource", "err", err)
 			} else {
-				clog.Warningf(ctx, "close datasource: %v", err)
+				slog.WarnContext(ctx, "close datasource", "err", err)
 			}
 		}
 	}()
@@ -731,7 +727,7 @@ func (c *Command) run(ctx context.Context, holdCleanup *func()) (stats build.Sta
 
 	lastFailed := hasLastFailedTargets(c.stateDir)
 	isClean := hashFS.IsClean(targets)
-	clog.Infof(ctx, "hashfs loaderr: %v clean: %t (%q) last failed: %t", hashFSErr, isClean, targets, lastFailed)
+	slog.InfoContext(ctx, "hashfs status", "load_err", hashFSErr, "clean", isClean, "targets", targets, "last_failed", lastFailed)
 	// In prepare mode for ide_query, it won't record .siso_failed_targets
 	// and won't match with .siso_fs_state.
 	// in this case, don't shortcut noop build, but better to check
@@ -782,17 +778,17 @@ func (c *Command) run(ctx context.Context, holdCleanup *func()) (stats build.Sta
 		started := time.Now()
 		err := hashFS.WaitReady(ctx)
 		if err != nil {
-			clog.Warningf(ctx, "hashfs error: %v", err)
+			slog.WarnContext(ctx, "hashfs error", "err", err)
 			return stats, err
 		}
 		// to avoid unexpected reconcile mtime
 		hashFS.Forget(ctx, buildPath.WorkspaceRoot, []path.Path{path.Path(buildPath.MaybeFromRelative(ctx, "build.ninja.stamp"))})
 		err = hashFS.Refresh(ctx)
 		if err != nil {
-			clog.Warningf(ctx, "%s modified. failed to refresh hashfs %s: %v", c.fname, time.Since(started), err)
+			slog.WarnContext(ctx, "manifest modified, failed to refresh hashfs", "file", c.fname, "duration", time.Since(started), "err", err)
 			return stats, err
 		}
-		clog.Infof(ctx, "%s modified. refresh hashfs %s", c.fname, time.Since(started))
+		slog.InfoContext(ctx, "manifest modified, refreshed hashfs", "file", c.fname, "duration", time.Since(started))
 	}
 	// TODO(b/286501388): init concurrently for .siso_config/.siso_filegroups, build.ninja.
 	if c.fsopt.KeepTainted {
@@ -851,7 +847,7 @@ func (c *Command) postRun(ctx context.Context, stats build.Stats, runErr error) 
 	defer func() {
 		err := c.writeSisoResult(result)
 		if err != nil {
-			clog.Errorf(ctx, "write result error: %v", err)
+			slog.ErrorContext(ctx, "write result error", "err", err)
 			return
 		}
 	}()
@@ -859,7 +855,7 @@ func (c *Command) postRun(ctx context.Context, stats build.Stats, runErr error) 
 	d := time.Since(c.started)
 	if c.writeReclientMetricsLogs {
 		if err := c.writeReclientMetrics(d, stats); err != nil {
-			clog.Warningf(ctx, "failed to write RBE build metrics: %v", err)
+			slog.WarnContext(ctx, "failed to write RBE build metrics", "err", err)
 		}
 	}
 	sps := float64(stats.Done-stats.Skipped) / d.Seconds()
@@ -1003,7 +999,7 @@ func (c *Command) startExitObserver(ctx context.Context) {
 		Stderr:   os.Stderr,
 	})
 	if err != nil {
-		clog.Warningf(ctx, "failed to start exit observer: %v", err)
+		slog.WarnContext(ctx, "failed to start exit observer", "err", err)
 	}
 }
 
@@ -1031,24 +1027,24 @@ func (c *Command) saveFailedTargetsAndCommand(ctx context.Context, err error, ta
 			if failedCommandsFile := c.logFilename(c.failedCommandsFile, ""); failedCommandsFile != "" {
 				rerr := os.Remove(failedCommandsFile)
 				if rerr != nil {
-					clog.Warningf(ctx, "failed to remove failed command file: %v", rerr)
+					slog.WarnContext(ctx, "failed to remove failed command file", "err", rerr)
 				}
 			}
 			return
 		}
 		// store failed targets only when build steps failed.
 		// i.e., don't store with error like context canceled, etc.
-		clog.Infof(ctx, "record failed targets: %q", stepError.Target)
+		slog.InfoContext(ctx, "record failed targets", "target", stepError.Target)
 		serr := saveLastFailedTargets(c.stateDir, targets, []string{stepError.Target})
 		if serr != nil {
-			clog.Warningf(ctx, "failed to save failed targets: %v", serr)
+			slog.WarnContext(ctx, "failed to save failed targets", "err", serr)
 			return
 		}
 	} else {
 		if failedCommandsFile := c.logFilename(c.failedCommandsFile, ""); failedCommandsFile != "" {
 			rerr := os.Remove(failedCommandsFile)
 			if rerr != nil {
-				clog.Warningf(ctx, "failed to remove failed command file: %v", rerr)
+				slog.WarnContext(ctx, "failed to remove failed command file", "err", rerr)
 			}
 		}
 	}
@@ -1065,7 +1061,7 @@ func (c *Command) setupHashFS(ctx context.Context, buildPath *build.Path, ds bui
 		cwd := buildPath.AbsBase()
 		// ignore siso files not to be captured by ReadDir
 		// (i.g. scandeps for -I.)
-		clog.Infof(ctx, "ignore siso files in %s", cwd)
+		slog.InfoContext(ctx, "ignore siso files", "dir", cwd)
 		c.fsopt.Ignore = func(ctx context.Context, fname string) bool {
 			dir, base := filepath.Split(fname)
 			// allow siso prefix in other dir.
@@ -1089,7 +1085,7 @@ func (c *Command) setupHashFS(ctx context.Context, buildPath *build.Path, ds bui
 		}
 	} else {
 		// expect logDir is outside of workspace.
-		clog.Infof(ctx, "ignore .ninja_log")
+		slog.InfoContext(ctx, "ignore .ninja_log")
 		ninjaLogFname := buildPath.AbsFromRelative(".ninja_log")
 		c.fsopt.Ignore = func(ctx context.Context, fname string) bool {
 			return fname == ninjaLogFname
@@ -1097,7 +1093,7 @@ func (c *Command) setupHashFS(ctx context.Context, buildPath *build.Path, ds bui
 	}
 	cogfs, err := cogutil.New(ctx, buildPath.WorkspaceRoot)
 	if err != nil && !errors.Is(err, errors.ErrUnsupported) {
-		clog.Warningf(ctx, "unable to use cog? %v", err)
+		slog.WarnContext(ctx, "unable to use cog", "err", err)
 	}
 	if cogfs != nil {
 		ui.Default.PrintLines(ui.SGR(ui.Yellow, fmt.Sprintf("build in cog: %s\n", cogfs.Info())))
@@ -1130,7 +1126,7 @@ func (c *Command) setupHashFS(ctx context.Context, buildPath *build.Path, ds bui
 		hashFS.SetBuildTargets(ctx, targets, shouldSetTargets)
 		cerr := hashFS.Close(ctx)
 		if cerr != nil {
-			clog.Errorf(ctx, "close hashfs: %v", cerr)
+			slog.ErrorContext(ctx, "close hashfs", "err", cerr)
 		}
 	}
 	return hashFS, close, nil

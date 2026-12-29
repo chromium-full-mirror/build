@@ -9,11 +9,11 @@ package ninja
 import (
 	"context"
 	"fmt"
+	"log/slog"
 
 	"golang.org/x/sys/unix"
 
 	"go.chromium.org/build/siso/build"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/ui"
 )
 
@@ -21,7 +21,7 @@ func (c *Command) checkResourceLimits(ctx context.Context, limits build.Limits) 
 	var lim unix.Rlimit
 	err := unix.Getrlimit(unix.RLIMIT_NOFILE, &lim)
 	if err != nil {
-		clog.Warningf(ctx, "failed to get rlimit: %v", err)
+		slog.WarnContext(ctx, "failed to get rlimit", "err", err)
 		return
 	}
 	nfile := uint64(limits.Local) * 8 // 8 fds per proc?
@@ -34,7 +34,7 @@ func (c *Command) checkResourceLimits(ctx context.Context, limits build.Limits) 
 	default:
 		nfile += uint64(limits.Remote) * 4
 	}
-	clog.Infof(ctx, "rlimit.nofile=%d,%d required=%d?", lim.Cur, lim.Max, nfile)
+	slog.InfoContext(ctx, "rlimit nofile", "cur", lim.Cur, "max", lim.Max, "required", nfile)
 	if lim.Cur < nfile {
 		ui.Default.PrintLines(ui.SGR(ui.Yellow, fmt.Sprintf("WARNING: too low file limit=%d. would fail with too many open files\n", lim.Cur)))
 	}

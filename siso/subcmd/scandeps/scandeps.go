@@ -11,9 +11,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/subcommands"
@@ -22,7 +25,6 @@ import (
 	"go.chromium.org/build/siso/build/buildconfig"
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/scandeps"
 	"go.chromium.org/build/siso/toolsupport/gccutil"
 	"go.chromium.org/build/siso/toolsupport/msvcutil"
@@ -36,8 +38,8 @@ const usage = `run scandeps
  $ siso scandeps -C <dir> -- <command line>
 
 <json scandeps request> can be found in siso.INFO log
-for "scandeps failed Request". you can copy-and-paste
-the json string from the log.
+for "scandeps failed" (the req= attribute). you can copy-and-paste
+the json string (raw or Go-quoted) from the log.
 Or you can manually construct json string of
 infra/build/siso/scandeps.Request.
 `
@@ -107,8 +109,14 @@ func (c *Command) run(ctx context.Context) error {
 
 func (c *Command) createRequest(ctx context.Context, buildPath *build.Path) (scandeps.Request, error) {
 	if c.reqJSONString != "" {
+		raw := strings.TrimSpace(c.reqJSONString)
+		if strings.HasPrefix(raw, `"`) {
+			if unquoted, err := strconv.Unquote(raw); err == nil {
+				raw = unquoted
+			}
+		}
 		var req scandeps.Request
-		err := json.Unmarshal([]byte(c.reqJSONString), &req)
+		err := json.Unmarshal([]byte(raw), &req)
 		return req, err
 	}
 	if c.targetName != "" {
@@ -183,7 +191,7 @@ func (c *Command) createRequestFromTarget(ctx context.Context, buildPath *build.
 	timeout := 2 * time.Minute
 	stepConfig, err := c.loadStepConfig()
 	if err != nil {
-		clog.Warningf(ctx, "failed to load step config: %v", err)
+		slog.WarnContext(ctx, "failed to load step config", "err", err)
 	} else {
 		r, ok := stepConfig.Lookup(ctx, buildPath, edge)
 		if ok {
@@ -227,7 +235,7 @@ func (c *Command) scanWithRequest(ctx context.Context, buildPath *build.Path, re
 	if err != nil {
 		return err
 	}
-	clog.Infof(ctx, "input_deps=%q\n", inputDeps)
+	slog.InfoContext(ctx, "loaded input_deps", "input_deps", inputDeps)
 
 	hashFS, err := hashfs.New(ctx, hashfs.Option{})
 	if err != nil {

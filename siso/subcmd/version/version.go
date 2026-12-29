@@ -14,6 +14,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -26,7 +27,6 @@ import (
 	"github.com/google/subcommands"
 
 	"go.chromium.org/build/siso/auth/cred"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/version"
 )
 
@@ -243,7 +243,7 @@ func (c *Command) sisoCommit(ctx context.Context, repo, dir, rev string) (commit
 	var authHeader string
 	credential, err := cred.New(ctx, repo, c.authOpts())
 	if err != nil {
-		clog.Warningf(ctx, "failed to init cred: %v", err)
+		slog.WarnContext(ctx, "failed to init cred", "err", err)
 	} else {
 		authHeader = credential.AuthorizationHeader(ctx)
 		if authHeader != "" {
