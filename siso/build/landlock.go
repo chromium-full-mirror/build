@@ -25,6 +25,15 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 )
 
+// errOutputUnderWorkspaceRoot is returned when a Landlock action declares an
+// output directly under the workspace root, which would make the whole root
+// writable.
+var errOutputUnderWorkspaceRoot = errors.New(
+	"output files cannot be directly under the workspace root, or " +
+		"else the whole root would be made writable, " +
+		"defeating the point of action sandboxing",
+)
+
 type landlockExecutor struct {
 	innerExecutor        execute.Executor
 	tool                 string
@@ -70,9 +79,8 @@ func resolvePath(p, workspaceRoot string) string {
 
 func (l *landlockExecutor) Run(ctx context.Context, cmd *execute.Cmd) error {
 	workspaceRoot := filepath.Clean(cmd.WorkspaceRoot)
-	cwd, err := os.Getwd()
-	if err != nil {
-		return err
+	if !filepath.IsAbs(workspaceRoot) {
+		return fmt.Errorf("workspace root is not an absolute path: %q", cmd.WorkspaceRoot)
 	}
 
 	// We allow full read/write access to any directory that contains an output
@@ -89,10 +97,11 @@ func (l *landlockExecutor) Run(ctx context.Context, cmd *execute.Cmd) error {
 	outputDirsWithSlash := make([]string, 0, len(allOutputs))
 	for _, out := range allOutputs {
 		d := filepath.Dir(out.String())
-		if isAncestor(cwd, d, workspaceRoot) {
-			return fmt.Errorf("Output files cannot be directly under the workspace root, or "+
-				"else the whole root would be made writable, defeating the point of action "+
-				"sandboxing: %s", out.String())
+		// Outputs can be absolute or contain leading ".." (from build.ninja,
+		// depfiles, or Starlark handlers), so resolve against workspaceRoot
+		// and reject any directory at or above workspaceRoot.
+		if isAncestor(resolvePath(d, workspaceRoot), workspaceRoot) {
+			return fmt.Errorf("%w: %s", errOutputUnderWorkspaceRoot, out.String())
 		}
 		outputDirsWithSlash = append(outputDirsWithSlash, d+"/")
 	}
@@ -115,14 +124,31 @@ func (l *landlockExecutor) Run(ctx context.Context, cmd *execute.Cmd) error {
 
 	tmpdir := os.Getenv("TMPDIR")
 	if tmpdir != "" {
-		tmpdir = filepath.Clean(tmpdir)
-		if !slices.ContainsFunc(outputDirs, func(d string) bool { return isAncestor(cwd, d, tmpdir) }) &&
-			!isAncestor(cwd, tmpdir, workspaceRoot) {
+		// The action resolves a relative TMPDIR against its physical working
+		// directory, so follow symlinks in WorkDir before collapsing "..".
+		if filepath.IsAbs(tmpdir) {
+			tmpdir = filepath.Clean(tmpdir)
+		} else {
+			workDir := filepath.Join(workspaceRoot, string(cmd.WorkDir))
+			if resolved, err := filepath.EvalSymlinks(workDir); err == nil {
+				workDir = resolved
+			}
+			tmpdir = filepath.Join(workDir, tmpdir)
+		}
+		isWorkspaceAncestor := isAncestor(tmpdir, workspaceRoot)
+		if !isWorkspaceAncestor {
+			if resolvedRoot, err := filepath.EvalSymlinks(workspaceRoot); err == nil {
+				isWorkspaceAncestor = isAncestor(tmpdir, resolvedRoot)
+			}
+		}
+		if !slices.ContainsFunc(outputDirs, func(d string) bool {
+			return isAncestor(d, tmpdir)
+		}) && !isWorkspaceAncestor {
 			outputDirs = append(outputDirs, tmpdir)
 		}
 	}
 	// Even if TMPDIR is set, some actions don't respect it and use /tmp instead.
-	if tmpdir != "/tmp" && !isAncestor(cwd, "/tmp", workspaceRoot) {
+	if tmpdir != "/tmp" && !isAncestor("/tmp", workspaceRoot) {
 		outputDirs = append(outputDirs, "/tmp")
 	}
 
@@ -187,19 +213,38 @@ func (l *landlockExecutor) Run(ctx context.Context, cmd *execute.Cmd) error {
 	if err != nil {
 		return err
 	}
+	path := f.Name()
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			f.Close()
+			os.Remove(path)
+			return err
+		}
+		// Prefix wd without filepath.Join/Clean so a relative TMPDIR with
+		// ".." after a symlink still resolves to the file CreateTemp opened.
+		if strings.HasSuffix(wd, string(os.PathSeparator)) {
+			path = wd + path
+		} else {
+			path = wd + string(os.PathSeparator) + path
+		}
+	}
 
 	if _, err := f.Write(data); err != nil {
 		f.Close()
+		os.Remove(path)
 		return err
 	}
-	f.Close()
-
-	path := f.Name()
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return err
+	}
 
 	var args []string
 	if l.tool == "" {
 		sisoBin, err := os.Executable()
 		if err != nil {
+			os.Remove(path)
 			return err
 		}
 		args = []string{sisoBin, "landlock", path}
@@ -218,8 +263,8 @@ func (l *landlockExecutor) Run(ctx context.Context, cmd *execute.Cmd) error {
 	if err != nil {
 		return fmt.Errorf("failed to run landlocked command with config %s: %w", path, err)
 	}
-	if err := os.Remove(f.Name()); err != nil {
-		clog.Warningf(ctx, "Failed to remove %s: %s", f.Name(), err)
+	if err := os.Remove(path); err != nil {
+		clog.Warningf(ctx, "Failed to remove %s: %s", path, err)
 	}
 	return nil
 }
@@ -306,18 +351,10 @@ func (l *LandLockCommand) Usage() string {
 	return "landlock <config json>\n"
 }
 
-// IsAncestor returns true if p1 is an ancestor of p2.
+// isAncestor returns true if p1 is an ancestor of p2.
 // Identical directories are considered ancestors.
-// Requires that both p1 and p2 are clean paths (filepath.Clean()).
-func isAncestor(cwd, p1, p2 string) bool {
-	// It's very difficult to get the correct behavior with relative
-	// paths or mixtures of relative and absolute paths, make them absolute.
-	if !filepath.IsAbs(p1) {
-		p1 = filepath.Join(cwd, p1)
-	}
-	if !filepath.IsAbs(p2) {
-		p2 = filepath.Join(cwd, p2)
-	}
+// Requires that both p1 and p2 are absolute, clean paths.
+func isAncestor(p1, p2 string) bool {
 	rel, err := filepath.Rel(p1, p2)
 	if err != nil {
 		return false
