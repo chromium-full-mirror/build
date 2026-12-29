@@ -20,6 +20,7 @@ import (
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/reapi/reapitest"
+	"go.chromium.org/build/siso/sync/syncbuf"
 	"go.chromium.org/build/siso/ui"
 )
 
@@ -117,7 +118,7 @@ func TestBuild_Fail_Remote(t *testing.T) {
 			}, nil
 		},
 	}
-	var stdout, stderr syncBuffer
+	var stdout, stderr syncbuf.Buffer
 	ui.Default = ui.LogUI{
 		Stdout: &stdout,
 		Stderr: &stderr,
@@ -274,7 +275,7 @@ func TestBuild_Fail_Signal(t *testing.T) {
 
 	setupFiles(t, dir, t.Name(), nil)
 
-	var stdout, stderr syncBuffer
+	var stdout, stderr syncbuf.Buffer
 	ui.Default = ui.LogUI{
 		Stdout: &stdout,
 		Stderr: &stderr,

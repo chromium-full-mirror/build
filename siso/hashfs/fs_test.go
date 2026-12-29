@@ -37,6 +37,7 @@ import (
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
 	"go.chromium.org/build/siso/resource"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 func TestActiveFlushGate(t *testing.T) {
@@ -3725,23 +3726,6 @@ func TestFlush_CachedDirReplaced(t *testing.T) {
 	}
 }
 
-type setStateSyncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *setStateSyncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *setStateSyncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 // TestSetStateLoggerMirrorsSlog verifies that HashFS.SetState mirrors its
 // slog output to Option.SetStateLogger via sisolog.WithWriter while excluding
 // background goroutine logs (which use the original context).
@@ -3749,7 +3733,7 @@ func TestSetStateLoggerMirrorsSlog(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 
-	var logBuf setStateSyncBuffer
+	var logBuf syncbuf.Buffer
 	hfs, err := hashfs.New(ctx, hashfs.Option{
 		SetStateLogger: &logBuf,
 	})

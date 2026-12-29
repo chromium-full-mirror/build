@@ -16,6 +16,7 @@ import (
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 func TestBuild_Landlock_Basic(t *testing.T) {
@@ -36,7 +37,7 @@ func TestBuild_Landlock_Basic(t *testing.T) {
 	func() {
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
 		defer cleanup()
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		stats, err := ninjabuild.Run(ctx, graph, opt, nil, ninjabuild.RunNinjaOpts{})
@@ -51,7 +52,7 @@ func TestBuild_Landlock_Basic(t *testing.T) {
 			t.Errorf("out.txt = %q; want %q", got, "hello landlock\n")
 		}
 
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		foundMetric := false
 		for dec.More() {
 			var m build.StepMetric

@@ -38,6 +38,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/structpb"
+
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 // fakeOTLPLogsServer records all OTLP log records exported over gRPC.
@@ -443,7 +445,7 @@ func TestOTLPExportEndToEnd(t *testing.T) {
 
 	// 8. FatalContext and ExitContext with mocked exitFunc -- verify sync
 	// flush before Close(), stack_trace with attributes, and FATAL/FATAL4 severities.
-	var stderr syncBuffer
+	var stderr syncbuf.Buffer
 	local.setStderr(&stderr)
 	var exitCodes []int
 	exitFunc = func(code int) { exitCodes = append(exitCodes, code) }
@@ -766,7 +768,7 @@ func TestDirectCloudLoggingExportEndToEnd(t *testing.T) {
 	})
 
 	// Synchronous ExitContext before Close() -- verify Emergency + stack_trace arrive early.
-	var exitStderr syncBuffer
+	var exitStderr syncbuf.Buffer
 	local.setStderr(&exitStderr)
 	var exitCode int
 	exitFunc = func(code int) { exitCode = code }
@@ -1345,7 +1347,7 @@ func TestRemoteErrorPathsAndStepContextFallback(t *testing.T) {
 	defer func() { _ = closeFile() }()
 
 	syncFake.setWriteErr(status.Error(codes.InvalidArgument, "backend rejected"))
-	var stderr syncBuffer
+	var stderr syncbuf.Buffer
 	local.setStderr(&stderr)
 	var exitCode int
 	exitFunc = func(code int) { exitCode = code }
@@ -1365,7 +1367,7 @@ func TestRemoteErrorPathsAndStepContextFallback(t *testing.T) {
 	}
 
 	// Without an open local log file, "logSync: " is echoed to stderr on exit.
-	var noFileStderr syncBuffer
+	var noFileStderr syncbuf.Buffer
 	noFileSink := newLocalSink(&noFileStderr)
 	defer func() { _ = noFileSink.stop() }()
 	exitCode = 0
@@ -1440,7 +1442,7 @@ func TestRemoteErrorPathsAndStepContextFallback(t *testing.T) {
 
 	// LogStepStart/LogStepEnd fall back to context StepID when ev.StepID is empty
 	// and handle nil context safely.
-	var w syncBuffer
+	var w syncbuf.Buffer
 	stepCtx := WithWriter(WithStep(ctx, "ctx-step-9", "", ""), &w)
 	LogStepStart(stepCtx, StepStartEvent{Description: "CXX ctx.o"})
 	LogStepEnd(stepCtx, StepEndEvent{Description: "CXX ctx.o"})

@@ -30,6 +30,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/reapitest"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 // mockTapHelper wraps localexec.Spawner and attaches a TapResult into
@@ -171,7 +172,7 @@ func TestBuild_TwoPhaseCaching_RestatContent(t *testing.T) {
 	}
 	ds.Cache = ds.Client.CacheStore()
 
-	runNinja := func(ctx context.Context, t *testing.T, metricsBuffer *syncBuffer) (build.Stats, error) {
+	runNinja := func(ctx context.Context, t *testing.T, metricsBuffer *syncbuf.Buffer) (build.Stats, error) {
 		t.Helper()
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
@@ -216,7 +217,7 @@ func TestBuild_TwoPhaseCaching_RestatContent(t *testing.T) {
 	func() {
 		t.Logf("--- second build: touch base/foo.h, expect two-phase cache hit for foo.o and bar.out skipped")
 		touchFile(t, dir, "base/foo.h")
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		stat, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
@@ -224,7 +225,7 @@ func TestBuild_TwoPhaseCaching_RestatContent(t *testing.T) {
 		if stat.Skipped != 2 { // all(phony) and bar.out
 			t.Errorf("Skipped=%d; want 2", stat.Skipped)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		foundFoo := false
 		for dec.More() {
 			var m build.StepMetric
@@ -259,7 +260,7 @@ func TestBuild_TwoPhaseCaching_RestatContent(t *testing.T) {
 		modifyFile(t, dir, "base/foo.h", func(buf []byte) []byte {
 			return append(buf, []byte("\n// modified")...)
 		})
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		stat, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
@@ -267,7 +268,7 @@ func TestBuild_TwoPhaseCaching_RestatContent(t *testing.T) {
 		if stat.Skipped != 1 { // all(phony)
 			t.Errorf("Skipped=%d; want 1", stat.Skipped)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		built := make(map[string]bool)
 		for dec.More() {
 			var m build.StepMetric
@@ -351,14 +352,14 @@ func TestBuild_TwoPhaseCaching_CutoffContent(t *testing.T) {
 		opt.RECacheEnableWrite = true
 		opt.REAPIClient = ds.Client
 		opt.REExecEnable = true
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 		_, err = ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		ran := make(map[string]bool)
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			if err := dec.Decode(&m); err != nil {
@@ -480,7 +481,7 @@ func TestBuild_TwoPhaseCaching_PassEnv(t *testing.T) {
 	}
 	ds.Cache = ds.Client.CacheStore()
 
-	runNinja := func(ctx context.Context, t *testing.T, metricsBuffer *syncBuffer) (build.Stats, error) {
+	runNinja := func(ctx context.Context, t *testing.T, metricsBuffer *syncbuf.Buffer) (build.Stats, error) {
 		t.Helper()
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
@@ -525,7 +526,7 @@ func TestBuild_TwoPhaseCaching_PassEnv(t *testing.T) {
 	var firstBarKey, firstBarDigest string
 	func() {
 		t.Logf("--- first build: remote foo.o has no env in REAPI payload; local bar.out gets env (without excluded RBE_metrics_project) and records normalized env in 2PC cache")
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		_, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
@@ -545,7 +546,7 @@ func TestBuild_TwoPhaseCaching_PassEnv(t *testing.T) {
 		if _, ok := localEnv["RBE_metrics_project"]; ok {
 			t.Errorf("local action env unexpectedly contains RBE_metrics_project=%q", localEnv["RBE_metrics_project"])
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			if err := dec.Decode(&m); err != nil {
@@ -587,12 +588,12 @@ func TestBuild_TwoPhaseCaching_PassEnv(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		_, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		foundBar := false
 		for dec.More() {
 			var m build.StepMetric
@@ -617,7 +618,7 @@ func TestBuild_TwoPhaseCaching_PassEnv(t *testing.T) {
 	func() {
 		t.Logf("--- fourth build: incremental build with changed non-omitted environment variable invalidates local bar.out (without invalidating remote foo.o)")
 		t.Setenv("SOONG_METRICS_AGGREGATION_DIR", "out/soong/metrics_aggregation_v2")
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		_, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
@@ -626,7 +627,7 @@ func TestBuild_TwoPhaseCaching_PassEnv(t *testing.T) {
 		if got := localEnv["SOONG_METRICS_AGGREGATION_DIR"]; got != "out/soong/metrics_aggregation_v2" {
 			t.Errorf("local action env[SOONG_METRICS_AGGREGATION_DIR] = %q; want %q", got, "out/soong/metrics_aggregation_v2")
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		foundBar := false
 		for dec.More() {
 			var m build.StepMetric
@@ -668,12 +669,12 @@ func TestBuild_TwoPhaseCaching_PassEnv(t *testing.T) {
 	func() {
 		t.Logf("--- sixth build: incremental build switching back to first environment invalidates bar.out and hits 2PC cache without cleaning state")
 		t.Setenv("SOONG_METRICS_AGGREGATION_DIR", "out/soong/metrics_aggregation")
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		_, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		foundBar := false
 		for dec.More() {
 			var m build.StepMetric
@@ -738,7 +739,7 @@ func TestBuild_TwoPhaseCaching_EmptyDir(t *testing.T) {
 	}
 	ds.Cache = ds.Client.CacheStore()
 
-	runNinja := func(ctx context.Context, t *testing.T, metricsBuffer *syncBuffer) (build.Stats, error) {
+	runNinja := func(ctx context.Context, t *testing.T, metricsBuffer *syncbuf.Buffer) (build.Stats, error) {
 		t.Helper()
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
@@ -771,7 +772,7 @@ func TestBuild_TwoPhaseCaching_EmptyDir(t *testing.T) {
 
 	func() {
 		t.Logf("--- first build: local execution with mock spawn helper populates 2PC cache with empty_dir")
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		_, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
@@ -780,7 +781,7 @@ func TestBuild_TwoPhaseCaching_EmptyDir(t *testing.T) {
 		if err != nil || !fi.IsDir() {
 			t.Fatalf("empty_dir stat=%v, err=%v; want directory", fi, err)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			if err := dec.Decode(&m); err != nil {
@@ -799,7 +800,7 @@ func TestBuild_TwoPhaseCaching_EmptyDir(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		_, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
@@ -808,7 +809,7 @@ func TestBuild_TwoPhaseCaching_EmptyDir(t *testing.T) {
 		if err != nil || !fi.IsDir() {
 			t.Errorf("empty_dir not materialized from 2PC cache: stat=%v, err=%v", fi, err)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		foundFoo := false
 		for dec.More() {
 			var m build.StepMetric
@@ -884,7 +885,7 @@ func TestBuild_TwoPhaseCaching_OutputOrder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var metrics syncBuffer
+		var metrics syncbuf.Buffer
 		opt.Cache = bcache
 		opt.RECacheEnableRead = true
 		opt.RECacheEnableWrite = true
@@ -977,7 +978,7 @@ func TestBuild_TwoPhaseCaching_PhonyAndOrderOnly(t *testing.T) {
 	}
 	ds.Cache = ds.Client.CacheStore()
 
-	runNinja := func(ctx context.Context, t *testing.T, metricsBuffer *syncBuffer) (build.Stats, error) {
+	runNinja := func(ctx context.Context, t *testing.T, metricsBuffer *syncbuf.Buffer) (build.Stats, error) {
 		t.Helper()
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
@@ -1011,12 +1012,12 @@ func TestBuild_TwoPhaseCaching_PhonyAndOrderOnly(t *testing.T) {
 	var firstKey string
 	func() {
 		t.Logf("--- first build: populate 2PC cache with phony trigger input, read order-only input, and unread order-only inputs")
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		_, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			if err := dec.Decode(&m); err != nil {
@@ -1047,12 +1048,12 @@ func TestBuild_TwoPhaseCaching_PhonyAndOrderOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		_, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		foundFoo := false
 		for dec.More() {
 			var m build.StepMetric
@@ -1084,12 +1085,12 @@ func TestBuild_TwoPhaseCaching_PhonyAndOrderOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		_, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		foundFoo := false
 		for dec.More() {
 			var m build.StepMetric
@@ -1124,12 +1125,12 @@ func TestBuild_TwoPhaseCaching_PhonyAndOrderOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		_, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		foundFoo := false
 		for dec.More() {
 			var m build.StepMetric
@@ -1200,7 +1201,7 @@ func TestBuild_TwoPhaseCaching_TapOutputsAndDeletes(t *testing.T) {
 	}
 	ds.Cache = ds.Client.CacheStore()
 
-	runNinja := func(ctx context.Context, t *testing.T, metricsBuffer *syncBuffer) (build.Stats, error) {
+	runNinja := func(ctx context.Context, t *testing.T, metricsBuffer *syncbuf.Buffer) (build.Stats, error) {
 		t.Helper()
 		hashfsOpts := hashfs.Option{
 			StateFile:   ".siso_fs_state",
@@ -1247,7 +1248,7 @@ func TestBuild_TwoPhaseCaching_TapOutputsAndDeletes(t *testing.T) {
 
 	func() {
 		t.Logf("--- first build: populate .siso_fs_state and 2PC cache")
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		stats, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatalf("runNinja(ctx, t) = %v, %v; want _, nil", stats, err)
@@ -1255,7 +1256,7 @@ func TestBuild_TwoPhaseCaching_TapOutputsAndDeletes(t *testing.T) {
 		if err := checkOutputs("v1\n"); err != nil {
 			t.Errorf("checkOutputs(%q): %v", "v1\n", err)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			if err := dec.Decode(&m); err != nil {
@@ -1283,7 +1284,7 @@ func TestBuild_TwoPhaseCaching_TapOutputsAndDeletes(t *testing.T) {
 		modifyFile(t, dir, "base/foo.in", func(buf []byte) []byte {
 			return []byte("v2\n")
 		})
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		stats, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatalf("runNinja(ctx, t) = %v, %v; want _, nil", stats, err)
@@ -1300,7 +1301,7 @@ func TestBuild_TwoPhaseCaching_TapOutputsAndDeletes(t *testing.T) {
 				t.Fatalf("os.RemoveAll(%q) = %v; want nil", p, err)
 			}
 		}
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		stats, err := runNinja(ctx, t, &metricsBuffer)
 		if err != nil {
 			t.Fatalf("runNinja(ctx, t) = %v, %v; want _, nil", stats, err)
@@ -1308,7 +1309,7 @@ func TestBuild_TwoPhaseCaching_TapOutputsAndDeletes(t *testing.T) {
 		if err := checkOutputs("v2\n"); err != nil {
 			t.Errorf("checkOutputs(%q): %v", "v2\n", err)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		foundFoo := false
 		for dec.More() {
 			var m build.StepMetric
@@ -1402,7 +1403,7 @@ func TestBuild_TwoPhaseCaching_ImpureCacheHitNotPromoted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var mb syncBuffer
+		var mb syncbuf.Buffer
 		opt.Cache = bcache
 		opt.RECacheEnableRead = true
 		opt.RECacheEnableWrite = cacheWrite
@@ -1413,7 +1414,7 @@ func TestBuild_TwoPhaseCaching_ImpureCacheHitNotPromoted(t *testing.T) {
 		opt.Limits.FastLocal = 0
 		opt.Clobber = true
 		st, err := ninjabuild.Run(ctx, graph, opt, []string{"foo.o"}, ninjabuild.RunNinjaOpts{})
-		return st, mb.buf.Bytes(), err
+		return st, mb.Bytes(), err
 	}
 
 	// Build 1: populate the remote action cache via remote execution.

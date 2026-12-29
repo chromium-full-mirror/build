@@ -5,7 +5,6 @@
 package e2etests
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -17,7 +16,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -28,6 +26,7 @@ import (
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/reapi"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 var (
@@ -316,29 +315,6 @@ func readFile(t *testing.T, path string) string {
 	return string(b)
 }
 
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (w *syncBuffer) Write(data []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.Write(data)
-}
-
-func (w *syncBuffer) String() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.String()
-}
-
-func (w *syncBuffer) Bytes() []byte {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.Bytes()
-}
-
 func setupBuild(ctx context.Context, t *testing.T, dir string, fsopt hashfs.Option) (build.Options, *ninjabuild.Graph, func()) {
 	t.Helper()
 	return setupBuildWith(ctx, t, dir, "out/siso", "build.ninja", fsopt)
@@ -382,7 +358,7 @@ func setupBuildWith(ctx context.Context, t *testing.T, dir, cdir, fname string, 
 		fsopt.StateFile = filepath.Join(stateDir, fsopt.StateFile)
 	}
 
-	var hashfsSetStateLog syncBuffer
+	var hashfsSetStateLog syncbuf.Buffer
 	fsopt.SetStateLogger = &hashfsSetStateLog
 	hashFS, err := hashfs.New(ctx, fsopt)
 	if err != nil {
@@ -397,7 +373,7 @@ func setupBuildWith(ctx context.Context, t *testing.T, dir, cdir, fname string, 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s := hashfsSetStateLog.buf.String(); s != "" {
+		if s := hashfsSetStateLog.String(); s != "" {
 			t.Log(s)
 		}
 	})
@@ -443,9 +419,9 @@ func setupBuildWith(ctx context.Context, t *testing.T, dir, cdir, fname string, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	var explain syncBuffer
+	var explain syncbuf.Buffer
 	cleanups = append(cleanups, func() {
-		if s := explain.buf.String(); s != "" {
+		if s := explain.String(); s != "" {
 			t.Log(s)
 		}
 	})

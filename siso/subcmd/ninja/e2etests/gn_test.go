@@ -15,6 +15,7 @@ import (
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 // Test rebuild build.ninja (gn gen) behavior.
@@ -63,7 +64,7 @@ func TestBuild_GNGen(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		b, err := build.New(ctx, graph, opt)
@@ -74,7 +75,7 @@ func TestBuild_GNGen(t *testing.T) {
 		err = b.Build(ctx, "build", "all")
 		stats = b.Stats()
 		var metrics []build.StepMetric
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			derr := dec.Decode(&m)

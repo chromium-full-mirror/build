@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc/grpclog"
+
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 // resolvedValue is a slog.LogValuer used to verify value resolution in tests.
@@ -162,7 +164,7 @@ func TestInstallDefaultPreservesStdlibLog(t *testing.T) {
 
 func TestFatalAndExitContext(t *testing.T) {
 	resetGlobals(t)
-	var stderr syncBuffer
+	var stderr syncbuf.Buffer
 	local.setStderr(&stderr)
 
 	logFile := filepath.Join(t.TempDir(), "fatal.INFO")
@@ -234,7 +236,7 @@ func TestFatalAndExitContext(t *testing.T) {
 
 func TestHandlerGroupValuerEmptyAttrsAndConcurrentBranching(t *testing.T) {
 	resetGlobals(t)
-	var writerBuf syncBuffer
+	var writerBuf syncbuf.Buffer
 	ctx := WithWriter(t.Context(), &writerBuf)
 
 	parent := slog.New(NewHandler()).With("root", "yes").WithGroup("outer")
@@ -282,14 +284,14 @@ func TestSwitchableGRPCLogger(t *testing.T) {
 	defer func() { _ = closeFile() }()
 
 	InstallDefault()
-	var stderr syncBuffer
+	var stderr syncbuf.Buffer
 	local.setStderr(&stderr)
 	var exitCount int
 	exitFunc = func(int) { exitCount++ }
 
 	// Without an attached RemoteLogger, logs delegate to the fallback gRPC
 	// logger rather than flooding siso.INFO.
-	var fbInfo, fbWarn, fbErr syncBuffer
+	var fbInfo, fbWarn, fbErr syncbuf.Buffer
 	fb := grpclog.NewLoggerV2WithVerbosity(&fbInfo, &fbWarn, &fbErr, 1)
 	gl := newSwitchableGRPCLogger(fb)
 	var _ grpclog.LoggerV2 = gl
@@ -382,7 +384,7 @@ func TestSwitchableGRPCLogger(t *testing.T) {
 
 func TestFatalAndExitNoFileErrorFallback(t *testing.T) {
 	resetGlobals(t)
-	var stderr syncBuffer
+	var stderr syncbuf.Buffer
 	sink := newLocalSink(&stderr)
 	t.Cleanup(func() { _ = sink.stop() })
 

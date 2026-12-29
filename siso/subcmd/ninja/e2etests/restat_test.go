@@ -25,6 +25,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/reapitest"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 // Test restat=1 behavior.
@@ -78,7 +79,7 @@ func TestBuild_Restat(t *testing.T) {
 		touchFile(t, dir, "base/foo.in")
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
 		defer cleanup()
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		stat, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -88,7 +89,7 @@ func TestBuild_Restat(t *testing.T) {
 		if stat.Skipped != 2 { // all(phony) and bar.out
 			t.Errorf("Skipped=%d; want 2", stat.Skipped)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			err := dec.Decode(&m)
@@ -116,7 +117,7 @@ func TestBuild_Restat(t *testing.T) {
 		})
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
 		defer cleanup()
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		stat, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -139,7 +140,7 @@ func TestBuild_Restat(t *testing.T) {
 				}
 			}
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			err := dec.Decode(&m)
@@ -207,7 +208,7 @@ func TestBuild_Restat_Nsjail(t *testing.T) {
 		touchFile(t, dir, "base/foo.in")
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
 		defer cleanup()
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		stat, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -217,7 +218,7 @@ func TestBuild_Restat_Nsjail(t *testing.T) {
 		if stat.Skipped != 2 { // all(phony) and bar.out
 			t.Errorf("Skipped=%d; want 2", stat.Skipped)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			err := dec.Decode(&m)
@@ -245,7 +246,7 @@ func TestBuild_Restat_Nsjail(t *testing.T) {
 		})
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
 		defer cleanup()
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		stat, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -268,7 +269,7 @@ func TestBuild_Restat_Nsjail(t *testing.T) {
 				}
 			}
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			err := dec.Decode(&m)
@@ -336,7 +337,7 @@ func TestBuild_Restat_NsjailRecreateFile(t *testing.T) {
 		touchFile(t, dir, "base/foo.in")
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
 		defer cleanup()
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		stat, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -346,7 +347,7 @@ func TestBuild_Restat_NsjailRecreateFile(t *testing.T) {
 		if stat.Skipped != 2 { // all(phony) and bar.out
 			t.Errorf("Skipped=%d; want 2", stat.Skipped)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			err := dec.Decode(&m)
@@ -374,7 +375,7 @@ func TestBuild_Restat_NsjailRecreateFile(t *testing.T) {
 		})
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
 		defer cleanup()
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		stat, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -397,7 +398,7 @@ func TestBuild_Restat_NsjailRecreateFile(t *testing.T) {
 				}
 			}
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			err := dec.Decode(&m)
@@ -459,7 +460,7 @@ func TestBuild_Restat_RestatContent(t *testing.T) {
 		touchFile(t, dir, "base/foo.in")
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
 		defer cleanup()
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		stat, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -469,7 +470,7 @@ func TestBuild_Restat_RestatContent(t *testing.T) {
 		if stat.Skipped != 2 { // all(phony) and bar.out
 			t.Errorf("Skipped=%d; want 2", stat.Skipped)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			err := dec.Decode(&m)
@@ -497,7 +498,7 @@ func TestBuild_Restat_RestatContent(t *testing.T) {
 		})
 		opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
 		defer cleanup()
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		stat, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -520,7 +521,7 @@ func TestBuild_Restat_RestatContent(t *testing.T) {
 				}
 			}
 		}
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			err := dec.Decode(&m)
@@ -572,7 +573,7 @@ func TestBuild_Restat_NoNinjaRestat(t *testing.T) {
 				t.Helper()
 				opt, graph, cleanup := setupBuild(ctx, t, dir, hashfsOpts)
 				defer cleanup()
-				var metricsBuffer syncBuffer
+				var metricsBuffer syncbuf.Buffer
 				opt.MetricsJSONWriter = &metricsBuffer
 
 				stat, err := ninjabuild.Run(ctx, graph, opt, []string{target}, ninjabuild.RunNinjaOpts{})
@@ -580,7 +581,7 @@ func TestBuild_Restat_NoNinjaRestat(t *testing.T) {
 					t.Fatal(err)
 				}
 				var outs []string
-				dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+				dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 				for dec.More() {
 					var m build.StepMetric
 					if err := dec.Decode(&m); err != nil {
@@ -723,7 +724,7 @@ func TestBuild_Restat_AutoRestatContent(t *testing.T) {
 		})
 		defer cleanup()
 		opt.REAPIClient = ds.Client
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		stats, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -731,7 +732,7 @@ func TestBuild_Restat_AutoRestatContent(t *testing.T) {
 			t.Fatal(err)
 		}
 		var outs []string
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			err := dec.Decode(&m)
@@ -851,7 +852,7 @@ func TestBuild_Restat_LocalRestatContent_BwoB(t *testing.T) {
 		if reExec {
 			opt.REAPIClient = ds.Client
 		}
-		var metricsBuffer syncBuffer
+		var metricsBuffer syncbuf.Buffer
 		opt.MetricsJSONWriter = &metricsBuffer
 
 		stats, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -859,7 +860,7 @@ func TestBuild_Restat_LocalRestatContent_BwoB(t *testing.T) {
 			t.Fatal(err)
 		}
 		var outs []string
-		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			if err := dec.Decode(&m); err != nil {
@@ -1059,7 +1060,7 @@ func runRemoteBuild(ctx context.Context, t *testing.T, dir string, ds build.Data
 	})
 	defer cleanup()
 	opt.REAPIClient = ds.Client
-	var metricsBuffer syncBuffer
+	var metricsBuffer syncbuf.Buffer
 	opt.MetricsJSONWriter = &metricsBuffer
 
 	_, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{})
@@ -1067,7 +1068,7 @@ func runRemoteBuild(ctx context.Context, t *testing.T, dir string, ds build.Data
 		t.Fatal(err)
 	}
 	var outs []string
-	dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+	dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 	for dec.More() {
 		var m build.StepMetric
 		err := dec.Decode(&m)

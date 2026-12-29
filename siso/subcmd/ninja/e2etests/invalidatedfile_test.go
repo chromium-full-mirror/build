@@ -19,6 +19,7 @@ import (
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
 	pb "go.chromium.org/build/siso/hashfs/proto"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 func TestBuild_InvalidatedFile(t *testing.T) {
@@ -161,7 +162,7 @@ func TestBuild_InvalidatedBuildNinja(t *testing.T) {
 
 	t.Logf("-- check hashfs is not clean")
 	func() {
-		var hashfsSetStateLog syncBuffer
+		var hashfsSetStateLog syncbuf.Buffer
 		hfs, err := hashfs.New(ctx, hashfs.Option{
 			SetStateLogger: &hashfsSetStateLog,
 		})
@@ -173,7 +174,7 @@ func TestBuild_InvalidatedBuildNinja(t *testing.T) {
 			if err != nil {
 				t.Fatalf("hfs.Close %v", err)
 			}
-			if s := hashfsSetStateLog.buf.String(); s != "" {
+			if s := hashfsSetStateLog.String(); s != "" {
 				t.Log(s)
 			}
 		}()

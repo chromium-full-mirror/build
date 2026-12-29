@@ -21,6 +21,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/reapitest"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 // TestBuild_TwoPhaseCaching_DirOutputShrinkPruned proves that a two phase
@@ -97,7 +98,7 @@ func TestBuild_TwoPhaseCaching_DirOutputShrinkPruned(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var metrics syncBuffer
+		var metrics syncbuf.Buffer
 		opt.Cache = bcache
 		opt.RECacheEnableRead = true
 		opt.RECacheEnableWrite = true
@@ -107,7 +108,7 @@ func TestBuild_TwoPhaseCaching_DirOutputShrinkPruned(t *testing.T) {
 		if _, err := ninjabuild.Run(ctx, graph, opt, []string{"all"}, ninjabuild.RunNinjaOpts{}); err != nil {
 			t.Fatalf("ninja err: %v", err)
 		}
-		dec := json.NewDecoder(bytes.NewReader(metrics.buf.Bytes()))
+		dec := json.NewDecoder(bytes.NewReader(metrics.Bytes()))
 		for dec.More() {
 			var m build.StepMetric
 			if err := dec.Decode(&m); err != nil {

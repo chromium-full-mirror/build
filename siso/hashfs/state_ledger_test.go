@@ -5,10 +5,8 @@
 package hashfs
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +15,7 @@ import (
 
 	pb "go.chromium.org/build/siso/hashfs/proto"
 	"go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 func TestBuildLabelLedger_PersistenceAndValidation(t *testing.T) {
@@ -136,7 +135,7 @@ func TestBuildLabelLedger_PersistenceAndValidation(t *testing.T) {
 		},
 	}
 
-	var hashfsSetStateLog syncBuffer
+	var hashfsSetStateLog syncbuf.Buffer
 	opt := Option{
 		BuildLabel:     "test-label",
 		StateFile:      filepath.Join(dir, "test_hashfs.state"),
@@ -282,21 +281,4 @@ func TestBuildLabelLedger_LoadLegacyEmptyState(t *testing.T) {
 	if labelsLen != 0 {
 		t.Errorf("Got fileBuildLabels size %d, want 0", labelsLen)
 	}
-}
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (n int, err error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }

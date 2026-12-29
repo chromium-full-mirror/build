@@ -5,7 +5,6 @@
 package execute
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +21,7 @@ import (
 	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 func testFile(p, content string) merkletree.Entry {
@@ -64,23 +64,6 @@ func newTestIndex(t *testing.T, excludeDir path.Path, verifyAll bool) (*DirTreeS
 		t.Fatal(err)
 	}
 	return s, s.DirIndex()
-}
-
-type syncBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuf) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuf) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 func TestDirTreeIndex(t *testing.T) {
@@ -261,7 +244,7 @@ func TestDirTreeIndex(t *testing.T) {
 			t.Errorf("sampled %d / %d; want near 16", sampled, 16*verifyDirTreeEvery)
 		}
 
-		var logBuf syncBuf
+		var logBuf syncbuf.Buffer
 		ctx := sisolog.WithWriter(t.Context(), &logBuf)
 		s, idx := newTestIndex(t, "out", true)
 		s.LogStats(ctx) // empty no-op

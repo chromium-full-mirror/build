@@ -22,6 +22,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/reapitest"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 // silentCacheStore is a cache store whose action cache gives no answer.
@@ -137,7 +138,7 @@ func buildWithSilentCache(t *testing.T, together, lastSteps bool) {
 	opt.Cache = cache
 	opt.RECacheEnableRead = true
 	opt.FailuresAllowed = math.MaxInt
-	var outputLog syncBuffer
+	var outputLog syncbuf.Buffer
 	opt.OutputLogWriter = &outputLog
 
 	b, err := build.New(ctx, graph, opt)

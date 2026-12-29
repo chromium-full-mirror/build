@@ -24,6 +24,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi/reapitest"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 func TestBuild_Metrics(t *testing.T) {
@@ -105,7 +106,7 @@ func TestBuild_Metrics(t *testing.T) {
 	defer tracer.Close(ctx)
 	opt.Tracer = tracer
 
-	var metricsBuffer syncBuffer
+	var metricsBuffer syncbuf.Buffer
 	opt.MetricsJSONWriter = &metricsBuffer
 
 	t.Logf("-- first build (should be remote execution)")
@@ -117,7 +118,7 @@ func TestBuild_Metrics(t *testing.T) {
 		t.Errorf("stats cache_disabled=%d local_cache_disabled=%d remote_cache_disabled=%d; want 1, 1, 0", stats.CacheDisabled, stats.LocalCacheDisabled, stats.RemoteCacheDisabled)
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+	dec := json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 	for dec.More() {
 		var m build.StepMetric
 		err := dec.Decode(&m)
@@ -197,7 +198,7 @@ func TestBuild_Metrics(t *testing.T) {
 	}
 
 	// Clear metrics buffer for second run.
-	metricsBuffer.buf.Reset()
+	metricsBuffer.Reset()
 
 	t.Logf("-- second build (should be cache hit)")
 	_, err = ninjabuild.Run(ctx, graph, opt, nil, ninjabuild.RunNinjaOpts{})
@@ -205,7 +206,7 @@ func TestBuild_Metrics(t *testing.T) {
 		t.Fatalf("ninja err: %v", err)
 	}
 
-	dec = json.NewDecoder(bytes.NewReader(metricsBuffer.buf.Bytes()))
+	dec = json.NewDecoder(bytes.NewReader(metricsBuffer.Bytes()))
 	for dec.More() {
 		var m build.StepMetric
 		err := dec.Decode(&m)

@@ -5,12 +5,10 @@
 package reapi_test
 
 import (
-	"bytes"
 	"context"
 	"flag"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -23,6 +21,7 @@ import (
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/reapitest"
 	"go.chromium.org/build/siso/sync/clockcache"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 // newWalkDirClient returns a client whose CAS holds a small tree
@@ -221,29 +220,11 @@ func TestWalkDirCacheFlagParse(t *testing.T) {
 	}
 }
 
-// syncBuffer guards a bytes.Buffer for concurrent context-writer log capture.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 // TestWalkDirCacheStats checks WalkDirCacheStats for a bounded and an
 // unbounded cache.
 func TestWalkDirCacheStats(t *testing.T) {
 	t.Run("bounded", func(t *testing.T) {
-		var logBuf syncBuffer
+		var logBuf syncbuf.Buffer
 		ctx := sisolog.WithWriter(t.Context(), &logBuf)
 		cl := reapitest.NewWithOption(ctx, t, &reapitest.Fake{}, reapi.Option{
 			WalkDirStream:     true,

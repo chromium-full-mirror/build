@@ -20,34 +20,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
-
-// syncBuffer is a concurrency-safe bytes.Buffer for capturing stderr in tests.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-// Write appends p to b under a mutex.
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-// String returns the buffered text under a mutex.
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// Reset clears the buffer under a mutex.
-func (b *syncBuffer) Reset() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.buf.Reset()
-}
 
 // resetGlobals saves global sisolog flags and sink state, resets them to
 // clean defaults so test flags like -args -logtostderr do not break file
@@ -125,7 +100,7 @@ func TestCompactLineFormat(t *testing.T) {
 func TestLocalSinkPendingDrainAndSwap(t *testing.T) {
 	resetGlobals(t)
 	dir := t.TempDir()
-	var stderr syncBuffer
+	var stderr syncbuf.Buffer
 	sink := newLocalSink(&stderr)
 	t.Cleanup(func() { _ = sink.stop() })
 
@@ -193,7 +168,7 @@ func TestLocalSinkPendingDrainAndSwap(t *testing.T) {
 func TestLocalSinkNoPendingAfterClose(t *testing.T) {
 	resetGlobals(t)
 	dir := t.TempDir()
-	var stderr syncBuffer
+	var stderr syncbuf.Buffer
 	sink := newLocalSink(&stderr)
 	t.Cleanup(func() { _ = sink.stop() })
 
@@ -361,7 +336,7 @@ func TestLocalSinkConcurrent(t *testing.T) {
 
 func TestStderrRoutingFlags(t *testing.T) {
 	resetGlobals(t)
-	var stderr syncBuffer
+	var stderr syncbuf.Buffer
 	sink := newLocalSink(&stderr)
 	t.Cleanup(func() { _ = sink.stop() })
 
@@ -887,7 +862,7 @@ func TestLocalSinkPendingCapAndStopIdempotent(t *testing.T) {
 func TestLocalSinkReopenSamePathCreateTempAndPostCloseErrorFallback(t *testing.T) {
 	resetGlobals(t)
 	dir := t.TempDir()
-	var stderr syncBuffer
+	var stderr syncbuf.Buffer
 	sink := newLocalSink(&stderr)
 	t.Cleanup(func() { _ = sink.stop() })
 
@@ -961,7 +936,7 @@ func TestLocalSinkNoFileErrorFallbackAndQuoting(t *testing.T) {
 	// Without opening a local log file, Close() flushes buffered LevelError
 	// records to stderr (while dropping buffered LevelInfo), and overflowed
 	// LevelError records past maxPendingRecords echo to stderr immediately.
-	var stderr syncBuffer
+	var stderr syncbuf.Buffer
 	sink := newLocalSink(&stderr)
 	t.Cleanup(func() { _ = sink.stop() })
 	l := slog.New(&Handler{sink: sink})

@@ -27,6 +27,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
+	"go.chromium.org/build/siso/sync/syncbuf"
 )
 
 func TestCanonicalizeDir(t *testing.T) {
@@ -1128,7 +1129,7 @@ func TestRecordOutputsFromLocal_RestatContent_DirOutput(t *testing.T) {
 	}
 }
 
-func captureSeverityLog(t *testing.T, buf *syncBuf) {
+func captureSeverityLog(t *testing.T, buf *syncbuf.Buffer) {
 	t.Helper()
 	orig := slog.Default()
 	origLogWriter := log.Writer()
@@ -1334,7 +1335,7 @@ func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
 				}
 			}
 
-			var logBuf syncBuf
+			var logBuf syncbuf.Buffer
 			captureSeverityLog(t, &logBuf)
 			if err := c.RecordOutputsFromLocal(ctx, now); err != nil {
 				t.Fatalf("RecordOutputsFromLocal: %v", err)
@@ -1494,7 +1495,7 @@ func TestRecordOutputs_EmptyRestatLogging(t *testing.T) {
 				},
 			}, false)
 
-			var logBuf syncBuf
+			var logBuf syncbuf.Buffer
 			captureSeverityLog(t, &logBuf)
 			if err := c.RecordOutputs(ctx, storeDataSource{s: ds}, now); err != nil {
 				t.Fatalf("RecordOutputs: %v", err)
