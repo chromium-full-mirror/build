@@ -12,6 +12,11 @@ import (
 	"testing"
 )
 
+func TestExporter_CloseNil(t *testing.T) {
+	var e *Exporter
+	e.Close(t.Context())
+}
+
 func TestSpan_ID_Nil(t *testing.T) {
 	var s *Span
 	traceID, spanID := s.ID("test-project")

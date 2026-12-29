@@ -524,12 +524,14 @@ func (c *Command) run(ctx context.Context, holdCleanup *func()) (stats build.Sta
 	var traceExporter *trace.Exporter
 	if c.enableCloudTrace {
 		traceExporter = c.initCloudTrace(ctx, projectID, credential)
-		defer func() {
-			closeStart := time.Now()
-			traceExporter.Close(ctx)
-			closeDuration := time.Since(closeStart)
-			slog.InfoContext(ctx, "cloud trace shutdown", "duration", closeDuration)
-		}()
+		if traceExporter != nil {
+			defer func() {
+				closeStart := time.Now()
+				traceExporter.Close(ctx)
+				closeDuration := time.Since(closeStart)
+				slog.InfoContext(ctx, "cloud trace shutdown", "duration", closeDuration)
+			}()
+		}
 		// reapi (set below) uses this provider to propagate trace context to
 		// RBE via grpc-trace-bin. Always sample so every RBE RPC is recorded
 		// server-side. It has no exporter on purpose: the spans only carry

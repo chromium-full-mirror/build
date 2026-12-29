@@ -90,6 +90,9 @@ func NewExporter(ctx context.Context, opts Options) (*Exporter, error) {
 
 // Close flushes all pending traces and closes the exporter.
 func (e *Exporter) Close(ctx context.Context) {
+	if e == nil {
+		return
+	}
 	done := make(chan struct{})
 	go func() {
 		slog.InfoContext(ctx, "exporter close", "last_batch", len(e.batches), "queue", len(e.q))
