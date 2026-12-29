@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/bits"
 	"os"
@@ -19,11 +20,9 @@ import (
 	"strings"
 	"sync"
 
-	log "github.com/golang/glog"
 	"github.com/klauspost/compress/zstd"
 
 	"go.chromium.org/build/siso/mmapfile"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/scandeps"
 	"go.chromium.org/build/siso/sync/semaphore"
 )
@@ -111,7 +110,7 @@ func ParseMemoryBytes(s string) (int64, error) {
 // optional B/KiB/MiB/GiB/TiB/KB/MB/GB/TB suffix; bare integer = bytes) and
 // "cpu" (positive integer threads). Unknown dimensions with non-negative
 // integer values and an optional ASCII letter unit suffix are ignored with a
-// V(1) log.
+// debug log.
 func ParseResources(ctx context.Context, s string) (Resources, error) {
 	if s == "" {
 		return Resources{}, fmt.Errorf("%w: empty resources", ErrInvalidResources)
@@ -164,8 +163,10 @@ func ParseResources(ctx context.Context, s string) (Resources, error) {
 					return Resources{}, fmt.Errorf("%w: invalid unit suffix for %q in %q", ErrInvalidResources, key, s)
 				}
 			}
-			if log.V(1) {
-				clog.Infof(ctx, "ignoring unknown resource dimension %q=%s", key, valStr)
+			if slog.Default().Enabled(ctx, slog.LevelDebug) {
+				slog.LogAttrs(ctx, slog.LevelDebug, "ignoring unknown resource dimension",
+					slog.String("key", key),
+					slog.String("value", valStr))
 			}
 		}
 	}
@@ -319,7 +320,7 @@ func (s *State) getZstdBuf(ctx context.Context, n int) zstdBuf {
 	if n > zstdBufPoolMax {
 		buf, err := mmapfile.Alloc(n)
 		if err != nil {
-			clog.Warningf(ctx, "failed to allocate %d bytes outside the heap, using the heap: %v", n, err)
+			slog.WarnContext(ctx, "failed to allocate off-heap zstd buffer, using heap", "bytes", n, "err", err)
 			return zstdBuf{data: make([]byte, n)}
 		}
 		return zstdBuf{data: buf, backing: buf}
@@ -335,7 +336,7 @@ func (s *State) getZstdBuf(ctx context.Context, n int) zstdBuf {
 	s.zstdBufMu.Unlock()
 	backing, err := mmapfile.Alloc(allocSize)
 	if err != nil {
-		clog.Warningf(ctx, "failed to allocate %d bytes outside the heap, using the heap: %v", allocSize, err)
+		slog.WarnContext(ctx, "failed to allocate off-heap zstd buffer, using heap", "bytes", allocSize, "err", err)
 		return zstdBuf{data: make([]byte, n)}
 	}
 	s.addAlloc(backing)
@@ -351,7 +352,7 @@ func (s *State) putZstdBuf(ctx context.Context, zb zstdBuf) {
 	}
 	if !zb.pooled {
 		if err := mmapfile.Free(zb.backing); err != nil {
-			clog.Warningf(ctx, "failed to free %d-byte zstd buffer: %v", len(zb.backing), err)
+			slog.WarnContext(ctx, "failed to free zstd buffer", "bytes", len(zb.backing), "err", err)
 		}
 		return
 	}

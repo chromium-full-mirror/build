@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"runtime"
 	"runtime/trace"
@@ -15,10 +16,6 @@ import (
 	"strconv"
 	"sync"
 	"time"
-
-	log "github.com/golang/glog"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 var evalStringsPool = sync.Pool{
@@ -117,14 +114,17 @@ func splitIntoNChunks(ctx context.Context, buf []byte, maxChunks int) []chunk {
 	// Most subninja files fit in one chunk. Avoid reserving one slot per CPU
 	// for every file.
 	chunks := make([]chunk, 0, (len(buf)-1)/chunkSize+1)
+	v3 := slog.Default().Enabled(ctx, slog.LevelDebug-2)
 	start := 0
 	for start < len(buf) {
 		next := min(start+chunkSize, len(buf))
 		if next < len(buf) {
 			next = nextChunk(buf, next)
 		}
-		if log.V(3) {
-			clog.Infof(ctx, "chunk %d..%d", start, next)
+		if v3 {
+			slog.LogAttrs(ctx, slog.LevelDebug-2, "ninja chunk",
+				slog.Int("start", start),
+				slog.Int("end", next))
 		}
 		chunks = append(chunks, newChunk(buf, start, next))
 		start = next
@@ -193,7 +193,11 @@ func nextChunk(buf []byte, i int) int {
 
 // parseChunk parses chunk into statements and counts for allocations.
 func (ch *chunk) parseChunk(ctx context.Context) error {
-	t := time.Now()
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	var t time.Time
+	if debug {
+		t = time.Now()
+	}
 	buf := ch.buf
 	var lastStatement statementType
 	if ch.statements == nil {
@@ -362,13 +366,19 @@ loop:
 		ch.nvar++
 	}
 
-	if log.V(1) {
-		clog.Infof(ctx, "scan var:%d rule:%d+%d build:%d+%d pool:%d+%d default:%d subninja:%d comment:%d: %s",
-			ch.nvar, ch.nrule, ch.nrulevar,
-			ch.nbuild, ch.nbuildvar,
-			ch.npool, ch.npoolvar,
-			ch.ndefault, ch.nsubninja, ch.ncomment,
-			time.Since(t))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "scan chunk",
+			slog.Int("var", ch.nvar),
+			slog.Int("rule", ch.nrule),
+			slog.Int("rulevar", ch.nrulevar),
+			slog.Int("build", ch.nbuild),
+			slog.Int("buildvar", ch.nbuildvar),
+			slog.Int("pool", ch.npool),
+			slog.Int("poolvar", ch.npoolvar),
+			slog.Int("default", ch.ndefault),
+			slog.Int("subninja", ch.nsubninja),
+			slog.Int("comment", ch.ncomment),
+			slog.Duration("elapsed", time.Since(t)))
 	}
 	return nil
 }
@@ -481,8 +491,9 @@ func (ch *chunk) setupPoolsInChunk(ctx context.Context) error {
 // buildGraphInChunk parses build / default / subninja statements,
 // which requires path (evalString) evaluation.
 func (ch *chunk) buildGraphInChunk(ctx context.Context, fileState *fileState) error {
-	if log.V(2) {
-		clog.Infof(ctx, "buildGraphInChunk statements=%d", len(ch.statements))
+	if slog.Default().Enabled(ctx, slog.LevelDebug-1) {
+		slog.LogAttrs(ctx, slog.LevelDebug-1, "buildGraphInChunk",
+			slog.Int("statements", len(ch.statements)))
 	}
 	ch.scratchBuf.Grow(4096)
 	if ch.nbuild > 0 {
@@ -888,8 +899,8 @@ func (ch *chunk) parseRule(ctx context.Context, i int, rule *rule) (int, error) 
 		return 0, fmt.Errorf("line:%d invalid rule name %q: %w", ch.lineno(st.s), ch.buf[st.v:st.e], err)
 	}
 	name := string(s)
-	if log.V(3) {
-		clog.Infof(ctx, "rule %q", name)
+	if slog.Default().Enabled(ctx, slog.LevelDebug-2) {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "parse rule", slog.String("name", name))
 	}
 	rule.name = name
 	rule.bindings = ch.bindingArena.slice(ch.countStatement(i+1, statementRuleVar))[:0]

@@ -7,10 +7,9 @@ package cogutil
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"strings"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // Client is cogfs client.
@@ -27,7 +26,7 @@ func New(ctx context.Context, dir string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	clog.Infof(ctx, "cog version:\n%s", string(buf))
+	slog.InfoContext(ctx, "cog version", "version", strings.TrimSpace(string(buf)))
 	// cog api endpoint is fmt.Sprintf("unix:///google/cog/status/uds/%d", os.Getuid())
 	// TODO? use cog API?
 	return &Client{}, nil

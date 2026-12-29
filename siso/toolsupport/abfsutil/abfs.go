@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,11 +23,8 @@ import (
 	"syscall"
 	"time"
 
-	log "github.com/golang/glog"
-
 	"go.chromium.org/build/hashigo/digest"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi/merkletree"
 )
 
@@ -253,6 +251,7 @@ func (c *Client) RegisterFiles(ctx context.Context, dir string, entries []*Regis
 	if c == nil || c.endpoint == "" || c.dir == "" || c.client == nil || c.regCh == nil {
 		return errors.ErrUnsupported
 	}
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	items := make([]registerItem, 0, len(entries))
 	for _, ent := range entries {
 		if ent == nil {
@@ -260,24 +259,28 @@ func (c *Client) RegisterFiles(ctx context.Context, dir string, entries []*Regis
 		}
 		fullpath := filepath.Join(dir, string(ent.Entry.Name))
 		relpath, err := filepath.Rel(c.dir, fullpath)
-		if log.V(1) {
-			clog.Infof(ctx, "abfs: entry %q %q -> %q: %v", dir, ent.Entry.Name, relpath, err)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "abfs entry",
+				slog.String("dir", dir),
+				slog.String("name", string(ent.Entry.Name)),
+				slog.String("relpath", relpath),
+				slog.Any("err", err))
 		}
 		if err != nil {
 			ent.Err = fmt.Errorf("abfs: out of dir: %q", ent.Entry.Name)
-			clog.Warningf(ctx, "%v", ent.Err)
+			slog.WarnContext(ctx, "abfs entry out of dir", "name", string(ent.Entry.Name), "err", ent.Err)
 			continue
 		}
 		if !filepath.IsLocal(relpath) {
 			ent.Err = fmt.Errorf("abfs: out of dir: %q", ent.Entry.Name)
-			clog.Warningf(ctx, "%v", ent.Err)
+			slog.WarnContext(ctx, "abfs entry out of dir", "name", string(ent.Entry.Name), "err", ent.Err)
 			continue
 		}
 		relpath = filepath.ToSlash(relpath)
 		d := ent.Entry.Data.Digest()
 		if d.IsZero() {
 			ent.Err = fmt.Errorf("abfs: empty digest: %q", ent.Entry.Name)
-			clog.Warningf(ctx, "%v", ent.Err)
+			slog.WarnContext(ctx, "abfs empty digest", "name", string(ent.Entry.Name), "err", ent.Err)
 			continue
 		}
 		mode := fs.FileMode(syscall.S_IFREG | 0o644)
@@ -408,7 +411,7 @@ func (c *Client) sendRegisterBatch(ctx context.Context, items []registerItem, nu
 	req.Header.Add("Content-Type", "application/json")
 	resp, err := c.client.Do(req)
 	if err != nil {
-		clog.Warningf(ctx, "abfs set-rbe-digests %d files (%d calls) in %v: %v", len(items), numCalls, time.Since(started), err)
+		slog.WarnContext(ctx, "abfs set-rbe-digests failed", "files", len(items), "calls", numCalls, "elapsed", time.Since(started), "err", err)
 		return fmt.Errorf("abfs: set digests: post request: %w", err)
 	}
 	defer resp.Body.Close()
@@ -421,7 +424,7 @@ func (c *Client) sendRegisterBatch(ctx context.Context, items []registerItem, nu
 	default:
 		return fmt.Errorf("abfs: set digests: error %d: %s", resp.StatusCode, body)
 	}
-	clog.Infof(ctx, "abfs set-rbe-digests %d files (%d calls) in %v", len(items), numCalls, time.Since(started))
+	slog.InfoContext(ctx, "abfs set-rbe-digests", "files", len(items), "calls", numCalls, "elapsed", time.Since(started))
 	if len(body) == 0 {
 		return nil
 	}
@@ -442,7 +445,7 @@ func (c *Client) sendRegisterBatch(ctx context.Context, items []registerItem, nu
 	}
 	for k, v := range result {
 		if !matched[k] {
-			clog.Warningf(ctx, "abfs: set digests: resp unknown path %q: %s", k, v)
+			slog.WarnContext(ctx, "abfs set-rbe-digests unknown path", "path", k, "msg", v)
 		}
 	}
 	return nil

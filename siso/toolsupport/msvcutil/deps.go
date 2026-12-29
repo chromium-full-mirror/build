@@ -7,6 +7,7 @@ package msvcutil
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,7 +16,6 @@ import (
 
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/execute/localexec"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/sync/semaphore"
 )
 
@@ -144,16 +144,16 @@ func Deps(ctx context.Context, args, env []string, cwd string) ([]string, error)
 		return localexec.Run(ctx, cmd)
 	})
 	if rerr := os.Remove(filepath.Join(cwd, out)); rerr != nil {
-		clog.Warningf(ctx, "failed to remove %s: %v", filepath.Join(cwd, out), rerr)
+		slog.WarnContext(ctx, "failed to remove preprocessed file", "path", filepath.Join(cwd, out), "err", rerr)
 	}
 	if err != nil {
-		clog.Warningf(ctx, "failed to run %q: %v\n%s\n%s", args, err, cmd.Stdout(), cmd.Stderr())
+		slog.WarnContext(ctx, "failed to run msvc deps", "args", args, "err", err, "stdout", string(cmd.Stdout()), "stderr", string(cmd.Stderr()))
 		return nil, err
 	}
 	// Note: RBE merges stdout and stderr. b/149501385
 	stderr := cmd.Stderr()
 	deps, extra := ParseShowIncludes(stderr)
-	clog.Infof(ctx, "msvc deps stderr:%d -> deps:%d extra:%q %s (wait:%s)", len(stderr), len(deps), extra, time.Since(s), wait)
+	slog.InfoContext(ctx, "msvc deps", "stderr_bytes", len(stderr), "deps", len(deps), "extra", string(extra), "elapsed", time.Since(s), "wait", wait)
 	deps = append(deps, src)
 	return deps, nil
 }

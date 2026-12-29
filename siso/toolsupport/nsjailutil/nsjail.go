@@ -10,17 +10,16 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
-	log "github.com/golang/glog"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	pb "go.chromium.org/build/siso/toolsupport/nsjailutil/proto"
 )
@@ -252,17 +251,20 @@ func New(ctx context.Context, fsys fs.FS, req Request) (_ *NSJail, err error) {
 	}
 
 	if req.Restat {
+		debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 		for _, out := range req.Outputs {
 			fi, err := fs.Lstat(fsys, out)
 			if err != nil {
 				continue
 			}
 			if !fi.Mode().IsRegular() {
-				clog.Infof(ctx, "restat output %q is not file", out)
+				slog.InfoContext(ctx, "restat output is not a regular file", "path", out)
 				continue
 			}
-			if log.V(1) {
-				clog.Infof(ctx, "jail restat output %q: %v", out, fi.ModTime())
+			if debug {
+				slog.LogAttrs(ctx, slog.LevelDebug, "jail restat output",
+					slog.String("path", out),
+					slog.Time("mtime", fi.ModTime()))
 			}
 			absOutputPath := filepath.Join(req.WorkspaceRoot, out)
 			outputPathInSandbox := filepath.Join(execRootInSandbox, out)
@@ -455,6 +457,7 @@ func (j *NSJail) PostProc(ctx context.Context, outputs []path.Path) error {
 	// OutermostPaths drops entries nested under a directory output:
 	// renaming the ancestor moves the whole subtree, so a nested rename
 	// would fail (source gone) or clobber a sibling already moved in.
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	for _, output := range outputs {
 		outputInJail := filepath.Join(j.ExecRoot(), string(output))
 		outputAbs := filepath.Join(j.workspaceRoot, string(output))
@@ -462,11 +465,13 @@ func (j *NSJail) PostProc(ctx context.Context, outputs []path.Path) error {
 		jfi, jerr := os.Lstat(outputInJail)
 		if err == nil && jerr == nil && fi.ModTime().Equal(jfi.ModTime()) {
 			// if no change, we don't need to rename from jail.
-			clog.Infof(ctx, "restat no change output in jail %q\n", outputAbs)
+			slog.InfoContext(ctx, "restat no change output in jail", "path", outputAbs)
 			continue
 		}
-		if log.V(1) {
-			clog.Infof(ctx, "capture output from jail %q -> %q", outputInJail, outputAbs)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "capture output from jail",
+				slog.String("src", outputInJail),
+				slog.String("dst", outputAbs))
 		}
 		if err := renameFromJail(outputInJail, outputAbs); err != nil {
 			return err

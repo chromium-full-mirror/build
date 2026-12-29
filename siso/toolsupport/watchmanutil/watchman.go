@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +17,6 @@ import (
 
 	"go.chromium.org/build/siso/hashfs"
 	pb "go.chromium.org/build/siso/hashfs/proto"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // Watchman interacts with watchman.
@@ -56,7 +56,7 @@ func (w *Watchman) check(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to parse watch-list %q: %w", buf, err)
 	}
-	clog.Infof(ctx, "watchman version: %s", wl.Version)
+	slog.InfoContext(ctx, "watchman version", "version", wl.Version)
 	dir := filepath.Clean(w.dir)
 	for i := range wl.Roots {
 		if filepath.Clean(wl.Roots[i]) == dir {
@@ -150,7 +150,11 @@ func (ws *WatchmanScan) scan(ctx context.Context) {
 		ws.err = fmt.Errorf("failed to parse watchman since: %w", err)
 		return
 	}
-	clog.Infof(ctx, "watchman since %s->%s %d files in %s", ws.token, ws.since.Clock, len(ws.since.Files), time.Since(started))
+	slog.InfoContext(ctx, "watchman since",
+		"from", ws.token,
+		"to", ws.since.Clock,
+		"files", len(ws.since.Files),
+		"elapsed", time.Since(started))
 	ws.m = make(map[string]*watchSinceFile)
 	for i := range ws.since.Files {
 		fname := filepath.ToSlash(filepath.Join(ws.w.dir, ws.since.Files[i].Name))

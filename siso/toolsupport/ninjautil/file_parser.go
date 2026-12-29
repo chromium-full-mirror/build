@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -18,11 +19,9 @@ import (
 	"sync"
 	"time"
 
-	log "github.com/golang/glog"
 	"golang.org/x/sync/errgroup"
 
 	"go.chromium.org/build/siso/mmapfile"
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // fileState stores per-file states.
@@ -115,23 +114,34 @@ func (p *fileParser) parseFile(ctx context.Context, fname string) error {
 		p.zstdBuf = zstdBuf{}
 	}()
 
-	t := time.Now()
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	var t time.Time
+	if debug {
+		t = time.Now()
+	}
 	var err error
 	p.buf, err = p.readFile(ctx, fname)
-	if log.V(1) {
-		clog.Infof(ctx, "read %s %v: %s", fname, err, time.Since(t))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "read ninja file",
+			slog.String("path", fname),
+			slog.Any("err", err),
+			slog.Duration("elapsed", time.Since(t)))
 	}
 	if err != nil {
 		return err
 	}
 
-	t = time.Now()
+	if debug {
+		t = time.Now()
+	}
 	err = p.parseContent(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: %w", fname, err)
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "parseContent %s %v: %s", p.fname, err, time.Since(t))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "parseContent",
+			slog.String("path", p.fname),
+			slog.Duration("elapsed", time.Since(t)))
 	}
 
 	return nil
@@ -186,7 +196,11 @@ func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	t := time.Now()
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	var t time.Time
+	if debug {
+		t = time.Now()
+	}
 	frames, err := splitZstdFrames(src)
 	if err != nil {
 		return nil, fmt.Errorf("decompress %s: %w", fname, err)
@@ -201,8 +215,12 @@ func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error)
 	if err != nil {
 		return nil, fmt.Errorf("decompress %s: %w", fname, err)
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "decompress %s %d -> %d: %s", fname, len(src), len(data), time.Since(t))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "decompress ninja file",
+			slog.String("path", fname),
+			slog.Int("compressed", len(src)),
+			slog.Int("decompressed", len(data)),
+			slog.Duration("elapsed", time.Since(t)))
 	}
 	return data, nil
 }
@@ -213,60 +231,96 @@ func (p *fileParser) parseContent(ctx context.Context) error {
 	if p.frames != nil {
 		return p.parseFrames(ctx)
 	}
-	t := time.Now()
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
+	var t time.Time
+	if debug {
+		t = time.Now()
+	}
 	p.chunks = splitIntoChunks(ctx, p.buf)
-	if log.V(1) {
-		clog.Infof(ctx, "split %s %d: %s", p.fname, len(p.chunks), time.Since(t))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "split ninja file",
+			slog.String("path", p.fname),
+			slog.Int("chunks", len(p.chunks)),
+			slog.Duration("elapsed", time.Since(t)))
 	}
 
-	t = time.Now()
+	if debug {
+		t = time.Now()
+	}
 	err := p.parseChunks(ctx)
-	if log.V(1) {
-		clog.Infof(ctx, "parse chunks %s %v: %s", p.fname, err, time.Since(t))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "parse chunks",
+			slog.String("path", p.fname),
+			slog.Any("err", err),
+			slog.Duration("elapsed", time.Since(t)))
 	}
 	if err != nil {
 		return err
 	}
 
-	t = time.Now()
+	if debug {
+		t = time.Now()
+	}
 	p.alloc(ctx)
-	if log.V(1) {
-		clog.Infof(ctx, "alloc %s: %s", p.fname, time.Since(t))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "alloc ninja arenas",
+			slog.String("path", p.fname),
+			slog.Duration("elapsed", time.Since(t)))
 	}
 
-	t = time.Now()
+	if debug {
+		t = time.Now()
+	}
 	err = p.setup(ctx)
-	if log.V(1) {
-		clog.Infof(ctx, "setup %s %v: %s", p.fname, err, time.Since(t))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "setup ninja scopes",
+			slog.String("path", p.fname),
+			slog.Any("err", err),
+			slog.Duration("elapsed", time.Since(t)))
 	}
 	if err != nil {
 		return err
 	}
 
 	if p.full.npool > 0 {
-		t = time.Now()
+		if debug {
+			t = time.Now()
+		}
 		err = p.setupPools(ctx)
-		if log.V(1) {
-			clog.Infof(ctx, "setup pools %s %v: %s", p.fname, err, time.Since(t))
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "setup ninja pools",
+				slog.String("path", p.fname),
+				slog.Any("err", err),
+				slog.Duration("elapsed", time.Since(t)))
 		}
 		if err != nil {
 			return err
 		}
 	}
 
-	t = time.Now()
+	if debug {
+		t = time.Now()
+	}
 	err = p.buildGraph(ctx)
-	if log.V(1) {
-		clog.Infof(ctx, "build graph %s %v: %s", p.fname, err, time.Since(t))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "build ninja graph",
+			slog.String("path", p.fname),
+			slog.Any("err", err),
+			slog.Duration("elapsed", time.Since(t)))
 	}
 	if err != nil {
 		return err
 	}
 
-	t = time.Now()
+	if debug {
+		t = time.Now()
+	}
 	err = p.finalize(ctx)
-	if log.V(1) {
-		clog.Infof(ctx, "finalize %s %v: %s", p.fname, err, time.Since(t))
+	if debug {
+		slog.LogAttrs(ctx, slog.LevelDebug, "finalize ninja file",
+			slog.String("path", p.fname),
+			slog.Any("err", err),
+			slog.Duration("elapsed", time.Since(t)))
 	}
 	if err != nil {
 		return err
@@ -339,14 +393,20 @@ func (p *fileParser) alloc(ctx context.Context) {
 		p.scope.bindings = newShardBindings(p.full.nvar)
 	}
 
-	if log.V(1) {
-		clog.Infof(ctx, "alloc rule=%d edge=%d pool=%d var=%d binding=%d", p.full.nrule, p.full.nbuild, p.full.npool, p.full.nvar, p.full.nrulevar)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "alloc ninja counts",
+			slog.Int("rule", p.full.nrule),
+			slog.Int("edge", p.full.nbuild),
+			slog.Int("pool", p.full.npool),
+			slog.Int("var", p.full.nvar),
+			slog.Int("binding", p.full.nrulevar))
 	}
 
 	if p.values == nil {
 		p.values = newValueTable()
 	}
 
+	v2 := slog.Default().Enabled(ctx, slog.LevelDebug-1)
 	for i := range p.chunks {
 		ch := &p.chunks[i]
 		ch.state = p.state
@@ -360,8 +420,10 @@ func (p *fileParser) alloc(ctx context.Context) {
 		ch.bindingArena = p.bindingArena.chunk(ch.nrulevar)
 		ch.edgePathSlab = newSlab[*Node](ch.nbuild * 4)
 
-		if log.V(2) {
-			clog.Infof(ctx, "chunk#%d edge:%d", i, ch.edgeArena.len())
+		if v2 {
+			slog.LogAttrs(ctx, slog.LevelDebug-1, "chunk alloc",
+				slog.Int("chunk", i),
+				slog.Int("edges", ch.edgeArena.len()))
 		}
 	}
 }

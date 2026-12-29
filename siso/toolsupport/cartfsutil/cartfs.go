@@ -8,15 +8,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 
-	log "github.com/golang/glog"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"go.chromium.org/build/hashigo/digest"
 
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi/merkletree"
 	cartfspb "go.chromium.org/build/siso/toolsupport/cartfsutil/proto/server"
 )
@@ -33,17 +32,17 @@ func New(ctx context.Context, endpoint string, opts ...grpc.DialOption) (*Client
 	dopts := append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, opts...)
 	conn, err := grpc.NewClient(endpoint, dopts...)
 	if err != nil {
-		clog.Warningf(ctx, "cartfs: failed to dial to cartfs server %s: %v", endpoint, err)
+		slog.WarnContext(ctx, "cartfs failed to dial server", "endpoint", endpoint, "err", err)
 		return nil, err
 	}
-	clog.Infof(ctx, "cartfs connected to %s", endpoint)
+	slog.InfoContext(ctx, "cartfs connected", "endpoint", endpoint)
 	client := cartfspb.NewCartfsClient(conn)
 	resp, err := client.GetState(ctx, &cartfspb.GetStateRequest{})
 	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("failed to get cartfs state: %w", err)
 	}
-	clog.Infof(ctx, "cartfs state: %v", resp)
+	slog.InfoContext(ctx, "cartfs state", "state", resp)
 	c := &Client{
 		dir:    resp.MountPoint,
 		conn:   conn,
@@ -113,6 +112,7 @@ func (c *Client) RegisterFiles(ctx context.Context, dir string, entries []*Regis
 		return errors.ErrUnsupported
 	}
 	m := make(map[string]*Registration)
+	debug := slog.Default().Enabled(ctx, slog.LevelDebug)
 	req := &cartfspb.RegisterFilesRequest{}
 	// limit the number of files in a request?
 	for _, ent := range entries {
@@ -121,17 +121,21 @@ func (c *Client) RegisterFiles(ctx context.Context, dir string, entries []*Regis
 		}
 		fullpath := filepath.Join(dir, string(ent.Entry.Name))
 		relpath, err := filepath.Rel(c.dir, fullpath)
-		if log.V(1) {
-			clog.Infof(ctx, "cartfs entry %q %q -> %q: %v", dir, ent.Entry.Name, relpath, err)
+		if debug {
+			slog.LogAttrs(ctx, slog.LevelDebug, "cartfs entry",
+				slog.String("dir", dir),
+				slog.String("name", string(ent.Entry.Name)),
+				slog.String("relpath", relpath),
+				slog.Any("err", err))
 		}
 		if err != nil {
 			ent.Err = fmt.Errorf("cartfs: out of dir: %q", ent.Entry.Name)
-			clog.Warningf(ctx, "%v", ent.Err)
+			slog.WarnContext(ctx, "cartfs entry out of dir", "name", string(ent.Entry.Name), "err", ent.Err)
 			continue
 		}
 		if !filepath.IsLocal(relpath) {
 			ent.Err = fmt.Errorf("cartfs: out of dir: %q", ent.Entry.Name)
-			clog.Warningf(ctx, "%v", ent.Err)
+			slog.WarnContext(ctx, "cartfs entry out of dir", "name", string(ent.Entry.Name), "err", ent.Err)
 			continue
 		}
 		relpath = filepath.ToSlash(relpath)
@@ -139,7 +143,7 @@ func (c *Client) RegisterFiles(ctx context.Context, dir string, entries []*Regis
 		d := ent.Entry.Data.Digest()
 		if d.IsZero() {
 			ent.Err = fmt.Errorf("cartfs: empty digest: %q", ent.Entry.Name)
-			clog.Warningf(ctx, "%v", ent.Err)
+			slog.WarnContext(ctx, "cartfs empty digest", "name", string(ent.Entry.Name), "err", ent.Err)
 			continue
 		}
 		urgency := cartfspb.ContentPullUrgency_CONTENT_PULL_URGENCY_ON_ACCESS

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"os"
@@ -18,10 +19,6 @@ import (
 	"slices"
 	"sync"
 	"time"
-
-	log "github.com/golang/glog"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // DepsLog is an in-memory representation of ninja's depslog.
@@ -82,8 +79,11 @@ type depsRecord struct {
 func verifySignature(ctx context.Context, f io.Reader) error {
 	buf := make([]byte, len(fileSignature))
 	n, err := f.Read(buf)
-	if log.V(3) {
-		clog.Infof(ctx, "signature=%q: %d %v", buf, n, err)
+	if slog.Default().Enabled(ctx, slog.LevelDebug-2) {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "deps log signature",
+			slog.String("signature", string(buf)),
+			slog.Int("bytes", n),
+			slog.Any("err", err))
 	}
 	if err != nil || n != len(buf) {
 		return fmt.Errorf("failed to read file signature=%d: %w", n, err)
@@ -97,8 +97,10 @@ func verifySignature(ctx context.Context, f io.Reader) error {
 func verifyVersion(ctx context.Context, f io.Reader) error {
 	var ver int32
 	err := binary.Read(f, binary.LittleEndian, &ver)
-	if log.V(3) {
-		clog.Infof(ctx, "version=%d: %v", ver, err)
+	if slog.Default().Enabled(ctx, slog.LevelDebug-2) {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "deps log version",
+			slog.Int("version", int(ver)),
+			slog.Any("err", err))
 	}
 	if err != nil {
 		return fmt.Errorf("failed to read version: %w", err)
@@ -109,7 +111,7 @@ func verifyVersion(ctx context.Context, f io.Reader) error {
 	return nil
 }
 
-func readDepsRecord(ctx context.Context, buf []byte, depsLogPaths []string) (int32, *depsRecord, error) {
+func readDepsRecord(ctx context.Context, buf []byte, depsLogPaths []string, v3 bool) (int32, *depsRecord, error) {
 	// dependency record
 	// array of 4-byte integers
 	//   output path id
@@ -121,8 +123,8 @@ func readDepsRecord(ctx context.Context, buf []byte, depsLogPaths []string) (int
 		return -1, nil, fmt.Errorf("bad deps record size %d", size)
 	}
 	word := func(i int) uint32 { return binary.LittleEndian.Uint32(buf[4*i:]) }
-	if log.V(3) {
-		clog.Infof(ctx, "deps record size=%d", size)
+	if v3 {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "deps record", slog.Int("size", size))
 	}
 	outID := int32(word(0))
 	mtime := int64(word(2))<<32 | int64(word(1))
@@ -131,7 +133,7 @@ func readDepsRecord(ctx context.Context, buf []byte, depsLogPaths []string) (int
 	for i := range n {
 		id := int(word(3 + i))
 		if id >= len(depsLogPaths) {
-			clog.Warningf(ctx, "bad path id=%d (depsLog.paths=%d)", id, len(depsLogPaths))
+			slog.WarnContext(ctx, "bad path id in deps record", "id", id, "paths", len(depsLogPaths))
 			return -1, nil, nil
 		}
 		deps.inputs[i] = int32(id)
@@ -140,7 +142,7 @@ func readDepsRecord(ctx context.Context, buf []byte, depsLogPaths []string) (int
 	return outID, deps, nil
 }
 
-func readPathRecord(ctx context.Context, buf []byte, numDepsLogPaths int) (string, error) {
+func readPathRecord(ctx context.Context, buf []byte, numDepsLogPaths int, v3 bool) (string, error) {
 	// path record
 	//  string name of the path
 	//  up to 3 padding bytes to align on 4 byte boundaries
@@ -157,13 +159,16 @@ func readPathRecord(ctx context.Context, buf []byte, numDepsLogPaths int) (strin
 		}
 	}
 	pathname := string(buf[:pathSize])
-	if log.V(3) {
-		clog.Infof(ctx, "path record %q %d", pathname, numDepsLogPaths)
+	if v3 {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "path record",
+			slog.String("path", pathname),
+			slog.Int("index", numDepsLogPaths))
 	}
 
 	checksum := int32(binary.LittleEndian.Uint32(buf[size-4:]))
-	if log.V(3) {
-		clog.Infof(ctx, "checksum %x", checksum)
+	if v3 {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "path record checksum",
+			slog.String("checksum", fmt.Sprintf("0x%08x", uint32(checksum))))
 	}
 	expectedID := ^checksum
 	if numDepsLogPaths != int(expectedID) {
@@ -203,7 +208,7 @@ func NewDepsLog(ctx context.Context, fname string) (*DepsLog, error) {
 	}
 	fbuf, err := os.ReadFile(fname)
 	if os.IsNotExist(err) {
-		clog.Infof(ctx, "ninja_deps %s doesn't exist: %v", fname, err)
+		slog.InfoContext(ctx, "ninja_deps does not exist", "path", fname, "err", err)
 		createNewDepsLogFile(ctx, fname)
 		return depsLog, nil
 	}
@@ -212,12 +217,12 @@ func NewDepsLog(ctx context.Context, fname string) (*DepsLog, error) {
 	}
 	f := bytes.NewReader(fbuf)
 	if err = verifySignature(ctx, f); err != nil {
-		clog.Warningf(ctx, "ninja_deps %s error: %v", fname, err)
+		slog.WarnContext(ctx, "ninja_deps signature error", "path", fname, "err", err)
 		createNewDepsLogFile(ctx, fname)
 		return depsLog, nil
 	}
 	if err = verifyVersion(ctx, f); err != nil {
-		clog.Warningf(ctx, "ninja_deps %s error: %v", fname, err)
+		slog.WarnContext(ctx, "ninja_deps version error", "path", fname, "err", err)
 		createNewDepsLogFile(ctx, fname)
 		return depsLog, nil
 	}
@@ -232,52 +237,54 @@ func NewDepsLog(ctx context.Context, fname string) (*DepsLog, error) {
 	depsLog.paths = make([]string, 0, numPaths)
 	depsLog.pathIdx = make(map[string]int, numPaths)
 	depsLog.deps = make([]*depsRecord, 0, numPaths)
+	v3 := slog.Default().Enabled(ctx, slog.LevelDebug-2)
 readLoop:
 	for len(rest) > 0 {
 		offset := len(fbuf) - len(rest)
-		if log.V(3) {
-			clog.Infof(ctx, "offset=%d", offset)
+		if v3 {
+			slog.LogAttrs(ctx, slog.LevelDebug-2, "deps log offset", slog.Int("offset", offset))
 		}
 		if len(rest) < 4 {
-			clog.Errorf(ctx, "failed to read header at %d: %v", offset, io.ErrUnexpectedEOF)
+			slog.ErrorContext(ctx, "failed to read deps log header", "offset", offset, "err", io.ErrUnexpectedEOF)
 			broken = true
 			break readLoop
 		}
 		header := recordHeader(binary.LittleEndian.Uint32(rest))
-		if log.V(3) {
-			clog.Infof(ctx, "header=0x%0x", header)
+		if v3 {
+			slog.LogAttrs(ctx, slog.LevelDebug-2, "deps log header",
+				slog.String("header", fmt.Sprintf("0x%08x", uint32(header))))
 		}
 		size := header.RecordSize()
 		if size > maxRecordSize {
-			clog.Errorf(ctx, "too large record %d at %d", size, offset)
+			slog.ErrorContext(ctx, "too large deps log record", "size", size, "offset", offset)
 			broken = true
 			break readLoop
 		}
 		if len(rest)-4 < size {
-			clog.Errorf(ctx, "failed to read record %d at %d: n=%d", size, offset, len(rest)-4)
+			slog.ErrorContext(ctx, "failed to read deps log record", "size", size, "offset", offset, "available", len(rest)-4)
 			broken = true
 			break readLoop
 		}
 		rec := rest[4 : 4+size]
 		rest = rest[4+size:]
 		if header.IsDepsRecord() {
-			outID, deps, err := readDepsRecord(ctx, rec, depsLog.paths)
+			outID, deps, err := readDepsRecord(ctx, rec, depsLog.paths, v3)
 			if err != nil {
-				clog.Errorf(ctx, "failed to parse deps record at %d: %v", offset, err)
+				slog.ErrorContext(ctx, "failed to parse deps record", "offset", offset, "err", err)
 				broken = true
 				break readLoop
 			}
 			// don't update if deps record is invalid, but allow continuation
 			if outID != -1 {
 				totalRecords++
-				if !depsLog.update(ctx, outID, deps) {
+				if !depsLog.updateLog(ctx, outID, deps, v3) {
 					uniqueRecords++
 				}
 			}
 		} else {
-			pathname, err := readPathRecord(ctx, rec, len(depsLog.paths))
+			pathname, err := readPathRecord(ctx, rec, len(depsLog.paths), v3)
 			if err != nil {
-				clog.Errorf(ctx, "failed to parse path record at %d: %v", offset, err)
+				slog.ErrorContext(ctx, "failed to parse path record", "offset", offset, "err", err)
 				broken = true
 				break readLoop
 			}
@@ -291,7 +298,14 @@ readLoop:
 	const compactionRatio = 3
 	depsLog.needsRecompact = broken || (totalRecords > minCompactionEntryCount && totalRecords > uniqueRecords*compactionRatio) || totalRecords == 0
 
-	clog.Infof(ctx, "ninja deps %s => paths=%d, deps=%d total=%d unique=%d recompact=%t (broken:%t)", depsLog.fname, len(depsLog.paths), len(depsLog.deps), totalRecords, uniqueRecords, depsLog.needsRecompact, broken)
+	slog.InfoContext(ctx, "loaded ninja deps",
+		"path", depsLog.fname,
+		"paths", len(depsLog.paths),
+		"deps", len(depsLog.deps),
+		"total", totalRecords,
+		"unique", uniqueRecords,
+		"recompact", depsLog.needsRecompact,
+		"broken", broken)
 	depsLog.rPaths = depsLog.paths
 	depsLog.rPathIdx = maps.Clone(depsLog.pathIdx)
 	depsLog.rDeps = slices.Clone(depsLog.deps)
@@ -315,7 +329,7 @@ func (d *DepsLog) Reset() {
 	// ever added to DepsLog, flush d.w before reloading.
 	nd, err := NewDepsLog(context.Background(), d.fname)
 	if err != nil {
-		clog.Errorf(context.Background(), "failed to reload deps log %s on Reset: %v", d.fname, err)
+		slog.ErrorContext(context.Background(), "failed to reload deps log on Reset", "path", d.fname, "err", err)
 		return
 	}
 	d.rPaths = nd.rPaths
@@ -336,7 +350,7 @@ func (d *DepsLog) NeedsRecompact() bool {
 // Recompact recompacts deps log file, i.e.
 // rewrites the known log entries, throwing away old data.
 func (d *DepsLog) Recompact(ctx context.Context) error {
-	clog.Infof(ctx, ".siso_deps recompact")
+	slog.InfoContext(ctx, ".siso_deps recompact")
 	err := d.Close()
 	if err != nil {
 		return fmt.Errorf("failed to close before recompact: %w", err)
@@ -420,13 +434,20 @@ func (d *DepsLog) Close() error {
 // update updates deps records of output identified by outID
 // and returns true if updated, false if added.
 func (d *DepsLog) update(ctx context.Context, outID int32, deps *depsRecord) bool {
+	return d.updateLog(ctx, outID, deps, slog.Default().Enabled(ctx, slog.LevelDebug-2))
+}
+
+// updateLog implements update using a precomputed v3 flag for callers in loops.
+func (d *DepsLog) updateLog(ctx context.Context, outID int32, deps *depsRecord, v3 bool) bool {
 	existed := int(outID) < len(d.deps)
 	if !existed {
 		newLen := int(outID) + 1
 		d.deps = slices.Grow(d.deps, newLen-len(d.deps))[:newLen]
 	}
-	if log.V(3) {
-		clog.Infof(ctx, "update deps out=%d deps=%v", outID, deps)
+	if v3 {
+		slog.LogAttrs(ctx, slog.LevelDebug-2, "update deps",
+			slog.Int("out_id", int(outID)),
+			slog.Any("deps", deps))
 	}
 	d.deps[outID] = deps
 	return existed
@@ -466,7 +487,7 @@ func (d *DepsLog) RetrieveIDs(ctx context.Context, output string) ([]int32, time
 		return nil, mtime, fmt.Errorf("no path entry for %s %d: %w", output, i, ErrNoDepsLog)
 	}
 	if d.rPaths[i] != output {
-		clog.Errorf(ctx, "inconsistent paths %s -> %d -> %s", output, i, d.rPaths[i])
+		slog.ErrorContext(ctx, "inconsistent paths in deps log", "output", output, "index", i, "stored", d.rPaths[i])
 		return nil, mtime, errors.New("inconsistent path in deps log")
 	}
 	if i >= len(d.rDeps) {
@@ -647,22 +668,22 @@ func (d *DepsLog) uniquePathIdx(path string) (int, bool) {
 func createNewDepsLogFile(ctx context.Context, fname string) {
 	f, err := os.Create(fname)
 	if err != nil {
-		clog.Warningf(ctx, "failed to create new deps log %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to create new deps log", "path", fname, "err", err)
 		return
 	}
 	_, err = f.Write([]byte(fileSignature))
 	if err != nil {
-		clog.Warningf(ctx, "failed to set file signature in %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to set file signature", "path", fname, "err", err)
 	}
 	err = binary.Write(f, binary.LittleEndian, int32(currentVersion))
 	if err != nil {
-		clog.Warningf(ctx, "failed to set version in %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to set version", "path", fname, "err", err)
 	}
 	err = f.Close()
 	if err != nil {
-		clog.Warningf(ctx, "failed to close %s: %v", fname, err)
+		slog.WarnContext(ctx, "failed to close deps log", "path", fname, "err", err)
 	}
-	clog.Infof(ctx, "created new deps log file: %s", fname)
+	slog.InfoContext(ctx, "created new deps log file", "path", fname)
 }
 
 func (d *DepsLog) recordPath(i int, path string) error {

@@ -7,13 +7,13 @@ package gccutil
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"strings"
 	"time"
 
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/execute/localexec"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/sync/semaphore"
 	"go.chromium.org/build/siso/toolsupport/makeutil"
 )
@@ -67,15 +67,15 @@ func Deps(ctx context.Context, args, env []string, cwd string) ([]string, error)
 		return localexec.Run(ctx, cmd)
 	})
 	if err != nil {
-		clog.Warningf(ctx, "failed to run %q: %v\n%s\n%s", args, err, cmd.Stdout(), cmd.Stderr())
+		slog.WarnContext(ctx, "failed to run gcc deps", "args", args, "err", err, "stdout", string(cmd.Stdout()), "stderr", string(cmd.Stderr()))
 		return nil, err
 	}
 	stdout := cmd.Stdout()
 	if len(stdout) == 0 {
-		clog.Warningf(ctx, "failed to run gcc deps? stdout:0 args:%q\nstderr:%s", cmd.Args, cmd.Stderr())
+		slog.WarnContext(ctx, "gcc deps returned empty stdout", "args", cmd.Args, "stderr", string(cmd.Stderr()))
 	}
 	deps, err := makeutil.ParseDeps(ctx, stdout)
-	clog.Infof(ctx, "gcc deps stdout:%d -> deps:%d: %s (wait:%s): %v", len(stdout), len(deps), time.Since(s), wait, err)
+	slog.InfoContext(ctx, "gcc deps", "stdout_bytes", len(stdout), "deps", len(deps), "elapsed", time.Since(s), "wait", wait, "err", err)
 	if err != nil {
 		return nil, err
 	}

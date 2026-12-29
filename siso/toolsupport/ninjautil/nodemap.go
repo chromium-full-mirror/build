@@ -9,10 +9,9 @@ import (
 	"context"
 	"fmt"
 	"hash/maphash"
+	"log/slog"
 	"math"
 	"sync/atomic"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 // nodeMapArraySize is number of buckets used for nodemap.
@@ -120,7 +119,7 @@ func (nm *nodeMap) freeze(ctx context.Context) (nodes, dirOutputs []*Node, _ err
 	nodes = make([]*Node, 0, numNodes+1)
 	nodes = append(nodes, nil) // 0: invalid target.
 	var id int32 = 1
-	clog.Infof(ctx, "freeze bigmap")
+	slog.InfoContext(ctx, "freeze bigmap")
 	maxDepth := 0
 	numBuckets := 0
 	for i := range nodeMapArraySize {
@@ -148,6 +147,12 @@ func (nm *nodeMap) freeze(ctx context.Context) (nodes, dirOutputs []*Node, _ err
 		}
 		maxDepth = max(depth, maxDepth)
 	}
-	clog.Infof(ctx, "nodes=%d buckets=%d (%d%%, max deps=%d) %d%% of %d", len(nodes), numBuckets, numBuckets*100/nodeMapArraySize, maxDepth, len(nodes)*100/nodeMapArraySize, nodeMapArraySize)
+	slog.InfoContext(ctx, "nodemap stats",
+		"nodes", len(nodes),
+		"buckets", numBuckets,
+		"bucket_pct", numBuckets*100/nodeMapArraySize,
+		"max_depth", maxDepth,
+		"load_pct", len(nodes)*100/nodeMapArraySize,
+		"capacity", nodeMapArraySize)
 	return nodes, dirOutputs, nil
 }

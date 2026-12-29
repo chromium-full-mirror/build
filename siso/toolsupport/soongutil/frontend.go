@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +18,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/siso/build"
-	"go.chromium.org/build/siso/o11y/clog"
 	pb "go.chromium.org/build/siso/toolsupport/soongutil/proto"
 	"go.chromium.org/build/siso/ui"
 )
@@ -69,7 +69,7 @@ func (f *Frontend) run(ctx context.Context) {
 		var err error
 		buf, err = mo.MarshalAppend(buf, m)
 		if err != nil {
-			clog.Warningf(ctx, "failed to marshal: %v", err)
+			slog.WarnContext(ctx, "failed to marshal status", "err", err)
 			if cap(buf) > maxRetainedBuf {
 				buf = nil
 			}
@@ -77,7 +77,7 @@ func (f *Frontend) run(ctx context.Context) {
 		}
 		_, err = f.w.Write(buf)
 		if err != nil {
-			clog.Warningf(ctx, "failed to send status: %v", err)
+			slog.WarnContext(ctx, "failed to send status", "err", err)
 			return
 		}
 		if cap(buf) > maxRetainedBuf {

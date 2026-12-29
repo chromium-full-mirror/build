@@ -10,12 +10,9 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"strings"
 	"sync"
-
-	log "github.com/golang/glog"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
 
 const maxPooledSeen = 4096
@@ -40,8 +37,11 @@ func ParseDepsFile(ctx context.Context, fsys fs.FS, fname string) ([]string, err
 		return nil, err
 	}
 	deps, err := ParseDeps(ctx, b)
-	if log.V(1) {
-		clog.Infof(ctx, "deps %s => %s: %v", fname, deps, err)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.LogAttrs(ctx, slog.LevelDebug, "parsed deps file",
+			slog.String("path", fname),
+			slog.Any("deps", deps),
+			slog.Any("err", err))
 	}
 	return deps, err
 }
@@ -72,7 +72,7 @@ depLines:
 		out := bytes.TrimSpace(s[:i])
 		if len(out) == 0 {
 			if IgnoreMissingOut {
-				clog.Warningf(ctx, "missing output in deps. depfile should be `<target>: <dependencyList>`")
+				slog.WarnContext(ctx, "missing output in deps; depfile should be `<target>: <dependencyList>`")
 			} else {
 				return nil, fmt.Errorf("missing output in deps. depfile should be `<target>: <dependencyList>`")
 			}
