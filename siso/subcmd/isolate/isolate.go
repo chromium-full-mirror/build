@@ -6,12 +6,14 @@
 package isolate
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,11 +23,9 @@ import (
 	"uuid"
 
 	"cloud.google.com/go/logging"
-	log "github.com/golang/glog"
 	"github.com/google/subcommands"
 	"golang.org/x/sync/errgroup"
 	mrpb "google.golang.org/genproto/googleapis/api/monitoredres"
-	"google.golang.org/grpc/grpclog"
 
 	"go.chromium.org/build/hashigo/digest"
 
@@ -34,6 +34,7 @@ import (
 	"go.chromium.org/build/siso/build/ninjabuild"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/reapi/merkletree"
@@ -140,6 +141,53 @@ func (c *Command) run(ctx context.Context) error {
 		cancel(errInterrupted{})
 	})()
 	started := time.Now()
+	// Resolve any relative top-level -log_dir before initWorkdirs chdirs into -C.
+	topLogDir := sisolog.LogDir()
+	if topLogDir != "" && !filepath.IsAbs(topLogDir) {
+		if abs, err := filepath.Abs(topLogDir); err == nil {
+			topLogDir = abs
+		}
+	}
+
+	var closeLocalLog func() error
+	var closeCloudLog func()
+	var localLogPath string
+	defer func() {
+		if r := recover(); r != nil {
+			if closeCloudLog != nil || (!sisolog.LogToStderr() && closeLocalLog != nil) {
+				const size = 64 << 10
+				buf := make([]byte, size)
+				buf = buf[:runtime.Stack(buf, false)]
+				slog.ErrorContext(ctx, "isolate panic", "panic", r, "stack", string(buf))
+			}
+			if closeCloudLog != nil {
+				closeCloudLog()
+			}
+			if closeLocalLog != nil {
+				_ = closeLocalLog()
+			}
+			panic(r)
+		}
+		if closeCloudLog != nil {
+			closeCloudLog()
+		}
+		if closeLocalLog != nil {
+			if cerr := closeLocalLog(); cerr != nil {
+				fmt.Fprintf(os.Stderr, "failed to close local log: %v\n", cerr)
+			}
+		}
+	}()
+	triedTopLogDir := false
+	if topLogDir != "" {
+		triedTopLogDir = true
+		if logPath, closeLog, lerr := initLocalLog(topLogDir); lerr != nil {
+			fmt.Fprintf(os.Stderr, "failed to open local log: %v\n", lerr)
+		} else {
+			localLogPath = logPath
+			closeLocalLog = closeLog
+		}
+	}
+
 	workspaceRoot, outDir, err := c.initWorkdirs(ctx)
 	if err != nil {
 		return err
@@ -164,17 +212,41 @@ func (c *Command) run(ctx context.Context) error {
 		spin.Stop(nil)
 	}
 	if c.enableCloudLogging {
-		logCtx, loggerURL, done, err := c.initCloudLogging(ctx, projectID, c.namespace, credential)
+		logCtx, loggerURL, done, err := c.initCloudLogging(ctx, projectID, c.namespace, credential, closeLocalLog != nil)
 		if err != nil {
 			// b/335295396 Compile step hitting write requests quota
-			// rather than build fails, fallback to glog.
+			// rather than build fails, fallback to local log.
 			fmt.Fprintf(os.Stderr, "cloud logging: %v\n", err)
-			fmt.Fprintln(os.Stderr, "fallback to glog")
+			if closeLocalLog == nil {
+				fallbackDir := topLogDir
+				if triedTopLogDir {
+					// topLogDir already failed above; fall back to os.TempDir().
+					fallbackDir = ""
+				}
+				logPath, closeLog, lerr := initLocalLog(fallbackDir)
+				if lerr != nil {
+					fmt.Fprintf(os.Stderr, "failed to open local log: %v\n", lerr)
+				} else {
+					localLogPath = logPath
+					closeLocalLog = closeLog
+				}
+			}
+			if localLogPath != "" {
+				fmt.Fprintf(os.Stderr, "fallback to local log: %s\n", localLogPath)
+			} else {
+				fmt.Fprintln(os.Stderr, "fallback to local log")
+			}
 			c.enableCloudLogging = false
 		} else {
 			fmt.Fprintln(os.Stderr, loggerURL)
-			defer done()
+			closeCloudLog = done
 			ctx = logCtx
+		}
+	} else if closeLocalLog == nil && !triedTopLogDir {
+		if _, closeLog, lerr := initLocalLog(topLogDir); lerr != nil {
+			fmt.Fprintf(os.Stderr, "failed to open local log: %v\n", lerr)
+		} else {
+			closeLocalLog = closeLog
 		}
 	}
 
@@ -423,19 +495,36 @@ func upload(ctx context.Context, workspaceRoot, outDir string, hashFS *hashfs.Ha
 	return d, nil
 }
 
-func (c *Command) initCloudLogging(ctx context.Context, projectID, namespace string, credential cred.Cred) (context.Context, string, func(), error) {
+// initLocalLog opens a unique local log file in logDir (or os.TempDir() when
+// logDir is empty) and drains buffered startup logs into it. When -logtostderr
+// is enabled, it returns an empty path and a no-op closer without creating a file.
+func initLocalLog(logDir string) (string, func() error, error) {
+	if sisolog.LogToStderr() {
+		return "", func() error { return nil }, nil
+	}
+	dir := cmp.Or(logDir, os.TempDir())
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", nil, err
+	}
+	return sisolog.CreateLocalLogFile(dir, "siso_isolate.*.INFO")
+}
+
+func (c *Command) initCloudLogging(ctx context.Context, projectID, namespace string, credential cred.Cred, hasLocalLog bool) (context.Context, string, func(), error) {
 	taskID := uuid.New().String()
-	log.Infof("enable cloud logging project=%s id=%s", projectID, taskID)
+	slog.InfoContext(ctx, "enable cloud logging", "project", projectID, "id", taskID)
 
 	// log_id: "siso.log" and "siso.step"
 	// use generic_task resource
 	// https://cloud.google.com/logging/docs/api/v2/resource-list
 	// https://cloud.google.com/monitoring/api/resources#tag_generic_task
+	// Share the process-wide SwitchableGRPCLogger installed at init time so
+	// grpclog.SetLoggerV2 is never called concurrently at runtime.
+	slogger := sisolog.DefaultGRPCLogger()
 	client, err := logging.NewClient(ctx, projectID, credential.ClientOptions()...)
 	if err != nil {
 		return ctx, "", func() {}, err
 	}
-	logger, err := clog.New(ctx, client, "siso.log", "siso.step", &mrpb.MonitoredResource{
+	rl, err := sisolog.NewRemote(ctx, client, "siso.log", "siso.step", &mrpb.MonitoredResource{
 		Type: "generic_task",
 		// should set labels for generic_task.
 		// see https://cloud.google.com/logging/docs/api/v2/resource-list
@@ -453,21 +542,28 @@ func (c *Command) initCloudLogging(ctx context.Context, projectID, namespace str
 	if err != nil {
 		return ctx, "", func() {}, err
 	}
-	ctx = clog.NewContext(ctx, logger)
-	grpclog.SetLoggerV2(logger)
-	return ctx, logger.URL(), func() {
+	ctx = sisolog.WithRemote(ctx, rl)
+	slogger.SetRemote(rl)
+	return ctx, rl.URL(), func() {
+		slogger.SetRemote(nil)
 		errch := make(chan error, 1)
 		go func() {
-			errch <- logger.Close()
+			errch <- rl.Close()
 		}()
 		timeout := 10 * time.Second
-		// Don't use clog as it's closing Cloud logging client.
+		// Log locally without ctx's RemoteLogger while closing the remote sink.
 		select {
 		case <-time.After(timeout):
-			log.Warningf("close not finished in %s", timeout)
+			slog.Warn("cloud logging close timed out", "timeout", timeout)
+			if !hasLocalLog && !sisolog.LogToStderr() {
+				fmt.Fprintf(os.Stderr, "cloud logging close timed out after %v\n", timeout)
+			}
 		case err := <-errch:
 			if err != nil {
-				log.Warningf("falied to close Cloud logger: %v", err)
+				slog.Warn("failed to close Cloud logger", "err", err)
+				if !hasLocalLog && !sisolog.LogToStderr() {
+					fmt.Fprintf(os.Stderr, "failed to close Cloud logger: %v\n", err)
+				}
 			}
 		}
 	}, nil

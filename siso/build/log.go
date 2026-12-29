@@ -6,24 +6,7 @@ package build
 
 import (
 	"bytes"
-	"fmt"
-
-	"cloud.google.com/go/logging"
-
-	"go.chromium.org/build/siso/o11y/clog"
 )
-
-func logFormat(e logging.Entry) string {
-	stepID := e.Labels[logLabelKeyID]
-	m := clog.Message(e)
-	if e.HTTPRequest != nil {
-		return fmt.Sprintf("%s %v %s", stepID, m, e.HTTPRequest.Latency)
-	}
-	if stepID == "" {
-		return m
-	}
-	return stepID + " " + m
-}
 
 // panicLocation returns the first location just before runtime/panic.go
 // from stacktrace buffer.

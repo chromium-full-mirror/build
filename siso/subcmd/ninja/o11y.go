@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"os"
@@ -24,7 +25,6 @@ import (
 	"cloud.google.com/go/logging"
 	"cloud.google.com/go/profiler"
 	cloudmetric "github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric" //nolint:staticcheck // SA1019: deprecated in v0.62.0; migrate to OTLP exporter
-	log "github.com/golang/glog"
 	"github.com/klauspost/cpuid/v2"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
@@ -34,7 +34,6 @@ import (
 	rspb "google.golang.org/genproto/googleapis/devtools/resultstore/v2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/grpclog"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.chromium.org/build/siso/auth/cred"
@@ -44,6 +43,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/o11y/resultstore"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/o11y/trace"
 	sisopath "go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
@@ -63,26 +63,18 @@ func (c *Command) initTracer(ctx context.Context) (*trace.Tracer, error) {
 }
 
 // initCloudLogging initializes cloud logging.
-// It returns a new context with a logger, the logger's URL, a function to close the logger, and any error that occurred.
+// It returns a new context with a remote logger, the logger's URL, a function to close the logger, and any error that occurred.
 func (c *Command) initCloudLogging(ctx context.Context, projectID, namespace string, credential cred.Cred) (context.Context, string, func(), error) {
-	log.Infof("enable cloud logging project=%s id=%s", projectID, c.buildID)
+	slog.InfoContext(ctx, "enable cloud logging", "project", projectID, "id", c.buildID)
 
 	// log_id: "siso.log" and "siso.step"
 	// use generic_task resource
 	// https://cloud.google.com/logging/docs/api/v2/resource-list
 	// https://cloud.google.com/monitoring/api/resources#tag_generic_task
-	// Use a switchable logger to avoid data race.
-	// The race happens between `logging.NewClient()` which may start using
-	// the logger in background goroutines, and `grpclog.SetLoggerV2()`
-	// which sets the logger.
-	// `grpclog.SetLoggerV2` is not thread-safe and should only be called once at init time.
-	slogger := clog.NewSwitchableGRPCLogger()
-	grpclog.SetLoggerV2(slogger)
-	client, err := logging.NewClient(ctx, projectID, credential.ClientOptions()...)
-	if err != nil {
-		return ctx, "", func() {}, err
-	}
-	logger, err := clog.New(ctx, client, "siso.log", "siso.step", &mrpb.MonitoredResource{
+	// Share the process-wide SwitchableGRPCLogger installed at init time so
+	// grpclog.SetLoggerV2 is never called concurrently at runtime.
+	slogger := sisolog.DefaultGRPCLogger()
+	res := &mrpb.MonitoredResource{
 		Type: "generic_task",
 		// should set labels for generic_task.
 		// see https://cloud.google.com/logging/docs/api/v2/resource-list
@@ -96,32 +88,51 @@ func (c *Command) initCloudLogging(ctx context.Context, projectID, namespace str
 			"location":  "global",
 			"namespace": namespace,
 		},
-	}, c.collectorAddress)
-	if err != nil {
-		return ctx, "", func() {}, err
 	}
-	logger.SetMetricsLabels(c.metricsLabels)
-	ctx = clog.NewContext(ctx, logger)
-	slogger.SetLogger(logger)
-	return ctx, logger.URL(), func() {
+
+	// Prefer the OTLP collector when configured and only dial Cloud Logging lazily on fallback.
+	var rl *sisolog.RemoteLogger
+	if c.collectorAddress != "" {
+		var err error
+		rl, err = sisolog.NewRemote(ctx, nil, "siso.log", "siso.step", res, c.collectorAddress)
+		if err != nil {
+			slog.WarnContext(ctx, "OTEL collector init failed, falling back to direct cloud logging", "err", err)
+		}
+	}
+	if rl == nil {
+		client, err := logging.NewClient(ctx, projectID, credential.ClientOptions()...)
+		if err != nil {
+			return ctx, "", func() {}, err
+		}
+		rl, err = sisolog.NewRemote(ctx, client, "siso.log", "siso.step", res, "")
+		if err != nil {
+			return ctx, "", func() {}, err
+		}
+	}
+
+	rl.SetMetricsLabels(c.metricsLabels)
+	ctx = sisolog.WithRemote(ctx, rl)
+	slogger.SetRemote(rl)
+	return ctx, rl.URL(), func() {
+		slogger.SetRemote(nil)
 		errch := make(chan error, 1)
 		closeStart := time.Now()
 		go func() {
-			errch <- logger.Close()
+			errch <- rl.Close()
 		}()
 		timeout := 1 * time.Second
 		if !c.fastExit {
 			timeout = 10 * time.Second
 		}
-		// Don't use clog as it's closing Cloud logging client.
+		// Log locally without ctx's RemoteLogger while closing the remote sink.
 		select {
 		case <-time.After(timeout):
-			log.Warningf("close not finished in %s", timeout)
+			slog.Warn("cloud logging close timed out", "timeout", timeout)
 		case err := <-errch:
 			if err != nil {
-				log.Warningf("falied to close Cloud logger: %v", err)
+				slog.Warn("failed to close Cloud logger", "err", err)
 			} else {
-				log.Infof("cloud logging shutdown took: %s", time.Since(closeStart))
+				slog.Info("cloud logging shutdown", "duration", time.Since(closeStart))
 			}
 		}
 	}, nil

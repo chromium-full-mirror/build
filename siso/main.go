@@ -9,6 +9,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -22,11 +23,11 @@ import (
 	"syscall"
 	"time"
 
-	log "github.com/golang/glog"
 	"github.com/google/subcommands"
 
 	"go.chromium.org/build/siso/auth/cred"
 	"go.chromium.org/build/siso/build"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/subcmd/auth"
 	"go.chromium.org/build/siso/subcmd/checkstuck"
 	"go.chromium.org/build/siso/subcmd/collector"
@@ -122,24 +123,19 @@ Use "siso flags" to display all flags.
 	var printVersion bool
 	flag.BoolVar(&printVersion, "version", false, "print version")
 
-	// set stderrthreshold to FATAL by default
-	// but could be overridden by command line by flag.Parse later.
-	if err := flag.Set("stderrthreshold", "FATAL"); err != nil {
-		log.Exitf("failed to set --stderrthreshold=FATAL: %v\n", err)
-	}
+	sisolog.RegisterFlags(flag.CommandLine)
 	flag.Parse()
+	sisolog.SyncGlogFlags()
+	sisolog.InstallDefault()
 
 	ctx := context.Background()
-	// Flush the log on exit to not lose any messages.
-	defer log.Flush()
+	// Flush and close the local log on exit to not lose any messages.
+	defer func() { _ = sisolog.Close() }()
 
 	// Print a stack trace when a panic occurs.
 	defer func() {
 		if r := recover(); r != nil {
-			const size = 64 << 10
-			buf := make([]byte, size)
-			buf = buf[:runtime.Stack(buf, false)]
-			log.Fatalf("panic: %v\n%s", r, buf)
+			sisolog.FatalContext(ctx, "panic", "panic", r)
 		}
 	}()
 
@@ -155,6 +151,7 @@ Use "siso flags" to display all flags.
 	if printVersion {
 		return int(version.Cmd(versionStr, authOpts).Execute(ctx, flag.CommandLine))
 	}
+	initTopLevelLogDir(flag.Arg(0))
 	if blockprofile != "" && blockprofRate == 0 {
 		blockprofRate = 1
 	}
@@ -173,7 +170,7 @@ Use "siso flags" to display all flags.
 		// https://pkg.go.dev/net/http/pprof
 		fmt.Fprintf(os.Stderr, "pprof is enabled, listening at http://%s/debug/pprof/\n", pprofAddr)
 		go func() {
-			log.Infof("pprof http listener: %v", http.ListenAndServe(pprofAddr, nil))
+			slog.InfoContext(ctx, "pprof http listener", "err", http.ListenAndServe(pprofAddr, nil))
 		}()
 		defer func() {
 			fmt.Fprintf(os.Stderr, "pprof is still listening at http://%s/debug/pprof/\n", pprofAddr)
@@ -188,16 +185,16 @@ Use "siso flags" to display all flags.
 	if cpuprofile != "" {
 		f, err := os.Create(cpuprofile)
 		if err != nil {
-			log.Fatalf("failed to create cpuprofile file: %v", err)
+			sisolog.FatalContext(ctx, "failed to create cpuprofile file", "err", err)
 		}
 		defer func() {
 			if err := f.Close(); err != nil {
-				log.Errorf("failed to close cpuprofile file: %v", err)
+				slog.ErrorContext(ctx, "failed to close cpuprofile file", "err", err)
 			}
 		}()
 		err = pprof.StartCPUProfile(f)
 		if err != nil {
-			log.Fatalf("failed to start CPU profiler: %v", err)
+			sisolog.FatalContext(ctx, "failed to start CPU profiler", "err", err)
 		}
 		defer pprof.StopCPUProfile()
 	}
@@ -210,17 +207,17 @@ Use "siso flags" to display all flags.
 		} else {
 			f, err := os.Create(memprofile)
 			if err != nil {
-				log.Fatalf("failed to create memprofile file: %v", err)
+				sisolog.FatalContext(ctx, "failed to create memprofile file", "err", err)
 			}
 			defer func() {
 				if memprofileGC {
 					runtime.GC()
 				}
 				if err := pprof.WriteHeapProfile(f); err != nil {
-					log.Errorf("failed to write heap profile: %v", err)
+					slog.ErrorContext(ctx, "failed to write heap profile", "err", err)
 				}
 				if err := f.Close(); err != nil {
-					log.Errorf("failed to close memprofile file: %v", err)
+					slog.ErrorContext(ctx, "failed to close memprofile file", "err", err)
 				}
 			}()
 		}
@@ -230,14 +227,14 @@ Use "siso flags" to display all flags.
 	if mutexprofile != "" {
 		f, err := os.Create(mutexprofile)
 		if err != nil {
-			log.Fatalf("failed to create mutexprofile file: %v", err)
+			sisolog.FatalContext(ctx, "failed to create mutexprofile file", "err", err)
 		}
 		defer func() {
 			if err := pprof.Lookup("mutex").WriteTo(f, 0); err != nil {
-				log.Errorf("failed to write mutex profile: %v", err)
+				slog.ErrorContext(ctx, "failed to write mutex profile", "err", err)
 			}
 			if err := f.Close(); err != nil {
-				log.Errorf("failed to close mutexprofile file: %v", err)
+				slog.ErrorContext(ctx, "failed to close mutexprofile file", "err", err)
 			}
 		}()
 	}
@@ -246,14 +243,14 @@ Use "siso flags" to display all flags.
 	if blockprofile != "" {
 		f, err := os.Create(blockprofile)
 		if err != nil {
-			log.Fatalf("failed to create blockprofile file: %v", err)
+			sisolog.FatalContext(ctx, "failed to create blockprofile file", "err", err)
 		}
 		defer func() {
 			if err := pprof.Lookup("block").WriteTo(f, 0); err != nil {
-				log.Errorf("failed to write block profile: %v", err)
+				slog.ErrorContext(ctx, "failed to write block profile", "err", err)
 			}
 			if err := f.Close(); err != nil {
-				log.Errorf("failed to close blockprofile file: %v", err)
+				slog.ErrorContext(ctx, "failed to close blockprofile file", "err", err)
 			}
 		}()
 	}
@@ -263,16 +260,16 @@ Use "siso flags" to display all flags.
 		fmt.Fprintf(os.Stderr, "enable go trace in %q\n", traceFile)
 		f, err := os.Create(traceFile)
 		if err != nil {
-			log.Fatalf("Failed to create go trace output file: %v", err)
+			sisolog.FatalContext(ctx, "Failed to create go trace output file", "err", err)
 		}
 		defer func() {
 			fmt.Fprintf(os.Stderr, "go trace: go tool trace %s\n", traceFile)
 			if err := f.Close(); err != nil {
-				log.Errorf("Failed to close go trace output file: %v", err)
+				slog.ErrorContext(ctx, "Failed to close go trace output file", "err", err)
 			}
 		}()
 		if err := trace.Start(f); err != nil {
-			log.Fatalf("Failed to start go trace: %v", err)
+			sisolog.FatalContext(ctx, "Failed to start go trace", "err", err)
 		}
 		defer trace.Stop()
 	}
@@ -290,6 +287,47 @@ Use "siso flags" to display all flags.
 	}
 
 	return int(subcommands.Execute(ctx))
+}
+
+// initTopLevelLogDir normalizes a relative top-level -log_dir against the
+// startup working directory before any subcommand chdirs, and opens a local
+// log file in that directory for non-ninja, non-isolate subcommands unless
+// -logtostderr is set.
+func initTopLevelLogDir(subcmd string) {
+	dir := sisolog.LogDir()
+	if dir == "" {
+		return
+	}
+	if !filepath.IsAbs(dir) {
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+			sisolog.SetLogDir(dir)
+		}
+	}
+	if sisolog.LogToStderr() {
+		return
+	}
+	switch subcmd {
+	case "", "ninja", "isolate", "version", "help", "flags", "commands", "check-stuck", "spawn-helper", "landlock":
+		return
+	}
+	known := false
+	for _, entry := range subcommandsList(nil) {
+		if entry.cmd.Name() == subcmd {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to create log_dir %q: %v\n", dir, err)
+		return
+	}
+	if _, _, err := sisolog.CreateLocalLogFile(dir, fmt.Sprintf("siso_%s.*.INFO", subcmd)); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to open log file in %q: %v\n", dir, err)
+	}
 }
 
 type subcommandEntry struct {
@@ -346,19 +384,19 @@ func startPeriodicMemprofile(base string, interval time.Duration, gc bool) func(
 		path := filepath.Join(dir, fmt.Sprintf("%s.%04d%s", stem, n, ext))
 		f, err := os.Create(path)
 		if err != nil {
-			log.Errorf("failed to create memprofile file %q: %v", path, err)
+			slog.Error("failed to create memprofile file", "path", path, "err", err)
 			return
 		}
 		defer func() {
 			if err := f.Close(); err != nil {
-				log.Errorf("failed to close memprofile file %q: %v", path, err)
+				slog.Error("failed to close memprofile file", "path", path, "err", err)
 			}
 		}()
 		if gc {
 			runtime.GC()
 		}
 		if err := pprof.WriteHeapProfile(f); err != nil {
-			log.Errorf("failed to write heap profile to %q: %v", path, err)
+			slog.Error("failed to write heap profile", "path", path, "err", err)
 		}
 	}
 	stopCh := make(chan struct{})

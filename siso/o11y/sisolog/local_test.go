@@ -600,6 +600,128 @@ func TestLevelVAndFlags(t *testing.T) {
 	}
 }
 
+// mockGlogSeverityFlag emulates github.com/golang/glog v1.2.5's severityFlag,
+// whose String() always returns a numeric severity index ("0"-"3") even when
+// configured with a symbolic name like "WARNING" or "ERROR".
+type mockGlogSeverityFlag int32
+
+// String returns the numeric severity index matching glog's severityFlag.
+func (f *mockGlogSeverityFlag) String() string {
+	return strconv.FormatInt(int64(*f), 10)
+}
+
+// Set parses symbolic or numeric glog severities into f.
+func (f *mockGlogSeverityFlag) Set(s string) error {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "INFO", "0":
+		*f = 0
+	case "WARNING", "1":
+		*f = 1
+	case "ERROR", "2":
+		*f = 2
+	case "FATAL", "3":
+		*f = 3
+	default:
+		return os.ErrInvalid
+	}
+	return nil
+}
+
+// TestSyncGlogFlags verifies that explicitly set glog-owned flags are mirrored
+// into sisolog without letting glog's defaults clobber sisolog's defaults.
+func TestSyncGlogFlags(t *testing.T) {
+	resetGlobals(t)
+
+	// Simulate glog registering flags with its own defaults before sisolog.
+	newMockGlogFlagSet := func() *flag.FlagSet {
+		fs := flag.NewFlagSet("mock-glog", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		fs.String("log_dir", "", "glog log_dir")
+		fs.Int("v", 0, "glog verbosity")
+		fs.Bool("logtostderr", false, "glog logtostderr")
+		fs.Bool("alsologtostderr", false, "glog alsologtostderr")
+		sev := mockGlogSeverityFlag(2) // glog default: ERROR ("2")
+		fs.Var(&sev, "stderrthreshold", "glog stderrthreshold")
+		RegisterFlags(fs)
+		return fs
+	}
+
+	// Unset glog flags must leave sisolog's defaults (including FATAL stderrthreshold) intact.
+	fs := newMockGlogFlagSet()
+	if err := fs.Parse(nil); err != nil {
+		t.Fatalf("fs.Parse(nil): %v", err)
+	}
+	syncGlogFlagsFrom(fs)
+	if got := slog.Level(minLevel.Load()); got != LevelInfo {
+		t.Errorf("minLevel with no flags = %v, want %v", got, LevelInfo)
+	}
+	if got := slog.Level(stderrThreshold.Load()); got != LevelFatal {
+		t.Errorf("stderrThreshold with no flags = %v, want %v", got, LevelFatal)
+	}
+	if LogToStderr() || alsoLogToStderr.Load() {
+		t.Error("expected logtostderr and alsologtostderr to remain false")
+	}
+	if got := LogDir(); got != "" {
+		t.Errorf("LogDir with no flags = %q, want empty", got)
+	}
+	if got := fs.Lookup("stderrthreshold").Value.String(); got != "3" {
+		t.Errorf("glog stderrthreshold with no flags = %q, want \"3\" (FATAL)", got)
+	}
+
+	// Explicitly set glog flags must propagate into sisolog, including numeric
+	// severityFlag.String() output for symbolic -stderrthreshold=WARNING.
+	// glog's own -log_dir must be cleared so remaining glog callers do not
+	// unlink sisolog's siso.INFO, and re-syncing must preserve sisolog.LogDir().
+	fs = newMockGlogFlagSet()
+	if err := fs.Parse([]string{"-log_dir=/tmp/glog-dir", "-v=2", "-logtostderr", "-alsologtostderr", "-stderrthreshold=WARNING"}); err != nil {
+		t.Fatalf("fs.Parse: %v", err)
+	}
+	syncGlogFlagsFrom(fs)
+	if got := LogDir(); got != "/tmp/glog-dir" {
+		t.Errorf("LogDir after -log_dir = %q, want %q", got, "/tmp/glog-dir")
+	}
+	if got := fs.Lookup("log_dir").Value.String(); got != "" {
+		t.Errorf("glog log_dir after sync = %q, want empty", got)
+	}
+	syncGlogFlagsFrom(fs)
+	if got := LogDir(); got != "/tmp/glog-dir" {
+		t.Errorf("LogDir after repeated sync = %q, want %q", got, "/tmp/glog-dir")
+	}
+	if got := fs.Lookup("stderrthreshold").Value.String(); got != "1" {
+		t.Errorf("glog stderrthreshold after explicit WARNING = %q, want \"1\"", got)
+	}
+	if got := slog.Level(minLevel.Load()); got != levelV(2) {
+		t.Errorf("minLevel after -v=2 = %v, want %v", got, levelV(2))
+	}
+	if !LogToStderr() || !alsoLogToStderr.Load() {
+		t.Error("expected logtostderr and alsologtostderr to be true after sync")
+	}
+	if got := slog.Level(stderrThreshold.Load()); got != LevelWarn {
+		t.Errorf("stderrThreshold = %v, want %v", got, LevelWarn)
+	}
+
+	// Numeric -stderrthreshold=2 must also sync cleanly to LevelError.
+	fs = newMockGlogFlagSet()
+	if err := fs.Parse([]string{"-stderrthreshold=2"}); err != nil {
+		t.Fatalf("fs.Parse(-stderrthreshold=2): %v", err)
+	}
+	syncGlogFlagsFrom(fs)
+	if got := slog.Level(stderrThreshold.Load()); got != LevelError {
+		t.Errorf("stderrThreshold after -stderrthreshold=2 = %v, want %v", got, LevelError)
+	}
+
+	// Explicit -log_level must take precedence over glog's -v during sync.
+	minLevel.Store(int32(LevelInfo))
+	fs = newMockGlogFlagSet()
+	if err := fs.Parse([]string{"-v=3", "-log_level=error"}); err != nil {
+		t.Fatalf("fs.Parse: %v", err)
+	}
+	syncGlogFlagsFrom(fs)
+	if got := slog.Level(minLevel.Load()); got != LevelError {
+		t.Errorf("minLevel with -v=3 -log_level=error = %v, want %v", got, LevelError)
+	}
+}
+
 func BenchmarkDisabled(b *testing.B) {
 	orig := minLevel.Load()
 	minLevel.Store(int32(LevelInfo))

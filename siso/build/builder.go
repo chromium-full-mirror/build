@@ -15,23 +15,18 @@ import (
 	"io/fs"
 	"maps"
 	"math"
-	"net/http"
-	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"cloud.google.com/go/logging"
 	log "github.com/golang/glog"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -49,6 +44,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/iometrics"
 	"go.chromium.org/build/siso/o11y/monitoring"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/o11y/trace"
 	sisopath "go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
@@ -65,7 +61,6 @@ import (
 
 // logging labels's key.
 const (
-	logLabelKeyID         = "id"
 	logLabelKeyBacktraces = "backtraces"
 )
 
@@ -367,10 +362,6 @@ type Builder struct {
 
 // New creates new builder.
 func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error) {
-	logger := clog.FromContext(ctx)
-	if logger != nil {
-		logger.Formatter = logFormat
-	}
 	// The hashfs digests become remote-execution cache keys, so the local
 	// filesystem and the REAPI backend must hash with the same function.
 	if opts.REAPIClient != nil && opts.HashFS.DigestFunction() != opts.REAPIClient.DigestFunction() {
@@ -413,11 +404,11 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 			return nil, fmt.Errorf("reapi doesn't support UpdateActionResult, required for --re_cache_enable_write")
 		}
 
-		logger.Infof("enable built-in remote exec")
+		clog.Infof(ctx, "enable built-in remote exec")
 		re = remoteexec.New(ctx, opts.REAPIClient)
 
 	} else {
-		logger.Infof("disable built-in remote exec")
+		clog.Infof(ctx, "disable built-in remote exec")
 	}
 	experiments.ShowOnce()
 	numCPU := runtimex.NumCPU()
@@ -428,7 +419,7 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 	maxFallbackAllowed := int64(math.MaxInt64)
 	switch {
 	case opts.StrictRemote:
-		logger.Infof("strict remote.  no fastlocal, no local fallback")
+		clog.Infof(ctx, "strict remote.  no fastlocal, no local fallback")
 		opts.Limits.FastLocal = 0
 		maxFallbackAllowed = 0
 	case experiments.Enabled("allow-fallback-high", ""):
@@ -449,9 +440,9 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 	} else {
 		maxThreads = 10000
 	}
-	logger.Infof("numcpu=%d gomaxprocs=%d threads:%d - limits=%#v", numCPU, runtime.GOMAXPROCS(0), maxThreads, opts.Limits)
-	logger.Infof("correlated_invocations_id: %s", opts.JobID)
-	logger.Infof("tool_invocation_id: %s", opts.ID)
+	clog.Infof(ctx, "numcpu=%d gomaxprocs=%d threads:%d - limits=%#v", numCPU, runtime.GOMAXPROCS(0), maxThreads, opts.Limits)
+	clog.Infof(ctx, "correlated_invocations_id: %s", opts.JobID)
+	clog.Infof(ctx, "tool_invocation_id: %s", opts.ID)
 
 	var fastLocalSema *semaphore.Semaphore
 	if opts.Limits.FastLocal > 0 {
@@ -482,10 +473,10 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		if r.CPU > 0 && (localCap.CPU <= 0 || r.CPU < localCap.CPU) {
 			localCap.CPU = r.CPU
 		}
-		logger.Infof("resource pool %s -> memory=%d,cpu=%d", k, r.MemoryBytes, r.CPU)
+		clog.Infof(ctx, "resource pool %s -> memory=%d,cpu=%d", k, r.MemoryBytes, r.CPU)
 	}
 	if len(resourceLimits) > 0 {
-		logger.Infof("limit localexec -> memory=%d,cpu=%d", localCap.MemoryBytes, localCap.CPU)
+		clog.Infof(ctx, "limit localexec -> memory=%d,cpu=%d", localCap.MemoryBytes, localCap.CPU)
 	}
 	// Leave scanDeps BuildDir empty when BaseDir is the workspace root
 	// (e.g. "." or ""), since no workspace directory is outside the build dir.
@@ -1248,103 +1239,43 @@ func (b *Builder) recordNinjaLogs(ctx context.Context, s *Step) {
 }
 
 // stepLogEntry logs step in parent access log of the step.
-func stepLogEntry(ctx context.Context, logger *clog.Logger, step *Step, duration time.Duration, err error) {
-	httpStatus := http.StatusOK
-	logEntry := logger.Entry(logging.Info, fmt.Sprintf("%s -> %v", stepDescription(step.def), err))
-	if isCanceled(ctx, err) {
-		logEntry.Severity = logging.Warning
-		// https://cloud.google.com/apis/design/errors#handling_errors
-		httpStatus = 499 // Client closed request
-	} else if err != nil {
-		logEntry.Severity = logging.Warning
-		httpStatus = http.StatusBadRequest
-	}
+func stepLogEntry(ctx context.Context, step *Step, duration time.Duration, err error) {
 	out0 := step.def.PrimaryOutput(ctx)
-	logEntry.HTTPRequest = &logging.HTTPRequest{
-		Request: &http.Request{
-			Method: http.MethodPost,
-			URL: &url.URL{
-				Path: path.Join("/step", step.def.ActionName(), string(out0)),
-			},
-		},
-		Status: httpStatus,
-		// RequestSize
-		// ResponseSize
-		Latency: duration,
-		// CacheHit
-	}
-	logEntry.Labels = map[string]string{
-		"id":        step.def.String(),
-		"siso_rule": step.metrics.Rule,
-		"action":    step.metrics.Action,
-		"output":    step.metrics.Output(),
-		"gn_target": step.metrics.GNTarget,
-		"cmdhash":   step.metrics.CmdHash,
-		"prev":      step.metrics.PrevStepID,
-		"digest":    step.metrics.Digest,
-	}
-	if step.metrics.WorkerPool != "" {
-		logEntry.Labels["worker_pool"] = step.metrics.WorkerPool
-	}
-	if step.metrics.RunTime > 0 {
-		logEntry.Labels["run_secs"] = fmt.Sprintf("%.02f", time.Duration(step.metrics.RunTime).Seconds())
-	}
-	if step.metrics.ExecTime > 0 {
-		logEntry.Labels["exec_secs"] = fmt.Sprintf("%.02f", time.Duration(step.metrics.ExecTime).Seconds())
-	}
-	if step.metrics.WorkerTime > 0 {
-		logEntry.Labels["worker_secs"] = fmt.Sprintf("%.02f", time.Duration(step.metrics.WorkerTime).Seconds())
-	}
-	if step.metrics.QueueTime > 0 {
-		logEntry.Labels["queue_secs"] = fmt.Sprintf("%.02f", time.Duration(step.metrics.QueueTime).Seconds())
-	}
-	if step.metrics.ScandepsTime > 0 {
-		logEntry.Labels["scandeps_secs"] = fmt.Sprintf("%.02f", time.Duration(step.metrics.ScandepsTime).Seconds())
-	}
-	if step.metrics.CacheTime > 0 {
-		logEntry.Labels["cache_secs"] = fmt.Sprintf("%.02f", time.Duration(step.metrics.CacheTime).Seconds())
-	}
-	if step.metrics.MaterializeInputsTime > 0 {
-		logEntry.Labels["materialize_inputs_secs"] = fmt.Sprintf("%.02f", time.Duration(step.metrics.MaterializeInputsTime).Seconds())
-	}
-	if step.metrics.MaterializeOutputsTime > 0 {
-		logEntry.Labels["materialize_outputs_secs"] = fmt.Sprintf("%.02f", time.Duration(step.metrics.MaterializeOutputsTime).Seconds())
-	}
-	if step.metrics.NoExec {
-		logEntry.Labels["no_exec"] = "true"
-	}
-	if step.metrics.IsRemote {
-		logEntry.Labels["is_remote"] = "true"
-	}
-	if step.metrics.IsLocal {
-		logEntry.Labels["is_local"] = "true"
-	}
-	if step.metrics.FastLocal {
-		logEntry.Labels["fast_local"] = "true"
-	}
-	if step.metrics.StartLocal {
-		logEntry.Labels["start_local"] = "true"
-	}
-	if step.metrics.CacheDisabled {
-		logEntry.Labels["cache_disabled"] = "true"
-	}
-	if step.metrics.Cached {
-		logEntry.Labels["cached"] = "true"
-	}
-	if step.metrics.Fallback {
-		logEntry.Labels["fallback"] = "true"
-	}
-	if step.metrics.MaxRSS > 0 {
-		logEntry.Labels["max_rss"] = strconv.FormatInt(step.metrics.MaxRSS, 10)
-	}
-	if step.metrics.InputFetchTime > 0 {
-		logEntry.Labels["input_fetch_secs"] = fmt.Sprintf("%.02f", time.Duration(step.metrics.InputFetchTime).Seconds())
-	}
-	if step.metrics.OutputUploadTime > 0 {
-		logEntry.Labels["output_upload_secs"] = fmt.Sprintf("%.02f", time.Duration(step.metrics.OutputUploadTime).Seconds())
-	}
-	// TODO: record more useful metrics
-	logger.Log(logEntry)
+	sisolog.LogStepEnd(ctx, sisolog.StepEndEvent{
+		StepID:                 step.def.String(),
+		Description:            stepDescription(step.def),
+		Action:                 step.metrics.Action,
+		Output0:                string(out0),
+		Rule:                   step.metrics.Rule,
+		Output:                 step.metrics.Output(),
+		GNTarget:               step.metrics.GNTarget,
+		CmdHash:                step.metrics.CmdHash,
+		PrevStepID:             step.metrics.PrevStepID,
+		Digest:                 step.metrics.Digest,
+		WorkerPool:             step.metrics.WorkerPool,
+		Duration:               duration,
+		RunTime:                time.Duration(step.metrics.RunTime),
+		ExecTime:               time.Duration(step.metrics.ExecTime),
+		WorkerTime:             time.Duration(step.metrics.WorkerTime),
+		QueueTime:              time.Duration(step.metrics.QueueTime),
+		ScandepsTime:           time.Duration(step.metrics.ScandepsTime),
+		CacheTime:              time.Duration(step.metrics.CacheTime),
+		MaterializeInputsTime:  time.Duration(step.metrics.MaterializeInputsTime),
+		MaterializeOutputsTime: time.Duration(step.metrics.MaterializeOutputsTime),
+		InputFetchTime:         time.Duration(step.metrics.InputFetchTime),
+		OutputUploadTime:       time.Duration(step.metrics.OutputUploadTime),
+		NoExec:                 step.metrics.NoExec,
+		IsRemote:               step.metrics.IsRemote,
+		IsLocal:                step.metrics.IsLocal,
+		FastLocal:              step.metrics.FastLocal,
+		StartLocal:             step.metrics.StartLocal,
+		CacheDisabled:          step.metrics.CacheDisabled,
+		Cached:                 step.metrics.Cached,
+		Fallback:               step.metrics.Fallback,
+		MaxRSS:                 step.metrics.MaxRSS,
+		Canceled:               isCanceled(ctx, err),
+		Err:                    err,
+	})
 }
 
 func isCanceled(ctx context.Context, err error) bool {

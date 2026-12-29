@@ -21,13 +21,13 @@ import (
 	"sync"
 	"time"
 
-	log "github.com/golang/glog"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
 
 	"go.chromium.org/build/siso/build"
 	"go.chromium.org/build/siso/build/metadata"
 	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/toolsupport/reclientutil"
 )
 
@@ -185,28 +185,32 @@ func (c *Command) initLogWriters(ctx context.Context, buildPath *build.Path) (wr
 	}, nil
 }
 
-func (c *Command) initLogDir(ctx context.Context) error {
+func (c *Command) initLogDir(ctx context.Context) (func() error, error) {
 	if !filepath.IsAbs(c.logDir) {
 		logDir, err := filepath.Abs(c.logDir)
 		if err != nil {
-			return fmt.Errorf("abspath for log dir: %w", err)
+			return nil, fmt.Errorf("abspath for log dir: %w", err)
 		}
 		c.logDir = logDir
 	}
 	err := os.MkdirAll(c.logDir, 0755)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return c.logSymlink(ctx)
+	return c.initInfoLog(ctx)
 }
 
-// glogFilename returns filename of glog logfile. i.e. siso.INFO.
-func (c *Command) glogFilename() string {
+// infoLogFilename returns the filename of Siso's diagnostic info log (siso.INFO).
+func (c *Command) infoLogFilename() string {
 	logFilename := "siso.INFO"
 	if runtime.GOOS == "windows" {
 		logFilename = "siso.exe.INFO"
 	}
-	return filepath.Join(c.logDir, logFilename)
+	dir := c.logDir
+	if c.infoLogDir != "" {
+		dir = c.infoLogDir
+	}
+	return filepath.Join(dir, logFilename)
 }
 
 func rotateFiles(ctx context.Context, fname string) {
@@ -240,31 +244,47 @@ func rotateFiles(ctx context.Context, fname string) {
 	}
 }
 
-func (c *Command) logSymlink(ctx context.Context) error {
-	logFilename := c.glogFilename()
-	rotateFiles(ctx, logFilename)
-	logfiles, err := log.Names("INFO")
-	if err != nil {
-		return fmt.Errorf("failed to get glog INFO level log files: %w", err)
+func (c *Command) initInfoLog(ctx context.Context) (func() error, error) {
+	if sisolog.LogToStderr() {
+		return func() error { return nil }, nil
 	}
-	if len(logfiles) == 0 {
-		return fmt.Errorf("no glog INFO level log files")
-	}
-	err = os.Symlink(logfiles[0], logFilename)
-	if err != nil {
-		clog.Warningf(ctx, "failed to create %s: %v", logFilename, err)
-		// On Windows, it failed to create symlink.
-		// just same filename in *.redirected file.
-		err = os.WriteFile(logFilename+".redirected", []byte(logfiles[0]), 0644)
-		if err != nil {
-			clog.Warningf(ctx, "failed to write %s.redirected: %v", logFilename, err)
+	// When top-level -log_dir is used outside the .siso_lock-protected outdir,
+	// open a unique per-invocation file so concurrent builds targeting different
+	// outdirs do not collide or truncate each other's log on Windows.
+	if c.infoLogDir != "" {
+		if err := os.MkdirAll(c.infoLogDir, 0755); err != nil {
+			return nil, err
 		}
-		c.sisoInfoLog = logfiles[0]
-		return nil
+		logFilename, closeLog, err := sisolog.CreateLocalLogFile(c.infoLogDir, "siso_ninja.*.INFO")
+		if err != nil {
+			return nil, fmt.Errorf("failed to create log file in %s: %w", c.infoLogDir, err)
+		}
+		clog.Infof(ctx, "logfile: %q", logFilename)
+		c.sisoInfoLog = logFilename
+		return closeLog, nil
 	}
-	clog.Infof(ctx, "logfile: %q", logfiles)
+	// Dry-run invocations do not acquire .siso_lock; avoid rotating or
+	// truncating an active build's siso.INFO in the outdir.
+	if c.dryRun {
+		return func() error { return nil }, nil
+	}
+	logFilename := c.infoLogFilename()
+	if err := os.MkdirAll(filepath.Dir(logFilename), 0755); err != nil {
+		return nil, err
+	}
+	// Remove any stale pre-upgrade Windows .redirected pointer so siso report
+	// does not shadow the live regular siso.exe.INFO file.
+	if err := os.Remove(logFilename + ".redirected"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		clog.Warningf(ctx, "remove stale redirected log %s.redirected failed: %v", logFilename, err)
+	}
+	rotateFiles(ctx, logFilename)
+	closeLog, err := sisolog.SetLocalLogFile(logFilename)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create %s: %w", logFilename, err)
+	}
+	clog.Infof(ctx, "logfile: %q", logFilename)
 	c.sisoInfoLog = filepath.Base(logFilename)
-	return nil
+	return closeLog, nil
 }
 
 // logFilename returns siso's log filename relative to startDir, or absolute path.

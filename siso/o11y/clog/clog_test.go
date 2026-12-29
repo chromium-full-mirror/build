@@ -2,133 +2,194 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// Package clog_test is a test for clog package.
+// Package clog_test tests the clog compatibility shim over log/slog and sisolog.
 package clog_test
 
 import (
 	"bytes"
+	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
 
-	"cloud.google.com/go/logging"
-	"github.com/golang/glog"
-
 	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/sisolog"
 )
 
-func testFormater(e logging.Entry) string {
-	id := e.Labels["id"]
-
-	if id == "" {
-		return fmt.Sprintf("%v", e.Payload)
-	}
-	return fmt.Sprintf("%s %v", id, e.Payload)
+// syncBuffer is a concurrency-safe bytes.Buffer for capturing WithWriter output.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
 }
 
-func Test(t *testing.T) {
-	ctx := t.Context()
+// Write appends p to b under mu.
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
 
-	l := clog.FromContext(ctx)
-	defer l.Close()
+// String returns the buffered output under mu.
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
-	clog.Infof(ctx, "Info")
-	clog.Warningf(ctx, "Warning")
-	clog.Errorf(ctx, "Error")
+// TestShimForwardsToSlogAndPreservesCaller verifies clog functions forward to
+// sisolog with accurate caller file:line, step IDs, and WithWriter mirroring.
+func TestShimForwardsToSlogAndPreservesCaller(t *testing.T) {
+	// Reset global stderr routing and level so -args -logtostderr or -v flags
+	// do not prevent local file writes or filter Info records.
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	sisolog.RegisterFlags(fs)
+	origLogToStderr := sisolog.LogToStderr()
+	origLevel := fs.Lookup("log_level").Value.String()
+	origV := fs.Lookup("v").Value.String()
+	t.Cleanup(func() {
+		sisolog.SetLogToStderr(origLogToStderr)
+		if origV != "0" {
+			_ = fs.Set("v", origV)
+		} else {
+			_ = fs.Set("log_level", origLevel)
+		}
+	})
+	sisolog.SetLogToStderr(false)
+	if err := fs.Set("log_level", "info"); err != nil {
+		t.Fatalf("fs.Set(log_level, info): %v", err)
+	}
 
-	l.Formatter = testFormater
+	// Capture local log file output alongside a WithWriter buffer.
+	logFile := filepath.Join(t.TempDir(), "siso.INFO")
+	closeLog, err := sisolog.SetLocalLogFile(logFile)
+	if err != nil {
+		t.Fatalf("SetLocalLogFile: %v", err)
+	}
+	t.Cleanup(func() { _ = closeLog() })
 
+	var writerBuf syncBuffer
+	ctx := clog.NewContext(t.Context(), clog.FromContext(t.Context()).WithWriter(&writerBuf))
+
+	// Record the exact line number of the clog.Infof call to verify caller PC capture.
+	_, _, baseLine, _ := runtime.Caller(0)
+	clog.Infof(ctx, "hello %s", "info")
+	infoLine := baseLine + 1
+	clog.Warningf(ctx, "hello %s", "warn")
+	clog.Errorf(ctx, "hello %s", "error")
+
+	// Verify concurrent step contexts carry their own step IDs.
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		cctx := clog.NewSpan(ctx, "trace1", "span1", map[string]string{
-			"id": "id1"})
-
-		clog.Infof(cctx, "Child Info")
-		clog.Warningf(cctx, "Child Warning")
-		clog.Errorf(cctx, "Child Error")
+		cctx := sisolog.WithStep(ctx, "id1", "trace1", "span1")
+		clog.Infof(cctx, "Child Info 1")
+		clog.Warningf(cctx, "Child Warning 1")
+		clog.Errorf(cctx, "Child Error 1")
 	})
-
 	wg.Go(func() {
-		cctx := clog.NewSpan(ctx, "trace2", "span2", map[string]string{
-			"id": "id2"})
-
-		clog.Infof(cctx, "Child Info")
-		clog.Warningf(cctx, "Child Warning")
-		clog.Errorf(cctx, "Child Error")
+		cctx := sisolog.WithStep(ctx, "id2", "trace2", "span2")
+		clog.Infof(cctx, "Child Info 2")
+		clog.Warningf(cctx, "Child Warning 2")
+		clog.Errorf(cctx, "Child Error 2")
 	})
 	wg.Wait()
 
-	// TODO(b/267409605): Add assertions to check for the generated log contents.
-}
+	// Verify (*Logger) compatibility methods also forward, capture caller file:line,
+	// and preserve sisolog step metadata from baseCtx.
+	var methodBuf syncBuffer
+	l := clog.FromContext(sisolog.WithStep(t.Context(), "method-step", "", "")).WithWriter(&methodBuf)
+	_, _, methodBase, _ := runtime.Caller(0)
+	l.Infof("logger %s", "infof")
+	methodLine := methodBase + 1
+	l.Warningf("logger %s", "warnf")
+	l.Errorf("logger %s", "errorf")
 
-func TestMessage_StringNoAlloc(t *testing.T) {
-	e := logging.Entry{Payload: "hello world"}
-	if got := clog.Message(e); got != "hello world" {
-		t.Fatalf("Message() = %q, want %q", got, "hello world")
+	if err := closeLog(); err != nil {
+		t.Fatalf("closeLog: %v", err)
 	}
-	if n := testing.AllocsPerRun(100, func() { _ = clog.Message(e) }); n != 0 {
-		t.Errorf("Message(string): %v allocs, want 0", n)
-	}
-	em := logging.Entry{Payload: map[string]any{"message": "from map"}}
-	if got := clog.Message(em); got != "from map" {
-		t.Errorf("Message(map) = %q, want %q", got, "from map")
-	}
-}
 
-func TestInfof_GlogOnlyPreservesLabels(t *testing.T) {
-	var buf bytes.Buffer
-	l := clog.FromContext(t.Context()).WithWriter(&buf)
-	l.Formatter = func(e logging.Entry) string {
-		return e.Labels["id"] + " " + e.Trace + "/" + e.SpanID + " " + clog.Message(e)
-	}
-	ctx := clog.NewContext(t.Context(), l)
-	ctx = clog.NewSpan(ctx, "tr1", "sp1", map[string]string{"id": "step1"})
-	clog.Infof(ctx, "hi %d", 42)
-	clog.Warningf(ctx, "warn %s", "ok")
-	want := `step1 tr1/sp1 hi 42
-step1 tr1/sp1 warn ok
-`
-	if buf.String() != want {
-		t.Errorf("log output = %q, want %q", buf.String(), want)
-	}
-}
-
-func TestInfof_GlogCallerDepth(t *testing.T) {
-	ctx := t.Context()
-	l := clog.FromContext(ctx)
-
-	_, _, baseLine, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
-	}
-	infoLine := baseLine + 5
-	clog.Infof(ctx, "caller-depth-info-%d", infoLine)
-	warnLine := baseLine + 7
-	l.Warningf("caller-depth-warn-%d", warnLine)
-
-	glog.Flush()
-	names, err := glog.Names("INFO")
+	// Verify local siso.INFO contains real caller file:line (never clog.go) and step IDs.
+	data, err := os.ReadFile(logFile)
 	if err != nil {
-		t.Skipf("glog INFO file not created: %v", err)
+		t.Fatalf("ReadFile: %v", err)
 	}
-	var all strings.Builder
-	for _, name := range names {
-		data, err := os.ReadFile(name)
-		if err != nil {
-			t.Fatalf("ReadFile(%s): %v", name, err)
+	localText := string(data)
+	if strings.Contains(localText, "clog.go:") {
+		t.Errorf("local log reported clog.go instead of caller:\n%s", localText)
+	}
+	wantLocal := []string{
+		fmt.Sprintf("clog_test.go:%d] hello info", infoLine),
+		"hello warn",
+		"hello error",
+		"] id1 Child Info 1",
+		"] id2 Child Info 2",
+		fmt.Sprintf("clog_test.go:%d] method-step logger infof", methodLine),
+		"method-step logger warnf",
+		"method-step logger errorf",
+	}
+	for _, want := range wantLocal {
+		if !strings.Contains(localText, want) {
+			t.Errorf("siso.INFO missing %q:\n%s", want, localText)
 		}
-		all.Write(data)
 	}
-	got := all.String()
-	wantInfo := fmt.Sprintf("clog_test.go:%d] caller-depth-info-%d", infoLine, infoLine)
-	if !strings.Contains(got, wantInfo) {
-		t.Errorf("glog INFO log missing %q", wantInfo)
+
+	// Verify WithWriter received plain lines for context and method calls.
+	writerText := writerBuf.String()
+	for _, want := range []string{"hello info\n", "hello warn\n", "hello error\n", "Child Info 1\n", "Child Info 2\n"} {
+		if !strings.Contains(writerText, want) {
+			t.Errorf("WithWriter missing %q:\n%s", want, writerText)
+		}
 	}
-	wantWarn := fmt.Sprintf("clog_test.go:%d] caller-depth-warn-%d", warnLine, warnLine)
-	if !strings.Contains(got, wantWarn) {
-		t.Errorf("glog INFO log missing %q", wantWarn)
+	methodText := methodBuf.String()
+	for _, want := range []string{"logger infof\n", "logger warnf\n", "logger errorf\n"} {
+		if !strings.Contains(methodText, want) {
+			t.Errorf("Logger.WithWriter missing %q:\n%s", want, methodText)
+		}
+	}
+}
+
+// TestShimLevelFilteringAndVerbosity verifies clog respects sisolog level and V settings.
+func TestShimLevelFilteringAndVerbosity(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	sisolog.RegisterFlags(fs)
+	origLevel := fs.Lookup("log_level").Value.String()
+	origV := fs.Lookup("v").Value.String()
+	t.Cleanup(func() {
+		if origV != "0" {
+			_ = fs.Set("v", origV)
+		} else {
+			_ = fs.Set("log_level", origLevel)
+		}
+	})
+
+	if err := fs.Set("log_level", "warn"); err != nil {
+		t.Fatalf("fs.Set(log_level, warn): %v", err)
+	}
+	var buf syncBuffer
+	ctx := clog.NewContext(t.Context(), clog.FromContext(t.Context()).WithWriter(&buf))
+
+	clog.Infof(ctx, "suppressed info")
+	clog.Warningf(ctx, "kept warn")
+
+	got := buf.String()
+	if strings.Contains(got, "suppressed info") {
+		t.Errorf("Infof was not filtered at LevelWarn:\n%s", got)
+	}
+	if !strings.Contains(got, "kept warn\n") {
+		t.Errorf("Warningf missing at LevelWarn:\n%s", got)
+	}
+
+	l := clog.FromContext(ctx)
+	if l.V(1) {
+		t.Error("l.V(1) = true at LevelWarn, want false")
+	}
+	if err := fs.Set("v", "2"); err != nil {
+		t.Fatalf("fs.Set(v, 2): %v", err)
+	}
+	if !l.V(2) || l.V(3) {
+		t.Errorf("unexpected V at verbosity 2: V(2)=%v V(3)=%v", l.V(2), l.V(3))
 	}
 }

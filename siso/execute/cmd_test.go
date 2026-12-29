@@ -7,14 +7,16 @@ package execute
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
+	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"cloud.google.com/go/logging"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/protobuf/proto"
@@ -24,7 +26,6 @@ import (
 
 	"go.chromium.org/build/siso/blob"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi/merkletree"
 )
@@ -1128,12 +1129,38 @@ func TestRecordOutputsFromLocal_RestatContent_DirOutput(t *testing.T) {
 	}
 }
 
-func contextWithSeverityLog(ctx context.Context, buf *syncBuf) context.Context {
-	l := clog.FromContext(ctx).WithWriter(buf)
-	l.Formatter = func(e logging.Entry) string {
-		return e.Severity.String() + " " + clog.Message(e)
+type severityTextHandler struct {
+	buf *syncBuf
+}
+
+func (severityTextHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h severityTextHandler) Handle(_ context.Context, r slog.Record) error {
+	sev := "Info"
+	switch {
+	case r.Level >= slog.LevelError:
+		sev = "Error"
+	case r.Level >= slog.LevelWarn:
+		sev = "Warning"
 	}
-	return clog.NewContext(ctx, l)
+	_, err := fmt.Fprintf(h.buf, "%s %s\n", sev, r.Message)
+	return err
+}
+
+func (h severityTextHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h severityTextHandler) WithGroup(string) slog.Handler      { return h }
+
+func captureSeverityLog(t *testing.T, buf *syncBuf) {
+	t.Helper()
+	orig := slog.Default()
+	origLogWriter := log.Writer()
+	origLogFlags := log.Flags()
+	slog.SetDefault(slog.New(severityTextHandler{buf: buf}))
+	t.Cleanup(func() {
+		slog.SetDefault(orig)
+		log.SetOutput(origLogWriter)
+		log.SetFlags(origLogFlags)
+	})
 }
 
 func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
@@ -1323,8 +1350,8 @@ func TestRecordOutputsFromLocal_EmptyRestatLogging(t *testing.T) {
 			}
 
 			var logBuf syncBuf
-			logCtx := contextWithSeverityLog(ctx, &logBuf)
-			if err := c.RecordOutputsFromLocal(logCtx, now); err != nil {
+			captureSeverityLog(t, &logBuf)
+			if err := c.RecordOutputsFromLocal(ctx, now); err != nil {
 				t.Fatalf("RecordOutputsFromLocal: %v", err)
 			}
 
@@ -1483,8 +1510,8 @@ func TestRecordOutputs_EmptyRestatLogging(t *testing.T) {
 			}, false)
 
 			var logBuf syncBuf
-			logCtx := contextWithSeverityLog(ctx, &logBuf)
-			if err := c.RecordOutputs(logCtx, storeDataSource{s: ds}, now); err != nil {
+			captureSeverityLog(t, &logBuf)
+			if err := c.RecordOutputs(ctx, storeDataSource{s: ds}, now); err != nil {
 				t.Fatalf("RecordOutputs: %v", err)
 			}
 

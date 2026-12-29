@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,7 +20,6 @@ import (
 	"sync"
 	"time"
 
-	log "github.com/golang/glog"
 	"github.com/google/subcommands"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -36,6 +36,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/monitoring"
 	"go.chromium.org/build/siso/o11y/resultstore"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/procwatch"
@@ -76,6 +77,7 @@ type Command struct {
 	outputLocal hashfs.OutputLocalFunc
 
 	sisoInfoLog string // abs or relative to logDir
+	infoLogDir  string // optional top-level -log_dir fallback for siso.INFO
 	startDir    string
 
 	// exitObserverStart overrides procwatch.StartExitObserver in tests.
@@ -112,6 +114,13 @@ func (c *Command) Execute(ctx context.Context, flagSet *flag.FlagSet, _ ...any) 
 		c.stateDir = filepath.Dir(c.fname)
 	}
 	if c.logDir == "" {
+		if topLogDir := sisolog.LogDir(); topLogDir != "" {
+			if abs, err := filepath.Abs(topLogDir); err == nil {
+				c.infoLogDir = abs
+			} else {
+				c.infoLogDir = topLogDir
+			}
+		}
 		c.logDir = filepath.Dir(c.fname)
 	}
 	if c.quiet {
@@ -143,7 +152,29 @@ func (c *Command) Execute(ctx context.Context, flagSet *flag.FlagSet, _ ...any) 
 		defer frontend.Close()
 	}
 
-	stats, err := c.Run(ctx)
+	// Keep siso.INFO and .siso_lock open across postRun, startExitObserver,
+	// and any escaping panic so post-build diagnostics and panics reach
+	// siso.INFO before closing and unlocking.
+	var finishLogAndLock func()
+	defer func() {
+		if r := recover(); r != nil {
+			if !sisolog.LogToStderr() && c.sisoInfoLog != "" {
+				const size = 64 << 10
+				buf := make([]byte, size)
+				buf = buf[:runtime.Stack(buf, false)]
+				slog.ErrorContext(ctx, "ninja panic", "panic", r, "stack", string(buf))
+			}
+			if finishLogAndLock != nil {
+				finishLogAndLock()
+			}
+			panic(r)
+		}
+		if finishLogAndLock != nil {
+			finishLogAndLock()
+		}
+	}()
+
+	stats, err := c.run(ctx, &finishLogAndLock)
 	ret := c.postRun(ctx, stats, err)
 	c.startExitObserver(ctx)
 	return ret
@@ -178,10 +209,10 @@ func parseFlagsFully(flagSet *flag.FlagSet) error {
 	return flagSet.Parse(targets)
 }
 
-func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock func(), resetCrashOutput func(), err error) {
+func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock func(), closeInfoLog func() error, resetCrashOutput func(), err error) {
 	err = c.resolveFlags()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if c.offline {
 		c.enableOfflineMode(ctx)
@@ -189,7 +220,7 @@ func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock fu
 
 	buildPath, err = c.changeToWorkdir(ctx)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	if c.stateDir != "." && c.fsopt.StateFile != "" {
@@ -197,13 +228,13 @@ func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock fu
 	}
 	doneLock, err = initLock(ctx, c.dryRun, c.stateDir)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
-	err = c.initLogDir(ctx)
+	closeInfoLog, err = c.initLogDir(ctx)
 	if err != nil {
 		doneLock()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	clog.Infof(ctx, "siso log dir=%s", c.logDir)
 	if c.buildPprof != "" && !filepath.IsAbs(c.buildPprof) {
@@ -217,10 +248,11 @@ func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock fu
 
 	resetCrashOutput, err = c.setupCrashOutput(ctx)
 	if err != nil {
+		_ = closeInfoLog()
 		doneLock()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return buildPath, doneLock, resetCrashOutput, nil
+	return buildPath, doneLock, closeInfoLog, resetCrashOutput, nil
 }
 
 func (c *Command) computeLimits(ctx context.Context) build.Limits {
@@ -328,11 +360,44 @@ func dumpFlushGate(ctx context.Context, gate *resource.Network) {
 
 // Exposed for e2e testing. To be reevaluated.
 func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
+	return c.run(ctx, nil)
+}
+
+// run executes the ninja build. When holdCleanup is non-nil, closing siso.INFO
+// and releasing .siso_lock are deferred to the caller via *holdCleanup so
+// Execute can run postRun and startExitObserver while siso.INFO is still open.
+func (c *Command) run(ctx context.Context, holdCleanup *func()) (stats build.Stats, finalErr error) {
 	// Cleanup functions to run after serial cleanups in parallel.
 	// This mostly exists for logger and metrics functions cleanup.
 	// Each of these functions take about 1 second on no-op builds to finish,
 	// so to speed things up these 2 cleanups run in parallel, reducing 1 second or above from the build times.
 	var pCleanups []func()
+	var closeInfoLog func() error
+	var doneLock func()
+	var closeOnce sync.Once
+	finishLogAndLock := func() {
+		closeOnce.Do(func() {
+			if closeInfoLog != nil {
+				if cerr := closeInfoLog(); cerr != nil {
+					fmt.Fprintf(os.Stderr, "failed to close %s: %v\n", c.sisoInfoLog, cerr)
+				}
+			}
+			// Release .siso_lock only after siso.INFO is closed so a queued build
+			// on Windows cannot race to rotate an open siso.exe.INFO handle.
+			if doneLock != nil {
+				doneLock()
+			}
+		})
+	}
+
+	// Register finishLogAndLock before pCleanups's defer so LIFO unwinding runs
+	// pCleanups first and still closes siso.INFO / releases .siso_lock even if
+	// pCleanups panics.
+	if holdCleanup != nil {
+		*holdCleanup = finishLogAndLock
+	} else {
+		defer finishLogAndLock()
+	}
 
 	defer func() {
 		var wg sync.WaitGroup
@@ -350,11 +415,12 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 		cancel(errInterrupted{})
 	})()
 
-	buildPath, doneLock, resetCrashOutput, err := c.setup(ctx)
+	buildPath, unlock, closeLog, resetCrashOutput, err := c.setup(ctx)
 	if err != nil {
 		return stats, err
 	}
-	defer doneLock()
+	closeInfoLog = closeLog
+	doneLock = unlock
 	defer resetCrashOutput()
 
 	// Start the spawn helper now, while siso's heap is still small so its launch
@@ -389,8 +455,8 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 		spin.Stop(err)
 		if err != nil {
 			// b/335295396 Compile step hitting write requests quota
-			// rather than build fails, fallback to glog.
-			ui.Default.Warningf("fallback to glog\n")
+			// rather than build fails, fallback to local log.
+			ui.Default.Warningf("fallback to local log\n")
 			c.enableCloudLogging = false
 		} else {
 			// use stderr for confirm no-op step. b/288534744
@@ -448,14 +514,14 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 		pCleanups = append(pCleanups, func() {
 			// Cloud logger is getting shut down in parallel, report locally.
 			otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
-				log.Warningf("failed to export to OpenTelemetry: %v", err)
+				slog.Warn("failed to export to OpenTelemetry", "err", err)
 			}))
 			shutdownStart := time.Now()
 			cerr := e.Shutdown(ctx)
 			shutdownDuration := time.Since(shutdownStart)
-			log.Infof("cloud monitoring shutdown took: %s", shutdownDuration)
+			slog.Info("cloud monitoring shutdown", "duration", shutdownDuration)
 			if cerr != nil {
-				log.Warningf("failed to close Cloud monitoring exporter: %v", cerr)
+				slog.Warn("failed to close Cloud monitoring exporter", "err", cerr)
 			}
 		})
 	}

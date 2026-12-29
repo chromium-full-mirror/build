@@ -44,6 +44,9 @@ var (
 func init() {
 	minLevel.Store(int32(LevelInfo))
 	stderrThreshold.Store(int32(LevelFatal))
+	RegisterFlags(flag.CommandLine)
+	InstallDefault()
+	DefaultGRPCLogger()
 }
 
 // RegisterFlags registers sisolog's command-line flags on fs, skipping any
@@ -116,6 +119,84 @@ func levelV(n int) slog.Level {
 // clampLevelInt32 clamps level to the int32 range stored in atomic.Int32.
 func clampLevelInt32(level slog.Level) int32 {
 	return int32(min(max(level, math.MinInt32), math.MaxInt32))
+}
+
+// SyncGlogFlags copies explicitly set glog flags from flag.CommandLine into
+// sisolog when github.com/golang/glog registered those flags first.
+// This temporary bridge is removed once github.com/golang/glog is dropped.
+func SyncGlogFlags() {
+	syncGlogFlagsFrom(flag.CommandLine)
+}
+
+// syncGlogFlagsFrom copies explicitly set non-sisolog logging flags from fs
+// into sisolog's global configuration.
+func syncGlogFlagsFrom(fs *flag.FlagSet) {
+	// Check whether -log_level or -stderrthreshold was explicitly set.
+	logLevelSet := false
+	stderrThresholdSet := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "log_level":
+			logLevelSet = true
+		case "stderrthreshold":
+			stderrThresholdSet = true
+		}
+	})
+
+	// Mirror only explicitly provided glog-owned flags so glog's defaults
+	// (such as -stderrthreshold=ERROR) do not override sisolog's defaults.
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "log_dir":
+			if _, ok := f.Value.(*stringAtomicFlag); ok {
+				return
+			}
+			// Clear glog's -log_dir after copying so remaining glog callers
+			// cannot unlink and symlink over sisolog's siso.INFO file.
+			if dir := f.Value.String(); dir != "" {
+				SetLogDir(dir)
+				_ = f.Value.Set("")
+			}
+		case "v":
+			if _, ok := f.Value.(*verbosityFlag); ok || logLevelSet {
+				return
+			}
+			if n, err := strconv.Atoi(f.Value.String()); err == nil {
+				setVerbosity(n)
+			}
+		case "logtostderr":
+			if _, ok := f.Value.(*boolAtomicFlag); ok {
+				return
+			}
+			if b, err := strconv.ParseBool(f.Value.String()); err == nil {
+				SetLogToStderr(b)
+			}
+		case "alsologtostderr":
+			if _, ok := f.Value.(*boolAtomicFlag); ok {
+				return
+			}
+			if b, err := strconv.ParseBool(f.Value.String()); err == nil {
+				alsoLogToStderr.Store(b)
+			}
+		case "stderrthreshold":
+			if _, ok := f.Value.(*levelFlag); ok {
+				return
+			}
+			if lvl, err := parseLevel(f.Value.String()); err == nil {
+				stderrThreshold.Store(clampLevelInt32(lvl))
+			}
+		}
+	})
+
+	// Keep glog's own stderrthreshold at FATAL when unset so remaining glog.Errorf
+	// callers do not print to stderr before glog is removed.
+	if !stderrThresholdSet {
+		if f := fs.Lookup("stderrthreshold"); f != nil {
+			if _, ok := f.Value.(*levelFlag); !ok {
+				_ = f.Value.Set("FATAL")
+			}
+		}
+	}
 }
 
 // parseLevel parses a case-insensitive log level string or glog numeric

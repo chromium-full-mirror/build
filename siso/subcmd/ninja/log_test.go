@@ -11,6 +11,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
+	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	log "github.com/golang/glog"
+	"google.golang.org/grpc"
 
 	"go.chromium.org/build/siso/auth/cred"
 	"go.chromium.org/build/siso/build"
@@ -26,7 +29,9 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/resultstore"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	sisopath "go.chromium.org/build/siso/path"
+	"go.chromium.org/build/siso/procwatch"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/subcmd/spawnhelper"
 )
@@ -296,14 +301,6 @@ func TestSaveFailedTargetsAndCommand_EmptyFailedCommands(t *testing.T) {
 }
 
 func TestRun_ResultStoreFlushesMetricsBeforeCleanup(t *testing.T) {
-	// Ensure glog has initialized an INFO logfile so initLogDir/logSymlink succeeds.
-	log.Infof("initializing glog INFO file for TestRun_ResultStoreFlushesMetricsBeforeCleanup")
-	if names, err := log.Names("INFO"); err != nil {
-		t.Fatalf("log.Names(INFO): %v", err)
-	} else if len(names) == 0 {
-		t.Fatal("log.Names(INFO) returned no log files")
-	}
-
 	setupTestBuildDir := func(t *testing.T) string {
 		t.Helper()
 		dir := t.TempDir()
@@ -472,4 +469,384 @@ build out.txt: stamp
 			t.Errorf("siso_failed_summary = %q, want error entry from failed deps_log", summary)
 		}
 	})
+}
+
+// TestInitLogDir verifies initLogDir creates siso.INFO directly as a regular
+// file (not a symlink), rotates previous logs, and captures clog and slog output.
+func TestInitLogDir(t *testing.T) {
+	origLogToStderr := sisolog.LogToStderr()
+	sisolog.SetLogToStderr(false)
+	t.Cleanup(func() { sisolog.SetLogToStderr(origLogToStderr) })
+
+	ctx := t.Context()
+	dir := t.TempDir()
+
+	// Seed an existing info log and a stale Windows .redirected pointer to
+	// verify rotation to .0 and stale pointer cleanup.
+	c := &Command{}
+	c.logDir = dir
+	infoPath := c.infoLogFilename()
+	if err := os.WriteFile(infoPath, []byte("previous build\n"), 0644); err != nil {
+		t.Fatalf("WriteFile(%s): %v", infoPath, err)
+	}
+	if err := os.WriteFile(infoPath+".redirected", []byte("/stale/glog.INFO"), 0644); err != nil {
+		t.Fatalf("WriteFile(%s.redirected): %v", infoPath, err)
+	}
+
+	closeInfoLog, err := c.initLogDir(ctx)
+	if err != nil {
+		t.Fatalf("initLogDir: %v", err)
+	}
+	t.Cleanup(func() { _ = closeInfoLog() })
+
+	clog.Infof(ctx, "hello from clog")
+	slog.InfoContext(ctx, "hello from slog", "step", "compile")
+
+	if err := closeInfoLog(); err != nil {
+		t.Fatalf("closeInfoLog: %v", err)
+	}
+
+	// Verify siso.INFO is a regular file (not a symlink) and no .redirected file was written.
+	fi, err := os.Lstat(infoPath)
+	if err != nil {
+		t.Fatalf("Lstat(%s): %v", infoPath, err)
+	}
+	if fi.Mode().Type() == fs.ModeSymlink {
+		t.Errorf("%s is a symlink, want regular file", infoPath)
+	}
+	if _, err := os.Lstat(infoPath + ".redirected"); err == nil {
+		t.Errorf("unexpected %s.redirected file created", infoPath)
+	}
+	if c.sisoInfoLog != filepath.Base(infoPath) {
+		t.Errorf("c.sisoInfoLog = %q, want %q", c.sisoInfoLog, filepath.Base(infoPath))
+	}
+
+	// Verify rotated .0 log retained the prior build's content.
+	ext := filepath.Ext(infoPath)
+	rotatedPath := strings.TrimSuffix(infoPath, ext) + ".0" + ext
+	rotated, err := os.ReadFile(rotatedPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", rotatedPath, err)
+	}
+	if string(rotated) != "previous build\n" {
+		t.Errorf("rotated log = %q, want %q", rotated, "previous build\n")
+	}
+
+	// Verify current siso.INFO captured both clog and slog lines.
+	got, err := os.ReadFile(infoPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", infoPath, err)
+	}
+	for _, want := range []string{"hello from clog", "hello from slog step=compile"} {
+		if !strings.Contains(string(got), want) {
+			t.Errorf("%s missing %q:\n%s", infoPath, want, got)
+		}
+	}
+
+	// Dry-run invocations do not hold .siso_lock and must not rotate or
+	// truncate an existing siso.INFO in the outdir.
+	dryCmd := &Command{logDir: dir, dryRun: true}
+	closeDry, err := dryCmd.initLogDir(ctx)
+	if err != nil {
+		t.Fatalf("initLogDir(dryRun): %v", err)
+	}
+	if err := closeDry(); err != nil {
+		t.Fatalf("closeDry: %v", err)
+	}
+	if dryCmd.sisoInfoLog != "" {
+		t.Errorf("dryCmd.sisoInfoLog = %q, want empty", dryCmd.sisoInfoLog)
+	}
+	afterDry, err := os.ReadFile(infoPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) after dryRun: %v", infoPath, err)
+	}
+	if string(afterDry) != string(got) {
+		t.Errorf("dryRun modified %s:\ngot:  %q\nwant: %q", infoPath, afterDry, got)
+	}
+}
+
+// TestInitLogDirLogToStderr verifies initLogDir does not create siso.INFO or
+// rotate existing siso.INFO files when -logtostderr is enabled.
+func TestInitLogDirLogToStderr(t *testing.T) {
+	origLogToStderr := sisolog.LogToStderr()
+	sisolog.SetLogToStderr(true)
+	t.Cleanup(func() { sisolog.SetLogToStderr(origLogToStderr) })
+
+	ctx := t.Context()
+
+	// Empty log directory: initLogDir must not create a 0-byte siso.INFO.
+	emptyDir := t.TempDir()
+	c1 := &Command{logDir: emptyDir}
+	close1, err := c1.initLogDir(ctx)
+	if err != nil {
+		t.Fatalf("initLogDir(emptyDir): %v", err)
+	}
+	if err := close1(); err != nil {
+		t.Fatalf("close1: %v", err)
+	}
+	if c1.sisoInfoLog != "" {
+		t.Errorf("c1.sisoInfoLog = %q, want empty", c1.sisoInfoLog)
+	}
+	if _, err := os.Lstat(c1.infoLogFilename()); !os.IsNotExist(err) {
+		t.Errorf("Lstat(%s) err = %v, want os.ErrNotExist", c1.infoLogFilename(), err)
+	}
+
+	// Directory with existing siso.INFO: initLogDir must leave it unrotated and intact.
+	existingDir := t.TempDir()
+	c2 := &Command{logDir: existingDir}
+	infoPath := c2.infoLogFilename()
+	const prior = "prior build log\n"
+	if err := os.WriteFile(infoPath, []byte(prior), 0644); err != nil {
+		t.Fatalf("WriteFile(%s): %v", infoPath, err)
+	}
+	close2, err := c2.initLogDir(ctx)
+	if err != nil {
+		t.Fatalf("initLogDir(existingDir): %v", err)
+	}
+	if err := close2(); err != nil {
+		t.Fatalf("close2: %v", err)
+	}
+	got, err := os.ReadFile(infoPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", infoPath, err)
+	}
+	if string(got) != prior {
+		t.Errorf("existing %s = %q, want %q", infoPath, got, prior)
+	}
+	ext := filepath.Ext(infoPath)
+	rotatedPath := strings.TrimSuffix(infoPath, ext) + ".0" + ext
+	if _, err := os.Lstat(rotatedPath); !os.IsNotExist(err) {
+		t.Errorf("Lstat(%s) err = %v, want os.ErrNotExist (must not rotate)", rotatedPath, err)
+	}
+}
+
+// TestInitLogDirTopLevelFallback verifies that top-level -log_dir is used for
+// siso.INFO when ninja's own -log_dir flag is unset, while ninja's -log_dir
+// takes precedence when both are set.
+func TestInitLogDirTopLevelFallback(t *testing.T) {
+	origLogToStderr := sisolog.LogToStderr()
+	origLogDir := sisolog.LogDir()
+	sisolog.SetLogToStderr(false)
+	t.Cleanup(func() {
+		sisolog.SetLogToStderr(origLogToStderr)
+		sisolog.SetLogDir(origLogDir)
+	})
+
+	ctx := t.Context()
+	topDir := filepath.Join(t.TempDir(), "top-logs")
+	buildDir := t.TempDir()
+	sisolog.SetLogDir(topDir)
+
+	// Without ninja -log_dir, infoLogDir falls back to top-level -log_dir and
+	// opens a unique per-invocation file so concurrent outdirs do not collide.
+	c := &Command{logDir: buildDir, infoLogDir: topDir}
+	close1, err := c.initLogDir(ctx)
+	if err != nil {
+		t.Fatalf("initLogDir(topDir fallback): %v", err)
+	}
+	slog.InfoContext(ctx, "written to top-level log dir")
+	if err := close1(); err != nil {
+		t.Fatalf("close1: %v", err)
+	}
+
+	if filepath.Dir(c.sisoInfoLog) != topDir {
+		t.Errorf("c.sisoInfoLog dir = %q, want %q (path=%q)", filepath.Dir(c.sisoInfoLog), topDir, c.sisoInfoLog)
+	}
+	if !strings.HasPrefix(filepath.Base(c.sisoInfoLog), "siso_ninja.") || !strings.HasSuffix(c.sisoInfoLog, ".INFO") {
+		t.Errorf("c.sisoInfoLog = %q, want siso_ninja.*.INFO", c.sisoInfoLog)
+	}
+	got, err := os.ReadFile(c.sisoInfoLog)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", c.sisoInfoLog, err)
+	}
+	if !strings.Contains(string(got), "written to top-level log dir") {
+		t.Errorf("%s missing expected line:\n%s", c.sisoInfoLog, got)
+	}
+	cOther := &Command{logDir: buildDir, infoLogDir: topDir}
+	closeOther, err := cOther.initLogDir(ctx)
+	if err != nil {
+		t.Fatalf("second initLogDir(topDir fallback): %v", err)
+	}
+	if err := closeOther(); err != nil {
+		t.Fatalf("closeOther: %v", err)
+	}
+	if cOther.sisoInfoLog == c.sisoInfoLog {
+		t.Errorf("second invocation reused %q, want unique file", cOther.sisoInfoLog)
+	}
+	if _, err := os.Lstat(filepath.Join(buildDir, filepath.Base(c.infoLogFilename()))); !os.IsNotExist(err) {
+		t.Errorf("unexpected info log created in buildDir (err=%v)", err)
+	}
+
+	// With ninja -log_dir set, Execute leaves infoLogDir empty so ninja's -log_dir wins.
+	// Run each Execute case in a subtest that calls t.Chdir before Execute so
+	// t.Chdir captures the original working directory outside t.TempDir().
+	t.Run("ninja_log_dir_wins", func(t *testing.T) {
+		topDir2 := t.TempDir()
+		ninjaDir := t.TempDir()
+		buildDir2 := t.TempDir()
+		if err := os.WriteFile(filepath.Join(buildDir2, "build.ninja"), []byte(""), 0644); err != nil {
+			t.Fatalf("WriteFile(build.ninja): %v", err)
+		}
+		t.Chdir(buildDir2)
+		sisolog.SetLogDir(topDir2)
+		t.Setenv("SISO_FSMONITOR", "")
+		c2 := &Command{
+			authOpts: func() cred.Options { return cred.Options{Type: "test"} },
+		}
+		fs := flag.NewFlagSet("ninja", flag.ContinueOnError)
+		c2.SetFlags(fs)
+		if err := fs.Parse([]string{"-C", buildDir2, "-log_dir", ninjaDir, "-offline=true", "-fast_nop=false", "-weights_file="}); err != nil {
+			t.Fatalf("fs.Parse: %v", err)
+		}
+		if status := c2.Execute(ctx, fs); status != 0 {
+			t.Fatalf("c2.Execute = %v, want 0", status)
+		}
+		if c2.logDir != ninjaDir || c2.infoLogDir != "" {
+			t.Errorf("with ninja -log_dir: logDir=%q infoLogDir=%q, want %q and empty", c2.logDir, c2.infoLogDir, ninjaDir)
+		}
+		wantNinjaInfo := filepath.Join(ninjaDir, filepath.Base(c2.infoLogFilename()))
+		if got := c2.infoLogFilename(); got != wantNinjaInfo {
+			t.Errorf("c2.infoLogFilename() = %q, want %q", got, wantNinjaInfo)
+		}
+		if c2.sisoInfoLog != filepath.Base(wantNinjaInfo) {
+			t.Errorf("c2.sisoInfoLog = %q, want %q", c2.sisoInfoLog, filepath.Base(wantNinjaInfo))
+		}
+		if _, err := os.Stat(wantNinjaInfo); err != nil {
+			t.Errorf("Stat(%s): %v", wantNinjaInfo, err)
+		}
+		if _, err := os.Stat(filepath.Join(topDir2, filepath.Base(wantNinjaInfo))); !os.IsNotExist(err) {
+			t.Errorf("unexpected info log in topDir2 (err=%v)", err)
+		}
+	})
+
+	// Execute with a relative top-level -log_dir and -C <buildDir> (without
+	// ninja's own -log_dir) resolves top-level -log_dir before chdir into -C.
+	t.Run("relative_top_log_dir", func(t *testing.T) {
+		rootDir := t.TempDir()
+		outDir := filepath.Join(rootDir, "out")
+		if err := os.MkdirAll(outDir, 0755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", outDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(outDir, "build.ninja"), []byte(""), 0644); err != nil {
+			t.Fatalf("WriteFile(build.ninja): %v", err)
+		}
+		t.Chdir(rootDir)
+		sisolog.SetLogDir("rel-top-logs")
+		t.Setenv("SISO_FSMONITOR", "")
+		c3 := &Command{
+			authOpts: func() cred.Options { return cred.Options{Type: "test"} },
+		}
+		fs3 := flag.NewFlagSet("ninja", flag.ContinueOnError)
+		c3.SetFlags(fs3)
+		if err := fs3.Parse([]string{"-C", "out", "-offline=true", "-fast_nop=false", "-weights_file="}); err != nil {
+			t.Fatalf("fs3.Parse: %v", err)
+		}
+		if status := c3.Execute(ctx, fs3); status != 0 {
+			t.Fatalf("c3.Execute = %v, want 0", status)
+		}
+		wantTopDir := filepath.Join(rootDir, "rel-top-logs")
+		if filepath.Dir(c3.sisoInfoLog) != wantTopDir {
+			t.Errorf("c3.sisoInfoLog dir = %q, want %q (path=%q)", filepath.Dir(c3.sisoInfoLog), wantTopDir, c3.sisoInfoLog)
+		}
+		if _, err := os.Stat(c3.sisoInfoLog); err != nil {
+			t.Errorf("Stat(%s): %v", c3.sisoInfoLog, err)
+		}
+		if _, err := os.Stat(filepath.Join(outDir, filepath.Base(c3.infoLogFilename()))); !os.IsNotExist(err) {
+			t.Errorf("unexpected info log in outDir (err=%v)", err)
+		}
+	})
+
+	// Execute keeps siso.INFO open across postRun and startExitObserver so
+	// post-Run warnings and errors reach siso.INFO before closing.
+	t.Run("post_run_logs_in_info", func(t *testing.T) {
+		build.SetExperimentForTest("exit-observer")
+		t.Cleanup(func() { build.SetExperimentForTest("") })
+
+		buildDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(buildDir, "build.ninja"), []byte(""), 0644); err != nil {
+			t.Fatalf("WriteFile(build.ninja): %v", err)
+		}
+		t.Chdir(buildDir)
+		sisolog.SetLogDir("")
+		t.Setenv("SISO_FSMONITOR", "")
+		c4 := &Command{
+			authOpts: func() cred.Options { return cred.Options{Type: "test"} },
+			exitObserverStart: func(context.Context, procwatch.ExitObserverOptions) error {
+				return errors.New("observer boom")
+			},
+		}
+		fs4 := flag.NewFlagSet("ninja", flag.ContinueOnError)
+		c4.SetFlags(fs4)
+		if err := fs4.Parse([]string{"-C", buildDir, "-offline=true", "-fast_nop=false", "-weights_file="}); err != nil {
+			t.Fatalf("fs4.Parse: %v", err)
+		}
+		if status := c4.Execute(ctx, fs4); status != 0 {
+			t.Fatalf("c4.Execute = %v, want 0", status)
+		}
+		infoPath := c4.infoLogFilename()
+		infoBytes, err := os.ReadFile(infoPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", infoPath, err)
+		}
+		if !strings.Contains(string(infoBytes), "observer boom") {
+			t.Errorf("%s missing startExitObserver warning:\n%s", infoPath, infoBytes)
+		}
+	})
+}
+
+// TestInitCloudLoggingOTLPAndFallback verifies that initCloudLogging uses OTLP
+// without dialing direct Cloud Logging when collectorAddress is valid, and
+// logs a fallback warning before attempting direct Cloud Logging when OTLP fails.
+func TestInitCloudLoggingOTLPAndFallback(t *testing.T) {
+	ctx := t.Context()
+
+	// Start a local gRPC server so OTLP shutdown returns immediately without
+	// waiting on retry backoff.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv := grpc.NewServer()
+	go func() {
+		_ = srv.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		srv.Stop()
+		_ = lis.Close()
+	})
+
+	var startupBuf bytes.Buffer
+	c := &Command{
+		buildID:          "build-123",
+		jobID:            "job-456",
+		collectorAddress: lis.Addr().String(),
+	}
+	_, loggerURL, done, err := c.initCloudLogging(sisolog.WithWriter(ctx, &startupBuf), "test-project", "test-ns", cred.Cred{})
+	if err != nil {
+		t.Fatalf("initCloudLogging(OTLP): %v", err)
+	}
+	done()
+	if !strings.Contains(loggerURL, "project=test-project") || !strings.Contains(loggerURL, "task_id/build-123") {
+		t.Errorf("loggerURL = %q, want test-project and task_id/build-123", loggerURL)
+	}
+	if !strings.Contains(startupBuf.String(), "enable cloud logging") {
+		t.Errorf("startup writer missing enable cloud logging:\n%s", startupBuf.String())
+	}
+
+	// Invalid collectorAddress logs a fallback warning via ctx before attempting direct Cloud Logging.
+	var fallbackBuf bytes.Buffer
+	cancelCtx, cancel := context.WithCancel(sisolog.WithWriter(ctx, &fallbackBuf))
+	cancel()
+	cFallback := &Command{
+		buildID:          "build-fallback",
+		jobID:            "job-fallback",
+		collectorAddress: "%",
+	}
+	_, _, _, err = cFallback.initCloudLogging(cancelCtx, "test-project", "test-ns", cred.Cred{})
+	if err == nil {
+		t.Fatal("initCloudLogging(fallback with canceled ctx) succeeded, want error")
+	}
+	if !strings.Contains(fallbackBuf.String(), "OTEL collector init failed, falling back to direct cloud logging") {
+		t.Errorf("fallback writer missing OTLP fallback warning:\n%s", fallbackBuf.String())
+	}
 }

@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"cloud.google.com/go/logging"
 	"google.golang.org/grpc/status"
 
 	rpb "go.chromium.org/build/remote-apis/build/bazel/remote/execution/v2"
@@ -23,6 +22,7 @@ import (
 	"go.chromium.org/build/siso/execute"
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/path"
 	"go.chromium.org/build/siso/reapi"
@@ -85,11 +85,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 	spanName := stepSpanName(step.def)
 	ctx, span := trace.NewSpan(ctx, "step:"+spanName)
 	traceID, spanID := span.ID(b.projectID)
-	ctx = clog.NewSpan(ctx, traceID, spanID, map[string]string{
-		logLabelKeyID: step.def.String(),
-	})
-	logger := clog.FromContext(ctx)
-	logger.Formatter = logFormat
+	ctx = sisolog.WithStep(ctx, step.def.String(), traceID, spanID)
 	defer func(span *trace.Span) {
 		if r := recover(); r != nil {
 			panic(r) // re-throw panic, handled in *Builder.Build.
@@ -125,7 +121,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 			}
 			step.metrics.done(ctx, b, step, b.start)
 			// Other metrics.
-			stepLogEntry(ctx, logger, step, duration, retErr)
+			stepLogEntry(ctx, step, duration, retErr)
 			b.recordMetrics(ctx, step.metrics)
 			b.recordNinjaLogs(ctx, step)
 			b.recordCloudMonitoringActionMetrics(ctx, step, retErr)
@@ -166,7 +162,7 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 
 	step.init(ctx, b, stepManifest)
 	description := stepDescription(step.def)
-	stepStartLog(ctx, logger, step, description, spanName)
+	stepStartLog(ctx, step, description, spanName)
 	step.metrics.init(ctx, b, step, step.startTime)
 	b.stepSpanInit(ctx, span, step, description, spanName)
 
@@ -337,18 +333,16 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (retErr error) {
 	return nil
 }
 
-func stepStartLog(ctx context.Context, logger *clog.Logger, step *Step, description, spanName string) {
+func stepStartLog(ctx context.Context, step *Step, description, spanName string) {
 	out0 := step.def.PrimaryOutput(ctx)
-	logEntry := logger.Entry(logging.Info, description)
-	logEntry.Labels = map[string]string{
-		"id":          step.def.String(),
-		"command":     step.def.Binding("command"),
-		"description": description,
-		"action":      step.def.ActionName(),
-		"span_name":   spanName,
-		"output0":     string(out0),
-	}
-	logger.Log(logEntry)
+	sisolog.LogStepStart(ctx, sisolog.StepStartEvent{
+		StepID:      step.def.String(),
+		Description: description,
+		Command:     step.def.Binding("command"),
+		Action:      step.def.ActionName(),
+		SpanName:    spanName,
+		Output0:     string(out0),
+	})
 }
 
 func (b *Builder) stepSpanInit(ctx context.Context, span *trace.Span, step *Step, description, spanName string) {

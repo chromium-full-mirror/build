@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"go.chromium.org/build/siso/build"
+	"go.chromium.org/build/siso/o11y/sisolog"
 	"go.chromium.org/build/siso/subcmd/checkstuck"
 	"go.chromium.org/build/siso/subcmd/spawnhelper"
 )
@@ -43,5 +44,7 @@ func TestMain(m *testing.M) {
 			os.Exit(int(c.Execute(context.Background(), fs)))
 		}
 	}
+	flag.Parse()
+	sisolog.SyncGlogFlags()
 	m.Run()
 }
